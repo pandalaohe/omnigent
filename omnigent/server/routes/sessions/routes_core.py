@@ -1385,8 +1385,6 @@ async def apply_session_archive_transition(
     archive_stop_when_idle = False
     interrupt_archive_turn = False
     if body.archived is True and not conv.archived:
-        if (disc_coord := getattr(request.app.state, "discussion_coordinator", None)) is not None:
-            await disc_coord.adjourn_for_starter_archive(session_id)
         # Resolve the Host policy before the row mutation so the archive
         # transition and its close request commit atomically below.
         close_on_archive = True
@@ -1542,6 +1540,12 @@ async def apply_session_archive_transition(
         _prune_session_read_state(session_id)
         if (load_queue := getattr(request.app.state, "host_load_queue", None)) is not None:
             load_queue.cancel_session(session_id)
+        if (
+            not conv.archived
+            and (disc_coord := getattr(request.app.state, "discussion_coordinator", None))
+            is not None
+        ):
+            await disc_coord.adjourn_for_starter_archive(session_id)
         if archive_stop_when_idle or interrupt_archive_turn:
             # Fence new turns even on hosts that keep the runner. External
             # archive also interrupts active work before the Undo grace.

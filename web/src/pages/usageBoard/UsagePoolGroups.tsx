@@ -139,6 +139,7 @@ function GroupHeader({
 
 export function UsagePoolGroups({
   accounts,
+  allAccounts,
   board,
   amounts,
   attention,
@@ -152,6 +153,7 @@ export function UsagePoolGroups({
   boardMoneyReady = false,
 }: {
   accounts: UsageAccountView[];
+  allAccounts?: UsageAccountView[];
   board: UsageBoardPreferences;
   amounts: Map<string, UsageAmount>;
   attention: Map<string, UsageAttention>;
@@ -172,7 +174,9 @@ export function UsagePoolGroups({
   const [saveError, setSaveError] = useState(false);
   const [movement, setMovement] = useState<{ id: string; direction: -1 | 1; message: string }>();
   const boardContainer = useRef<HTMLDivElement>(null);
-  const allAccountsById = new Map(accounts.map((account) => [account.id, account]));
+  const allAccountsById = new Map(
+    (allAccounts ?? accounts).map((account) => [account.id, account]),
+  );
   const rawBands = boardBands(board, accounts, disabledOpen);
   const bands = rawBands.map((band) => {
     if (board.bands.length === 0 && !band.automatic && band.id in collapsedBands) {

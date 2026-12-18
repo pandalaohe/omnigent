@@ -3262,12 +3262,14 @@ def _choice_effort(
                     continue
             elif model not in (row.get("id"), row.get("model"), row.get("slug")):
                 continue
-            advertised = row.get("start_efforts") or row.get("efforts")
+            advertised = row.get("efforts") or row.get("start_efforts")
             if row.get("reasoning") is False:
                 advertised = []
             elif not isinstance(advertised, list):
                 advertised = levels.codex_catalog_effort_levels(None, [row])
-                if advertised is None and row.get("start_efforts") == []:
+                if advertised is None and (
+                    row.get("efforts") == [] or row.get("start_efforts") == []
+                ):
                     advertised = []
             if isinstance(advertised, list):
                 offered = frozenset(item for item in advertised if isinstance(item, str) and item)

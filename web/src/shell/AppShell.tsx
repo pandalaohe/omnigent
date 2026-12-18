@@ -3586,6 +3586,7 @@ function AppShellImpl() {
   // item on create.isPending for the same reason).
   const createTerminal = useCreateTerminal(shellSessionId ?? "");
   const shellLaunchable =
+    !shellRoutePending &&
     agentSupportsShells &&
     isEditorLevel(shellPermissionLevel) &&
     !!shellSessionId &&
@@ -4926,7 +4927,7 @@ function AppShellImpl() {
                         maximized={rightPanelMaximized}
                         onToggleMaximized={toggleRightPanelMaximized}
                         permissionLevel={permissionLevel}
-                        terminalPermissionLevel={shellPermissionLevel}
+                        terminalPermissionLevel={shellRoutePending ? null : shellPermissionLevel}
                         filesPanelSort={filesPanelSort}
                         onSortChange={handleFilesSortChange}
                         filesPanelShowHidden={filesPanelShowHidden}
@@ -5001,7 +5002,7 @@ function AppShellImpl() {
                     sidebarOpen={sidebarOpen}
                     onOpenSidebar={handleSidebarOpen}
                     permissionLevel={permissionLevel}
-                    terminalPermissionLevel={shellPermissionLevel}
+                    terminalPermissionLevel={shellRoutePending ? null : shellPermissionLevel}
                     filesPanelSort={filesPanelSort}
                     onSortChange={handleFilesSortChange}
                     filesPanelShowHidden={filesPanelShowHidden}
@@ -5060,7 +5061,7 @@ function AppShellImpl() {
                 panelInitialKey={panelInitialKey}
                 setPanelInitialKey={setPanelInitialKey}
                 permissionLevel={permissionLevel}
-                terminalPermissionLevel={shellPermissionLevel}
+                terminalPermissionLevel={shellRoutePending ? null : shellPermissionLevel}
                 terminalLiveness={shellLiveness}
                 executionLogsOpen={executionLogsOpen}
                 executionLogsKey={executionLogsKey}

@@ -1409,4 +1409,99 @@ describe("layout", () => {
     expect(mergedMini).toHaveAttribute("data-tone", "crit");
     expect(within(mergedMini!).getByText("Provider Alpha (20x)")).toBeTruthy();
   });
+
+  it("splits quiet accounts out of main on cold cache when bundled period_accounts is served", async () => {
+    const data = usageBoardData();
+    const active = data.accounts[0];
+    const quiet = {
+      ...data.accounts[1],
+      id: "quiet-pool",
+      display_name: "Quiet Pool",
+      kind: "account" as const,
+      state: "ok" as const,
+      windows: [],
+      balances: [],
+      hosts: [],
+      product: null,
+      read_at: null,
+      balance_read_at: null,
+      last_activity_at: null,
+    };
+    mocks.board.current = {
+      ...mocks.board.current,
+      density: "std",
+      bands: [],
+      windows: {},
+      hidden: [],
+    };
+    mocks.overview.current = {
+      ...LOADED,
+      data: {
+        ...data,
+        generated_at: 1_700_000_000,
+        accounts: [active, quiet],
+      },
+    };
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.includes("/usage/activity/spend")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              today: { total: { state: "exact", formatted: { low: "0.00", high: "0.00" } } },
+              h24: { total: { state: "exact", formatted: { low: "0.00", high: "0.00" } } },
+              d7: { total: { state: "exact", formatted: { low: "1.00", high: "1.00" } } },
+              d30: { total: { state: "exact", formatted: { low: "1.00", high: "1.00" } } },
+              board: {
+                account_classes: { [active.id]: "subscription", [quiet.id]: "metered" },
+                account_money: {},
+                period_accounts: [
+                  {
+                    account: active.id,
+                    span: {
+                      requested_from: 1_699_913_600,
+                      counted_from: 1_699_913_600,
+                      until: 1_700_000_000,
+                      approx: false,
+                    },
+                    mark: null,
+                    totals: {
+                      cost_usd: 1,
+                      counted_cost_usd: 1,
+                      tokens: 1000,
+                      unpriced: 0,
+                      per_million: 1000,
+                      covered_cost_usd: 1,
+                      covered_tokens: 1000,
+                      cost_coverage_pct: 100,
+                      tokens_complete: true,
+                      requests: 2,
+                      failed: 0,
+                      failure_pct: 0,
+                      reasons: {},
+                    },
+                    series: [],
+                    previous: null,
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({ accounts: [] }), { status: 200 }));
+    });
+    try {
+      renderRoute("/usage/board");
+      await waitFor(() => {
+        const mainTiles = within(screen.getByTestId("usage-overview")).getAllByTestId("usage-tile");
+        expect(mainTiles.map((el) => el.getAttribute("data-account"))).toEqual([active.id]);
+      });
+      expect(screen.getByText(/Other sources · 1/i)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Quiet Pool" })).toBeInTheDocument();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

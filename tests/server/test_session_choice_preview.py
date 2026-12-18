@@ -1413,7 +1413,8 @@ async def test_r2_1_scoped_get_writes_no_quota_evidence_or_tier_snapshot(
     env = preview_env
     evidence = UsageEvidenceStore(db_uri)
     service = env.app.state.agent_quota_service
-    service.event_store = evidence
+    # Temporarily detach event_store during setup report_account (app shares db_uri store).
+    service.event_store = None
     now = time.time()
 
     ext_rule = {
@@ -1497,6 +1498,7 @@ async def test_r2_1_scoped_get_writes_no_quota_evidence_or_tier_snapshot(
         None,
     )
 
+    service.event_store = evidence
     writes: list[tuple[str, object]] = []
     orig_insert = evidence.insert_events_in_session
     orig_snap_write = UsageSnapshotStore.write_in_session

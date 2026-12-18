@@ -2,6 +2,7 @@ import { CircleHelpIcon } from "lucide-react";
 import { type ReactNode, useState } from "react";
 
 import { cn } from "@/lib/utils";
+import { interfaceText } from "@/lib/interfaceText";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 
 interface SettingsLabelProps {
@@ -53,7 +54,7 @@ export function SettingsLabel({
               <TooltipTrigger asChild>
                 <button
                   type="button"
-                  aria-label={`About ${label}`}
+                  aria-label={interfaceText("settingsHelpAbout", { label })}
                   data-testid={testId}
                   className={cn(
                     "inline-flex size-11 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:text-foreground md:size-5",

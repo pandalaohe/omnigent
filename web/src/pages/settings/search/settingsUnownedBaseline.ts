@@ -1165,6 +1165,42 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
+  "src/discussion/DiscussionAsk.tsx › DiscussionAsk › button": {
+    count: 3,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/discussion/DiscussionAsk.tsx › DiscussionAsk › input": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/discussion/DiscussionLinks.tsx › ArchivedDiscussionLinks › Link": {
+    count: 2,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/discussion/DiscussionLinks.tsx › ArchivedDiscussionLinks › button": {
+    count: 2,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/discussion/EvidenceText.tsx › EvidenceText › DialogContent": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/discussion/EvidenceText.tsx › EvidenceText › button": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/discussion/SummaryCard.tsx › EvidenceChips › button": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/discussion/SummaryCard.tsx › SummaryCard › Link": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/discussion/SummaryCard.tsx › SummaryCard › button": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
   "src/pages/InstructionsPage.tsx › InstructionsPage › Button": {
     count: 2,
     reason: FORK_CONTROL_REASON,

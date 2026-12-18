@@ -62272,6 +62272,17 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -62689,6 +62700,65 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "parents": {
+                        "default": false,
+                        "title": "Parents",
+                        "type": "boolean"
+                      },
+                      "path": {
+                        "title": "Path",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "path"
+                    ],
+                    "title": "MkdirRequest",
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "destination": {
+                        "title": "Destination",
+                        "type": "string"
+                      },
+                      "on_conflict": {
+                        "default": "skip",
+                        "enum": [
+                          "skip",
+                          "keep_both",
+                          "replace"
+                        ],
+                        "title": "On Conflict",
+                        "type": "string"
+                      },
+                      "source": {
+                        "title": "Source",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "source",
+                      "destination"
+                    ],
+                    "title": "MoveCopyRequest",
+                    "type": "object"
+                  }
+                ]
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -63374,6 +63444,115 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "destination": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "environment_id": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "title": "Environment Id"
+                      },
+                      "folder_id": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "title": "Folder Id"
+                      },
+                      "path": {
+                        "title": "Path",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "path"
+                    ],
+                    "title": "TransferLocation",
+                    "type": "object"
+                  },
+                  "on_conflict": {
+                    "default": "skip",
+                    "enum": [
+                      "skip",
+                      "keep_both",
+                      "replace"
+                    ],
+                    "title": "On Conflict",
+                    "type": "string"
+                  },
+                  "operation": {
+                    "enum": [
+                      "copy",
+                      "move"
+                    ],
+                    "title": "Operation",
+                    "type": "string"
+                  },
+                  "source": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "environment_id": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "title": "Environment Id"
+                      },
+                      "folder_id": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "title": "Folder Id"
+                      },
+                      "path": {
+                        "title": "Path",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "path"
+                    ],
+                    "title": "TransferLocation",
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "source",
+                  "destination",
+                  "operation"
+                ],
+                "title": "TransferRequest",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {

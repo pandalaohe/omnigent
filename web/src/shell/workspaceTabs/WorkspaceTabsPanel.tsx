@@ -566,12 +566,16 @@ function WorkspaceTabsPanelImpl({
 
   const terminalsKnown = terminalKeys !== null;
   const terminalSignature = terminalKeys?.join("\n") ?? "";
+  const continuousRoutePending = useChatStore(
+    (state) => state.continuousRoutePendingId === conversationId,
+  );
+  const shellRouteUnresolved = terminalInventoryPending || continuousRoutePending;
   const {
     terminals,
     listCompleteAt,
     isFetching: terminalsFetching,
     error: terminalsError,
-  } = useTerminals(pending || terminalInventoryPending ? null : terminalConvId);
+  } = useTerminals(pending || shellRouteUnresolved ? null : terminalConvId);
   const terminalsLoaded = (listCompleteAt ?? 0) > 0 && terminalsError === null;
   const shellOf = (tab: WorkspaceTab, key: string) => ({
     key,
@@ -693,8 +697,7 @@ function WorkspaceTabsPanelImpl({
     // Check both the reactive prop and live store flag so an un-settled initial commit cannot
     // delete saved successor shell tabs against an empty predecessor inventory.
     const routePending =
-      terminalInventoryPending ||
-      useChatStore.getState().continuousRoutePendingId === conversationId;
+      shellRouteUnresolved || useChatStore.getState().continuousRoutePendingId === conversationId;
     store.setTerminalInventory(
       !routePending && terminalsLoaded && terminalsKnown
         ? { status: "loaded", keys: terminalSignature ? terminalSignature.split("\n") : [] }
@@ -703,7 +706,7 @@ function WorkspaceTabsPanelImpl({
   }, [
     store,
     conversationId,
-    terminalInventoryPending,
+    shellRouteUnresolved,
     terminalsLoaded,
     terminalsKnown,
     terminalSignature,
@@ -904,7 +907,7 @@ function WorkspaceTabsPanelImpl({
   useNewBrowserHotkey(() => addBrowser(), showBrowserTab && commandsActive);
   const shellLauncher = useShellLauncher(terminalConvId, {
     liveness: terminalLive,
-    canEdit: isEditorLevel(terminalPermLevel),
+    canEdit: !shellRouteUnresolved && isEditorLevel(terminalPermLevel),
     onOpened: openTerminalTab,
     onCreateStart: onShellCreateStart,
     onCreateError: onShellCreateFailed,

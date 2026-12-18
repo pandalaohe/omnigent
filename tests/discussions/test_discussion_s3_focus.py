@@ -2718,3 +2718,291 @@ async def test_s3_false_ack_o_changed_and_independent_split_db_repair(
         # s_b is ACTIVE in did1; only s_b is visited (not s_a!).
         await mgr_split.run_once()
         assert spy_get.call_count <= 1
+
+
+@pytest.mark.asyncio
+async def test_s3_scheduled_hold_persists_session_before_enqueue_and_rechecks_under_barrier(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1 #3/#4: persist conversation_id before hold; re-check focus under session_barrier."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from omnigent.server.routes import sessions as sessions_routes
+    from omnigent.server.scheduled import fire as fire_mod
+    from omnigent.server.scheduled.dispatch_scheduler import StartupLease
+    from omnigent.server.scheduled.fire import (
+        ClaimedRunExecutor,
+        _ClaimedRunRecorder,
+        _maybe_hold_scheduled_for_discussion,
+    )
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+
+    app, disc_store, conv_store, perm_store, _ = _setup_app(db_uri, tmp_path)
+    _did, _s_a, s_b, _s_c = _create_three_seat_discussion(
+        disc_store, conv_store, perm_store, status=DiscussionStatus.RUNNING
+    )
+    sched_store = SqlAlchemyScheduledTaskStore(db_uri)
+    sched_store.configure_dispatch(True)
+    task = sched_store.create(
+        _uid(),
+        "continued-hold",
+        "Check held recovery",
+        "FREQ=DAILY",
+        "alice",
+        _uid(),
+        "UTC",
+        session_mode="continue",
+        session_id=s_b,
+        execution_target="connected_host",
+    )
+    due_task = sched_store.get(task.id)
+    assert due_task is not None and due_task.next_run_at is not None
+    run = sched_store.claim_scheduled_run(
+        due_task,
+        now=due_task.next_run_at,
+        next_run_at=due_task.next_run_at + 86400,
+        host_id=None,
+        lease_seconds=120,
+    )
+    assert run is not None and run.conversation_id is None
+    lease = StartupLease(
+        sched_store, run, now=lambda: float(due_task.next_run_at), lease_seconds=120
+    )
+    deps = FireDeps(
+        scheduled_task_store=sched_store,
+        agent_store=app.state.agent_store,
+        conversation_store=conv_store,
+        permission_store=perm_store,  # type: ignore[arg-type]
+        host_store=None,
+        host_registry=None,
+        app_state=app.state,
+    )
+    recorder = _ClaimedRunRecorder(deps, due_task, lease)
+    conv_b = conv_store.get_conversation(s_b)
+    assert conv_b is not None
+
+    # R1 #3: crash immediately after enqueue leaves run.conversation_id persisted -> "running".
+    progress = _PromptSendProgress(recorder.dispatching, attach_session=recorder.session_created)
+    tok = _PROMPT_SEND_PROGRESS.set(progress)
+    try:
+        with scheduled_run_scope(
+            ScheduledRunLogContext(
+                task_id=due_task.id,
+                run_id=run.id,
+                task_workspace_id=0,
+                scheduled_at=run.scheduled_at,
+                target="connected_host",
+                session_mode="continue",
+            ),
+            session_id=s_b,
+        ):
+            held = await _maybe_hold_scheduled_for_discussion(
+                deps,
+                conv_b,
+                due_task,
+                SessionEventInput(
+                    type="message",
+                    data={"role": "user", "content": [{"type": "input_text", "text": "check"}]},
+                ),
+            )
+            assert held is True
+    finally:
+        _PROMPT_SEND_PROGRESS.reset(tok)
+
+    persisted_run = sched_store.get_run(run.id)
+    assert persisted_run is not None and persisted_run.conversation_id == s_b
+    checker = ClaimedRunExecutor(deps, now=lambda: float(due_task.next_run_at))
+    assert await checker._inspect_startup(persisted_run) == "running"
+
+    # R1 #4: focus begins during _ensure_runner_session_initialized -> barriered re-check holds.
+    s_late = conv_store.create_conversation(title="late-focus").id
+    s_m = conv_store.create_conversation(title="late-mod").id
+    s_n = conv_store.create_conversation(title="late-peer").id
+    assert perm_store is not None
+    for sid in (s_late, s_m, s_n):
+        _grant_owner(perm_store, "alice", sid)
+    conv_late = conv_store.get_conversation(s_late)
+    assert conv_late is not None
+    late_task = ScheduledTask(
+        id="task_late_focus",
+        name="late",
+        prompt="must hold",
+        agent_id=_uid(),
+        rrule="FREQ=DAILY",
+        user_id="alice",
+        timezone="UTC",
+        created_at=1_000_000,
+        session_mode="continue",
+        session_id=s_late,
+        execution_target="connected_host",
+    )
+    runner_dispatch = AsyncMock(return_value=SimpleNamespace(accepted=True))
+
+    async def _activate_focus_during_init(*_args: Any, **_kwargs: Any) -> None:
+        disc_store.create_discussion(
+            discussion_id=_uid(),
+            starting_session_id=s_m,
+            owner_id="alice",
+            question="Race focus?",
+            settings=DiscussionSettings(),
+            seats=[
+                {
+                    "letter": "A",
+                    "session_id": s_m,
+                    "role": "moderator",
+                    "origin": "reused",
+                    "state": "ready",
+                },
+                {
+                    "letter": "B",
+                    "session_id": s_late,
+                    "role": "member",
+                    "origin": "reused",
+                    "state": "ready",
+                },
+                {
+                    "letter": "C",
+                    "session_id": s_n,
+                    "role": "member",
+                    "origin": "reused",
+                    "state": "ready",
+                },
+            ],
+            now_ms=2_000,
+        )
+
+    monkeypatch.setattr(
+        sessions_routes, "_ensure_runner_session_initialized", _activate_focus_during_init
+    )
+    monkeypatch.setattr(sessions_routes, "_dispatch_session_event_to_runner", runner_dispatch)
+    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+    await _send_prompt(deps, conv_late, object(), late_task)
+    assert runner_dispatch.await_count == 0
+    held_late = disc_store.list_held_inputs(s_late).items
+    assert len(held_late) == 1 and held_late[0].producer_kind == HeldProducerKind.SCHEDULED_FIRE
+
+
+@pytest.mark.asyncio
+async def test_s3_reclaim_deleting_artifacts_preserves_failed_deletions_for_retry(
+    db_uri: str, tmp_path: Path
+) -> None:
+    """R1 #12: transient delete failure leaves row in DELETING until a later sweep succeeds."""
+    from unittest.mock import patch
+
+    from sqlalchemy import select, update
+
+    from omnigent.db.discussion_models import SqlDiscussionHeldInput
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    disc_store = SqlAlchemyDiscussionStore(db_uri, artifact_store=artifacts)
+    s_a = conv_store.create_conversation(title="art-a").id
+    s_b = conv_store.create_conversation(title="art-b").id
+    s_c = conv_store.create_conversation(title="art-c").id
+    did = _uid()
+    disc_store.create_discussion(
+        discussion_id=did,
+        starting_session_id=s_a,
+        owner_id="alice",
+        question="Reclaim retry",
+        settings=DiscussionSettings(),
+        seats=[
+            {
+                "letter": "A",
+                "session_id": s_a,
+                "role": "moderator",
+                "origin": "reused",
+                "state": "ready",
+            },
+            {
+                "letter": "B",
+                "session_id": s_b,
+                "role": "member",
+                "origin": "reused",
+                "state": "ready",
+            },
+            {
+                "letter": "C",
+                "session_id": s_c,
+                "role": "member",
+                "origin": "reused",
+                "state": "ready",
+            },
+        ],
+        now_ms=100,
+    )
+    key_fail = f"held/{_uid()}"
+    key_ok = f"held/{_uid()}"
+    artifacts.put(key_fail, b"fail-once")
+    artifacts.put(key_ok, b"ok-first")
+    h1, _ = disc_store.enqueue_held_input(
+        session_id=s_b,
+        discussion_id=did,
+        input_id=_uid(),
+        producer_kind=HeldProducerKind.COMPOSER,
+        acting_user_id="alice",
+        event_type="message",
+        payload_bytes=b"{}",
+        producer_context={},
+        cancel_generation=0,
+        now_ms=101,
+    )
+    h2, _ = disc_store.enqueue_held_input(
+        session_id=s_b,
+        discussion_id=did,
+        input_id=_uid(),
+        producer_kind=HeldProducerKind.COMPOSER,
+        acting_user_id="alice",
+        event_type="message",
+        payload_bytes=b"{}",
+        producer_context={},
+        cancel_generation=0,
+        now_ms=102,
+    )
+    with disc_store._session("mark_deleting") as sess:
+        sess.execute(
+            update(SqlDiscussionHeldInput)
+            .where(SqlDiscussionHeldInput.seq == h1.seq)
+            .values(artifact_state=int(ArtifactState.DELETING), payload_artifact_key=key_fail)
+        )
+        sess.execute(
+            update(SqlDiscussionHeldInput)
+            .where(SqlDiscussionHeldInput.seq == h2.seq)
+            .values(artifact_state=int(ArtifactState.DELETING), payload_artifact_key=key_ok)
+        )
+        sess.commit()
+
+    mgr = DiscussionFocusManager(
+        discussion_store=disc_store,
+        conversation_store=conv_store,
+        worker_id="reclaim-w",
+        clock_ms=lambda: 200,
+    )
+    orig_delete = artifacts.delete
+    attempts = {"fail_key": 0}
+
+    def _flaky_delete(key: str) -> None:
+        if key == key_fail and attempts["fail_key"] == 0:
+            attempts["fail_key"] += 1
+            raise OSError("transient storage failure")
+        orig_delete(key)
+
+    with patch.object(artifacts, "delete", side_effect=_flaky_delete):
+        assert mgr._reclaim_deleting_held_artifacts_sync(limit=2) == 1
+        with disc_store._session("check_after_partial") as sess:
+            rows = {
+                int(r.seq): (int(r.artifact_state), r.payload_artifact_key)
+                for r in sess.scalars(select(SqlDiscussionHeldInput)).all()
+            }
+        assert rows[h1.seq] == (int(ArtifactState.DELETING), key_fail)
+        assert rows[h2.seq] == (int(ArtifactState.NONE), None)
+
+        assert mgr._reclaim_deleting_held_artifacts_sync(limit=2) == 1
+        with disc_store._session("check_after_retry") as sess:
+            rows_after = {
+                int(r.seq): (int(r.artifact_state), r.payload_artifact_key)
+                for r in sess.scalars(select(SqlDiscussionHeldInput)).all()
+            }
+        assert rows_after[h1.seq] == (int(ArtifactState.NONE), None)

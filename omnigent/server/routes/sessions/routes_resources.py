@@ -4756,9 +4756,45 @@ def register_resources_routes(
 
         return call
 
+    def _inline_model_schema(model: type[Any]) -> dict[str, Any]:
+        schema = model.model_json_schema()
+        defs = schema.pop("$defs", None)
+        if not isinstance(defs, dict):
+            return schema
+
+        def _expand(node: Any) -> Any:
+            if isinstance(node, list):
+                return [_expand(item) for item in node]
+            if not isinstance(node, dict):
+                return node
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref.startswith("#/$defs/"):
+                target = defs.get(ref.removeprefix("#/$defs/"))
+                if isinstance(target, dict):
+                    merged = {k: v for k, v in node.items() if k != "$ref"}
+                    return _expand({**target, **merged})
+            return {k: _expand(v) for k, v in node.items()}
+
+        return _expand(schema)
+
     @router.post(
         "/sessions/{session_id}/resources/environments/{environment_id}/filesystem:{operation}",
         dependencies=[Depends(require_json_content_type)],
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "oneOf": [
+                                _inline_model_schema(MkdirRequest),
+                                _inline_model_schema(MoveCopyRequest),
+                            ]
+                        }
+                    }
+                },
+            }
+        },
     )
     async def mutate_environment_path(
         request: Request,
@@ -4784,7 +4820,15 @@ def register_resources_routes(
         return result
 
     @router.post(
-        "/sessions/{session_id}/resources/environments/{environment_id}/filesystem-upload/{relative_path:path}"
+        "/sessions/{session_id}/resources/environments/{environment_id}/filesystem-upload/{relative_path:path}",
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {
+                    "application/octet-stream": {"schema": {"type": "string", "format": "binary"}}
+                },
+            }
+        },
     )
     async def upload_environment_file(
         request: Request,
@@ -4819,6 +4863,12 @@ def register_resources_routes(
     @router.post(
         "/sessions/{session_id}/resources/files:transfer",
         dependencies=[Depends(require_json_content_type)],
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {"application/json": {"schema": _inline_model_schema(TransferRequest)}},
+            }
+        },
     )
     async def transfer_environment_files(request: Request, session_id: str) -> dict[str, str]:
         require_trusted_origin(request)

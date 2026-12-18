@@ -760,27 +760,32 @@ def resolve_model_effort_support(
                 source_when_omitted="none_supported",
                 reason="Catalog advertises reasoning=false for this model.",
             )
-        start_levels = _extract_catalog_effort_set(row.get("start_efforts"))
-        if start_levels:
-            supported = start_levels
+        advertised: frozenset[str] | None = None
+        for field_name in (
+            "supportedReasoningEfforts",
+            "supported_reasoning_levels",
+            "efforts",
+        ):
+            if field_name in row and isinstance(row.get(field_name), list):
+                advertised = _extract_catalog_effort_set(row.get(field_name))
+                break
+        if advertised:
+            supported = advertised
         else:
-            advertised: frozenset[str] | None = None
-            for field_name in (
-                "supportedReasoningEfforts",
-                "supported_reasoning_levels",
-                "efforts",
+            start_levels = _extract_catalog_effort_set(row.get("start_efforts"))
+            if start_levels:
+                supported = start_levels
+            elif advertised is not None or (
+                "start_efforts" in row and isinstance(row.get("start_efforts"), list)
             ):
-                if field_name in row and isinstance(row.get(field_name), list):
-                    advertised = _extract_catalog_effort_set(row.get(field_name))
-                    break
-            supported = advertised if advertised is not None else frozenset()
-            if advertised is not None and (not advertised or advertised <= {"none", "off"}):
                 return ModelEffortSupport(
                     requires_effort=False,
                     supported_efforts=frozenset(),
                     source_when_omitted="none_supported",
                     reason="Catalog advertises no reasoning effort levels for this model.",
                 )
+            else:
+                supported = frozenset()
         if supported:
             if supported <= {"none", "off"}:
                 return ModelEffortSupport(

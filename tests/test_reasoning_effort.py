@@ -543,6 +543,24 @@ def test_resolve_model_effort_support_allowlist_catalog_and_harness() -> None:
     assert acp_start_only.requires_effort is True
     assert acp_start_only.supported_efforts == frozenset({"low", "high"})
 
+    # Per-model `efforts` takes precedence over server-wide `start_efforts` when non-empty.
+    acp_both = resolve_model_effort_support(
+        "ag-acp",
+        "model-both",
+        catalog_models=[{"id": "model-both", "efforts": ["low"], "start_efforts": ["high"]}],
+    )
+    assert acp_both.requires_effort is True
+    assert acp_both.supported_efforts == frozenset({"low"})
+
+    # Explicit empty start_efforts with no efforts means no effort control.
+    acp_empty_start = resolve_model_effort_support(
+        "ag-acp",
+        "model-empty-start",
+        catalog_models=[{"id": "model-empty-start", "start_efforts": []}],
+    )
+    assert acp_empty_start.requires_effort is False
+    assert acp_empty_start.source_when_omitted == "none_supported"
+
     # Unknown or multi-vendor / dynamic harnesses without a catalog row stay unknown instead
     # of failing closed; uniform harnesses still apply their ladder across all models.
     no_effort_harness = resolve_model_effort_support("generic-unknown-none", None)

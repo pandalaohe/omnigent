@@ -53,6 +53,12 @@ OWNER = "owner@example.test"
         ("limited", [{"id": "limited", "efforts": ["low", "medium"]}], "high", "medium"),
         ("tie", [{"id": "tie", "efforts": ["high", "low"]}], "medium", "low"),
         ("start", [{"id": "start", "start_efforts": ["medium"], "efforts": []}], "high", "medium"),
+        (
+            "both-prefer-live",
+            [{"id": "both-prefer-live", "efforts": ["low"], "start_efforts": ["high"]}],
+            "high",
+            "low",
+        ),
     ],
 )
 def test_routed_model_effort(model, rows, requested, expected):
@@ -74,6 +80,14 @@ def test_named_model_effort_reports_advertised_levels():
         _choice_effort("high", "acp:example", "limited", rows, named=True)
     assert error.value.status_code == 400
     assert "limited" in error.value.detail and "low, medium" in error.value.detail
+
+    # Model-specific live `efforts` take precedence over server-wide `start_efforts`.
+    rows_both = [{"id": "both", "efforts": ["low"], "start_efforts": ["high"]}]
+    with pytest.raises(HTTPException) as both_error:
+        _choice_effort("high", "acp:example", "both", rows_both, named=True)
+    assert both_error.value.status_code == 400
+    assert "Supported levels: low." in both_error.value.detail
+    assert _choice_effort("low", "acp:example", "both", rows_both, named=True) == ("low", None)
 
 
 def rules_document(rules):

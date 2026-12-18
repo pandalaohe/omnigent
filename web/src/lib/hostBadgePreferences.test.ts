@@ -125,4 +125,24 @@ describe("hostBadgePreferences", () => {
     expect(badgeA.pattern).toBe("solid");
     expect(badgeB.pattern).toBe("dashed");
   });
+
+  it("returns a referentially stable empty snapshot for malformed JSON and throwing storage", () => {
+    localStorage.setItem(HOST_BADGES_STORAGE_KEY, "{not-valid-json");
+    const parseSpy = vi.spyOn(JSON, "parse");
+    const badFirst = readHostBadgePreferences();
+    const badSecond = readHostBadgePreferences();
+    expect(badFirst).toEqual({});
+    expect(Object.is(badFirst, badSecond)).toBe(true);
+    expect(parseSpy).toHaveBeenCalledTimes(1);
+    parseSpy.mockRestore();
+
+    const getItemSpy = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("storage unavailable");
+    });
+    const errFirst = readHostBadgePreferences();
+    const errSecond = readHostBadgePreferences();
+    expect(errFirst).toEqual({});
+    expect(Object.is(errFirst, errSecond)).toBe(true);
+    getItemSpy.mockRestore();
+  });
 });

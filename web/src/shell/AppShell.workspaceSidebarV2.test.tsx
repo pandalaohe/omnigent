@@ -1422,7 +1422,7 @@ describe("continuous-chat shell rotation with workspace_sidebar_v2", () => {
         ({
           data:
             sessionId === "conv_pred"
-              ? { id: "ag_pred", name: "pred", terminals: [] }
+              ? { id: "ag_pred", name: "pred", terminals: ["zsh"] }
               : sessionId === "conv_succ"
                 ? { id: "ag_succ", name: "succ", terminals: ["zsh"] }
                 : undefined,
@@ -1430,10 +1430,10 @@ describe("continuous-chat shell rotation with workspace_sidebar_v2", () => {
     );
     vi.mocked(useSession).mockImplementation((sessionId) => ({
       session:
-        sessionId === "conv_succ"
+        sessionId === "conv_pred" || sessionId === "conv_succ"
           ? ({
-              id: "conv_succ",
-              agentId: "ag_succ",
+              id: sessionId,
+              agentId: sessionId === "conv_pred" ? "ag_pred" : "ag_succ",
               agentName: null,
               runnerId: null,
               status: "idle",
@@ -1461,7 +1461,13 @@ describe("continuous-chat shell rotation with workspace_sidebar_v2", () => {
       conversationId: "conv_pred",
       terminalSessionId: "conv_pred",
       terminalInventoryPending: true,
+      terminalPermissionLevel: null,
     });
+    const pendingButton = screen.getByRole("button", { name: "Open rotated tabs shell" });
+    expect(pendingButton).toBeDisabled();
+    fireEvent.click(pendingButton);
+    expect(predCreate).not.toHaveBeenCalled();
+    expect(succCreate).not.toHaveBeenCalled();
 
     act(() => {
       useChatStore.setState({
@@ -1478,7 +1484,9 @@ describe("continuous-chat shell rotation with workspace_sidebar_v2", () => {
       }),
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Open rotated tabs shell" }));
+    const readyButton = screen.getByRole("button", { name: "Open rotated tabs shell" });
+    expect(readyButton).toBeEnabled();
+    fireEvent.click(readyButton);
     await waitFor(() =>
       expect(screen.getByTestId("tabs-command-drafts")).toHaveTextContent("terminal_zsh_u-0"),
     );

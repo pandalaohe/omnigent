@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from typing import Any, Literal
 
 from fastapi import APIRouter, Query, Request
@@ -23,7 +22,7 @@ from omnigent.server.discussions.seats import (
     create_discussion_with_seats,
 )
 from omnigent.server.discussions.store import SqlAlchemyDiscussionStore
-from omnigent.server.discussions.types import DiscussionSettings, DiscussionStatus, SeatState
+from omnigent.server.discussions.types import DiscussionSettings, DiscussionStatus
 from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.server.routes._auth_helpers import check_session_access, require_user
 from omnigent.server.routes.sessions.routes_peer import effective_owner_id
@@ -227,50 +226,6 @@ def create_discussions_router(
             permission_store=permission_store,
             now_ms=coordinator._clock_ms(),
         )
-        focus_mgr = getattr(request.app.state, "discussion_focus_manager", None)
-        from omnigent.server.discussions.focus import (
-            bump_join_watermark_post_start,
-            has_prefocus_barriers,
-        )
-
-        joining_demotes: list[tuple[str, dict[str, Any]]] = []
-        for seat in seats:
-            if not seat.session_id or not seat.focus_required:
-                continue
-            barrier = (
-                focus_mgr.session_barrier(seat.session_id)
-                if focus_mgr is not None
-                else contextlib.nullcontext()
-            )
-            async with barrier:
-                await asyncio.to_thread(
-                    bump_join_watermark_post_start,
-                    store,
-                    conversation_store,
-                    session_id=seat.session_id,
-                    discussion_id=disc.id,
-                )
-                if seat.origin == "reused" and seat.state == SeatState.READY:
-                    fresh_conv = await asyncio.to_thread(
-                        conversation_store.get_conversation, seat.session_id
-                    )
-                    if fresh_conv is not None and await has_prefocus_barriers(
-                        fresh_conv, app=request.app, conversation_store=conversation_store
-                    ):
-                        joining_demotes.append((seat.letter, {"state": SeatState.JOINING}))
-                if focus_mgr is not None:
-                    await focus_mgr.reconcile_label(seat.session_id)
-        if joining_demotes and disc.status == DiscussionStatus.STARTING:
-            updated_disc = await asyncio.to_thread(
-                store.apply_coordinator_transition,
-                disc.id,
-                expected_lease_generation=disc.lease_generation,
-                now_ms=disc.created_at,
-                seat_updates=joining_demotes,
-            )
-            if updated_disc is not None:
-                disc = updated_disc
-                seats = await asyncio.to_thread(store.list_seats, disc.id)
         coordinator.notify()
         return await asyncio.to_thread(
             render_discussion_record_for_viewer,

@@ -1057,3 +1057,40 @@ async def test_s4_summary_routing_starter_toggle_and_fresh_all(tmp_path: Path) -
     await route_summary_cards(disc2, seats2, disc2.summary, conversation_store=c2)
     for sid in (st2, a2, b2, c_seat2):
         assert len([it for it in c2.list_items(sid).data if it.type == "resource_event"]) == 1
+
+
+async def test_s4_starter_archive_during_asking_supersedes_ask_and_retires_card(
+    tmp_path: Path,
+) -> None:
+    """Archiving starter while in ASKING supersedes open ask and retires its detached card."""
+    clock = _Clock(1_000_000)
+    app, disc_store, conv_store, perm_store, coord = _setup_app(tmp_path, clock=clock)
+    did, s_starter, _s_b, _s_c = _make_asking_discussion(
+        disc_store, conv_store, perm_store, clock=clock, hit_limits={"rounds"}
+    )
+    await coord.tick_discussion(did)
+    disc_asking = disc_store.get_discussion(did)
+    assert disc_asking is not None and disc_asking.open_ask_id is not None
+    ask_id = disc_asking.open_ask_id
+    ask_before = disc_store.get_ask(did, ask_id)
+    assert ask_before is not None and ask_before.card_elicitation_id is not None
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        arch = await client.patch(
+            f"/v1/sessions/{s_starter}",
+            headers={"X-Test-User": "alice"},
+            json={"archived": True},
+        )
+        assert arch.status_code == 200, arch.text
+        sess_snap = await client.get(f"/v1/sessions/{s_starter}", headers={"X-Test-User": "alice"})
+        assert sess_snap.status_code == 200
+        assert sess_snap.json()["pending_elicitations"] == []
+
+    disc_after = disc_store.get_discussion(did)
+    ask_after = disc_store.get_ask(did, ask_id)
+    assert disc_after is not None and disc_after.status == DiscussionStatus.ADJOURNED
+    assert disc_after.open_ask_id is None
+    assert ask_after is not None and ask_after.status == AskStatus.SUPERSEDED
+    assert conv_store.list_detached_cards() == []

@@ -26,6 +26,7 @@ from omnigent.server.discussions.types import (
     DiscussionSeatRecord,
     DiscussionSettings,
     DiscussionStatus,
+    SeatOrigin,
     SeatState,
 )
 from omnigent.server.host_load_queue import start_allowed
@@ -471,6 +472,32 @@ def _build_create_body_and_request(
     return body, forwarded_request
 
 
+async def _release_aborted_setup_focus(
+    *,
+    affected: list[tuple[str, int]],
+    app: Any,
+    discussion_store: SqlAlchemyDiscussionStore,
+    now_ms: int,
+) -> None:
+    """Schedule focus drain (or immediately open empty obligations) after SETUP rollback."""
+    if not affected:
+        return
+    focus_mgr = getattr(app.state, "discussion_focus_manager", None)
+    if focus_mgr is not None:
+        focus_mgr.notify_active_change(session_ids=[sid for sid, _gen in affected])
+        coord = getattr(app.state, "discussion_coordinator", None)
+        if coord is not None:
+            coord.notify()
+        return
+    for sid, expected_gen in affected:
+        await asyncio.to_thread(
+            discussion_store.atomic_open_obligation_if_empty,
+            sid,
+            expected_fence_generation=expected_gen,
+            now_ms=now_ms,
+        )
+
+
 async def create_discussion_with_seats(
     *,
     request: Request,
@@ -486,7 +513,12 @@ async def create_discussion_with_seats(
     permission_store: PermissionStore | None,
     now_ms: int,
 ) -> tuple[DiscussionRecord, tuple[DiscussionSeatRecord, ...]]:
-    """Validate bounds, source/create seat children under exemptions, and persist atomically."""
+    """Validate bounds, source/create seat children under exemptions, and promote atomically."""
+    from omnigent.server.discussions.focus import (
+        bump_join_watermark_post_start,
+        has_prefocus_barriers,
+    )
+
     plan = await resolve_seat_plan(
         starting_session_id=starting_session_id,
         starter_owner=starter_owner,
@@ -526,7 +558,6 @@ async def create_discussion_with_seats(
             code=ErrorCode.CONFLICT,
         )
 
-    initial_status = DiscussionStatus.SETUP if needs_create else DiscussionStatus.STARTING
     disc, seats = await asyncio.to_thread(
         discussion_store.create_discussion,
         discussion_id=did,
@@ -536,14 +567,20 @@ async def create_discussion_with_seats(
         settings=settings,
         seats=initial_specs,
         now_ms=now_ms,
-        initial_status=initial_status,
+        initial_status=DiscussionStatus.SETUP,
     )
-    if not needs_create:
-        return disc, seats
 
-    session_create = getattr(request.app.state, "session_create", None)
-    if session_create is None:
-        await asyncio.to_thread(discussion_store.abort_setup_discussion, did)
+    session_create = getattr(request.app.state, "session_create", None) if needs_create else None
+    if needs_create and session_create is None:
+        affected = await asyncio.to_thread(
+            discussion_store.abort_setup_discussion, did, now_ms=now_ms
+        )
+        await _release_aborted_setup_focus(
+            affected=affected,
+            app=request.app,
+            discussion_store=discussion_store,
+            now_ms=now_ms,
+        )
         raise OmnigentError(
             "Session creation service is unavailable on this server",
             code=ErrorCode.INTERNAL_ERROR,
@@ -552,45 +589,104 @@ async def create_discussion_with_seats(
     created_session_ids: list[str] = []
     seat_bindings: list[tuple[str, str, SeatState]] = []
     try:
-        for entry in plan:
-            if entry.origin != "created":
-                continue
-            assert entry.create_spec is not None
-            body, forwarded_req = await asyncio.to_thread(
-                _build_create_body_and_request,
-                request=request,
-                starter_conv=starter_conv,
-                starter_owner=starter_owner,
-                user_id=user_id,
-                letter=entry.letter,
-                spec=entry.create_spec,
-                conversation_store=conversation_store,
-            )
-            created_resp = await session_create(
-                forwarded_req,
-                user_id,
-                body,
-                discussion_seat_id=did,
-            )
-            created_sid = created_resp.id
-            created_session_ids.append(created_sid)
-            created_conv = await asyncio.to_thread(
-                conversation_store.get_conversation, created_sid
-            )
-            seat_state = (
-                SeatState.HELD
-                if created_conv is not None and not start_allowed(created_conv)
-                else SeatState.READY
-            )
-            seat_bindings.append((entry.letter, created_sid, seat_state))
+        if needs_create:
+            assert session_create is not None
+            for entry in plan:
+                if entry.origin != "created":
+                    continue
+                assert entry.create_spec is not None
+                body, forwarded_req = await asyncio.to_thread(
+                    _build_create_body_and_request,
+                    request=request,
+                    starter_conv=starter_conv,
+                    starter_owner=starter_owner,
+                    user_id=user_id,
+                    letter=entry.letter,
+                    spec=entry.create_spec,
+                    conversation_store=conversation_store,
+                )
+                created_resp = await session_create(
+                    forwarded_req,
+                    user_id,
+                    body,
+                    discussion_seat_id=did,
+                )
+                created_sid = created_resp.id
+                created_session_ids.append(created_sid)
+                created_conv = await asyncio.to_thread(
+                    conversation_store.get_conversation, created_sid
+                )
+                seat_state = (
+                    SeatState.HELD
+                    if created_conv is not None and not start_allowed(created_conv)
+                    else SeatState.READY
+                )
+                seat_bindings.append((entry.letter, created_sid, seat_state))
 
-        disc, seats = await asyncio.to_thread(
-            discussion_store.bind_setup_seats,
-            did,
-            seat_bindings=seat_bindings,
-            now_ms=now_ms,
+            disc, seats = await asyncio.to_thread(
+                discussion_store.bind_setup_seats,
+                did,
+                seat_bindings=seat_bindings,
+                now_ms=now_ms,
+                promote=False,
+            )
+
+        focus_mgr = getattr(request.app.state, "discussion_focus_manager", None)
+        joining_demotes: list[tuple[str, dict[str, Any]]] = []
+        for seat in seats:
+            if not seat.session_id or not seat.focus_required:
+                continue
+            barrier = (
+                focus_mgr.session_barrier(seat.session_id)
+                if focus_mgr is not None
+                else contextlib.nullcontext()
+            )
+            async with barrier:
+                await asyncio.to_thread(
+                    bump_join_watermark_post_start,
+                    discussion_store,
+                    conversation_store,
+                    session_id=seat.session_id,
+                    discussion_id=disc.id,
+                )
+                if seat.origin == SeatOrigin.REUSED and seat.state == SeatState.READY:
+                    fresh_conv = await asyncio.to_thread(
+                        conversation_store.get_conversation, seat.session_id
+                    )
+                    if fresh_conv is not None and await has_prefocus_barriers(
+                        fresh_conv, app=request.app, conversation_store=conversation_store
+                    ):
+                        joining_demotes.append((seat.letter, {"state": SeatState.JOINING}))
+                if focus_mgr is not None:
+                    await focus_mgr.reconcile_label(seat.session_id)
+
+        # Keep discussion in SETUP until post-barrier readiness and starter state are re-checked.
+        fresh_starter = await asyncio.to_thread(
+            conversation_store.get_conversation, starting_session_id
         )
-        return disc, seats
+        starter_deleting = await asyncio.to_thread(
+            conversation_store.has_active_deletion_claim,
+            starting_session_id,
+            stale_before=int(time.time()) - DELETION_CLAIM_STALE_AFTER_S,
+        )
+        if fresh_starter is None or fresh_starter.archived or starter_deleting:
+            raise OmnigentError(
+                "Starting session was archived or deleted during discussion setup",
+                code=ErrorCode.CONFLICT,
+            )
+
+        promoted = await asyncio.to_thread(
+            discussion_store.promote_setup_to_starting,
+            did,
+            now_ms=now_ms,
+            seat_updates=joining_demotes,
+        )
+        if promoted is None:
+            raise OmnigentError(
+                "Discussion setup was interrupted before start",
+                code=ErrorCode.CONFLICT,
+            )
+        return promoted
     except BaseException:
         await _rollback_created_seats_and_setup(
             did=did,
@@ -598,6 +694,7 @@ async def create_discussion_with_seats(
             app=request.app,
             conversation_store=conversation_store,
             discussion_store=discussion_store,
+            now_ms=now_ms,
         )
         raise
 
@@ -609,12 +706,28 @@ async def _rollback_created_seats_and_setup(
     app: Any,
     conversation_store: ConversationStore,
     discussion_store: SqlAlchemyDiscussionStore,
+    now_ms: int | None = None,
 ) -> None:
     """Abort setup discussion and clean up any already-created seat sessions."""
+    eff_now = int(time.time() * 1000) if now_ms is None else now_ms
+    affected: list[tuple[str, int]] = []
     try:
-        await asyncio.to_thread(discussion_store.abort_setup_discussion, did)
+        affected = await asyncio.to_thread(
+            discussion_store.abort_setup_discussion, did, now_ms=eff_now
+        )
     except Exception:
         _logger.warning("Failed to abort setup discussion %s during rollback", did, exc_info=True)
+    try:
+        await _release_aborted_setup_focus(
+            affected=affected,
+            app=app,
+            discussion_store=discussion_store,
+            now_ms=eff_now,
+        )
+    except Exception:
+        _logger.warning(
+            "Failed to release aborted setup focus for %s during rollback", did, exc_info=True
+        )
     runner_router = getattr(app.state, "runner_router", None)
     file_store = getattr(app.state, "file_store", None)
     artifact_store = getattr(app.state, "artifact_store", None)

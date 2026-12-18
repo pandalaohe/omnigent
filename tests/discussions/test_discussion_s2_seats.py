@@ -436,7 +436,11 @@ async def test_s2_child_cap_exemption_and_open_rate_preserved(tmp_path: Path) ->
         r1 = await client.post(
             "/v1/sessions",
             headers={CREATE_ORIGIN_HEADER: CREATE_ORIGIN_AGENT},
-            json={"agent_id": agent["id"], "parent_session_id": starter_id},
+            json={
+                "agent_id": agent["id"],
+                "parent_session_id": starter_id,
+                "reasoning_effort": "high",
+            },
         )
         assert r1.status_code == 201, r1.text
         assert conv_store.count_counted_children(starter_id) == 1
@@ -445,7 +449,11 @@ async def test_s2_child_cap_exemption_and_open_rate_preserved(tmp_path: Path) ->
         r_refused = await client.post(
             "/v1/sessions",
             headers={CREATE_ORIGIN_HEADER: CREATE_ORIGIN_AGENT},
-            json={"agent_id": agent["id"], "parent_session_id": starter_id},
+            json={
+                "agent_id": agent["id"],
+                "parent_session_id": starter_id,
+                "reasoning_effort": "high",
+            },
         )
         assert r_refused.status_code == 409
         assert r_refused.json()["detail"]["code"] == "child_cap"
@@ -471,7 +479,11 @@ async def test_s2_child_cap_exemption_and_open_rate_preserved(tmp_path: Path) ->
         r_still_refused = await client.post(
             "/v1/sessions",
             headers={CREATE_ORIGIN_HEADER: CREATE_ORIGIN_AGENT},
-            json={"agent_id": agent["id"], "parent_session_id": starter_id},
+            json={
+                "agent_id": agent["id"],
+                "parent_session_id": starter_id,
+                "reasoning_effort": "high",
+            },
         )
         assert r_still_refused.status_code == 409
 
@@ -492,8 +504,8 @@ async def test_s2_child_cap_exemption_and_open_rate_preserved(tmp_path: Path) ->
                 "settings": {"seat_sourcing": "fresh_others"},
                 "seats": [
                     {"letter": "A", "role": "moderator"},
-                    {"letter": "B"},
-                    {"letter": "C"},
+                    {"letter": "B", "create": {"reasoning_effort": "high"}},
+                    {"letter": "C", "create": {"reasoning_effort": "high"}},
                 ],
             },
         )
@@ -540,7 +552,14 @@ async def test_s2_session_choice_exemption_and_guards(
                 {
                     "id": "p0",
                     "name": "Choice 0",
-                    "links": [{"agent": agent0["id"], "model": "test-model", "meter": "pool-0"}],
+                    "links": [
+                        {
+                            "agent": agent0["id"],
+                            "model": "test-model",
+                            "meter": "pool-0",
+                            "effort": "high",
+                        }
+                    ],
                 }
             ],
             "hosts": {
@@ -554,6 +573,7 @@ async def test_s2_session_choice_exemption_and_guards(
                                         "agent": agent0["id"],
                                         "model": "test-model",
                                         "meter": "pool-0",
+                                        "effort": "high",
                                     }
                                 ],
                                 "weight": 1,
@@ -1117,3 +1137,147 @@ async def test_s2_split_db_delete_claim_and_concurrent_fence_adjourn(
         assert raced_row.delete_fenced_at is not None
         assert disc_store.get_active_discussion_by_starter(starter.id) is None
         assert conv_store.get_conversation(seat_b_id).archived is True
+
+
+async def test_s2_setup_rollback_drains_held_reused_seat_and_setup_barrier_revalidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Failed SETUP drains held inputs; reused seats revalidate barriers in SETUP."""
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.discussions.focus import hold_event_for_discussion
+    from omnigent.server.discussions.types import FocusState
+    from omnigent.server.schemas import SessionEventInput
+
+    db_uri = f"sqlite:///{tmp_path / 'test.db'}"
+    app = _build_s2_app(tmp_path, db_uri, with_permissions=True)
+    conv_store: SqlAlchemyConversationStore = app.state.conversation_store
+    perm_store: SqlAlchemyPermissionStore = app.state.permission_store
+    disc_store: SqlAlchemyDiscussionStore = app.state.discussion_store
+    focus_mgr = app.state.discussion_focus_manager
+    monkeypatch.setattr(sessions_routes, "_get_runner_client", AsyncMock(return_value=None))
+
+    replayed: list[str] = []
+
+    async def _fake_post_event(
+        request: Any, session_id: str, body: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        del request, kwargs
+        replayed.append(f"{session_id}:{body.data['content'][0]['text']}")
+        return {"queued": True, "forwarded": True, "item_id": uuid.uuid4().hex}
+
+    app.state.discussion_post_event_impl = _fake_post_event
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        agent = await create_test_agent(client, name="setup-race-agent")
+        perm_store.ensure_user(RESERVED_USER_LOCAL)
+
+        # 1. Mixed setup fails mid-way after reused moderator held an incoming message.
+        starter_fail = conv_store.create_conversation(agent_id=agent["id"], title="fail-starter")
+        perm_store.grant(RESERVED_USER_LOCAL, starter_fail.id, LEVEL_OWNER)
+        orig_create = app.state.session_create
+        calls = {"count": 0}
+
+        async def _fail_second_create(req: Any, uid: Any, body: Any, **kw: Any) -> Any:
+            calls["count"] += 1
+            if calls["count"] == 1:
+                ob = disc_store.get_release_obligation(starter_fail.id)
+                assert ob is not None and ob.focus_state == FocusState.ACTIVE
+                hold_event_for_discussion(
+                    discussion_store=disc_store,
+                    session_id=starter_fail.id,
+                    obligation=ob,
+                    body=SessionEventInput(
+                        type="message",
+                        data={
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "held-during-setup"}],
+                        },
+                    ),
+                    acting_user_id=RESERVED_USER_LOCAL,
+                    now_ms=1_000,
+                )
+                return await orig_create(req, uid, body, **kw)
+            raise OmnigentError("second seat failed", code=ErrorCode.INTERNAL_ERROR)
+
+        app.state.session_create = _fail_second_create
+        fail_resp = await client.post(
+            "/v1/discussions",
+            json={
+                "starting_session_id": starter_fail.id,
+                "question": "Hold then abort setup?",
+                "settings": {"seat_sourcing": "fresh_others"},
+                "seats": [{"letter": "A", "role": "moderator"}, {"letter": "B"}, {"letter": "C"}],
+            },
+        )
+        assert fail_resp.status_code == 500
+        ob_after = disc_store.get_release_obligation(starter_fail.id)
+        assert ob_after is not None
+        assert ob_after.focus_state == FocusState.DRAINING
+        await focus_mgr.run_once()
+        assert replayed == [f"{starter_fail.id}:held-during-setup"]
+        assert disc_store.get_release_obligation(starter_fail.id).focus_state == FocusState.OPEN
+
+        # A new prefocus barrier during SETUP demotes the reused READY seat to JOINING.
+        app.state.session_create = orig_create
+        starter_demote = conv_store.create_conversation(
+            agent_id=agent["id"], title="demote-starter"
+        )
+        reused_member = conv_store.create_conversation(agent_id=agent["id"], title="reused-member")
+        for sid in (starter_demote.id, reused_member.id):
+            perm_store.grant(RESERVED_USER_LOCAL, sid, LEVEL_OWNER)
+
+        seen_status_during_create: list[DiscussionStatus] = []
+
+        async def _inject_barrier_during_create(req: Any, uid: Any, body: Any, **kw: Any) -> Any:
+            did = kw.get("discussion_seat_id")
+            if did:
+                row = disc_store.get_discussion(did)
+                if row is not None:
+                    seen_status_during_create.append(row.status)
+            conv_store.set_labels(reused_member.id, {HOST_LOAD_LABEL: "queued@host-1"})
+            return await orig_create(req, uid, body, **kw)
+
+        app.state.session_create = _inject_barrier_during_create
+        ok_resp = await client.post(
+            "/v1/discussions",
+            json={
+                "starting_session_id": starter_demote.id,
+                "question": "Demote reused on barrier?",
+                "settings": {"seat_sourcing": "starter"},
+                "seats": [
+                    {"letter": "A", "role": "moderator"},
+                    {"letter": "B", "session_id": reused_member.id},
+                    {"letter": "C"},
+                ],
+            },
+        )
+        assert ok_resp.status_code == 200, ok_resp.text
+        assert seen_status_during_create == [DiscussionStatus.SETUP]
+        payload = ok_resp.json()
+        assert payload["status"] == "starting"
+        seat_b = next(s for s in payload["seats"] if s["letter"] == "B")
+        assert seat_b["state"] == "joining"
+
+        # 3. Conflict on PATCH archived=True must not adjourn the starter's active discussion.
+        starter_snap = conv_store.get_conversation(starter_demote.id)
+        assert starter_snap is not None
+        orig_update = conv_store.update_conversation_with_changes
+
+        def _stale_archive_conflict(sid: str, *args: Any, **kwargs: Any) -> Any:
+            if sid == starter_demote.id and kwargs.get("archived") is True:
+                kwargs = {**kwargs, "expect_revision": starter_snap.archive_revision + 99}
+            return orig_update(sid, *args, **kwargs)
+
+        monkeypatch.setattr(
+            conv_store, "update_conversation_with_changes", _stale_archive_conflict
+        )
+        conflict_patch = await client.patch(
+            f"/v1/sessions/{starter_demote.id}",
+            json={"archived": True},
+        )
+        assert conflict_patch.status_code == 409
+        still_active = disc_store.get_discussion(payload["id"])
+        assert still_active is not None
+        assert still_active.status != DiscussionStatus.ADJOURNED

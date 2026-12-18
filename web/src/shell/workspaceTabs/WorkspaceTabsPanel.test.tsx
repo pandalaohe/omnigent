@@ -24,6 +24,7 @@ import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import type { PullRequest, PullRequestAssociation } from "@/hooks/usePullRequests";
 import type * as PanesViewGateModule from "../panesViewGate";
+import type * as UseShellLauncherModule from "../workspaceCommands/useShellLauncher";
 import {
   appPaneTabActions,
   useAppPaneTitles,
@@ -187,6 +188,23 @@ vi.mock("../useFloatingPanes", () => ({
   useFloatingPanes: () => floatingPanes.on,
   useFloatingPanesShown: () => floatingPanes.on && floatingPanes.wide,
 }));
+
+const shellLauncherSpy = vi.hoisted(() => ({
+  lastCall: null as { conversationId: string | null; canEdit?: boolean } | null,
+}));
+vi.mock("../workspaceCommands/useShellLauncher", async (importOriginal) => {
+  const actual = await importOriginal<typeof UseShellLauncherModule>();
+  return {
+    ...actual,
+    useShellLauncher: (
+      conversationId: string | null,
+      options: Parameters<typeof actual.useShellLauncher>[1],
+    ) => {
+      shellLauncherSpy.lastCall = { conversationId, canEdit: options.canEdit };
+      return actual.useShellLauncher(conversationId, options);
+    },
+  };
+});
 
 // How many strip entries the strip shares its width among, as the panel last said.
 const stripWidthCounts = vi.hoisted(() => ({ latest: -1 }));
@@ -3508,8 +3526,20 @@ describe("a tab shown as a pane", () => {
     const { store } = workspaceTabsSession(predId);
     expect(store.findTab(savedTab.id)).toBeDefined();
     expect(store.resourceState(savedTab.id)).toBe("unknown");
+    expect(shellLauncherSpy.lastCall).toMatchObject({ conversationId: predId, canEdit: false });
 
-    // Transient failure keeps continuousRoutePendingId active: saved tab must not be pruned.
+    // Transient failure keeps continuousRoutePendingId active: saved tab must not be pruned
+    // and shell launcher stays read-only even if prop defaults.
+    view.rerender([
+      {
+        conversationId: predId,
+        terminalSessionId: predId,
+        terminalInventoryPending: false,
+        terminalKeys: [],
+      },
+    ]);
+    expect(shellLauncherSpy.lastCall).toMatchObject({ conversationId: predId, canEdit: false });
+
     useChatStore.setState({
       continuousRoutePendingId: null,
       continuousRoute: { openedId: predId, activeId: succId },
@@ -3524,5 +3554,6 @@ describe("a tab shown as a pane", () => {
     ]);
     expect(store.findTab(savedTab.id)).toBeDefined();
     expect(store.resourceState(savedTab.id)).toBe("live");
+    expect(shellLauncherSpy.lastCall).toMatchObject({ conversationId: succId, canEdit: true });
   });
 });

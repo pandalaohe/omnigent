@@ -245,6 +245,7 @@ class _PromptSendProgress:
 
     # Records, on the run, that the prompt is about to leave this executor.
     record: Callable[[], Awaitable[None]]
+    attach_session: Callable[[str], Awaitable[None]] | None = None
     started: bool = False
     # A failure a retry would only repeat, such as a wake the server is backing off from.
     retry_would_repeat: bool = False
@@ -1585,7 +1586,7 @@ async def _deliver_continued_session(
         app_state=deps.app_state,
         host_registry=deps.host_registry,
     )
-    progress = _PromptSendProgress(recorder.dispatching)
+    progress = _PromptSendProgress(recorder.dispatching, attach_session=recorder.session_created)
     progress_token = _PROMPT_SEND_PROGRESS.set(progress)
     # Stamped before the prompt goes in, so the journal entries the session records
     # are attributed to this run on any replica, even after a restart. A task, so
@@ -3733,6 +3734,9 @@ async def _maybe_hold_scheduled_for_discussion(
     if not await asyncio.to_thread(disc_store.has_unresolved_focus, conv.id):
         return False
     progress = _PROMPT_SEND_PROGRESS.get()
+    if progress is not None and progress.attach_session is not None:
+        # Persist conversation_id BEFORE holding so crash recovery sees the held row.
+        await progress.attach_session(conv.id)
     sched = current_scheduled_run()
     run_id = sched.run_id if sched is not None else conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
     held = await asyncio.to_thread(
@@ -3766,10 +3770,20 @@ async def _send_prompt(
     )
     from omnigent.server.session_succession import scheduled_send_lock
 
-    if task.continues_session:
-        await asyncio.to_thread(_check_continued_successor, deps, task, conv.id)
-    if await _maybe_hold_scheduled_for_discussion(deps, conv, task, _task_event(task)):
-        return
+    focus_mgr = getattr(deps.app_state, "discussion_focus_manager", None)
+
+    def _focus_barrier() -> Any:
+        return (
+            focus_mgr.session_barrier(conv.id)
+            if focus_mgr is not None
+            else contextlib.nullcontext()
+        )
+
+    async with _focus_barrier():
+        if task.continues_session:
+            await asyncio.to_thread(_check_continued_successor, deps, task, conv.id)
+        if await _maybe_hold_scheduled_for_discussion(deps, conv, task, _task_event(task)):
+            return
 
     with fire_stage("runner_start", session_id=conv.id):
         try:
@@ -3786,9 +3800,11 @@ async def _send_prompt(
         send_lock = (
             scheduled_send_lock(conv.id) if task.continues_session else contextlib.nullcontext()
         )
-        async with send_lock:
+        async with send_lock, _focus_barrier():
             if task.continues_session:
                 await asyncio.to_thread(_check_continued_successor, deps, task, conv.id)
+            if await _maybe_hold_scheduled_for_discussion(deps, conv, task, _task_event(task)):
+                return
             progress = _PROMPT_SEND_PROGRESS.get()
             if progress is not None:
                 # From here a failure may come after the runner took the prompt.
@@ -4531,7 +4547,9 @@ class ClaimedRunExecutor:
         async with contextlib.AsyncExitStack() as stack:
             # Lets a failed startup tell whether its prompt was ever sent, so only an
             # unsent one is retried.
-            progress_token = _PROMPT_SEND_PROGRESS.set(_PromptSendProgress(recorder.dispatching))
+            progress_token = _PROMPT_SEND_PROGRESS.set(
+                _PromptSendProgress(recorder.dispatching, attach_session=recorder.session_created)
+            )
             stack.callback(_PROMPT_SEND_PROGRESS.reset, progress_token)
             stack.enter_context(scheduled_run_scope(run_log_context(task, lease.run)))
             try:

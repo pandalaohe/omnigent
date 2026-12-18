@@ -24,8 +24,9 @@ export {
 export const HOST_BADGES_STORAGE_KEY = "omnigent:host-badges";
 export const HOST_BADGES_CHANGED_EVENT = "omnigent:host-badges-changed";
 
+const EMPTY_HOST_BADGE_PREFERENCES: HostBadgePreferences = Object.freeze({});
 let cachedRaw: string | null | undefined;
-let cachedParsed: HostBadgePreferences = {};
+let cachedParsed: HostBadgePreferences = EMPTY_HOST_BADGE_PREFERENCES;
 
 /** Validate an optional host badge short label; empty clears the label. */
 export function validateHostBadgeLabel(value: string): string | null {
@@ -64,19 +65,28 @@ export function normalizeHostBadgePreferences(value: unknown): HostBadgePreferen
 }
 
 export function readHostBadgePreferences(): HostBadgePreferences {
-  if (typeof window === "undefined") return {};
+  if (typeof window === "undefined") return EMPTY_HOST_BADGE_PREFERENCES;
+  let raw: string | null;
   try {
-    const raw = window.localStorage.getItem(HOST_BADGES_STORAGE_KEY);
-    if (raw === cachedRaw) return cachedParsed;
-    const parsed = raw ? normalizeHostBadgePreferences(JSON.parse(raw)) : {};
-    cachedRaw = raw;
-    cachedParsed = parsed;
-    return parsed;
+    raw = window.localStorage.getItem(HOST_BADGES_STORAGE_KEY);
   } catch {
     cachedRaw = undefined;
-    cachedParsed = {};
+    cachedParsed = EMPTY_HOST_BADGE_PREFERENCES;
+    return EMPTY_HOST_BADGE_PREFERENCES;
+  }
+  if (raw === cachedRaw) return cachedParsed;
+  if (!raw) {
+    cachedRaw = raw;
+    cachedParsed = EMPTY_HOST_BADGE_PREFERENCES;
     return cachedParsed;
   }
+  try {
+    cachedParsed = normalizeHostBadgePreferences(JSON.parse(raw));
+  } catch {
+    cachedParsed = EMPTY_HOST_BADGE_PREFERENCES;
+  }
+  cachedRaw = raw;
+  return cachedParsed;
 }
 
 export function isHostBadgeCustomized(

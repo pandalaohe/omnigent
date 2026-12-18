@@ -1423,6 +1423,10 @@ class DiscussionCoordinator:
         }
         if fence_delete:
             updates["delete_fenced_at"] = now
+        open_card_eid: str | None = None
+        if latest.open_ask_id is not None:
+            open_ask = await asyncio.to_thread(self._store.get_ask, disc.id, latest.open_ask_id)
+            open_card_eid = open_ask.card_elicitation_id if open_ask else None
         updated = await asyncio.to_thread(
             self._store.apply_coordinator_transition,
             disc.id,
@@ -1432,8 +1436,11 @@ class DiscussionCoordinator:
             seat_updates=seat_updates,
             ensure_obligations=True,
             release_active_guards=True,
+            supersede_open_ask=latest.open_ask_id is not None,
         )
         if updated is not None:
+            if open_card_eid:
+                await self._ask_manager.retire_card(updated.starting_session_id, open_card_eid)
             await self._archive_created_seats(seats)
             self._notify_focus_release(disc=updated, seats=seats)
         return updated

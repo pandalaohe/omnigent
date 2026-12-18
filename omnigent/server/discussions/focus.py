@@ -1097,14 +1097,42 @@ class DiscussionFocusManager:
         deleting = [(str(r[0]), int(r[1]), r[2]) for r in rows]
         if not deleting:
             return 0
-        for _sid, _seq, key in deleting:
-            if key is not None:
-                with contextlib.suppress(OmnigentError, OSError, RuntimeError, ValueError):
-                    store.delete(key)
+        reclaimed: list[tuple[str, int]] = []
+        for sid, seq, key in deleting:
+            if key is None:
+                reclaimed.append((sid, seq))
+                continue
+            try:
+                store.delete(key)
+            except FileNotFoundError:
+                reclaimed.append((sid, seq))
+            except OmnigentError as exc:
+                if exc.code == ErrorCode.NOT_FOUND:
+                    reclaimed.append((sid, seq))
+                else:
+                    _logger.warning(
+                        "Failed to delete held payload artifact %s for session=%s seq=%s",
+                        key,
+                        sid,
+                        seq,
+                        exc_info=True,
+                    )
+            except (OSError, RuntimeError, ValueError):
+                _logger.warning(
+                    "Failed to delete held payload artifact %s for session=%s seq=%s",
+                    key,
+                    sid,
+                    seq,
+                    exc_info=True,
+                )
+            else:
+                reclaimed.append((sid, seq))
+        if not reclaimed:
+            return 0
 
         def finish(session: Session) -> int:
             cnt = 0
-            for sid, seq, _ in deleting:
+            for sid, seq in reclaimed:
                 res = session.execute(
                     update(SqlDiscussionHeldInput)
                     .where(

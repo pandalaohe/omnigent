@@ -70,7 +70,7 @@ export function UsageBoardPage() {
     visibleAccounts,
     amounts,
     overview.data?.generated_at ?? 0,
-    boardSummaryPending || period.isPending || !!period.error,
+    boardSummaryPending || (needLegacyPeriod && (period.isPending || !!period.error)),
   );
   const unpricedCount = boardBundle?.account_money
     ? visibleAccounts.filter((account) => {
@@ -181,6 +181,7 @@ export function UsageBoardPage() {
           />
           <UsagePoolGroups
             accounts={main}
+            allAccounts={rawAccounts}
             board={board}
             amounts={amounts}
             attention={attention}
