@@ -952,7 +952,15 @@ async def test_s3_failed_replay_posts_quoted_notice_and_flag_off_multi_workspace
                     type="message",
                     data={
                         "role": "user",
-                        "content": [{"type": "input_text", "text": "secret-free failed msg"}],
+                        "content": [
+                            {
+                                "type": "input_text",
+                                "text": (
+                                    "secret-free failed msg "
+                                    "Authorization: Bearer fake-fixture-token-0123456789abcdef"
+                                ),
+                            }
+                        ],
                     },
                 ).model_dump(mode="json")
             ).encode("utf-8"),
@@ -1042,6 +1050,7 @@ async def test_s3_failed_replay_posts_quoted_notice_and_flag_off_multi_workspace
             isinstance(it.data, ErrorData)
             and it.data.code == "discussion_held_replay_failed"
             and "secret-free failed msg" in it.data.message
+            and "fake-fixture-token-0123456789abcdef" not in it.data.message
             for it in items_s1
         )
 
@@ -1174,7 +1183,7 @@ async def test_s3_split_db_stale_label_retry_and_concurrent_race_and_idle_notice
     """Split-DB stale label never re-blocks; label clear retries;
     concurrent race falls through cleanly.
     """
-    app, disc_store, conv_store, perm_store, _peer_store = _setup_app(
+    app, disc_store, conv_store, perm_store, peer_store = _setup_app(
         db_uri, tmp_path, with_auth=False
     )
     did, _s_a, s_b, _s_c = _create_three_seat_discussion(
@@ -1201,6 +1210,28 @@ async def test_s3_split_db_stale_label_retry_and_concurrent_race_and_idle_notice
     )
     assert dec.action == "not_focused"
 
+    # Non-default workspace (ws=3) stale OPEN label clears on boot sweep,
+    # and subsequent 1s ticks skip full list_label_values scans.
+    with workspace_scope(3):
+        did_w3, _s3_a, s3_b, _s3_c = _create_three_seat_discussion(
+            disc_store, conv_store, perm_store, status=DiscussionStatus.ADJOURNED
+        )
+        conv_store.set_labels(s3_b, {DISCUSSION_FOCUS_LABEL: f"releasing@{did_w3}@2"})
+        ob_w3 = disc_store.transition_obligation_draining(s3_b, discussion_id=did_w3, now_ms=1_000)
+        assert ob_w3 is not None
+        assert disc_store.atomic_open_obligation_if_empty(
+            s3_b, expected_fence_generation=ob_w3.fence_generation, now_ms=1_001
+        )
+
+    orig_list_labels = conv_store.list_label_values
+    label_scans: list[str] = []
+
+    def counting_list_labels(key: str) -> dict[str, str]:
+        label_scans.append(key)
+        return orig_list_labels(key)
+
+    conv_store.list_label_values = counting_list_labels  # type: ignore[method-assign]
+
     # Transient label clear failure retries on subsequent run_once() and eventually clears label.
     orig_delete_label = conv_store.delete_label
     fail_once = {"flag": True}
@@ -1221,10 +1252,137 @@ async def test_s3_split_db_stale_label_retry_and_concurrent_race_and_idle_notice
     rem1 = await mgr.run_once()
     assert rem1 >= 1
     assert DISCUSSION_FOCUS_LABEL in (conv_store.get_conversation(s_b).labels or {})  # type: ignore[union-attr]
+    with workspace_scope(3):
+        conv_w3 = conv_store.get_conversation(s3_b)
+        assert conv_w3 is not None and DISCUSSION_FOCUS_LABEL not in (conv_w3.labels or {})
+    boot_scans = len(label_scans)
+    assert boot_scans >= 1
 
     rem2 = await mgr.run_once()
     assert rem2 == 0
     assert DISCUSSION_FOCUS_LABEL not in (conv_store.get_conversation(s_b).labels or {})  # type: ignore[union-attr]
+    assert len(label_scans) == boot_scans  # no full label scan on subsequent tick
+
+    # Re-held HELD_DISCUSSION_OUTCOME during replay reverts DISPATCHING -> HELD cleanly,
+    # and _runner_input_error_id uncertain card resolves UNCERTAIN -> FAILED.
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes._sessions.orchestration import _runner_input_error_id
+
+    did_r, _sr_a, sr_b, _sr_c = _create_three_seat_discussion(
+        disc_store, conv_store, perm_store, status=DiscussionStatus.RUNNING
+    )
+    rid = _uid()
+    disc_store.enqueue_held_input(
+        session_id=sr_b,
+        discussion_id=did_r,
+        input_id=rid,
+        producer_kind=HeldProducerKind.COMPOSER,
+        acting_user_id=None,
+        event_type="message",
+        payload_bytes=json.dumps(
+            SessionEventInput(
+                type="message",
+                data={"role": "user", "content": [{"type": "input_text", "text": "rehold"}]},
+            ).model_dump(mode="json")
+        ).encode("utf-8"),
+        producer_context={},
+        cancel_generation=0,
+        now_ms=100,
+    )
+    gr = disc_store.claim_or_renew_lease(did_r, owner="coord", ttl_s=60, now_ms=200)
+    assert gr is not None
+    disc_store.apply_coordinator_transition(
+        did_r,
+        expected_lease_generation=gr,
+        now_ms=200,
+        discussion_updates={"status": DiscussionStatus.ADJOURNED, "adjourned_at": 200},
+        ensure_obligations=True,
+        release_active_guards=True,
+    )
+    rehold_mgr = DiscussionFocusManager(
+        discussion_store=disc_store,
+        conversation_store=conv_store,
+        app=app,
+        post_event_fn=lambda *a, **kw: asyncio.sleep(
+            0, result={"queued": True, "delivery_outcome": HELD_DISCUSSION_OUTCOME}
+        ),
+    )
+    st_rehold = await rehold_mgr.drain_session(sr_b)
+    assert st_rehold == FocusState.DRAINING
+    assert disc_store.list_held_inputs(sr_b).items[0].replay_state == HeldReplayState.HELD
+
+    # Mark UNCERTAIN and insert native_input_delivery_uncertain via _runner_input_error_id.
+    raw_pid = pending_inputs.make_pending_id(sr_b, rid)
+    err_id = _runner_input_error_id(sr_b, raw_pid, None, True)
+    conv_store.append(
+        sr_b,
+        [
+            NewConversationItem(
+                stable_id=err_id,
+                response_id="resp_uncertain",
+                type="error",
+                data=ErrorData(
+                    source="execution",
+                    code="native_input_delivery_uncertain",
+                    message="uncertain",
+                ),
+            )
+        ],
+    )
+    ob_r = disc_store.get_release_obligation(sr_b)
+    assert ob_r is not None
+    att_u = _uid()
+    assert (
+        rehold_mgr._claim_next_held_with_lease(
+            sr_b,
+            attempt_id=att_u,
+            expected_fence_generation=ob_r.fence_generation,
+            now_ms=300,
+        )
+        is not None
+    )
+    assert rehold_mgr._settle_held_with_lease(
+        sr_b,
+        seq=1,
+        attempt_id=att_u,
+        new_state=HeldReplayState.UNCERTAIN,
+        advance_cursor=False,
+        now_ms=301,
+        expected_fence_generation=ob_r.fence_generation,
+    )
+    st_u = await rehold_mgr.drain_session(sr_b)
+    assert st_u == FocusState.OPEN
+    assert disc_store.list_held_inputs(sr_b).items[0].replay_state == HeldReplayState.FAILED
+
+    # routes_peer.peer_send with request=None & app_state refuses steer with session_in_discussion.
+    from fastapi import APIRouter
+
+    from omnigent.server.routes.sessions.routes_peer import register_peer_routes
+
+    assert peer_store is not None
+    peer_send = register_peer_routes(
+        APIRouter(),
+        post_event_impl=app.state.discussion_post_event_impl,
+        conversation_store=conv_store,
+        feature_flags=app.state.feature_flags,
+        peer_message_store=peer_store,
+        app_state=app.state,
+    ).send
+
+    _did_p, sp_a, sp_b, _sp_c = _create_three_seat_discussion(
+        disc_store, conv_store, perm_store, status=DiscussionStatus.RUNNING
+    )
+    sender_conv = conv_store.get_conversation(sp_a)
+    assert sender_conv is not None
+    peer_steer_res = await peer_send(
+        sender=sender_conv,
+        receiver_id=sp_b,
+        text="steer via app_state",
+        correlation_id=None,
+        delivery="steer",
+    )
+    assert peer_steer_res["disposition"] == "refused"
+    assert peer_steer_res["reason"] == "session_in_discussion"
 
     # Concurrent race: hold_event_for_discussion called with stale ACTIVE
     # obligation after OPEN returns None.

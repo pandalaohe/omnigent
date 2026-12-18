@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import time
@@ -29,6 +28,7 @@ from omnigent.entities import (
     NewConversationItem,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.process_logging import redact_log_text
 from omnigent.runtime import pending_inputs
 from omnigent.scheduled_context import (
     current_scheduled_run,
@@ -68,6 +68,7 @@ HELD_DISCUSSION_OUTCOME = "held_discussion"
 
 _DEFAULT_LEASE_TTL_S = 60
 _DEFAULT_RECONCILE_GRACE_MS = 15_000
+_STALE_LABEL_RESCAN_MS = 300_000
 
 _SUBAGENT_WAKE_PREFIX = "[System: sub-agent"
 _SUBAGENT_START_EVENT_TYPES = frozenset(
@@ -634,7 +635,7 @@ def _quoted_resend_preview(
         text = _extract_user_text(data)
         if not text and isinstance(data.get("command"), str):
             text = str(data.get("command") or "")
-        snippet = " ".join(text.split())[:160]
+        snippet = redact_log_text(" ".join(text.split())[:160])
         return json.dumps(snippet, ensure_ascii=False)
     except (OmnigentError, OSError, ValueError, TypeError, UnicodeDecodeError):
         return json.dumps(f"[{held.event_type}]", ensure_ascii=False)
@@ -670,6 +671,8 @@ class DiscussionFocusManager:
         self._barriers: dict[tuple[int, str], asyncio.Lock] = {}
         self._pending_label_clears: set[tuple[int, str]] = set()
         self._uncertain_since_ms: dict[tuple[int, str, int], int] = {}
+        self._stale_label_sweep_done = False
+        self._last_stale_label_sweep_ms = 0
 
     def session_barrier(self, session_id: str) -> asyncio.Lock:
         """Return the in-replica lock serializing drain work for ``(workspace_id, session_id)``."""
@@ -717,11 +720,23 @@ class DiscussionFocusManager:
                 break
             cursor = page.next_cursor
 
-        for ws_id in sorted(seen_workspaces):
-            with workspace_scope(ws_id):
-                failed_sids = await asyncio.to_thread(self._reconcile_stale_open_labels_sync)
-                for sid in failed_sids:
-                    self._pending_label_clears.add((ws_id, sid))
+        now = self._clock_ms()
+        if (
+            not self._stale_label_sweep_done
+            or now - self._last_stale_label_sweep_ms >= _STALE_LABEL_RESCAN_MS
+        ):
+            try:
+                active_ws = await asyncio.to_thread(self._conversations.list_active_workspace_ids)
+                seen_workspaces.update(active_ws)
+            except (OmnigentError, OSError, RuntimeError, ValueError):
+                pass
+            for ws_id in sorted(seen_workspaces):
+                with workspace_scope(ws_id):
+                    failed_sids = await asyncio.to_thread(self._reconcile_stale_open_labels_sync)
+                    for sid in failed_sids:
+                        self._pending_label_clears.add((ws_id, sid))
+            self._stale_label_sweep_done = True
+            self._last_stale_label_sweep_ms = now
 
         rem = await asyncio.to_thread(
             self._store.sweep_release_obligations_all_workspaces,
@@ -800,6 +815,25 @@ class DiscussionFocusManager:
         """Advance focus release for *session_id* under lease + ``session_barrier``."""
         async with self.session_barrier(session_id):
             now = self._clock_ms()
+            pre_ob = await asyncio.to_thread(self._store.get_release_obligation, session_id)
+            if pre_ob is None:
+                return None
+            if pre_ob.focus_state == FocusState.OPEN:
+                if pre_ob.label_sync_needed:
+                    await self.reconcile_label(session_id)
+                return FocusState.OPEN
+            if pre_ob.focus_state == FocusState.ACTIVE:
+                disc = await asyncio.to_thread(self._store.get_discussion, pre_ob.discussion_id)
+                should_drain = (
+                    disc is None
+                    or disc.delete_fenced_at is not None
+                    or disc.status == DiscussionStatus.ADJOURNED
+                )
+                if not should_drain:
+                    if pre_ob.label_sync_needed:
+                        await self.reconcile_label(session_id)
+                    return FocusState.ACTIVE
+
             ob = await asyncio.to_thread(
                 self._claim_release_lease,
                 session_id,
@@ -1011,6 +1045,16 @@ class DiscussionFocusManager:
                     expected_fence_generation=ob.fence_generation,
                 )
                 return
+            if result.get("delivery_outcome") == HELD_DISCUSSION_OUTCOME:
+                await asyncio.to_thread(
+                    self._revert_held_to_held,
+                    session_id,
+                    seq=claimed.seq,
+                    attempt_id=attempt_id,
+                    expected_fence_generation=ob.fence_generation,
+                    now_ms=now,
+                )
+                return
             if result.get("forwarded") is False:
                 await self._mark_failed_with_notice(
                     ob,
@@ -1191,10 +1235,10 @@ class DiscussionFocusManager:
             return "held"
 
         # 4. Native uncertain error item recorded by mirror/reconcile.
+        from omnigent.server.routes._sessions.orchestration import _runner_input_error_id
+
         raw_pending_id = pending_inputs.make_pending_id(session_id, head.input_id)
-        err_id = hashlib.sha256(
-            f"native-runner-input:{session_id}:{raw_pending_id}:none:1".encode()
-        ).hexdigest()[:32]
+        err_id = _runner_input_error_id(session_id, raw_pending_id, None, True)
         err_item = await asyncio.to_thread(self._conversations.get_item, session_id, err_id)
         if (
             err_item is not None
@@ -1234,9 +1278,10 @@ class DiscussionFocusManager:
         if not settled:
             return
         preview = await asyncio.to_thread(_quoted_resend_preview, self._store, row)
+        safe_reason = redact_log_text(reason)
         notice_text = (
             f"A message held during discussion focus (input_id={row.input_id}) "
-            f"could not be delivered after adjourn ({reason}). "
+            f"could not be delivered after adjourn ({safe_reason}). "
             f"Quoted original text: {preview}. Please resend if still needed."
         )
         notice_item = NewConversationItem(

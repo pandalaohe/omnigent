@@ -1809,7 +1809,8 @@ def register_peer_routes(
                 terminal_verdict is None
                 and body.delivery == "steer"
                 and (
-                    disc_store := getattr(
+                    disc_store := getattr(app_state, "discussion_store", None)
+                    or getattr(
                         getattr(getattr(request, "app", None), "state", None),
                         "discussion_store",
                         None,
