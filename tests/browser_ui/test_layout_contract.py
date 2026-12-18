@@ -7054,3 +7054,422 @@ def test_usage_board_vertical_spacing_layout(
     assert list_box["y"] - (count_box["y"] + count_box["height"]) >= 6
     assert_layout(page.locator(".usage-surface"), f"usage-issues-spacing-{width}", shots)
     page.screenshot(path=str(shots / f"usage_issues_dark_{width}.png"), full_page=True)
+
+
+def test_files_location_dropdown_widths_and_phone(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+) -> None:
+    """Files location dropdown, badges, settings dialog, and phone drawer hold layout."""
+    chat = chat_session_contract
+    sid = chat.session_id
+    host_id = chat.host_id
+    other_host_id = "host-remote-box"
+    workspace_root = "/opt/work/sample-app"
+
+    chat.contract.json(
+        "/v1/info",
+        {
+            "accounts_enabled": True,
+            "single_user": True,
+            "login_url": "/login",
+            "enabled_connections": ["mcp", "github"],
+            "api_keys_available": True,
+            "sibling_sessions": True,
+            "session_archive_available": True,
+            "telemetry": {"enabled": False, "locked": False, "source": "default"},
+            "features": {"workspace_sidebar_v2": True},
+        },
+    )
+    chat.contract.json(
+        "/v1/hosts",
+        {
+            "hosts": [
+                {
+                    "host_id": host_id,
+                    "name": "studio-mac",
+                    "owner": "example",
+                    "status": "online",
+                    "platform": "darwin",
+                    "sandbox_provider": None,
+                    "configured_harnesses": {"codex-native": True},
+                },
+                {
+                    "host_id": other_host_id,
+                    "name": "workstation-win",
+                    "owner": "example",
+                    "status": "online",
+                    "platform": "linux",
+                    "sandbox_provider": None,
+                    "configured_harnesses": {"codex-native": True},
+                },
+            ]
+        },
+    )
+    chat.contract.json("/v1/agents", lambda _request: list_payload([chat._agent()]))
+    for ns in ("file_browser", "host_badges", "host_colors"):
+        chat.contract.json(
+            f"/v1/me/preferences/{ns}",
+            {"version": 1, "settings": {}},
+            method="PATCH",
+        )
+
+    chat.contract.json(
+        re.compile(r"/v1/server-folders(?:\?.*)?$"),
+        {
+            "object": "list",
+            "data": [
+                {
+                    "id": "sf_shared",
+                    "object": "server_folder",
+                    "alias": "Shared Exchange",
+                    "abilities": {"read": True, "write": False, "delete": False, "manage": True},
+                    "host_access": "read",
+                    "other_hosts": "none",
+                    "revision": 2,
+                },
+                {
+                    "id": "sf_locked",
+                    "object": "server_folder",
+                    "alias": "Ops Vault",
+                    "abilities": {"read": False, "write": False, "delete": False, "manage": False},
+                    "host_access": "none",
+                    "other_hosts": "none",
+                    "revision": 1,
+                },
+            ],
+        },
+    )
+
+    settings_state: dict[str, Any] = {
+        "object": "server_folder.settings",
+        "id": "sf_shared",
+        "alias": "Shared Exchange",
+        "hosts": {host_id: "read", other_host_id: "none"},
+        "other_hosts": "none",
+        "revision": 2,
+        "updated_at": None,
+        "updated_by": None,
+    }
+
+    def handle_server_folder_settings(route: Route) -> None:
+        if route.request.method == "PUT":
+            payload = json.loads(route.request.post_data or "{}")
+            settings_state.update(
+                {
+                    "alias": payload.get("alias", settings_state["alias"]),
+                    "hosts": payload.get("hosts", settings_state["hosts"]),
+                    "other_hosts": payload.get("other_hosts", settings_state["other_hosts"]),
+                    "revision": int(settings_state["revision"]) + 1,
+                }
+            )
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(settings_state))
+
+    chat.contract.route(
+        re.compile(r"/v1/server-folders/sf_shared/settings$"),
+        handle_server_folder_settings,
+    )
+    chat.contract.json(
+        re.compile(r"/v1/server-folders/sf_shared/entries(?:\?.*)?$"),
+        {
+            "object": "list",
+            "folder_id": "sf_shared",
+            "path": "",
+            "data": [
+                {
+                    "id": "guide.txt",
+                    "name": "guide.txt",
+                    "path": "guide.txt",
+                    "type": "file",
+                    "bytes": 68,
+                    "modified_at": 1704067200,
+                },
+                {
+                    "id": "docs",
+                    "name": "docs",
+                    "path": "docs",
+                    "type": "directory",
+                    "bytes": None,
+                    "modified_at": 1704067200,
+                },
+            ],
+            "first_id": "docs",
+            "last_id": "guide.txt",
+            "has_more": False,
+        },
+    )
+    guide_body = "Shared folder quickstart notes.\nRead-only viewer verification line.\n"
+    chat.contract.json(
+        re.compile(r"/v1/server-folders/sf_shared/content/guide\.txt(?:\?.*)?$"),
+        {
+            "object": "server_folder.file_content",
+            "path": "guide.txt",
+            "content_type": "text/plain",
+            "encoding": "utf-8",
+            "content": guide_body,
+            "bytes": len(guide_body),
+            "truncated": False,
+        },
+    )
+
+    chat.set_items(
+        [
+            message_item("u1", "user", "Check workspace and shared files.", response_id="r1"),
+            message_item("a1", "assistant", "Ready in the Files sidebar.", response_id="r2"),
+        ]
+    )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default",
+        {
+            "id": "default",
+            "available": True,
+            "root": workspace_root,
+            "metadata": {"root": workspace_root, "home": "/opt/work"},
+        },
+    )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default/changes", list_payload([])
+    )
+    chat.contract.json(
+        re.compile(
+            rf"/v1/sessions/{re.escape(sid)}/resources/environments/default/filesystem(?:\?.*)?$"
+        ),
+        {
+            "object": "list",
+            "data": [
+                {
+                    "id": "README.md",
+                    "name": "README.md",
+                    "path": "README.md",
+                    "type": "file",
+                    "bytes": 42,
+                    "modified_at": 1704067200,
+                },
+                {
+                    "id": "docs",
+                    "name": "docs",
+                    "path": "docs",
+                    "type": "directory",
+                    "bytes": None,
+                    "modified_at": 1704067200,
+                },
+            ],
+            "first_id": "docs",
+            "last_id": "README.md",
+            "has_more": False,
+        },
+    )
+    readme_body = "# Sample Application\n\nWorkspace overview.\n"
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default/filesystem/README.md",
+        {
+            "object": "session.environment.filesystem.file_content",
+            "path": "README.md",
+            "content_type": "text/markdown",
+            "encoding": "utf-8",
+            "content": readme_body,
+            "bytes": len(readme_body),
+            "truncated": False,
+        },
+    )
+    chat.contract.json(f"/v1/sessions/{sid}/comments", {"data": []})
+    chat.contract.json(f"/v1/sessions/{sid}/policies", list_payload([]))
+    chat.contract.json("/v1/policy-registry", list_payload([]))
+    chat.contract.json(f"/v1/sessions/{sid}/owner", {"owner": None})
+
+    _install_right_panel_seed(
+        page,
+        sid,
+        "files_location_dropdown_seeded",
+        {
+            "sidebarWidthPx": 240,
+            "inlinePanelWidthPx": 760,
+            "inlinePanelWideWidthPx": 760,
+            "inlinePanelKindWidthsPx": {},
+            "inlinePanelChatReserveWidthPx": 500,
+        },
+    )
+    seed_payload = {
+        "hostColors": {host_id: "blue", other_host_id: "orange"},
+        "hostBadges": {
+            host_id: {"pattern": "double", "label": "SM"},
+            other_host_id: {"pattern": "dashed", "label": "WW"},
+        },
+        "fileBrowser": {
+            "sendViewingMarker": "unchecked",
+            "favorites": [
+                {"hostId": host_id, "path": f"{workspace_root}/docs"},
+                {"hostId": other_host_id, "path": "/data/remote-workspace"},
+            ],
+            "aliases": {
+                f"host:{host_id}:{workspace_root}": (
+                    "Long Workspace Location Alias For Ellipsis Check"
+                )
+            },
+        },
+    }
+    page.add_init_script(
+        f"""(() => {{
+          if (sessionStorage.getItem("fil004_seeded")) return;
+          sessionStorage.setItem("fil004_seeded", "1");
+          const seed = {json.dumps(seed_payload)};
+          localStorage.setItem("omnigent:host-colors", JSON.stringify(seed.hostColors));
+          localStorage.setItem("omnigent:host-badges", JSON.stringify(seed.hostBadges));
+          localStorage.setItem("omnigent:file-browser", JSON.stringify(seed.fileBrowser));
+        }})();"""
+    )
+
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    open_live(page, chat, {"width": 1680, "height": 900})
+    page.goto(f"{chat.url}?file=README.md")
+
+    header = page.get_by_test_id("files-page-tree-header")
+    trigger = page.get_by_test_id("browse-location-menu-trigger")
+    expect(header).to_be_visible(timeout=15_000)
+    expect(trigger).to_be_visible(timeout=10_000)
+
+    def assert_tree_header_at(expected_min: int, expected_max: int, tag: str) -> None:
+        el = header.element_handle()
+        assert el is not None
+        page.wait_for_function(
+            "([node, lo, hi]) => { "
+            "const w = node.getBoundingClientRect().width; "
+            "return w >= lo && w <= hi; "
+            "}",
+            arg=[el, expected_min, expected_max],
+            timeout=5_000,
+        )
+        box = header.bounding_box()
+        assert box is not None and expected_min <= box["width"] <= expected_max, (
+            f"{tag}: header width {box}"
+        )
+        assert box["height"] <= 40, f"{tag}: header wrapped height {box['height']}"
+        tbox = trigger.bounding_box()
+        assert tbox is not None
+        assert tbox["x"] >= box["x"]
+        assert tbox["x"] + tbox["width"] <= box["x"] + box["width"] + 1
+        assert header.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        assert_layout(header, tag, shot_dir)
+        page.screenshot(path=str(shot_dir / f"{tag}.png"), animations="disabled")
+
+    sep = page.get_by_role("separator", name="Resize the file tree")
+    sep.focus()
+    sep.press("Home")
+    assert_tree_header_at(172, 192, "fil004_desktop_tree_180")
+
+    for _ in range(5):
+        sep.press("ArrowLeft")
+    assert_tree_header_at(248, 272, "fil004_desktop_tree_256")
+
+    for _ in range(6):
+        sep.press("ArrowLeft")
+    assert_tree_header_at(344, 372, "fil004_desktop_tree_360")
+
+    # Open dropdown and verify all 3 groups, disabled other-host/locked items, and capture PNG.
+    trigger.click()
+    dropdown = page.get_by_test_id("files-location-dropdown-content")
+    expect(dropdown).to_be_visible(timeout=10_000)
+    expect(dropdown.get_by_text("Current session")).to_be_visible()
+    expect(dropdown.get_by_test_id(f"favorites-host-{host_id}")).to_be_visible()
+    other_group = dropdown.get_by_test_id(f"favorites-host-{other_host_id}")
+    expect(other_group.locator("button").first).to_be_disabled()
+    expect(
+        dropdown.get_by_test_id("server-folder-row-sf_locked").locator("button").first
+    ).to_be_disabled()
+    assert_layout(dropdown, "fil004_desktop_dropdown", shot_dir)
+    page.screenshot(path=str(shot_dir / "fil004_desktop_dropdown.png"))
+
+    # Open server-folder settings dialog and inspect controls.
+    dropdown.get_by_role("button", name="Shared Exchange Sharing settings").click()
+    dialog = page.get_by_role("dialog")
+    expect(dialog).to_be_visible(timeout=10_000)
+    expect(dialog.get_by_label("Display alias")).to_have_value("Shared Exchange")
+    expect(dialog.get_by_role("group", name="All other hosts default")).to_be_visible()
+    assert_layout(dialog, "fil004_desktop_server_settings", shot_dir)
+    page.screenshot(path=str(shot_dir / "fil004_desktop_server_settings.png"))
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden(timeout=5_000)
+
+    # Switch to sf_shared, open read-only guide.txt, then return to workspace root.
+    trigger.click()
+    dropdown = page.get_by_test_id("files-location-dropdown-content")
+    expect(dropdown).to_be_visible()
+    dropdown.get_by_test_id("server-folder-row-sf_shared").locator("button").first.click()
+    expect(page.get_by_role("button", name="Back to working folder")).to_be_visible(timeout=10_000)
+    guide_item = page.get_by_role("treeitem", name="guide.txt", exact=True)
+    expect(guide_item).to_be_visible(timeout=10_000)
+    guide_item.click()
+    expect(page.get_by_text("Shared folder quickstart notes.")).to_be_visible(timeout=10_000)
+    expect(page.get_by_role("button", name="Show changes")).to_have_count(0)
+    page.screenshot(path=str(shot_dir / "fil004_desktop_server_file.png"))
+    page.get_by_role("button", name="Back to working folder").click()
+    expect(page.get_by_role("button", name="Back to working folder")).to_have_count(0)
+
+    # Verify /settings/appearance HostColorsSettings presets and capture PNG.
+    page.goto(f"{chat.contract.base_url}/settings/appearance")
+    host_settings = page.get_by_test_id("host-colors-settings")
+    expect(host_settings).to_be_visible(timeout=15_000)
+    host_settings.scroll_into_view_if_needed()
+    expect(
+        host_settings.get_by_role("button", name="studio-mac pattern: double")
+    ).to_have_attribute("aria-pressed", "true")
+    expect(host_settings.get_by_label("studio-mac badge label")).to_have_value("SM")
+    assert_layout(host_settings, "fil004_desktop_appearance_badges", shot_dir)
+    page.screenshot(path=str(shot_dir / "fil004_desktop_appearance_badges.png"))
+
+    # Phone 390x844: open Files drawer and verify zero horizontal overflow and bounded dropdown.
+    # Clear desktop file/tab persistence so the 390px reload starts on Chat without fileViewerOpen.
+    page.evaluate(
+        "() => { localStorage.removeItem('omnigent:session-workspace-state'); "
+        "localStorage.removeItem('omnigent:workspace-tabs'); }"
+    )
+    open_live(page, chat, {"width": 390, "height": 844})
+    shell = page.locator(".app-shell")
+    if shell.get_attribute("data-sidebar-open") == "true":
+        page.get_by_test_id("sidebar-scrim").click(
+            position={"x": 378, "y": 422},
+            timeout=5_000,
+        )
+        expect(shell).not_to_have_attribute("data-sidebar-open", "true")
+
+    menu_trigger = page.locator("header").first.get_by_test_id("header-conversation-actions")
+    expect(menu_trigger).to_be_visible(timeout=10_000)
+    menu_trigger.click()
+    menu = page.get_by_role("menu")
+    expect(menu).to_be_visible(timeout=10_000)
+    menu.get_by_role("menuitem", name="Files", exact=True).click()
+    drawer = page.get_by_test_id("workspace-tabs-drawer")
+    expect(drawer).to_have_attribute("data-state", "open", timeout=15_000)
+    expect(drawer).to_be_visible(timeout=15_000)
+    drawer_el = drawer.element_handle()
+    assert drawer_el is not None
+    page.wait_for_function(
+        "el => { const r = el.getBoundingClientRect(); "
+        "return Math.abs(r.x) <= 1 && r.right <= 391; }",
+        arg=drawer_el,
+        timeout=5_000,
+    )
+    phone_trigger = page.get_by_test_id("browse-location-menu-trigger")
+    show_tree_btn = drawer.get_by_role("button", name="Show Files Tree")
+    expect(phone_trigger.or_(show_tree_btn)).to_be_visible(timeout=10_000)
+    if show_tree_btn.is_visible():
+        show_tree_btn.click()
+    expect(phone_trigger).to_be_visible(timeout=10_000)
+    assert page.evaluate("() => document.documentElement.scrollWidth <= 390")
+    assert_layout(drawer, "fil004_phone_390_files", shot_dir)
+    page.screenshot(path=str(shot_dir / "fil004_phone_390_files.png"), animations="disabled")
+
+    phone_trigger.click()
+    phone_dropdown = page.get_by_test_id("files-location-dropdown-content")
+    expect(phone_dropdown).to_be_visible(timeout=10_000)
+    pbox = phone_dropdown.bounding_box()
+    assert pbox is not None and pbox["x"] >= 0 and pbox["x"] + pbox["width"] <= 391, (
+        f"Phone dropdown clipped outside 390px: {pbox}"
+    )
+    assert_layout(phone_dropdown, "fil004_phone_390_dropdown", shot_dir)
+    page.screenshot(
+        path=str(shot_dir / "fil004_phone_390_dropdown.png"),
+        animations="disabled",
+    )
