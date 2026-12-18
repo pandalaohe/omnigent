@@ -232,11 +232,20 @@ def _validate_discussion_wake_marker(
 
 def compute_join_watermark(conversation_store: ConversationStore, session_id: str) -> int:
     """Return the exclusive transcript boundary (``position + 1``) at focus join time."""
+    candidate_ids: list[str] = []
     recent = conversation_store.list_items(session_id, limit=1, order="desc")
-    if not recent.data:
-        return 0
-    boundary = conversation_store.transcript_boundary_after_item(session_id, recent.data[0].id)
-    return 0 if boundary is None else boundary
+    if recent.data:
+        candidate_ids.append(recent.data[0].id)
+    pending = conversation_store.list_pending_inputs(session_id)
+    if pending:
+        candidate_ids.append(pending[-1].id)
+    boundaries = [
+        boundary
+        for item_id in candidate_ids
+        if (boundary := conversation_store.transcript_boundary_after_item(session_id, item_id))
+        is not None
+    ]
+    return max(boundaries, default=0)
 
 
 def _validate_release_marker(
@@ -1068,13 +1077,14 @@ class DiscussionFocusManager:
                                 now_ms=now,
                             )
                             if stale_claim is not None:
-                                await self._mark_failed_with_notice(
+                                if not await self._mark_failed_with_notice(
                                     ob,
                                     stale_claim,
                                     attempt_id=attempt_id,
                                     reason="payload_unavailable:incomplete_upload",
                                     now_ms=now,
-                                )
+                                ):
+                                    return FocusState.DRAINING
                                 continue
                         return FocusState.DRAINING
                     continue

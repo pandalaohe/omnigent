@@ -370,7 +370,7 @@ async def test_s3_hold_point_refusals_exemptions_and_bound_interrupt(
             headers={"X-Test-User": "alice"},
             json={
                 "type": "slash_command",
-                "data": {"command": "/help", "kind": "skill", "skill": "help"},
+                "data": {"command": "/help", "kind": "skill", "name": "help"},
             },
         )
         assert r_slash.status_code == 202
