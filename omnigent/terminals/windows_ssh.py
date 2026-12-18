@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import importlib
+import json
 import os
 import re
 import shutil
@@ -11,6 +13,7 @@ import struct
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 SSH_ENV_UNSET = ["SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "SSH_AUTH_SOCK", "SSH_AGENT_PID"]
 _MAGIC = b"openssh-key-v1\0"
@@ -115,6 +118,131 @@ def validate_encrypted_key(key: bytes, public_key: str) -> None:
         raise ValueError(_KEY_ERROR) from exc
 
 
+_FRESH_MARKER_KIND = "omnigent-admin-terminal-v1"
+_ATTACHED_MARKER_KIND = "omnigent-admin-terminal-attached-v1"
+
+
+@dataclass(frozen=True)
+class EnrollmentMarker:
+    id: str
+    mode: Literal["fresh", "attached"] = "fresh"
+    port: int = 22
+    leading_separator_length: int = 0
+
+
+def enrollment_marker_path() -> Path:
+    """Return the Windows enrollment marker location."""
+    return (
+        Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData"))
+        / "Omnigent"
+        / "admin-terminal-installed"
+    )
+
+
+def read_enrollment_marker(path: Path | None = None) -> EnrollmentMarker | None:
+    """Read and validate the Windows enrollment marker, or return None if absent."""
+    resolved = path if path is not None else enrollment_marker_path()
+    try:
+        raw = resolved.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError) as exc:
+        raise ValueError(f"Omnigent enrollment marker at {resolved} is not readable") from exc
+    try:
+        record = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError("Omnigent enrollment marker is not valid JSON") from exc
+    if not isinstance(record, dict):
+        raise ValueError("Omnigent enrollment marker must be a JSON object")
+    enrollment_id = record.get("id")
+    if not isinstance(enrollment_id, str) or not re.fullmatch(r"[a-f0-9]{32}", enrollment_id):
+        raise ValueError("Enrollment marker id is missing or invalid")
+    kind = record.get("kind")
+    if kind == _FRESH_MARKER_KIND:
+        if set(record.keys()) != {"kind", "id"}:
+            raise ValueError("Fresh enrollment marker contains unexpected fields")
+        return EnrollmentMarker(id=enrollment_id, mode="fresh", port=22)
+    if kind == _ATTACHED_MARKER_KIND:
+        if record.get("mode") != "attached":
+            raise ValueError("Enrollment marker mode is invalid")
+        port = record.get("port")
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise ValueError("Enrollment marker port is invalid")
+        leading_sep = record.get("leading_separator_length")
+        if (
+            isinstance(leading_sep, bool)
+            or not isinstance(leading_sep, int)
+            or leading_sep not in (0, 1, 2)
+        ):
+            raise ValueError("Enrollment marker leading_separator_length is invalid")
+        if set(record.keys()) != {"kind", "id", "mode", "port", "leading_separator_length"}:
+            raise ValueError("Attached enrollment marker contains unexpected fields")
+        return EnrollmentMarker(
+            id=enrollment_id,
+            mode="attached",
+            port=port,
+            leading_separator_length=leading_sep,
+        )
+    raise ValueError("Enrollment marker kind is invalid")
+
+
+def read_openssh_default_shell() -> tuple[str | None, str | None]:
+    """Read HKLM\\SOFTWARE\\OpenSSH DefaultShell and DefaultShellCommandOption on Windows."""
+    try:
+        winreg = importlib.import_module("winreg")
+    except ImportError:
+        return None, None
+    access = getattr(winreg, "KEY_READ", 0x20019) | getattr(winreg, "KEY_WOW64_64KEY", 0x0100)
+    try:
+        key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\OpenSSH", 0, access)
+    except FileNotFoundError:
+        return None, None
+    with key:
+        values: list[str | None] = []
+        for value_name in ("DefaultShell", "DefaultShellCommandOption"):
+            try:
+                raw, _reg_type = winreg.QueryValueEx(key, value_name)
+            except FileNotFoundError:
+                values.append(None)
+            else:
+                if not isinstance(raw, str) or not raw.strip():
+                    raise ValueError(
+                        f"Invalid HKLM\\SOFTWARE\\OpenSSH\\{value_name} registry value; "
+                        "expected a non-empty string."
+                    )
+                values.append(raw.strip())
+        return values[0], values[1]
+
+
+def classify_default_shell(
+    default_shell: str | None, command_option: str | None = None
+) -> Literal["cmd", "powershell"]:
+    """Classify the OpenSSH DefaultShell into cmd or powershell quoting semantics."""
+    shell = (default_shell or "").strip()
+    basename = shell.replace("\\", "/").rsplit("/", 1)[-1].lower() if shell else ""
+    option = (command_option or "").strip()
+    if not shell or basename == "cmd.exe":
+        if option and option.lower() != "/c":
+            raise ValueError(
+                f"Unsupported OpenSSH DefaultShellCommandOption {option!r} for cmd.exe; "
+                r"remove DefaultShellCommandOption or set it to '/c' under HKLM\SOFTWARE\OpenSSH."
+            )
+        return "cmd"
+    if basename in {"pwsh.exe", "powershell.exe"}:
+        if option and option.lower() not in {"-c", "-command"}:
+            raise ValueError(
+                f"Unsupported OpenSSH DefaultShellCommandOption {option!r} for {basename}; "
+                "remove DefaultShellCommandOption or set it to '-c' or '-Command' under "
+                r"HKLM\SOFTWARE\OpenSSH."
+            )
+        return "powershell"
+    raise ValueError(
+        f"Unsupported OpenSSH DefaultShell {shell!r}; set "
+        r"HKLM\SOFTWARE\OpenSSH\DefaultShell to cmd.exe, powershell.exe, or pwsh.exe "
+        "(or remove DefaultShell to use cmd.exe)."
+    )
+
+
 @dataclass(frozen=True)
 class WindowsSshLauncher:
     ssh: Path
@@ -122,14 +250,33 @@ class WindowsSshLauncher:
     host_key: Path
     powershell: str
     username: str
+    port: int = 22
+    default_shell: str | None = None
+    default_shell_command_option: str | None = None
+    marker_error: str | None = None
+    shell_error: str | None = None
 
     def validate(self) -> None:
+        if self.marker_error is not None:
+            raise ValueError(self.marker_error)
+        if self.shell_error is not None:
+            raise ValueError(self.shell_error)
+        if (
+            isinstance(self.port, bool)
+            or not isinstance(self.port, int)
+            or not 1 <= self.port <= 65535
+        ):
+            raise ValueError("invalid admin SSH port")
+        shell_kind = classify_default_shell(self.default_shell, self.default_shell_command_option)
         if not self.ssh.is_file():
             raise ValueError("Windows OpenSSH client is missing")
         if not Path(self.powershell).is_file():
             raise ValueError("admin PowerShell executable is missing")
-        if re.search(r'["%!^&|<>\r\n]', self.powershell):
-            raise ValueError("admin PowerShell path cannot be safely quoted for cmd.exe")
+        if shell_kind == "cmd":
+            if re.search(r'["%!^&|<>\r\n\x00]', self.powershell):
+                raise ValueError("admin PowerShell path cannot be safely quoted for cmd.exe")
+        elif re.search(r'["\r\n\x00\u2018\u2019\u201a\u201b]', self.powershell):
+            raise ValueError("admin PowerShell path cannot be safely quoted for PowerShell")
         if not re.fullmatch(r"[\w .-]+", self.username) or self.username.startswith("-"):
             raise ValueError("invalid local Windows admin username")
         try:
@@ -140,25 +287,36 @@ class WindowsSshLauncher:
         except OSError as exc:
             raise ValueError("admin SSH enrollment files are missing or unreadable") from exc
 
+    def remote_command(self, *, probe: bool = False) -> str:
+        """Format the remote PowerShell command for the OpenSSH server's DefaultShell."""
+        if self.shell_error is not None:
+            raise ValueError(self.shell_error)
+        shell_kind = classify_default_shell(self.default_shell, self.default_shell_command_option)
+        suffix = " -NoLogo -NoProfile"
+        if probe:
+            encoded = base64.b64encode(TOKEN_PROBE.encode("utf-16-le")).decode("ascii")
+            suffix += " -EncodedCommand " + encoded
+        if shell_kind == "powershell":
+            escaped = self.powershell.replace("'", "''")
+            return f"\"& '{escaped}'{suffix}\""
+        return f'"{self.powershell}"{suffix}'
+
     def argv(self, *, probe: bool = False) -> list[str]:
         self.validate()
         blob = ed25519_public_blob(self.host_key.read_text())
         known_hosts = self.key.parent / "known_hosts"
+        known_host = "127.0.0.1" if self.port == 22 else f"[127.0.0.1]:{self.port}"
         fd, name = tempfile.mkstemp(dir=self.key.parent, prefix=".known-hosts-")
         try:
             with os.fdopen(fd, "w", encoding="ascii") as stream:
                 stream.write(
-                    "127.0.0.1 ssh-ed25519 " + base64.b64encode(blob).decode("ascii") + "\n"
+                    f"{known_host} ssh-ed25519 " + base64.b64encode(blob).decode("ascii") + "\n"
                 )
             os.replace(name, known_hosts)
         finally:
             Path(name).unlink(missing_ok=True)
         option_path = known_hosts.as_posix().replace("%", "%%")
-        remote = f'"{self.powershell}" -NoLogo -NoProfile'
-        if probe:
-            encoded = base64.b64encode(TOKEN_PROBE.encode("utf-16-le")).decode("ascii")
-            remote += " -EncodedCommand " + encoded
-        return [
+        args = [
             str(self.ssh),
             "-F",
             "NUL",
@@ -183,11 +341,11 @@ class WindowsSshLauncher:
             "-o",
             "ConnectTimeout=10",
             "-tt",
-            "-l",
-            self.username.lower(),
-            "127.0.0.1",
-            remote,
         ]
+        if self.port != 22:
+            args.extend(["-p", str(self.port)])
+        args.extend(["-l", self.username.lower(), "127.0.0.1", self.remote_command(probe=probe)])
+        return args
 
 
 def windows_ssh_launcher() -> WindowsSshLauncher:
@@ -205,6 +363,31 @@ def windows_ssh_launcher() -> WindowsSshLauncher:
     powershell = shutil.which("pwsh") or shutil.which("powershell")
     if powershell is None:
         raise ValueError("admin terminals require PowerShell")
+    port = 22
+    marker_error: str | None = None
+    try:
+        marker = read_enrollment_marker()
+    except (OSError, ValueError) as exc:
+        marker_error = str(exc)
+    else:
+        if marker is not None:
+            port = marker.port
+    default_shell: str | None = None
+    command_option: str | None = None
+    shell_error: str | None = None
+    try:
+        default_shell, command_option = read_openssh_default_shell()
+    except (OSError, ValueError) as exc:
+        shell_error = str(exc)
     return WindowsSshLauncher(
-        system / "ssh.exe", key, host_key, powershell, os.environ.get("USERNAME", "")
+        system / "ssh.exe",
+        key,
+        host_key,
+        powershell,
+        os.environ.get("USERNAME", ""),
+        port=port,
+        default_shell=default_shell,
+        default_shell_command_option=command_option,
+        marker_error=marker_error,
+        shell_error=shell_error,
     )

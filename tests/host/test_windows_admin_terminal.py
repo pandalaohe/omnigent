@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import importlib
+import json
 import shutil
 import struct
 import subprocess
@@ -10,6 +12,7 @@ import sys
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -25,7 +28,12 @@ from omnigent.terminals.conpty import windows_terminal_environment
 from omnigent.terminals.windows_ssh import (
     SSH_ENV_UNSET,
     TOKEN_PROBE,
+    EnrollmentMarker,
+    classify_default_shell,
+    enrollment_marker_path,
     openssh_key_armor,
+    read_enrollment_marker,
+    read_openssh_default_shell,
     validate_encrypted_key,
     windows_ssh_launcher,
 )
@@ -200,6 +208,7 @@ def _process_boundary(
     wrong_key_rejected=True,
     service_failures=None,
     locked_result_action=None,
+    on_action=None,
 ):
     calls = []
     locked_result = None
@@ -220,6 +229,8 @@ def _process_boundary(
         code, output = 0, b""
         if "-Action" in argv:
             action = argv[argv.index("-Action") + 1]
+            if on_action is not None:
+                on_action(action, argv)
             if action == locked_result_action:
                 locked_result = Path(argv[argv.index("-ResultPath") + 1])
             failure = (service_failures or {}).get(action)
@@ -363,22 +374,31 @@ def test_admin_terminal_failure_omits_stale_host_hint(
 
 def test_preflight_names_leftovers_and_gates_recovery_on_ownership():
     script = Path(admin_terminal.__file__).with_name("windows_admin_terminal.ps1").read_text()
-    preflight = script.split("function Assert-Fresh {", 1)[1].split("function Assert-Owned {", 1)[
-        0
-    ]
+    resolve_mode = script.split("function Resolve-InstallMode {", 1)[1].split(
+        "function Read-StreamAllBytes", 1
+    )[0]
+    default_shell = script.split("function Assert-SupportedDefaultShell", 1)[1].split(
+        "function Resolve-InstallMode {", 1
+    )[0]
+    attachable = script.split("function Assert-Attachable", 1)[1].split(
+        "function Assert-Owned {", 1
+    )[0]
 
-    assert "Existing Omnigent enrollment marker at $marker" in preflight
+    assert "Existing Omnigent enrollment marker at $marker" in resolve_mode
     assert (
-        preflight.index("try { Assert-Owned } catch { throw")
-        < preflight.index("omni host admin-terminal remove")
-        < preflight.index("if ($service -and $sshEntries.Count -eq 0)")
+        resolve_mode.index("try { Assert-Owned | Out-Null } catch { throw")
+        < resolve_mode.index("omni host admin-terminal remove")
+        < resolve_mode.index("if ($service) {\n        return 'attached'\n    }")
     )
-    assert "An existing sshd service is not Omnigent-owned" in preflight
-    assert '"run Remove-WindowsCapability -Online -Name $capability' in preflight
+    assert "Existing ProgramData\\ssh entries without an sshd service" in resolve_mode
+    assert "remove or move $sshDirectory" in resolve_mode
+    assert "install and start sshd" in resolve_mode
+    assert "Existing OpenSSH DefaultShell '$shell' is not cmd.exe" in default_shell
+    assert "An existing sshd service is present (status: $($service.Status))" in attachable
+    assert "Start-Service sshd" in attachable
+    assert "Remove-WindowsCapability -Online -Name $capability" in attachable
     assert "$capability = 'OpenSSH.Server~~~~0.0.1.0'" in script
-    assert "restart Windows if asked" in preflight
-    assert r"Existing ProgramData\ssh entries: $($sshEntries.Name -join" in preflight
-    assert "Existing OpenSSH DefaultShell '$shell' is not cmd.exe" in preflight
+    assert "restart Windows if asked" in attachable
 
 
 def test_check_owned_distinguishes_marker_refusals():
@@ -390,9 +410,21 @@ def test_check_owned_distinguishes_marker_refusals():
     assert "Omnigent enrollment marker is missing; refusing removal." in check_owned
     assert "Omnigent enrollment marker at $marker is not readable" in check_owned
     assert "Omnigent enrollment marker is not valid JSON; refusing removal." in check_owned
-    assert "Enrollment marker kind is not omnigent-admin-terminal-v1" in check_owned
+    assert "Enrollment marker kind is invalid; refusing removal." in check_owned
     assert "Enrollment marker id is missing or invalid" in check_owned
+    assert "Enrollment marker mode is invalid; refusing removal." in check_owned
+    assert "Enrollment marker port is invalid; refusing removal." in check_owned
+    assert (
+        "Enrollment marker leading_separator_length is invalid; refusing removal." in check_owned
+    )
+    assert "Fresh enrollment marker contains unexpected fields" in check_owned
+    assert "Attached enrollment marker contains unexpected fields" in check_owned
     assert "Enrollment marker id does not match this installation" in check_owned
+    assert "$trimmedMarker.StartsWith('{') -and $trimmedMarker.EndsWith('}')" in check_owned
+    assert "[System.Management.Automation.PSCustomObject]" in check_owned
+    assert r"-cnotmatch '\A[a-f0-9]{32}\z'" in check_owned
+    assert "-notmatch '^[a-f0-9]{32}$'" not in script
+    assert r"-cnotmatch '\A[a-f0-9]{32}\z'" in script.split("if ($Action -eq 'Install') {", 1)[1]
 
 
 def test_install_preserves_service_diagnostic_with_locked_result(enrolled, monkeypatch):
@@ -569,3 +601,726 @@ async def test_windows_admin_registry_launch_input_and_cleanup(enrolled, monkeyp
         assert not instance.running and not instance.agent_access and process.closed
     finally:
         await registry.close("session", "shell", "admin")
+
+
+@pytest.mark.parametrize(
+    ("default_shell", "command_option", "expected"),
+    [
+        (None, None, "cmd"),
+        ("", "", "cmd"),
+        (r"C:\Windows\System32\cmd.exe", None, "cmd"),
+        (r"C:\WINDOWS\system32\CMD.EXE", "/c", "cmd"),
+        (r"C:\Program Files\PowerShell\7\pwsh.exe", None, "powershell"),
+        (r"C:\Program Files\PowerShell\7\pwsh.exe", "-c", "powershell"),
+        (
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            "-Command",
+            "powershell",
+        ),
+    ],
+)
+def test_classify_default_shell_accepts_cmd_and_powershell_variants(
+    default_shell, command_option, expected
+):
+    assert classify_default_shell(default_shell, command_option) == expected
+
+
+@pytest.mark.parametrize(
+    ("default_shell", "command_option", "match"),
+    [
+        (r"C:\Program Files\Git\bin\bash.exe", None, "Unsupported OpenSSH DefaultShell"),
+        (r"C:\Program Files\PowerShell\7\pwsh.exe", "/c", "DefaultShellCommandOption"),
+        (r"C:\Windows\System32\cmd.exe", "-c", "DefaultShellCommandOption"),
+    ],
+)
+def test_classify_default_shell_refuses_unsupported_values_with_fix(
+    default_shell, command_option, match
+):
+    with pytest.raises(ValueError, match=match) as raised:
+        classify_default_shell(default_shell, command_option)
+    assert r"HKLM\SOFTWARE\OpenSSH" in str(raised.value)
+
+
+def test_read_openssh_default_shell_reads_registry_and_handles_missing(enrolled, monkeypatch):
+    real_import = importlib.import_module
+
+    def stub_winreg(provider):
+        def import_hook(name, *args, **kwargs):
+            if name == "winreg":
+                return provider()
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(importlib, "import_module", import_hook)
+
+    stub_winreg(lambda: (_ for _ in ()).throw(ImportError("no winreg")))
+    assert read_openssh_default_shell() == (None, None)
+
+    class _FakeKey:
+        def __init__(self, values):
+            self._values = values
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    fake_values = {
+        "DefaultShell": r" C:\Program Files\PowerShell\7\pwsh.exe ",
+        "DefaultShellCommandOption": "-Command",
+    }
+
+    def query_value(key, name):
+        if name not in key._values:
+            raise FileNotFoundError(name)
+        return key._values[name], 1
+
+    fake_winreg = SimpleNamespace(
+        HKEY_LOCAL_MACHINE=object(),
+        KEY_READ=1,
+        KEY_WOW64_64KEY=2,
+        OpenKey=lambda *_args: _FakeKey(fake_values),
+        QueryValueEx=query_value,
+    )
+    stub_winreg(lambda: fake_winreg)
+    assert read_openssh_default_shell() == (
+        r"C:\Program Files\PowerShell\7\pwsh.exe",
+        "-Command",
+    )
+
+    missing_key_winreg = SimpleNamespace(
+        HKEY_LOCAL_MACHINE=object(),
+        KEY_READ=1,
+        KEY_WOW64_64KEY=2,
+        OpenKey=lambda *_args: (_ for _ in ()).throw(FileNotFoundError("no key")),
+        QueryValueEx=query_value,
+    )
+    stub_winreg(lambda: missing_key_winreg)
+    assert read_openssh_default_shell() == (None, None)
+
+    denied_winreg = SimpleNamespace(
+        HKEY_LOCAL_MACHINE=object(),
+        KEY_READ=1,
+        KEY_WOW64_64KEY=2,
+        OpenKey=lambda *_args: (_ for _ in ()).throw(PermissionError("denied")),
+        QueryValueEx=query_value,
+    )
+    stub_winreg(lambda: denied_winreg)
+    with pytest.raises(PermissionError):
+        read_openssh_default_shell()
+    with pytest.raises(ValueError, match="denied"):
+        windows_ssh_launcher().validate()
+    assert not elevation.elevated_method_supported("windows_ssh")
+
+    bad_registry = SimpleNamespace(
+        HKEY_LOCAL_MACHINE=object(),
+        KEY_READ=1,
+        KEY_WOW64_64KEY=2,
+        OpenKey=lambda *_args: _FakeKey({"DefaultShell": "   ", "DefaultShellCommandOption": 1}),
+        QueryValueEx=query_value,
+    )
+    stub_winreg(lambda: bad_registry)
+    with pytest.raises(ValueError, match="DefaultShell"):
+        read_openssh_default_shell()
+    with pytest.raises(ValueError, match="DefaultShell"):
+        windows_ssh_launcher().validate()
+    assert not elevation.elevated_method_supported("windows_ssh")
+
+
+def test_launcher_remote_command_quotes_per_default_shell_and_rejects_unsafe(enrolled, tmp_path):
+    cmd_launcher = replace(enrolled, default_shell=r"C:\Windows\System32\cmd.exe")
+    assert cmd_launcher.remote_command() == f'"{enrolled.powershell}" -NoLogo -NoProfile'
+    with pytest.raises(ValueError, match=r"cmd\.exe"):
+        bad_cmd = tmp_path / "pwsh&calc.exe"
+        bad_cmd.touch()
+        replace(cmd_launcher, powershell=str(bad_cmd)).validate()
+
+    quoted_pwsh = tmp_path / "User's Apps" / "pwsh&7.exe"
+    quoted_pwsh.parent.mkdir(parents=True)
+    quoted_pwsh.touch()
+    ps_launcher = replace(
+        enrolled,
+        powershell=str(quoted_pwsh),
+        default_shell=r"C:\Program Files\PowerShell\7\pwsh.exe",
+    )
+    runtime = ps_launcher.argv()
+    probe = ps_launcher.argv(probe=True)
+    escaped = str(quoted_pwsh).replace("'", "''")
+    assert runtime[-1] == f"\"& '{escaped}' -NoLogo -NoProfile\""
+    assert probe[:-1] == runtime[:-1]
+    assert probe[-1].startswith(f"\"& '{escaped}' -NoLogo -NoProfile -EncodedCommand ")
+    assert probe[-1].endswith('"')
+    encoded = probe[-1].rsplit(" -EncodedCommand ", 1)[1].rstrip('"')
+    assert base64.b64decode(encoded).decode("utf-16-le") == TOKEN_PROBE
+
+    bad_ps = tmp_path / "pwsh\u2019bad.exe"
+    bad_ps.touch()
+    with pytest.raises(ValueError, match="PowerShell"):
+        replace(ps_launcher, powershell=str(bad_ps)).validate()
+
+    unsupported = replace(enrolled, default_shell=r"C:\Program Files\Git\bin\bash.exe")
+    with pytest.raises(ValueError, match="Unsupported OpenSSH DefaultShell"):
+        unsupported.argv()
+
+
+def test_read_enrollment_marker_and_attached_port_handling(enrolled, monkeypatch):
+    marker_path = enrollment_marker_path()
+    assert read_enrollment_marker() is None
+
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    enrollment_id = "a" * 32
+    marker_path.write_text(
+        json.dumps({"kind": "omnigent-admin-terminal-v1", "id": enrollment_id}),
+        encoding="ascii",
+    )
+    assert read_enrollment_marker() == EnrollmentMarker(id=enrollment_id, mode="fresh", port=22)
+
+    marker_path.write_text(
+        json.dumps(
+            {
+                "kind": "omnigent-admin-terminal-attached-v1",
+                "id": enrollment_id,
+                "mode": "attached",
+                "port": 2222,
+                "leading_separator_length": 0,
+            }
+        ),
+        encoding="ascii",
+    )
+    assert read_enrollment_marker() == EnrollmentMarker(
+        id=enrollment_id, mode="attached", port=2222, leading_separator_length=0
+    )
+    monkeypatch.setattr(
+        "omnigent.terminals.windows_ssh.read_openssh_default_shell",
+        lambda: (r"C:\Program Files\PowerShell\7\pwsh.exe", None),
+    )
+    launcher = windows_ssh_launcher()
+    argv = launcher.argv()
+    assert launcher.port == 2222
+    assert argv[argv.index("-p") + 1] == "2222"
+    assert (
+        (enrolled.key.parent / "known_hosts")
+        .read_text()
+        .startswith("[127.0.0.1]:2222 ssh-ed25519 ")
+    )
+    assert argv[-1].startswith("\"& '")
+
+    for bad in (
+        "{not-json",
+        "[]",
+        json.dumps({"kind": "wrong", "id": enrollment_id}),
+        json.dumps({"kind": "omnigent-admin-terminal-v1", "id": "bad"}),
+        json.dumps(
+            {"kind": "omnigent-admin-terminal-v1", "id": enrollment_id, "mode": "attached"}
+        ),
+        json.dumps({"kind": "omnigent-admin-terminal-v1", "id": enrollment_id, "port": 22}),
+        json.dumps(
+            {
+                "kind": "omnigent-admin-terminal-attached-v1",
+                "id": enrollment_id,
+                "mode": "other",
+                "port": 2222,
+                "leading_separator_length": 0,
+            }
+        ),
+        json.dumps(
+            {
+                "kind": "omnigent-admin-terminal-attached-v1",
+                "id": enrollment_id,
+                "mode": "attached",
+                "leading_separator_length": 0,
+            }
+        ),
+        json.dumps(
+            {
+                "kind": "omnigent-admin-terminal-attached-v1",
+                "id": enrollment_id,
+                "mode": "attached",
+                "port": True,
+                "leading_separator_length": 0,
+            }
+        ),
+        json.dumps(
+            {
+                "kind": "omnigent-admin-terminal-attached-v1",
+                "id": enrollment_id,
+                "mode": "attached",
+                "port": 70000,
+                "leading_separator_length": 0,
+            }
+        ),
+        json.dumps(
+            {
+                "kind": "omnigent-admin-terminal-attached-v1",
+                "id": enrollment_id,
+                "mode": "attached",
+                "port": 2222,
+                "leading_separator_length": False,
+            }
+        ),
+        json.dumps(
+            {
+                "kind": "omnigent-admin-terminal-attached-v1",
+                "id": enrollment_id,
+                "mode": "attached",
+                "port": 2222,
+                "leading_separator_length": 3,
+            }
+        ),
+        json.dumps([{"kind": "omnigent-admin-terminal-v1", "id": enrollment_id}]),
+        json.dumps({"kind": "omnigent-admin-terminal-v1", "id": "A" * 32}),
+        json.dumps({"kind": "omnigent-admin-terminal-v1", "id": enrollment_id + "\n"}),
+        json.dumps(
+            {
+                "kind": "omnigent-admin-terminal-attached-v1",
+                "id": enrollment_id,
+                "mode": "attached",
+                "port": 2222,
+                "leading_separator_length": 0,
+                "extra": 1,
+            }
+        ),
+    ):
+        marker_path.write_text(bad, encoding="ascii")
+        with pytest.raises(ValueError):
+            read_enrollment_marker()
+
+    assert not elevation.elevated_method_supported("windows_ssh")
+    assert admin_terminal.installed_enrollment_mode() is None
+    with pytest.raises(ValueError, match="not enabled"):
+        elevation.elevated_terminal_spec(TerminalEnvSpec(), method="windows_ssh")
+
+
+def test_attach_install_reloads_port_and_default_shell_for_probe(enrolled, monkeypatch):
+    from omnigent.cli import cli
+    from omnigent.host.identity import host_config_path
+
+    monkeypatch.setattr("omnigent._platform.IS_WINDOWS", True)
+    enrolled.key.unlink()
+    enrolled.key.with_suffix(".pub").unlink()
+    monkeypatch.setattr(
+        "omnigent.terminals.windows_ssh.read_openssh_default_shell",
+        lambda: (r"C:\Program Files\PowerShell\7\pwsh.exe", None),
+    )
+
+    def write_attached_marker(action, argv):
+        if action != "Install":
+            return
+        enrollment_id = argv[argv.index("-EnrollmentId") + 1]
+        marker = enrollment_marker_path()
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(
+            json.dumps(
+                {
+                    "kind": "omnigent-admin-terminal-attached-v1",
+                    "id": enrollment_id,
+                    "mode": "attached",
+                    "port": 2222,
+                    "leading_separator_length": 0,
+                }
+            ),
+            encoding="ascii",
+        )
+
+    calls = _process_boundary(monkeypatch, enrolled, on_action=write_attached_marker)
+    result = CliRunner().invoke(cli, ["host", "admin-terminal", "install"], input="y\n")
+    assert result.exit_code == 0, result.output
+    config = yaml.safe_load(host_config_path().read_text())
+    assert config["host"]["elevated_terminals"] == "windows_ssh"
+    ssh_calls = [argv for argv, _ in calls if Path(argv[0]).name == "ssh.exe"]
+    assert len(ssh_calls) == 2
+    for ssh_argv in ssh_calls:
+        assert ssh_argv[ssh_argv.index("-p") + 1] == "2222"
+        assert ssh_argv[-1].startswith(f"\"& '{enrolled.powershell}' -NoLogo -NoProfile ")
+
+
+@pytest.mark.parametrize(
+    "stage_detail",
+    [
+        "elevation: The operation was canceled by the user.",
+        "attach preflight: Existing sshd config has PubkeyAuthentication 'no' (must be 'yes').",
+        "attach preflight: Enrollment tag 'omnigent-admin-terminal:aaaa' already exists",
+        "preflight: Existing ProgramData\\ssh entries without an sshd service",
+    ],
+)
+def test_elevated_preflight_failure_skips_service_remove_and_cleans_local_keys(
+    enrolled, monkeypatch, stage_detail
+):
+    from omnigent.cli import cli
+    from omnigent.host.identity import host_config_path
+
+    monkeypatch.setattr("omnigent._platform.IS_WINDOWS", True)
+    enrolled.key.unlink()
+    enrolled.key.with_suffix(".pub").unlink()
+    config = host_config_path()
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text("host:\n  name: kept\n  elevated_terminals: custom\n")
+    known_hosts = enrolled.key.parent / "known_hosts"
+    known_hosts.write_text("prior-known-host\n")
+    calls = _process_boundary(monkeypatch, enrolled, service_failures={"Install": stage_detail})
+
+    result = CliRunner().invoke(cli, ["host", "admin-terminal", "install"], input="y\n")
+
+    assert result.exit_code == 1
+    assert stage_detail in result.output
+    actions = [argv[argv.index("-Action") + 1] for argv, _ in calls if "-Action" in argv]
+    assert actions == ["Preflight", "Install"]
+    assert not enrolled.key.exists() and not enrolled.key.with_suffix(".pub").exists()
+    assert known_hosts.read_text() == "prior-known-host\n"
+    assert yaml.safe_load(config.read_text()) == {
+        "host": {"name": "kept", "elevated_terminals": "custom"}
+    }
+
+
+def test_attach_probe_failure_rolls_back_via_remove_with_enrollment_id(enrolled, monkeypatch):
+    from omnigent.cli import cli
+
+    monkeypatch.setattr("omnigent._platform.IS_WINDOWS", True)
+    enrolled.key.unlink()
+    enrolled.key.with_suffix(".pub").unlink()
+    known_hosts = enrolled.key.parent / "known_hosts"
+    known_hosts.write_text("prior-known-host\n")
+    calls = _process_boundary(monkeypatch, enrolled, token_ok=False)
+
+    result = CliRunner().invoke(cli, ["host", "admin-terminal", "install"], input="y\n")
+
+    assert result.exit_code == 1
+    action_calls = [
+        (argv[argv.index("-Action") + 1], argv[argv.index("-EnrollmentId") + 1])
+        for argv, _ in calls
+        if "-Action" in argv
+    ]
+    assert [action for action, _ in action_calls] == ["Preflight", "Install", "Remove"]
+    assert action_calls[1][1] == action_calls[2][1] and len(action_calls[1][1]) == 32
+    assert not enrolled.key.exists() and not enrolled.key.with_suffix(".pub").exists()
+    assert known_hosts.read_text() == "prior-known-host\n"
+
+
+def test_failed_rollback_remove_still_cleans_local_keys(enrolled, monkeypatch):
+    from omnigent.cli import cli
+
+    monkeypatch.setattr("omnigent._platform.IS_WINDOWS", True)
+    enrolled.key.unlink()
+    enrolled.key.with_suffix(".pub").unlink()
+    _process_boundary(
+        monkeypatch,
+        enrolled,
+        service_failures={"Install": "authorized keys: locked", "Remove": "removal denied"},
+    )
+
+    result = CliRunner().invoke(cli, ["host", "admin-terminal", "install"], input="y\n")
+
+    assert result.exit_code == 1
+    assert (
+        "Automatic cleanup incomplete for SSH service (Windows admin-terminal Remove failed"
+        in result.output
+    )
+    assert not enrolled.key.exists() and not enrolled.key.with_suffix(".pub").exists()
+
+
+def test_cli_remove_in_attached_mode_uses_non_destructive_copy(enrolled, monkeypatch):
+    from omnigent.cli import cli
+
+    monkeypatch.setattr("omnigent._platform.IS_WINDOWS", True)
+    marker = enrollment_marker_path()
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(
+        json.dumps(
+            {
+                "kind": "omnigent-admin-terminal-attached-v1",
+                "id": "b" * 32,
+                "mode": "attached",
+                "port": 2222,
+                "leading_separator_length": 0,
+            }
+        ),
+        encoding="ascii",
+    )
+    calls = _process_boundary(monkeypatch, enrolled)
+
+    declined = CliRunner().invoke(cli, ["host", "admin-terminal", "remove"], input="n\n")
+    assert declined.exit_code == 1
+    assert "existing OpenSSH service will not be modified" in declined.output
+    assert calls == []
+
+    accepted = CliRunner().invoke(cli, ["host", "admin-terminal", "remove"], input="y\n")
+    assert accepted.exit_code == 0, accepted.output
+    assert "existing OpenSSH service left untouched" in accepted.output
+    assert "require a reboot" not in accepted.output
+    assert [argv[argv.index("-Action") + 1] for argv, _ in calls] == ["CheckOwned", "Remove"]
+
+
+def test_ps1_attach_checks_refusal_messages_and_elevation_gate():
+    script = Path(admin_terminal.__file__).with_name("windows_admin_terminal.ps1").read_text()
+    spec_fn = script.split("function Get-SshdServiceSpec", 1)[1].split(
+        "function Assert-SupportedDefaultShell", 1
+    )[0]
+    attachable = script.split("function Assert-Attachable", 1)[1].split(
+        "function Assert-Owned {", 1
+    )[0]
+    dump_fn = script.split("function Invoke-SshdDumpConfig", 1)[1].split(
+        "function ConvertFrom-SshdConfigDump", 1
+    )[0]
+    acl_fn = script.split("function Assert-AdminKeysAcl", 1)[1].split(
+        "function Assert-Attachable", 1
+    )[0]
+    preflight_dispatch = script.split("if ($Action -eq 'Preflight') {", 1)[1].split(
+        "if ($Action -eq 'CheckOwned') {", 1
+    )[0]
+
+    assert "unsupported argument" in spec_fn
+    assert "Resolve-SshdServiceConfigPath" in spec_fn
+    assert "relative -f config path" in spec_fn
+    assert "IsPathFullyQualified" not in spec_fn
+    assert r"^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)" in spec_fn
+    assert "invalid -f argument" in spec_fn
+    assert "-T -f $ConfigPath -C $context" in dump_fn
+    assert "lport=$LocalPort" in dump_fn
+    assert "return $stdoutLines" in dump_fn and "return ,$stdoutLines" not in dump_fn
+    assert "Get-Acl -LiteralPath $Path" in acl_fn
+    assert "Set-Acl" not in acl_fn
+    assert "'S-1-5-18'" in acl_fn and "'S-1-5-32-544'" in acl_fn
+    assert "S-1-5-80-" not in acl_fn
+    assert "icacls" in acl_fn
+
+    assert "PubkeyAuthentication" in attachable and "Restart-Service sshd" in attachable
+    assert "AuthenticationMethods" in attachable and "'publickey'" in attachable
+    assert "__programdata__/ssh/administrators_authorized_keys" in attachable
+    assert "__programdata__/ssh/ssh_host_ed25519_key" in attachable
+    assert "127\\.0\\.0\\.1:(\\d+)" in attachable and "0\\.0\\.0\\.0:(\\d+)" in attachable
+    assert "does not exist; attach mode only appends" in attachable
+    assert "UTF-16 encoded" in attachable
+    assert "Assert-Attachable -RunSshdConfigCheck:(Test-IsAdministrator)" in preflight_dispatch
+
+
+def test_ps1_attach_install_and_remove_preserve_existing_ssh_setup():
+    script = Path(admin_terminal.__file__).with_name("windows_admin_terminal.ps1").read_text()
+    write_marker_fn = script.split("function Write-EnrollmentMarker", 1)[1].split(
+        "function Add-AttachedAuthorizedKey", 1
+    )[0]
+    add_fn = script.split("function Add-AttachedAuthorizedKey", 1)[1].split(
+        "function Remove-AttachedAuthorizedKey", 1
+    )[0]
+    remove_fn = script.split("function Remove-AttachedAuthorizedKey", 1)[1].split(
+        "function Write-Failure", 1
+    )[0]
+    install_body = script.split("if ($Action -eq 'Install') {", 1)[1].split(
+        "$step = 'ownership check'", 1
+    )[0]
+    attach_install = install_body.split("if ($mode -ceq 'attached') {", 1)[1].split(
+        "exit 0\n        }", 1
+    )[0]
+    attach_remove = script.split("$step = 'ownership check'", 1)[1].split(
+        "$step = 'service removal'", 1
+    )[0]
+
+    assert "Remove-Item -LiteralPath $marker -Force" in write_marker_fn
+    assert 'from="127.0.0.1",no-port-forwarding,no-agent-forwarding,no-X11-forwarding ' in add_fn
+    assert "CreateNew" not in add_fn and "Protect-File" not in add_fn
+    assert "Assert-AdminKeysAcl $Path" in add_fn
+    assert "[scriptblock]$BeforeWrite = $null" in add_fn
+    assert (
+        add_fn.index("refusing duplicate entry.")
+        < add_fn.index("& $BeforeWrite")
+        < add_fn.index("$file.Write(")
+    )
+    assert "Assert-AdminKeysAcl $Path" in remove_fn
+    assert "$matchesFound.Count -gt 1" in remove_fn
+
+    assert "Add-AttachedAuthorizedKey" in attach_install
+    assert "-BeforeWrite" in attach_install
+    assert attach_install.index("Add-AttachedAuthorizedKey") < attach_install.index(
+        "Write-EnrollmentMarker -Mode 'attached' -Port $attachPort"
+    )
+    assert "$script:step = 'authorized keys'" in attach_install
+    assert "omnigent-admin-terminal-attached-v1" in script
+    for forbidden in (
+        "Add-WindowsCapability",
+        "Set-Content -LiteralPath $configPath",
+        "ssh-keygen.exe",
+        "Remove-NetFirewallRule",
+        "Set-Service sshd",
+        "Start-Service sshd",
+    ):
+        assert forbidden not in attach_install
+
+    assert "Remove-AttachedAuthorizedKey" in attach_remove
+    assert "omnigent-admin-terminal-attached-v1" in attach_remove
+    assert "Remove-Item" not in remove_fn
+
+
+_PS_RUNTIME = shutil.which("pwsh") or shutil.which("powershell")
+
+
+@pytest.mark.skipif(_PS_RUNTIME is None, reason="requires PowerShell runtime")
+def test_ps1_native_parser_and_attached_key_byte_roundtrip(tmp_path):
+    assert _PS_RUNTIME is not None
+    ps1_path = Path(admin_terminal.__file__).with_name("windows_admin_terminal.ps1")
+    ps1_text = ps1_path.read_text(encoding="utf-8")
+    defs = ps1_text[
+        ps1_text.index("function Test-IsAdministrator") : ps1_text.index("$step = $Action")
+    ]
+    eid = "c" * 32
+    pub = "ssh-ed25519 " + base64.b64encode(b"x" * 32).decode("ascii")
+    expected_line = (
+        'from="127.0.0.1",no-port-forwarding,no-agent-forwarding,no-X11-forwarding '
+        f"{pub} omnigent-admin-terminal:{eid}"
+    )
+    fresh_marker_json = json.dumps({"kind": "omnigent-admin-terminal-v1", "id": eid})
+    attached_marker_json = json.dumps(
+        {
+            "kind": "omnigent-admin-terminal-attached-v1",
+            "id": eid,
+            "mode": "attached",
+            "port": 2222,
+            "leading_separator_length": 1,
+        }
+    )
+    harness = tmp_path / "harness.ps1"
+    harness.write_text(
+        "\n".join(
+            [
+                "param([string]$ScriptPath, [string]$DefsPath, [string]$WorkDir)",
+                "$ErrorActionPreference = 'Stop'",
+                "$env:ProgramData = $WorkDir",
+                "$sshDirectory = Join-Path $WorkDir 'ssh'",
+                "$marker = Join-Path $WorkDir 'marker'",
+                "$EnrollmentId = ''",
+                "$capability = 'OpenSSH.Server~~~~0.0.1.0'",
+                "$systemSsh = Join-Path $WorkDir 'OpenSSH'",
+                "$hostKeyNames = @('ssh_host_ed25519_key')",
+                "$utf8NoBom = [Text.UTF8Encoding]::new($false)",
+                "$p = [System.Management.Automation.Language.Parser]",
+                "$toks = $null; $errs = $null",
+                "[void]$p::ParseFile($ScriptPath, [ref]$toks, [ref]$errs)",
+                "if ($errs.Count -ne 0) { throw $errs[0].Message }",
+                ". $DefsPath",
+                "function Assert-AdminKeysAcl([string]$Path) {}",
+                "$d = @(",
+                "  'port 2222',",
+                "  'pubkeyauthentication yes',",
+                "  'listenaddress 127.0.0.1:2222',",
+                "  'listenaddress 0.0.0.0:2222',",
+                "  'hostkey __PROGRAMDATA__/ssh/ssh_host_ed25519_key'",
+                ")",
+                "$parsed = ConvertFrom-SshdConfigDump $d",
+                "if ($parsed.Single['pubkeyauthentication'] -ne 'yes') { throw 'parse single' }",
+                "if ($parsed.ListenAddresses.Count -ne 2) { throw 'parse listen' }",
+                "if ($parsed.HostKeys.Count -ne 1) { throw 'parse hostkey' }",
+                "$defCfg = 'C:\\ProgramData\\ssh\\sshd_config'",
+                "$customCfg = 'C:\\custom\\sshd_config'",
+                "$cfgOk1 = Resolve-SshdServiceConfigPath `",
+                '  -PathName "sshd.exe -f $customCfg" `',
+                "  -Tokens @('sshd.exe', '-f', $customCfg) -DefaultConfigPath $defCfg",
+                "if ($cfgOk1 -cne $customCfg) { throw 'cfgOk1' }",
+                "$cfgOk2 = Resolve-SshdServiceConfigPath `",
+                '  -PathName "sshd.exe -f$customCfg" `',
+                "  -Tokens @('sshd.exe', \"-f$customCfg\") -DefaultConfigPath $defCfg",
+                "if ($cfgOk2 -cne $customCfg) { throw 'cfgOk2' }",
+                "foreach ($badTokens in @(",
+                "  @('sshd.exe', '-f', 'sshd_config'),",
+                "  @('sshd.exe', '-f', '.\\sshd_config'),",
+                "  @('sshd.exe', '-fsshd_config'),",
+                "  @('sshd.exe', '-f', '\\sshd_config'),",
+                "  @('sshd.exe', '-f', 'C:sshd_config'),",
+                "  @('sshd.exe', '-f   '),",
+                "  @('sshd.exe', '-p', '2222')",
+                ")) {",
+                "  $threwCfg = $false",
+                "  try {",
+                "    [void](Resolve-SshdServiceConfigPath `",
+                "      -PathName ($badTokens -join ' ') `",
+                "      -Tokens $badTokens -DefaultConfigPath $defCfg)",
+                "  } catch { $threwCfg = $true }",
+                "  if (-not $threwCfg) {",
+                "    throw \"expected service arg refusal: $($badTokens -join ' ')\"",
+                "  }",
+                "}",
+                "foreach ($badMarker in @(",
+                f'  \'[{{"kind":"omnigent-admin-terminal-v1","id":"{eid}"}}]\',',
+                f'  \'{{"kind":"omnigent-admin-terminal-v1","id":"{eid.upper()}"}}\',',
+                f'  \'{{"kind":"omnigent-admin-terminal-v1","id":"{eid}\\n"}}\'',
+                ")) {",
+                "  [IO.File]::WriteAllText($marker, $badMarker, $utf8NoBom)",
+                "  $threwMarker = $false",
+                "  try { [void](Assert-Owned) } catch { $threwMarker = $true }",
+                '  if (-not $threwMarker) { throw "expected marker refusal: $badMarker" }',
+                "}",
+                f"[IO.File]::WriteAllText($marker, '{fresh_marker_json}', $utf8NoBom)",
+                "if ((Assert-Owned).id -cne '" + eid + "') { throw 'fresh marker valid' }",
+                f"[IO.File]::WriteAllText($marker, '{attached_marker_json}', $utf8NoBom)",
+                "if ((Assert-Owned).mode -cne 'attached') { throw 'attached marker valid' }",
+                "$missing = Join-Path $WorkDir 'missing_keys'",
+                "$threw = $false",
+                f"try {{ Add-AttachedAuthorizedKey -Path $missing -PublicBlob '{pub}' "
+                + f"-EnrollmentId '{eid}' }} catch {{ $threw = $true }}",
+                "if (-not $threw) { throw 'expected missing-file refusal' }",
+                "foreach ($c in @(",
+                "  @{ N='empty'; B=''; S=0; Eol=\"`n\" },",
+                '  @{ N=\'lf\'; B="ssh-ed25519 AAA a`n"; S=0; Eol="`n" },',
+                '  @{ N=\'cr\'; B="ssh-ed25519 AAA a`r"; S=1; Eol="`n" },',
+                '  @{ N=\'crlf\'; B="ssh-ed25519 AAA a`r`nssh-ed25519 BBB b"; S=2; Eol="`r`n" }',
+                ")) {",
+                "  $fp = Join-Path $WorkDir $c.N",
+                "  $raw = [byte[]][Text.Encoding]::ASCII.GetBytes($c.B)",
+                "  [IO.File]::WriteAllBytes($fp, $raw)",
+                f"  $s = Add-AttachedAuthorizedKey -Path $fp -PublicBlob '{pub}' "
+                + f"-EnrollmentId '{eid}'",
+                '  if ($s -ne $c.S) { throw "Bad sep $s" }',
+                "  $midText = [IO.File]::ReadAllText($fp, $utf8NoBom)",
+                f"  $expectedTail = '{expected_line}' + $c.Eol",
+                "  $okTail = $midText.EndsWith($expectedTail, [StringComparison]::Ordinal)",
+                "  if (-not $okTail) { throw 'bad appended line' }",
+                "  Remove-AttachedAuthorizedKey -Path $fp "
+                + f"-EnrollmentId '{eid}' -LeadingSeparatorLength $s",
+                "  $after = [Convert]::ToBase64String([IO.File]::ReadAllBytes($fp))",
+                "  if ($after -cne [Convert]::ToBase64String($raw)) { throw 'byte drift' }",
+                "}",
+                "$dupOne = Join-Path $WorkDir 'dup_one'",
+                f'$dupOneText = "ssh-ed25519 AAA k1 omnigent-admin-terminal:{eid}`n"',
+                "[IO.File]::WriteAllText($dupOne, $dupOneText, $utf8NoBom)",
+                "$dupErr = ''",
+                "try {",
+                f"  [void](Add-AttachedAuthorizedKey -Path $dupOne -PublicBlob '{pub}' `",
+                f"    -EnrollmentId '{eid}' -BeforeWrite {{ throw 'marker must not run' }})",
+                "} catch { $dupErr = $_.Exception.Message }",
+                "if ($dupErr -notmatch 'already exists') {",
+                '  throw "unexpected dupOne error: $dupErr"',
+                "}",
+                "if ([IO.File]::ReadAllText($dupOne) -cne $dupOneText) { throw 'dupOne mutated' }",
+                "$dup = Join-Path $WorkDir 'dup'",
+                f'$dupText = "ssh-ed25519 AAA k1 omnigent-admin-terminal:{eid}`n'
+                + f'ssh-ed25519 BBB k2 omnigent-admin-terminal:{eid}`n"',
+                "[IO.File]::WriteAllText($dup, $dupText, $utf8NoBom)",
+                "$threwDup = $false",
+                f"try {{ Remove-AttachedAuthorizedKey -Path $dup -EnrollmentId '{eid}' "
+                + "-LeadingSeparatorLength 0 } catch { $threwDup = $true }",
+                "if (-not $threwDup) { throw 'expected dup refusal' }",
+                "if ([IO.File]::ReadAllText($dup) -cne $dupText) { throw 'dup mutated' }",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    defs_file = tmp_path / "defs.ps1"
+    defs_file.write_text(defs, encoding="utf-8")
+    proc = subprocess.run(
+        [
+            _PS_RUNTIME,
+            "-NonInteractive",
+            "-NoLogo",
+            "-NoProfile",
+            "-File",
+            str(harness),
+            "-ScriptPath",
+            str(ps1_path),
+            "-DefsPath",
+            str(defs_file),
+            "-WorkDir",
+            str(tmp_path),
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
