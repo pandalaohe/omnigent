@@ -1662,6 +1662,7 @@ export function ApprovalCard({
                   }
                 : undefined
             }
+            codeBlockActions={inChat && asyncKind === "question"}
             keyboardActive={keyboardActive}
           />
         ) : isCodexCommandApproval ? (

@@ -27,6 +27,8 @@ import { SESSION_MENTION_HINT } from "@/lib/composerMentions";
 import { insertComposerText } from "@/lib/composerText";
 import { ApprovalCard } from "./ApprovalCard";
 import { AskUserQuestionForm } from "./AskUserQuestionForm";
+import { CodeBlockSendContext } from "@/components/ai-elements/message";
+import { ShellCommandContext, shellCommandLanguages } from "@/shell/ShellCommandContext";
 
 afterEach(cleanup);
 
@@ -109,6 +111,83 @@ describe("AskUserQuestionForm — async card", () => {
     fireEvent.click(screen.getByTestId("ask-user-question-submit"));
 
     expect(onSubmit).toHaveBeenCalledWith({ "Name the report?": "monthly-report" });
+  });
+});
+
+describe("AskUserQuestionForm — context code-block actions", () => {
+  const zshShellCommands = (open: (command: string, language: string) => void) => ({
+    open,
+    disabled: false,
+    languages: shellCommandLanguages(["zsh"]),
+  });
+  const command = "ssh-add -l\necho ok\n";
+  const context = `Run this on the host:\n\n\`\`\`zsh\n${command}\`\`\``;
+
+  function renderChatCard(codeBlockActions: boolean) {
+    const send = vi.fn((_text: string) => true);
+    const open = vi.fn();
+    const onSubmit = vi.fn();
+    const onReject = vi.fn();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const shell = zshShellCommands(open);
+    render(
+      <QueryClientProvider client={client}>
+        <FileViewerContext.Provider value={FILE_VIEWER}>
+          <CodeBlockSendContext.Provider value={send}>
+            <div data-composer-card>
+              <textarea data-testid="composer" defaultValue="draft" />
+            </div>
+            <ShellCommandContext.Provider value={shell}>
+              <AskUserQuestionForm
+                questions={questionsOf([
+                  { id: "push", question: "Push the key?", options: [{ label: "Yes" }] },
+                ])}
+                context={context}
+                onSubmit={onSubmit}
+                onReject={onReject}
+                asyncTarget={{ sessionId: "session-1", cardId: "card-1" }}
+                codeBlockActions={codeBlockActions}
+              />
+            </ShellCommandContext.Provider>
+          </CodeBlockSendContext.Provider>
+        </FileViewerContext.Provider>
+      </QueryClientProvider>,
+    );
+    return { send, open, onSubmit, onReject };
+  }
+
+  it("sends and opens the block where chat does, leaving the card unanswered", async () => {
+    const { send, open, onSubmit, onReject } = renderChatCard(true);
+    const region = within(screen.getByTestId("ask-user-question-context"));
+
+    const sendButton = await region.findByRole("button", { name: "Send as message" });
+    expect(region.getByRole("button", { name: "Toggle word wrap" })).toBeInTheDocument();
+    expect(region.getByRole("button", { name: "Copy Code" })).toBeInTheDocument();
+    // A card shortcut pressed on a context control must not answer the card.
+    fireEvent.keyDown(sendButton, { key: "Enter", code: "Enter", ctrlKey: true });
+    fireEvent.click(sendButton);
+    expect(send).toHaveBeenCalledExactlyOnceWith(command.trim());
+
+    fireEvent.click(region.getByRole("button", { name: "Open in a new shell" }));
+    expect(open).toHaveBeenCalledExactlyOnceWith(command, "zsh");
+
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onReject).not.toHaveBeenCalled();
+    expect(screen.getByTestId("ask-user-question-submit")).toBeEnabled();
+
+    // Leave still works from a context control.
+    act(() => sendButton.focus());
+    fireEvent.keyDown(sendButton, { key: "Escape", code: "Escape" });
+    expect(document.activeElement).toBe(screen.getByTestId("composer"));
+    expect(onReject).not.toHaveBeenCalled();
+  });
+
+  it("keeps only the plain block actions when the card is outside a session chat", async () => {
+    renderChatCard(false);
+    const region = within(screen.getByTestId("ask-user-question-context"));
+    expect(await region.findByRole("button", { name: "Copy Code" })).toBeInTheDocument();
+    expect(region.queryByRole("button", { name: "Send as message" })).toBeNull();
+    expect(region.queryByRole("button", { name: "Open in a new shell" })).toBeNull();
   });
 });
 

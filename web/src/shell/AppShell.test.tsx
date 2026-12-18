@@ -8611,7 +8611,7 @@ describe("AppShell design-mode submission", () => {
 describe("shell command drafts", () => {
   const command = "printf 'hello\\n'\npwd";
 
-  function CommandProbe() {
+  function CommandProbe({ language }: { language: string }) {
     const action = useContext(ShellCommandContext);
     const drafts = useContext(ShellCommandDraftContext);
     return (
@@ -8620,7 +8620,7 @@ describe("shell command drafts", () => {
           <button
             type="button"
             disabled={action.disabled}
-            onClick={() => action.open(command, "bash")}
+            onClick={() => action.open(command, language)}
           >
             Open command
           </button>
@@ -8631,13 +8631,14 @@ describe("shell command drafts", () => {
   }
 
   it.each([
-    { mobile: false, permission: 4, terminal: "bash" },
-    { mobile: true, permission: 4, terminal: "bash" },
-    { mobile: false, permission: 2, terminal: "bash" },
-    { mobile: false, permission: 4, terminal: "shell" },
+    { mobile: false, permission: 4, terminal: "bash", language: "bash" },
+    { mobile: true, permission: 4, terminal: "bash", language: "bash" },
+    { mobile: false, permission: 2, terminal: "bash", language: "bash" },
+    { mobile: false, permission: 4, terminal: "shell", language: "bash" },
+    { mobile: false, permission: 4, terminal: "pwsh", language: "powershell" },
   ])(
     "opens fresh shells for owners (mobile=$mobile, permission=$permission, terminal=$terminal)",
-    async ({ mobile, permission, terminal }) => {
+    async ({ mobile, permission, terminal, language }) => {
       const matchMedia = window.matchMedia;
       const viewport = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
         ...matchMedia(query),
@@ -8670,7 +8671,13 @@ describe("shell command drafts", () => {
         data: { id: "agent", name: "test", terminals: [terminal] },
       } as ReturnType<typeof useSessionAgent>);
       mockConversations([{ id: "conv_command", permission_level: permission }]);
-      render(sessionShellTree(new QueryClient(), "/c/conv_command", <CommandProbe />));
+      render(
+        sessionShellTree(
+          new QueryClient(),
+          "/c/conv_command",
+          <CommandProbe language={language} />,
+        ),
+      );
       const button = screen.queryByRole("button", { name: "Open command" });
       if (permission < 4) {
         expect(button).toBeNull();
