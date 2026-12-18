@@ -16119,6 +16119,50 @@ def configure_relay_auto_rotation(
         pass
 
 
+def _enrich_router_error_with_pool(
+    error: Any,
+    conv: Any,
+    *,
+    raw_detail: str | None = None,
+) -> tuple[Any, bool]:
+    """Attach the server-chosen pool and refusal family classification to relayed errors."""
+    from omnigent.router_refusal import (
+        ROUTER_RECLASSIFIABLE_ERROR_CODES,
+        format_router_refusal_info,
+        parse_router_refusal,
+    )
+    from omnigent.runner.launch_failure import diagnose_router_refusal
+    from omnigent.server.session_choice_runtime import choice_record
+
+    if error.code not in ROUTER_RECLASSIFIABLE_ERROR_CODES:
+        return error, False
+    source = (
+        raw_detail.strip() if isinstance(raw_detail, str) and raw_detail.strip() else error.message
+    )
+    info = parse_router_refusal(source)
+    if info is None:
+        return error, False
+    raw_pool = (choice_record(conv) or {}).get("pool")
+    pool = raw_pool if isinstance(raw_pool, str) and raw_pool else None
+    formatted = format_router_refusal_info(info, pool=pool)
+    diag = diagnose_router_refusal(source, pool=pool)
+    updates: dict[str, Any] = {
+        "code": info.error_code,
+        "message": formatted,
+    }
+    if diag is not None:
+        if not error.title or parse_router_refusal(error.title) is not None:
+            updates["title"] = diag.title
+        if not error.cause or parse_router_refusal(error.cause) is not None:
+            updates["cause"] = diag.cause
+        if not error.remediation:
+            updates["remediation"] = diag.remediation
+    changed = any(getattr(error, key, None) != value for key, value in updates.items())
+    if not changed:
+        return error, False
+    return error.model_copy(update=updates), True
+
+
 async def _relay_runner_stream_once(
     session_id: str,
     runner_client: httpx.AsyncClient,
@@ -16552,14 +16596,25 @@ async def _relay_runner_stream_once(
                                 else None
                             )
                             if status == "failed" and status_error is not None:
+                                from omnigent.router_refusal import parse_router_refusal
                                 from omnigent.server.model_resolution import (
                                     annotate_mapped_model_error,
                                 )
 
+                                raw_failure_detail = (
+                                    event.get("failure_detail")
+                                    if isinstance(event.get("failure_detail"), str)
+                                    else None
+                                )
                                 relay_conv = await asyncio.to_thread(
                                     conversation_store.get_conversation, session_id
                                 )
                                 if relay_conv is not None:
+                                    status_error, _ = _enrich_router_error_with_pool(
+                                        status_error,
+                                        relay_conv,
+                                        raw_detail=raw_failure_detail,
+                                    )
                                     annotated_status = annotate_mapped_model_error(
                                         status_error.message,
                                         relay_conv.labels,
@@ -16570,6 +16625,97 @@ async def _relay_runner_stream_once(
                                         status_error = status_error.model_copy(
                                             update={"message": annotated_status}
                                         )
+                                    proof = raw_failure_detail or status_error.message
+                                    _relay_app_state = (
+                                        auto_rotation_app_state
+                                        if auto_rotation_app_state is not None
+                                        else _get_relay_auto_rotation_app_state(conversation_store)
+                                    )
+                                    if (
+                                        _relay_app_state is not None
+                                        and isinstance(proof, str)
+                                        and proof.strip()
+                                        and parse_router_refusal(proof) is not None
+                                    ):
+                                        _ag_harness = await asyncio.to_thread(
+                                            _resolve_harness,
+                                            relay_conv,
+                                            agent_store=getattr(
+                                                _relay_app_state, "agent_store", None
+                                            ),
+                                            agent_cache=getattr(
+                                                _relay_app_state, "agent_cache", None
+                                            ),
+                                        )
+                                        if _ag_harness in {"ag-acp", "antigravity-acp"}:
+                                            from types import SimpleNamespace
+
+                                            from omnigent.server.session_choice_runtime import (
+                                                record_quota_exhaustion,
+                                            )
+
+                                            _quota_resumes = getattr(
+                                                _relay_app_state, "quota_resumes", None
+                                            )
+                                            _quota_app = getattr(
+                                                _quota_resumes, "_app", None
+                                            ) or SimpleNamespace(state=_relay_app_state)
+                                            _ag_turn_id = (
+                                                event.get("response_id") or current_response_id
+                                            )
+                                            try:
+                                                await record_quota_exhaustion(
+                                                    _quota_app,
+                                                    relay_conv,
+                                                    proof,
+                                                    actor=None,
+                                                    from_runner=True,
+                                                    response_id=(
+                                                        _ag_turn_id
+                                                        if isinstance(_ag_turn_id, str)
+                                                        else None
+                                                    ),
+                                                    failure_context=event.get("failure_context"),
+                                                )
+                                                if (
+                                                    _quota_resumes is not None
+                                                    and getattr(_quota_resumes, "_app", None)
+                                                    is not None
+                                                    and isinstance(_ag_turn_id, str)
+                                                    and _ag_turn_id
+                                                ):
+                                                    cut = await _quota_resumes.record(
+                                                        _quota_resumes._app,
+                                                        relay_conv,
+                                                        harness=_ag_harness,
+                                                        error=status_error,
+                                                        proof=proof,
+                                                        turn_id=_ag_turn_id,
+                                                        observed_at=time.time(),
+                                                        allow_reset=True,
+                                                    )
+                                                    if cut is not None:
+                                                        cut_code, cut_message = cut.notice()
+                                                        status_error = status_error.model_copy(
+                                                            update={
+                                                                "code": cut_code,
+                                                                "title": cut_message,
+                                                                "message": cut_message,
+                                                                "cause": (
+                                                                    status_error.cause
+                                                                    or status_error.message
+                                                                ),
+                                                                "remediation": None,
+                                                                "input_stable_id": cut.id,
+                                                            }
+                                                        )
+                                            except Exception:  # noqa: BLE001
+                                                _logger.warning(
+                                                    "Relay: AG quota stop failed for session=%s",
+                                                    session_id,
+                                                    exc_info=True,
+                                                    extra={"session_id": session_id},
+                                                )
                                 await _persist_session_status_error_labels(
                                     session_id,
                                     status_error,
@@ -17050,16 +17196,39 @@ async def _relay_runner_stream_once(
                                 conversation_store.get_conversation, session_id
                             )
                             if relay_error_conv is not None:
+                                current_error_data = error_item.data
+                                updated_error_data, enriched = _enrich_router_error_with_pool(
+                                    current_error_data,
+                                    relay_error_conv,
+                                )
+                                if enriched and isinstance(updated_error_data, ErrorData):
+                                    current_error_data = updated_error_data
+                                    error_item = error_item.model_copy(
+                                        update={"data": current_error_data}
+                                    )
+                                    for envelope in (event, event.get("response")):
+                                        if not isinstance(envelope, dict):
+                                            continue
+                                        envelope_error = envelope.get("error")
+                                        if isinstance(envelope_error, dict):
+                                            envelope_error["code"] = current_error_data.code
+                                            envelope_error["message"] = current_error_data.message
+                                            for opt_key in ("title", "cause", "remediation"):
+                                                opt_val = getattr(
+                                                    current_error_data, opt_key, None
+                                                )
+                                                if opt_val is not None:
+                                                    envelope_error[opt_key] = opt_val
                                 annotated_error_message = annotate_mapped_model_error(
-                                    error_item.data.message,
+                                    current_error_data.message,
                                     relay_error_conv.labels,
                                     relay_error_conv.model_override,
-                                    code=error_item.data.code,
+                                    code=current_error_data.code,
                                 )
-                                if annotated_error_message != error_item.data.message:
+                                if annotated_error_message != current_error_data.message:
                                     error_item = error_item.model_copy(
                                         update={
-                                            "data": error_item.data.model_copy(
+                                            "data": current_error_data.model_copy(
                                                 update={"message": annotated_error_message}
                                             )
                                         }

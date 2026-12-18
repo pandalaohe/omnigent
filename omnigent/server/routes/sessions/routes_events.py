@@ -89,6 +89,7 @@ from omnigent.native.input_diagnostics import (
     native_input_timing_start,
 )
 from omnigent.native_subagent_snapshot import parse_native_subagent_snapshot
+from omnigent.router_refusal import ROUTER_REFUSAL_ERROR_CODES
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -104,7 +105,7 @@ from omnigent.runner.launch_failure import (
     diagnose_codex_provider_auth_failure,
     diagnose_content_policy_refusal,
     diagnose_model_unavailable,
-    diagnose_router_quota_refusal,
+    diagnose_router_refusal,
     turn_error_display_message,
 )
 from omnigent.runner.routing import RunnerRouter, routing_host_id
@@ -5674,11 +5675,25 @@ def register_events_routes(
                     error_code = "codex_turn_error"
                 else:
                     error_code = "native_turn_error"
-                classified_code = classify_native_turn_error(error_code, output)
+                classify_source = (
+                    raw_failure_detail.strip()
+                    if isinstance((raw_failure_detail := body.data.get("failure_detail")), str)
+                    and raw_failure_detail.strip()
+                    else output
+                )
+                from omnigent.server.session_choice_runtime import choice_record
+
+                raw_choice_pool = (choice_record(conv) or {}).get("pool")
+                choice_pool = (
+                    raw_choice_pool
+                    if isinstance(raw_choice_pool, str) and raw_choice_pool
+                    else None
+                )
+                classified_code = classify_native_turn_error(error_code, classify_source)
                 # Claude Code's refusal text identifies the cause, so the card can name the fix.
                 diagnosis = None
-                if classified_code == "router_quota_exhausted":
-                    diagnosis = diagnose_router_quota_refusal(output)
+                if classified_code in ROUTER_REFUSAL_ERROR_CODES:
+                    diagnosis = diagnose_router_refusal(classify_source, pool=choice_pool)
                 elif classified_code == "client_update_required":
                     diagnosis = diagnose_client_update_required(output)
                 elif classified_code == "content_policy_refusal":
@@ -5718,7 +5733,9 @@ def register_events_routes(
                 status_error = ErrorDetail(
                     code=classified_code,
                     message=annotate_mapped_model_error(
-                        turn_error_display_message(classified_code, output.strip()),
+                        turn_error_display_message(
+                            classified_code, classify_source.strip(), pool=choice_pool
+                        ),
                         conv.labels,
                         conv.model_override,
                         code=classified_code,
@@ -5727,7 +5744,7 @@ def register_events_routes(
                     cause=diagnosis.cause if diagnosis else None,
                     remediation=diagnosis.remediation if diagnosis else None,
                 )
-                if classified_code == "router_quota_exhausted" and isinstance(data, dict):
+                if classified_code in ROUTER_REFUSAL_ERROR_CODES and isinstance(data, dict):
                     data = {**data, "output": status_error.message}
                 quota_resumes = getattr(request.app.state, "quota_resumes", None)
                 active_response = _session_active_response_cache.get(session_id)
@@ -5777,25 +5794,31 @@ def register_events_routes(
                                     "code": code,
                                     "title": message,
                                     "message": message,
-                                    "cause": None,
+                                    "cause": (
+                                        diagnosis.cause
+                                        if diagnosis is not None
+                                        and classified_code in ROUTER_REFUSAL_ERROR_CODES
+                                        else None
+                                    ),
                                     "remediation": None,
                                     "input_stable_id": cut.id,
                                 }
                             )
                             if cut.phase == "parent":
-                                from omnigent.server.session_choice_runtime import choice_record
-
-                                pool = (choice_record(conv) or {}).get("pool")
+                                pool = choice_pool
                                 pool_summary = (
                                     f" Affected pool: {pool}." if isinstance(pool, str) else ""
                                 )
+                                guidance = (
+                                    "Review the routing table for an available agent, or wait for "
+                                    "the upstream retry window before continuing."
+                                    if cut.reason == "busy"
+                                    else "Review the routing table for an available agent, or wait "
+                                    "for the confirmed reset before continuing."
+                                )
                                 data = {
                                     **data,
-                                    "output": (
-                                        f"{message}{pool_summary} Review the routing table for an "
-                                        "available agent, or wait for the confirmed reset before "
-                                        "continuing."
-                                    ),
+                                    "output": f"{message}{pool_summary} {guidance}",
                                 }
                             quota_wait_owned = (
                                 cut.phase in {"waiting", "claimed", "cancelled"}

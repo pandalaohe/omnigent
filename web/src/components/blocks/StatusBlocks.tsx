@@ -33,7 +33,12 @@ import { CodeBlock, CodeBlockHeader, CodeBlockTitle } from "@/components/ai-elem
 import { DatabricksIcon } from "@/components/icons/DatabricksIcon";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { ROUTER_QUOTA_EXHAUSTED_CODE, sanitizeRouterRefusalMessage } from "@/lib/poolRecoveryText";
+import {
+  ROUTER_QUOTA_EXHAUSTED_CODE,
+  ROUTER_REFUSED_CODE,
+  ROUTER_UPSTREAM_BUSY_CODE,
+  sanitizeRouterRefusalMessage,
+} from "@/lib/poolRecoveryText";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -117,6 +122,10 @@ const FAILURE_CODE_DESCRIPTIONS: Record<string, string> = {
     "The AI gateway refused this turn because a spending budget or usage limit is exhausted. Contact an admin to raise it, or use a different budget.",
   [ROUTER_QUOTA_EXHAUSTED_CODE]:
     "This pool's quota is used up. Wait for recovery or choose another pool or model.",
+  [ROUTER_UPSTREAM_BUSY_CODE]:
+    "The upstream route is temporarily busy or unhealthy. Wait for the retry window or choose another pool or model.",
+  [ROUTER_REFUSED_CODE]:
+    "The router refused this route. Fix the reported account or configuration issue, or choose another pool or model.",
   codex_compaction_model_failed:
     "Codex couldn't compact the conversation on the previous model, so this turn didn't run.",
   codex_provider_auth_failed:
@@ -136,6 +145,7 @@ const QUOTA_WAITING_CODE = "quota_reset_waiting";
 const NEUTRAL_TONE_CODES = new Set([
   "budget_exhausted",
   ROUTER_QUOTA_EXHAUSTED_CODE,
+  ROUTER_UPSTREAM_BUSY_CODE,
   COMPACTION_MODEL_FAILED_CODE,
   QUOTA_WAITING_CODE,
   "quota_reset_parent",

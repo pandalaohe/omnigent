@@ -1670,6 +1670,12 @@ def test_exhausted_without_reset_is_skipped_without_an_invented_until():
         ("Individual quota reached. Resets in 132h0m26s", 475226),
         ("Error: Quota exceeded. Resets in 1d 2h 3m 4s.", 93784),
         ("Individual quota reached. Resets in 20m", 1200),
+        ("⚠ Third-party quota reached. Please try again later. Resets in 2h15m", 8100),
+        (
+            "[antigravity: Error: RESOURCE_EXHAUSTED (code 429): "
+            "Third-party quota reached. Resets in 45m]",
+            2700,
+        ),
         ("Individual quota reached. Resets in 0s", None),
         ("Individual quota reached. Resets in -1h", None),
         ("Individual quota reached. Resets in 1.5h", None),
@@ -1807,6 +1813,105 @@ def test_quota_protection_absolute_reset(message, reset):
     now = datetime.fromisoformat("2026-11-18T03:19:03+00:00").timestamp()
     expected = datetime.fromisoformat(reset).timestamp() if reset else None
     assert quota_reset_at(message, now) == expected
+
+
+def test_non_quota_router_refusals_do_not_trigger_quota_reset_and_keep_family_skip_wording():
+    import json
+
+    from omnigent.router_refusal import RouterRefusalInfo
+    from omnigent.server.session_choice import _pool_recovery_skip
+
+    busy_json = json.dumps(
+        {
+            "error": {
+                "code": "inference_hook_denied",
+                "relay_code": "busy",
+                "refusal": {"pool": "codex", "reason": "health", "clears_at": NOW + 120},
+            }
+        }
+    )
+    auth_json = json.dumps(
+        {
+            "error": {
+                "code": "inference_hook_denied",
+                "relay_code": "auth",
+                "refusal": {"pool": "codex", "reason": "auth", "clears_at": NOW + 120},
+            }
+        }
+    )
+    assert quota_reset_at(busy_json, NOW) is None
+    assert quota_reset_at(auth_json, NOW) is None
+
+    skip = _pool_recovery_skip(
+        "cooldown",
+        Link(agent="agent-a"),
+        "codex",
+        until=NOW + 120,
+        clears_at=NOW + 120,
+        earliest_candidate="route-a",
+        refusal=RouterRefusalInfo(
+            pool="codex",
+            reason="health",
+            relay_code="busy",
+            clears_at=NOW + 120,
+            earliest_candidate="route-a",
+        ),
+    )
+    assert skip.message is not None
+    assert skip.message.startswith("Upstream codex busy; retry at ")
+    assert "quota" not in skip.message.lower()
+
+    state = ChoiceState()
+    mixed_info = RouterRefusalInfo(
+        pool="codex",
+        engine="cx",
+        reason="mixed",
+        relay_code="busy",
+        blocker_reasons=("auth", "health"),
+        clears_at=NOW + 120,
+    )
+    assert state.record_router_refusal(
+        OWNER,
+        "codex",
+        mixed_info,
+        host="host-a",
+        source="cooldown",
+        source_until=NOW + 120,
+        observed_at=NOW,
+        expires_at=NOW + 120,
+    )
+    stored = state.router_refusals[(OWNER, "host-a", "codex", "cooldown")]
+    assert stored.info.relay_code == "busy"
+    assert stored.info.blocker_reasons == ("auth", "health")
+
+    # Follow-up metadata with reason=None preserves blockers; fresh single reason resets them.
+    state.record_router_refusal(
+        OWNER,
+        "codex",
+        RouterRefusalInfo(pool="codex", clears_at=NOW + 240),
+        host="host-a",
+        source="cooldown",
+        source_until=NOW + 240,
+        observed_at=NOW + 1,
+        expires_at=NOW + 240,
+    )
+    preserved = state.router_refusals[(OWNER, "host-a", "codex", "cooldown")]
+    assert preserved.info.relay_code == "busy"
+    assert preserved.info.blocker_reasons == ("auth", "health")
+
+    state.record_router_refusal(
+        OWNER,
+        "codex",
+        RouterRefusalInfo(pool="codex", engine="cx", reason="health", relay_code="busy"),
+        host="host-a",
+        source="cooldown",
+        source_until=NOW + 300,
+        observed_at=NOW + 2,
+        expires_at=NOW + 300,
+    )
+    replaced = state.router_refusals[(OWNER, "host-a", "codex", "cooldown")]
+    assert replaced.info.reason == "health"
+    assert replaced.info.blocker_reasons == ()
 
 
 def test_provider_rejection_overrides_balance_for_only_its_owner_until_reset():

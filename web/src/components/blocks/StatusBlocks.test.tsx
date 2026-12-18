@@ -1667,4 +1667,38 @@ describe("ErrorBanner — router quota exhausted", () => {
     expect(relatedNodes[0]?.textContent).not.toContain("forbid:7d");
     expect(relatedNodes[0]?.textContent?.toLowerCase()).toContain("quota is used up");
   });
+
+  it("renders router upstream busy in neutral tone without quota wording", () => {
+    render(
+      <ErrorBanner
+        message="Upstream codex busy; retry at 2026-12-18 14:09 (2026-12-18T06:09:34Z, route-a)."
+        title="Upstream codex busy"
+        cause="Upstream codex busy; retry at 2026-12-18 14:09 (2026-12-18T06:09:34Z, route-a)."
+        source="execution"
+        code="router_upstream_busy"
+      />,
+    );
+
+    const headline = screen.getByTestId("error-headline");
+    expect(headline).not.toHaveClass("text-destructive");
+    expect(headline.textContent).toBe("Upstream codex busy");
+    expect(headline.textContent?.toLowerCase()).not.toContain("quota");
+  });
+
+  it("renders router refused in destructive tone with kit refusal wording", () => {
+    render(
+      <ErrorBanner
+        message="Pool codex: login required (route-a)."
+        title="Pool codex refused: login required"
+        cause="Pool codex: login required (route-a)."
+        source="execution"
+        code="router_refused"
+      />,
+    );
+
+    const headline = screen.getByTestId("error-headline");
+    expect(headline).toHaveClass("text-destructive");
+    expect(headline.textContent).toBe("Pool codex refused: login required");
+    expect(headline.textContent?.toLowerCase()).not.toContain("quota");
+  });
 });
