@@ -598,7 +598,11 @@ async def test_unreadable_bundle_does_not_block_other_sessions_on_old_runner(
     async def respond(request: httpx.Request) -> httpx.Response:
         if request.method == "GET":
             reads.append(request.url.path)
-            terminal = {"id": "shell", "type": "terminal"}
+            terminal = {
+                "id": "shell",
+                "type": "terminal",
+                "metadata": {"instance_id": "inst-shell"},
+            }
             return httpx.Response(
                 200,
                 json={"data": [terminal]} if request.url.path.endswith("/terminals") else terminal,

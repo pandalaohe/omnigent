@@ -214,12 +214,8 @@ def test_accounting_uses_saved_inference_provider_and_harness(
         captured.update(delta)
         return dict(captured), None
 
-    def _update_atomic(_sid: str, updater: Any) -> tuple[dict[str, Any], None, dict[str, Any]]:
-        updated = updater(dict(captured))
-        if isinstance(updated, tuple):
-            new_usage, extra = updated
-        else:
-            new_usage, extra = updated, {}
+    def _update_atomic(_sid: str, updater: Any) -> tuple[dict[str, Any], None, Any]:
+        new_usage, extra = updater(dict(captured))
         captured.clear()
         captured.update(new_usage)
         return dict(captured), None, extra

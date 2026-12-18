@@ -2554,7 +2554,7 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
     relaunched_session_ids: list[str] = []
     relaunch_finished = asyncio.Event()
     recovery_finished = asyncio.Event()
-    executed_turns: list[str] = []
+    executed_turns: list[Any] = []
     host_task: asyncio.Task[None] | None = None
     forwarder_task: asyncio.Task[None] | None = None
     host_conn = None
@@ -2628,7 +2628,7 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
         real_run_turn = _EchoHarness.run_turn
 
         async def record_turn(self: Any, request: Any, ctx: Any) -> None:
-            executed_turns.append(ctx.response_id)
+            executed_turns.append(request.input)
             await real_run_turn(self, request, ctx)
 
         monkeypatch.setattr(_EchoHarness, "run_turn", record_turn)
@@ -2979,6 +2979,12 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
             await poll_until_async(completed_followup, timeout_s=budget(5.0))
             assert store.get_item(session_id, "b" * 32) is not None
             assert len(executed_turns) == 2
+            assert "new work" in str(executed_turns[1])
+            assert any(
+                getattr(item.data, "role", None) == "assistant"
+                and "new work" in str(getattr(item.data, "content", ""))
+                for item in store.list_items(session_id).data
+            )
             assert store.get_item(session_id, original_input.id) == original_input
             return
         assert error["code"] == "runner_disconnected"
@@ -3132,7 +3138,7 @@ async def test_accepted_input_supersedes_recovery_before_runner_delivery(
             assert not executed, "recovery ran ahead of already accepted input"
             release_delivery.set()
             assert (await message).status_code == 202
-        await poll_until_async(lambda: len(executed) == 1, timeout_s=budget(15.0))
+        await poll_until_async(lambda: len(executed) == 1, timeout_s=budget(5.0))
         turn = stack.runner_app.state.active_turns.get(session_id)
         if turn is not None:
             await asyncio.wait_for(turn, timeout=budget(5.0))

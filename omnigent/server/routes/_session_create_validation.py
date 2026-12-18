@@ -21,6 +21,7 @@ from omnigent.calling_defaults import (
     CallingResolution,
     catalog_default_model,
     check_calling_defaults,
+    default_agent_for_host,
     load_master,
     resolve_calling,
 )
@@ -704,16 +705,22 @@ async def resolve_project_session_create(
                 and "workspace" in body.__class__.model_fields
             ):
                 updates["workspace"] = config["workspace"]
-        # Validate non-string legacy config.agent_id before calling defaults ignore it.
+        named_host_id = updates.get("host_id", getattr(body, "host_id", None))
+        calling_host_id = named_host_id or parent_host_id
+        has_host_default_agent = (
+            apply_calling_defaults
+            and apply_project_calling_defaults
+            and default_agent_for_host(config, calling_host_id) is not None
+        )
+        # Validate non-string legacy config.agent_id only when it is the fallback.
         if (
             "agent_id" not in fields_set
+            and "agent_id" not in updates
             and "agent_id" in config
             and config["agent_id"] is not None
             and "agent_id" in body.__class__.model_fields
-            and (
-                not isinstance(config["agent_id"], str)
-                or (not apply_calling_defaults and "agent_id" not in updates)
-            )
+            and not has_host_default_agent
+            and (not isinstance(config["agent_id"], str) or not apply_calling_defaults)
         ):
             updates["agent_id"] = config["agent_id"]
     else:
