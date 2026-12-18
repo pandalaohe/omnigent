@@ -21034,6 +21034,7 @@ async def _create_session_from_existing_agent_impl(
             harness=selected_harness,
             model=model_override,
             host_id=persistent_host_id,
+            catalog_rows=choice_admission.persistent_catalog if choice_admission else None,
             agent_default_model=target_spec.executor.model if target_spec is not None else None,
             request=request,
         )

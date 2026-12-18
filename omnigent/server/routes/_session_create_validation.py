@@ -1173,6 +1173,7 @@ async def validate_codex_persistent_effort(
     agent_default_model: str | None = None,
     request: Request | None = None,
     catalog_store: HostModelCatalogCacheStore | None = None,
+    catalog_rows: list[dict[str, Any]] | None = None,
 ) -> None:
     """Enforce that ``persistent`` is used only on codex-native with catalog support."""
     if effort != CODEX_PERSISTENT_EFFORT:
@@ -1186,12 +1187,14 @@ async def validate_codex_persistent_effort(
             "on models whose Codex catalog lists it",
             code=ErrorCode.INVALID_INPUT,
         )
-    rows = await load_codex_native_catalog_rows(
-        request=request,
-        host_id=host_id,
-        session_id=session_id,
-        catalog_store=catalog_store,
-    )
+    rows = catalog_rows
+    if rows is None:
+        rows = await load_codex_native_catalog_rows(
+            request=request,
+            host_id=host_id,
+            session_id=session_id,
+            catalog_store=catalog_store,
+        )
     if not rows:
         raise OmnigentError(
             "Cannot validate reasoning_effort 'persistent': the host's Codex model catalog "

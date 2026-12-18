@@ -45,6 +45,37 @@ from tests.server.test_user_preferences import _preferences_app
 OWNER = "owner@example.test"
 
 
+@pytest.mark.parametrize(
+    "model,rows,requested,expected",
+    [
+        ("gemini-pro-orchestrator-neon", [], "high", None),
+        ("plain", [{"id": "plain", "efforts": []}], "high", None),
+        ("limited", [{"id": "limited", "efforts": ["low", "medium"]}], "high", "medium"),
+        ("tie", [{"id": "tie", "efforts": ["high", "low"]}], "medium", "low"),
+        ("start", [{"id": "start", "start_efforts": ["medium"], "efforts": []}], "high", "medium"),
+    ],
+)
+def test_routed_model_effort(model, rows, requested, expected):
+    from omnigent.server.session_choice_runtime import _choice_effort
+
+    effort, warning = _choice_effort(requested, "acp:ag-acp", model, rows, named=False)
+    assert effort == expected
+    assert warning and model in warning and requested in warning
+    assert ("ignored" if expected is None else f"mapped to {expected}") in warning
+
+
+def test_named_model_effort_reports_advertised_levels():
+    from fastapi import HTTPException
+
+    from omnigent.server.session_choice_runtime import _choice_effort
+
+    rows = [{"id": "limited", "efforts": ["medium", "low"]}]
+    with pytest.raises(HTTPException) as error:
+        _choice_effort("high", "acp:example", "limited", rows, named=True)
+    assert error.value.status_code == 400
+    assert "limited" in error.value.detail and "low, medium" in error.value.detail
+
+
 def rules_document(rules):
     return parse_session_choice({"schemaVersion": 2, "limitRules": rules})
 

@@ -97,7 +97,6 @@ from omnigent.server.user_preferences_store import SessionChoiceSnapshot
 from omnigent.usage.contract import PoolAdmissionObservation, QuotaResolution
 from omnigent.usage.route_holds import ROUTE_PROBE_INTERVAL, RouteHold
 from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
-from omnigent.util.reasoning_effort import efforts_for_harness, validate_effort
 
 CHOICE_PROTOCOL_HEADER = "x-omnigent-session-choice"
 _logger = logging.getLogger(__name__)
@@ -2212,6 +2211,7 @@ def _context_request(
         provider_groups=groups,
         blocked=blocked_agents(project_config, block_host if use_block_host else host),
         harnesses=catalog_harnesses,
+        effort_catalogs=catalog if check_launcher_admission else {},
         controls=controls_doc,
         managed_models=managed_models,
         routing_host_unready=frozenset(routing_host_unready),
@@ -2656,6 +2656,7 @@ class CreateChoice:
     choice_source: Literal["session_choice", "explicit_agent"] = "session_choice"
     pool_label: str | None = None
     pool_state: list[dict[str, Any]] = field(default_factory=list)
+    persistent_catalog: list[dict[str, Any]] | None = None
 
     async def default_effort(
         self, app: Any, project_config: dict | None, harness: str | None, model: str | None
@@ -2882,7 +2883,8 @@ def _explicit_named_link(
 ) -> tuple[Link, str | None, ChoiceRequest]:
     from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
 
-    link = Link(agent=body.agent_id, model=body.model_override, effort=body.reasoning_effort)
+    # Validate explicit effort against the resolved model after selection.
+    link = Link(agent=body.agent_id, model=body.model_override)
     probe = Conversation(
         id="",
         created_at=0,
@@ -3136,6 +3138,122 @@ async def _named_calling_model(
     if result.sources["model"] in {"project_host", "project_legacy", "master", "master_native"}:
         return result.model_resolution
     return None
+
+
+async def _destination_effort_catalog(
+    app: Any,
+    body: Any,
+    agent_id: str,
+    harness: str | None,
+    snapshot: dict[str, Any] | None,
+    user_id: str,
+    host: str | None,
+) -> dict[str, Any] | None:
+    """Look up only the selected launch destination, even without model mappings."""
+    from omnigent.server.routes._sessions.helpers import _load_agent_spec_for_session
+    from omnigent.server.routes.sandbox_inference import (
+        actual_harness,
+        model_destination_catalog,
+        model_destination_record,
+    )
+
+    spec = await asyncio.to_thread(
+        _load_agent_spec_for_session,
+        Conversation(
+            id="", created_at=0, updated_at=0, root_conversation_id="", agent_id=agent_id
+        ),
+        app.state.agent_store,
+        agent_cache=app.state.agent_cache,
+    )
+    if spec is not None:
+        harness = actual_harness(spec, body.harness_override)
+    if not harness:
+        return None
+    catalog = await model_destination_catalog(
+        app.state,
+        snapshot=snapshot,
+        managed=body.host_type == "managed",
+        provider=body.sandbox_provider,
+        host=host,
+        harness=harness,
+        user_id=user_id,
+        spec=spec,
+    )
+    return model_destination_record(catalog)
+
+
+def _choice_effort(
+    effort: str,
+    harness: str | None,
+    model: str | None,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    named: bool,
+    persistent_error: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Apply the selected model's effort ladder before persisting a choice."""
+    from omnigent.util import reasoning_effort as levels
+
+    supported = levels.efforts_for_harness(harness)
+    # Use the shared allow-list when available, including on hosts without a catalog.
+    lookup = getattr(levels, "no_effort_model_entry", None)
+    if lookup is not None:
+        no_effort = lookup(harness, model) is not None
+    else:
+        no_effort = harness in {"ag-acp", "acp:ag-acp", "antigravity-native"} and (
+            (model or "").rsplit("/", 1)[-1] == "gemini-pro-orchestrator-neon"
+        )
+    if no_effort:
+        supported = frozenset()
+    else:
+        for row in rows:
+            if model is None:
+                if not row.get("isDefault") and len(rows) != 1:
+                    continue
+            elif model not in (row.get("id"), row.get("model"), row.get("slug")):
+                continue
+            advertised = row.get("start_efforts") or row.get("efforts")
+            if row.get("reasoning") is False:
+                advertised = []
+            elif not isinstance(advertised, list):
+                advertised = levels.codex_catalog_effort_levels(None, [row])
+                if advertised is None and row.get("start_efforts") == []:
+                    advertised = []
+            if isinstance(advertised, list):
+                offered = frozenset(item for item in advertised if isinstance(item, str) and item)
+                supported = offered if supported is None else offered & supported
+                if supported <= {"off", "none"}:
+                    supported = frozenset()
+            break
+
+    if persistent_error is None and (supported is None or effort in supported):
+        return effort, None
+    alias = levels.EFFORT_ALIASES.get(effort)
+    if alias is not None and supported and alias in supported:
+        return alias, None if named else f"effort {effort} mapped to {alias} for model {model!r}"
+    target = f"model {model!r}" if model else f"harness {harness!r}"
+    if supported is None:
+        supported = frozenset()
+        unavailable = "unknown (no catalog)"
+    else:
+        unavailable = "none (no supported effort levels)"
+    ladder = [level for level in levels.EFFORT_ORDER if level in supported]
+    if named:
+        options = ", ".join([*ladder, *sorted(supported.difference(ladder))])
+        raise HTTPException(
+            400,
+            f"Effort {effort!r} is not supported by {target}. "
+            f"Supported levels: {options or unavailable}."
+            + (f" {persistent_error}" if persistent_error else ""),
+        )
+    if persistent_error:
+        return None, f"effort {effort} ignored: {persistent_error}"
+    if effort in levels.EFFORT_ORDER and ladder:
+        index = levels.EFFORT_ORDER.index(effort)
+        nearest = min(ladder, key=lambda level: abs(levels.EFFORT_ORDER.index(level) - index))
+        return nearest, f"effort {effort} mapped to {nearest} for {target}"
+    reason = "has no effort control" if not supported else "does not advertise this level"
+    return None, f"effort {effort} ignored: {target} {reason}"
 
 
 @asynccontextmanager
@@ -3792,33 +3910,29 @@ async def admit_create(
         assert choice.link is not None
         link = choice.link
         effort_source: Literal["explicit", "link", "project_host"] | None = None
+        persistent_catalog = None
         if (effort := body.reasoning_effort) is not None:
-            from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
+            from omnigent.util.reasoning_effort import CODEX_PERSISTENT_EFFORT
 
-            probe = Conversation(
-                id="",
-                created_at=0,
-                updated_at=0,
-                root_conversation_id="",
-                agent_id=link.agent_id,
-                harness_override=body.harness_override,
-            )
-            harness = await asyncio.to_thread(
-                _resolve_harness_impl,
-                probe,
-                agent_store=app.state.agent_store,
-                agent_cache=app.state.agent_cache,
-            )
-            from omnigent.util.reasoning_effort import (
-                CODEX_PERSISTENT_EFFORT,
-                validate_effort_for_harness,
-            )
-
-            supported = efforts_for_harness(harness)
-            if supported == frozenset():
-                raise HTTPException(
-                    400, f"Harness {harness!r} does not support a reasoning_effort override"
+            harness = request.harnesses.get(link.agent_id)
+            model = link.model or request.effective_models.get(link.agent_id)
+            rows = request.effort_catalogs.get(harness or "", ())
+            if body.host_type == "managed" or inherited_snapshot is not None:
+                destination = await _destination_effort_catalog(
+                    app,
+                    body,
+                    link.agent_id,
+                    harness,
+                    inherited_snapshot,
+                    user_id or owner,
+                    block_host,
                 )
+                rows = (destination or {}).get("models") or []
+                if effort == CODEX_PERSISTENT_EFFORT:
+                    persistent_catalog = rows
+                model = link.model or (destination or {}).get("default_model")
+            warning = None
+            persistent_error = None
             if effort == CODEX_PERSISTENT_EFFORT:
                 from omnigent.errors import OmnigentError
                 from omnigent.server.routes._session_create_validation import (
@@ -3826,28 +3940,29 @@ async def admit_create(
                 )
 
                 try:
-                    effort = validate_effort_for_harness(
-                        effort, harness or "the selected harness", allow_codex_persistent=True
-                    )
                     await validate_codex_persistent_effort(
                         effort=effort,
                         harness=harness,
-                        model=body.model_override or link.model,
-                        host_id=getattr(request, "host", None),
+                        model=model,
+                        host_id=block_host,
+                        catalog_rows=persistent_catalog,
                         catalog_store=getattr(app.state, "host_model_catalog_cache_store", None),
                     )
-                except (ValueError, OmnigentError) as exc:
-                    detail = exc.message if isinstance(exc, OmnigentError) else str(exc)
-                    raise HTTPException(400, detail) from exc
-            elif supported:
-                try:
-                    effort = validate_effort(effort, harness or "the selected harness", supported)
-                except ValueError as exc:
-                    raise HTTPException(400, str(exc)) from exc
-                if effort is None:
-                    raise HTTPException(400, "reasoning_effort must be non-empty")
+                except OmnigentError as exc:
+                    persistent_error = exc.message
+            if effort != CODEX_PERSISTENT_EFFORT or persistent_error is not None:
+                effort, warning = _choice_effort(
+                    effort,
+                    harness,
+                    model,
+                    rows,
+                    named=named,
+                    persistent_error=persistent_error,
+                )
+            if warning:
+                choice = replace(choice, warnings=(*choice.warnings, warning))
             link = link.model_copy(update={"effort": effort})
-            effort_source = "explicit"
+            effort_source = "explicit" if effort is not None else None
         elif "reasoning_effort" in body.model_fields_set:
             link = link.model_copy(update={"effort": None})
         elif link.effort is not None:
@@ -3948,6 +4063,7 @@ async def admit_create(
                 else None
             ),
             pool_state=_pool_state_payload(),
+            persistent_catalog=persistent_catalog,
         )
 
 
