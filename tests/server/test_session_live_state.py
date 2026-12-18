@@ -158,11 +158,14 @@ class _FakeConversation:
 @pytest.fixture()
 def recording_store() -> _RecordingStore:
     """Wire a recording store into the module; unwire on teardown."""
+    pending_elicitations.reset_for_tests()
+    pending_elicitations.set_count_persist_hook(None)
     store = _RecordingStore()
     session_live_state.configure(store)  # type: ignore[arg-type]
     yield store
     session_live_state.configure(None)
     pending_elicitations.set_count_persist_hook(None)
+    pending_elicitations.reset_for_tests()
 
 
 def test_persist_live_status_dedupes_transitions(recording_store: _RecordingStore) -> None:

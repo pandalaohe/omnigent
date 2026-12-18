@@ -704,8 +704,31 @@ async def resolve_project_session_create(
                 and "workspace" in body.__class__.model_fields
             ):
                 updates["workspace"] = config["workspace"]
+        # Validate non-string legacy config.agent_id before calling defaults ignore it.
+        if (
+            "agent_id" not in fields_set
+            and "agent_id" in config
+            and config["agent_id"] is not None
+            and "agent_id" in body.__class__.model_fields
+            and (
+                not isinstance(config["agent_id"], str)
+                or (not apply_calling_defaults and "agent_id" not in updates)
+            )
+        ):
+            updates["agent_id"] = config["agent_id"]
     else:
         identity_id = None
+
+    if "agent_id" in updates and not isinstance(updates["agent_id"], str):
+        try:
+            body.__class__.model_validate({**body.model_dump(), **updates})
+        except ValidationError as exc:
+            first = exc.errors(include_context=False)[0]
+            field = ".".join(str(part) for part in first.get("loc", ())) or "configuration"
+            raise OmnigentError(
+                f"Invalid project config field {field!r}: {first['msg']}",
+                code=ErrorCode.INVALID_INPUT,
+            ) from exc
 
     speed = permission = None
     effort_source = None

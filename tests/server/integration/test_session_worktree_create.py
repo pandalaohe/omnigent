@@ -1630,7 +1630,15 @@ def _calling_config(workspace: str, model: str, effort: str) -> dict[str, object
         "host_id": _HOST_ID,
         "workspace": workspace,
         "calling_defaults": {
-            _HOST_ID: {"harnesses": {"claude-sdk": {"model": model, "effort": effort}}}
+            _HOST_ID: {
+                "harnesses": {
+                    "claude-sdk": {
+                        "model": model,
+                        "effort": effort,
+                        "harness_wide": ["model", "effort"],
+                    }
+                }
+            }
         },
     }
 

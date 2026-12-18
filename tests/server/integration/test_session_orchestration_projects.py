@@ -693,8 +693,12 @@ async def test_project_update_refuses_a_source_shared_with_edit_access(auth_clie
 
 @_ONE_ENVIRONMENT
 async def test_organizing_tools_rename_pin_archive_and_manage_projects(
-    auth_client, peers, db_uri, monkeypatch
+    auth_client, auth_app, peers, db_uri, monkeypatch
 ):
+    flags = auth_app.state.feature_flags.enabled_features
+    monkeypatch.setattr(
+        auth_app.state, "feature_flags", FeatureFlags(flags | {Feature.SESSION_PEER_MESSAGING})
+    )
     source, target, _ = peers
     store = SqlAlchemyConversationStore(db_uri)
 
@@ -742,6 +746,7 @@ async def test_organizing_tools_rename_pin_archive_and_manage_projects(
         return True
 
     monkeypatch.setattr(sessions_module, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0)
+    monkeypatch.setattr(sessions_module, "_ARCHIVE_IDLE_MAX_WAIT_S", 0.05)
     monkeypatch.setattr(orchestration, "_stop_session_via_runner", record_stop)
     for session_id in running:
         monkeypatch.setitem(sessions_common._session_status_cache, session_id, "running")
@@ -760,8 +765,12 @@ async def test_organizing_tools_rename_pin_archive_and_manage_projects(
 
 @_ONE_ENVIRONMENT
 async def test_the_tool_archives_sub_agents_in_any_of_the_owners_trees(
-    auth_client, peers, db_uri, monkeypatch
+    auth_client, auth_app, peers, db_uri, monkeypatch
 ):
+    flags = auth_app.state.feature_flags.enabled_features
+    monkeypatch.setattr(
+        auth_app.state, "feature_flags", FeatureFlags(flags | {Feature.SESSION_PEER_MESSAGING})
+    )
     source, target, _ = peers
     store = SqlAlchemyConversationStore(db_uri)
     # One sub-agent in another tree, and one of the caller's own on its runner.
@@ -796,6 +805,7 @@ async def test_the_tool_archives_sub_agents_in_any_of_the_owners_trees(
         return True
 
     monkeypatch.setattr(sessions_module, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0)
+    monkeypatch.setattr(sessions_module, "_ARCHIVE_IDLE_MAX_WAIT_S", 0.05)
     monkeypatch.setattr(orchestration, "_stop_session_via_runner", record_stop)
     store.set_session_live_status(source["id"], "running")
     for session_id in (source["id"], target["id"], *(child.id for child in children)):
@@ -918,8 +928,12 @@ async def test_organizing_tools_refuse_a_source_shared_with_edit_access(
 @_ONE_ENVIRONMENT
 @pytest.mark.parametrize("parent_case", ["rebound-root", "sub-agent", "sub-agent-undo"])
 async def test_a_child_cannot_archive_its_parent(
-    auth_client, peers, db_uri, monkeypatch, parent_case
+    auth_client, auth_app, peers, db_uri, monkeypatch, parent_case
 ):
+    flags = auth_app.state.feature_flags.enabled_features
+    monkeypatch.setattr(
+        auth_app.state, "feature_flags", FeatureFlags(flags | {Feature.SESSION_PEER_MESSAGING})
+    )
     source, _, _ = peers
     store = SqlAlchemyConversationStore(db_uri)
     parent = store.get_conversation(source["id"])
@@ -959,9 +973,14 @@ async def test_a_child_cannot_archive_its_parent(
         ):
             await response.aread()
             assert response.json()["archived"] is True
-            restored = await auth_client.patch(
-                f"/v1/sessions/{parent.id}", json={"archived": False}
-            )
+            saved_tunnel = auth_client.headers.pop(RUNNER_TUNNEL_TOKEN_HEADER, None)
+            try:
+                restored = await auth_client.patch(
+                    f"/v1/sessions/{parent.id}", json={"archived": False}
+                )
+            finally:
+                if saved_tunnel is not None:
+                    auth_client.headers[RUNNER_TUNNEL_TOKEN_HEADER] = saved_tunnel
             assert restored.status_code == 200, restored.text
 
     with monkeypatch.context() as patch:

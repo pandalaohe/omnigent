@@ -4986,7 +4986,7 @@ async def test_native_failed_forward_restores_shell_note(monkeypatch: pytest.Mon
     conv = store.get_conversation(sid)
     assert conv is not None
     runner = _FakeRunnerClient(
-        exc_paths={f"/v1/sessions/{sid}/events": ConnectionError("refused")}
+        exc_paths={f"/v1/sessions/{sid}/events": httpx.ConnectError("refused")}
     )
     body = SessionEventInput(
         type="message", data={"role": "user", "content": [{"type": "input_text", "text": "hello"}]}

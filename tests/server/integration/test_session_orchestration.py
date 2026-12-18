@@ -429,8 +429,7 @@ async def test_refusal_before_delivery(condition, auth_client, auth_app, peers, 
         pytest.param("closed", "Session {receiver} is closed; use another session", id="closed"),
         pytest.param(
             "archived_parent",
-            "Session {receiver} belongs to an archived session; "
-            "unarchive that session or use another one",
+            "Session {receiver} is archived; unarchive it or use another session",
             id="archived_parent",
         ),
         pytest.param(
@@ -1194,6 +1193,17 @@ async def test_launches_from_a_run_tree_are_shared_with_the_automation_grantees(
     # From the run's session, then a session it launched, then a child of the next one.
     for depth in range(3):
         result = await _launch_worker(auth_client, source["agent_id"], launcher)
+        if depth == 2:
+            # Child sessions cannot call sys_session_create (D2); server-side
+            # orchestrated creates from a child launcher still inherit grantees.
+            assert result.get("error") == "child_session_create_refused", result
+            direct = await auth_client.post(
+                "/v1/sessions",
+                headers={**auth_client.headers, ORCHESTRATION_SOURCE_HEADER: launcher},
+                json={"agent_id": source["agent_id"], "host_type": "managed"},
+            )
+            assert direct.status_code == 201, direct.text
+            result = {"conversation_id": direct.json()["id"]}
         assert result.get("conversation_id"), result
         worker = conversations.get_conversation(result["conversation_id"])
         assert worker.labels[SCHEDULED_TASK_LAUNCH_LABEL_KEY] == task.id
@@ -2213,6 +2223,7 @@ async def test_custom_native_parent_passes_on_its_mode(auth_client, peers, db_ur
     assert WRAPPER_LABEL_KEY not in store.get_conversation(parent_id).labels
     store.set_labels(parent_id, {"omnigent.claude_native.permission_mode": "auto"})
     worker_agent_id = await _upload_native_worker(auth_client)
+    auth_client.headers.update(_bind_runner(db_uri, parent_id))
     result = json.loads(
         await execute_tool(
             tool_name="sys_session_create",
@@ -3187,8 +3198,11 @@ async def test_sub_agent_requests_are_keyed_by_its_host_across_replicas(
         # The runner's key is refused first, fast and without a wake, then the host serves.
         assert len(wrong) == 1 and wrong[0][0] == 1, seen
         assert seen[0][4] and seen[0][2] == "parent-host", seen
-        # A refusal that names the host is retried on it directly; an unnamed one costs a lookup.
-        assert sum(entry[5] for entry in seen) == (0 if keyed else 1), seen
+        # With peer messaging on, _raise_if_runner_on_another_replica names the host directly.
+        peer_messaging = stack.tunnel_replica.state.feature_flags.enabled(
+            Feature.SESSION_PEER_MESSAGING
+        )
+        assert sum(entry[5] for entry in seen) == (0 if (keyed or peer_messaging) else 1), seen
     settled = [entry for entry in seen if not entry[4] and not entry[5]]
     assert settled and all(key == host_id for _, _, key, *_ in settled), seen
     # The keyless replica refuses the runner's key before any wake is kicked, primed or not.

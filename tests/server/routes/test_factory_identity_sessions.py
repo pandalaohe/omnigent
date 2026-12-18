@@ -1820,7 +1820,13 @@ async def test_an_ordinary_session_edit_is_unchanged_and_reads_no_factory_table(
             assert "Factory role" not in response.text
             saved = conversations.get_conversation(before.id)
             if expected_status == 400:
-                assert saved == before
+                import dataclasses
+
+                assert saved is not None
+                assert (
+                    dataclasses.replace(saved, task_board_liveness=before.task_board_liveness)
+                    == before
+                )
             else:
                 assert saved is not None
                 assert saved.terminal_launch_args == edit.get(

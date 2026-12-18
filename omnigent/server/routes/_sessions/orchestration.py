@@ -20323,6 +20323,7 @@ async def _create_session_from_existing_agent_impl(
         effective_choice_source = "project_default"
     calling_warnings: list[str] = []
     factory = getattr(request.app.state, "factory", None)
+    user_named_explicit = bool(getattr(body, "user_named", False))
     project_resolution = await resolve_project_session_create(
         body=body,
         user_id=user_id,
@@ -20339,14 +20340,15 @@ async def _create_session_from_existing_agent_impl(
         apply_project_calling_defaults=(
             created_by_session_id is None
             or independent_j1_default
-            or effective_choice_source == "explicit_agent"
+            or (effective_choice_source == "explicit_agent" and user_named_explicit)
         ),
         apply_project_modes=created_by_session_id is None or independent_j1_default,
         apply_project_placement_defaults=created_by_session_id is None,
         parent_project=parent_project,
         calling_project=(
             source_project
-            if independent_j1_default or effective_choice_source == "explicit_agent"
+            if independent_j1_default
+            or (effective_choice_source == "explicit_agent" and user_named_explicit)
             else None
         ),
         parent_host_id=parent_host_id,
@@ -21225,197 +21227,6 @@ async def _create_session_from_existing_agent_impl(
 
         permission_launch_args = role_permission_args(selected_harness, body.permission_mode)
 
-    # Git worktree options (optional). Two modes on body.git:
-    #  - create (default): make a worktree; it becomes the stored
-    #    workspace and its branch is recorded.
-    #  - bind (existing_worktree): workspace already IS the worktree;
-    #    record its branch only, create nothing.
-    git_branch: str | None = None
-    # Set to the created worktree path ONLY when Omnigent creates one.
-    # Gates create-rollback: an existing worktree bound via
-    # existing_worktree must never be force-removed on failure — it is
-    # the user's, not an Omnigent orphan.
-    created_worktree_path: str | None = None
-    # Canonical root of a just-created worktree, recorded as the session
-    # worktree; ``None`` unless Omnigent created one above.
-    canonical_worktree_root: str | None = None
-    if body.git is not None:
-        if body.git.existing_worktree:
-            # Starting in a pre-existing worktree: no worktree is created, but
-            # record its branch so the sidebar shows it and the opt-in delete
-            # flow can offer to remove it. Validate the name (the host never
-            # runs git for this path, so the server is the only gate).
-            from omnigent.host.git_worktree import WorktreeError, validate_branch_name
-
-            try:
-                validate_branch_name(body.git.branch_name)
-            except WorktreeError as exc:
-                raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
-            from omnigent.server.routes._host_worktree import refresh_worktree_admission_fence
-
-            registry = getattr(request.app.state, "host_registry", None)
-            conn = registry.get(body.host_id) if registry is not None else None
-            if (
-                registry is not None
-                and conn is not None
-                and canonical_workspace is not None
-                and body.host_id is not None
-            ):
-                await refresh_worktree_admission_fence(
-                    host_registry=registry,
-                    host_conn=conn,
-                    conversation_store=conversation_store,
-                    host_id=body.host_id,
-                    workspace=canonical_workspace,
-                    branch=body.git.branch_name,
-                )
-            git_branch = body.git.branch_name
-        else:
-            # A worktree made from the entry is sourced from the project's
-            # checkout, not the entry itself.
-            source_repo = canonical_workspace
-            if (
-                project_resolution.worktree_entry is not None
-                and project_resolution.worktree_checkout is not None
-                and canonical_workspace is not None
-                and same_canonical_path(canonical_workspace, project_resolution.worktree_entry)
-            ):
-                source_repo = project_resolution.worktree_checkout
-                if not same_canonical_path(source_repo, canonical_workspace):
-                    # The checkout never passed the caller's workspace
-                    # validation; check it against the agent's boundary
-                    # before the host cuts from it.
-                    assert body.host_id is not None
-                    source_repo = await _validate_session_workspace(
-                        user_id=user_id,
-                        host_id=body.host_id,
-                        workspace=source_repo,
-                        agent=agent,
-                        agent_cache=agent_cache,
-                        request=request,
-                    )
-            # The owner's worktree location template rides the frame; an
-            # unset preference keeps the upstream sibling layout.
-            path_template = await asyncio.to_thread(
-                read_worktree_path_template,
-                getattr(request.app.state, "user_preferences_store", None),
-                user_id or RESERVED_USER_LOCAL,
-            )
-            # A new branch with no explicit base forks from the project's
-            # code repository when it has one; a child without its own
-            # project inherits the parent project's.
-            worktree_project = parent_project
-            if project_resolution.project_id is not None and project_store is not None:
-                worktree_project = await asyncio.to_thread(
-                    project_store.get,
-                    project_resolution.project_id,
-                    user_id=user_id,
-                )
-            created_worktree = await _create_session_worktree(
-                host_id=body.host_id,
-                source_repo=source_repo,
-                git=body.git,
-                request=request,
-                entry=project_resolution.worktree_entry,
-                path_template=path_template,
-                project=worktree_project,
-            )
-            # The host's path is canonicalised before any comparison or
-            # persistence; rollback keeps the raw path it returned.
-            created_worktree_path = created_worktree.worktree_path
-            try:
-                canonical_workspace = await _canonical_worktree_path(
-                    host_id=body.host_id,
-                    worktree_path=created_worktree.workspace or created_worktree_path,
-                    request=request,
-                )
-                # The recorded worktree is the canonical ROOT: the launch may
-                # relocate into a subdirectory of the new worktree, while
-                # delete cleanup, sharer checks and git readers key on the root.
-                # The host reports a workspace even for an unrelocated worktree;
-                # only a relocated one needs a second canonicalisation.
-                canonical_worktree_root = (
-                    await _canonical_worktree_path(
-                        host_id=body.host_id,
-                        worktree_path=created_worktree_path,
-                        request=request,
-                    )
-                    if created_worktree.workspace is not None
-                    and not same_canonical_path(created_worktree.workspace, created_worktree_path)
-                    else canonical_workspace
-                )
-                from omnigent.server.routes._host_worktree import refresh_worktree_admission_fence
-
-                registry = getattr(request.app.state, "host_registry", None)
-                conn = registry.get(body.host_id) if registry is not None else None
-                if registry is not None and conn is not None and body.host_id is not None:
-                    await refresh_worktree_admission_fence(
-                        host_registry=registry,
-                        host_conn=conn,
-                        conversation_store=conversation_store,
-                        host_id=body.host_id,
-                        workspace=canonical_worktree_root,
-                        branch=created_worktree.branch,
-                    )
-            except Exception:
-                # The host already created this worktree; a failure
-                # resolving its canonical path must not leak it. Same
-                # branch-preservation rule as the create_conversation
-                # rollback below: never -D a pre-existing branch.
-                if body.host_id is not None:
-                    await _remove_session_worktree_best_effort(
-                        host_id=body.host_id,
-                        worktree_path=created_worktree_path,
-                        branch=created_worktree.branch,
-                        delete_branch=body.git is None or not body.git.existing_branch,
-                        host_registry=getattr(request.app.state, "host_registry", None),
-                        reason="create-rollback",
-                    )
-                raise
-            git_branch = created_worktree.branch
-
-    # The launch directory and recorded worktree. A child created without
-    # an explicit workspace keeps its directory and takes the parent's
-    # worktree; everything else launches at the target.
-    inherit_parent: Conversation | None = None
-    if (
-        body.parent_session_id is not None
-        and "workspace" not in request_fields_set
-        and body.git is None
-        and parent_conv is not None
-    ):
-        inherit_parent = parent_conv
-
-    if body.git is None and inherit_parent is None and body.host_id is not None:
-        from omnigent.server.routes._host_worktree import (
-            existing_linked_worktree,
-            refresh_worktree_admission_fence,
-        )
-
-        registry = getattr(request.app.state, "host_registry", None)
-        bound = await existing_linked_worktree(
-            host_registry=registry, host_id=body.host_id, workspace=canonical_workspace
-        )
-        if bound is not None:
-            canonical_worktree_root, git_branch = bound
-            conn = registry.get(body.host_id) if registry is not None else None
-            if registry is not None and conn is not None:
-                await refresh_worktree_admission_fence(
-                    host_registry=registry,
-                    host_conn=conn,
-                    conversation_store=conversation_store,
-                    host_id=body.host_id,
-                    workspace=canonical_worktree_root,
-                    branch=git_branch,
-                )
-
-    workspace, worktree = _place_project_session(
-        target=canonical_workspace,
-        git_used=body.git is not None or git_branch is not None,
-        parent=inherit_parent,
-        worktree_root=canonical_worktree_root,
-    )
-
     # Native-terminal pass-through args.
     #
     # Named sub-agent creates (``body.sub_agent_name`` set) DERIVE these
@@ -21717,6 +21528,197 @@ async def _create_session_from_existing_agent_impl(
             if continuation is not None
             else validated_launch_args,
         )
+
+    # Git worktree options (optional). Two modes on body.git:
+    #  - create (default): make a worktree; it becomes the stored
+    #    workspace and its branch is recorded.
+    #  - bind (existing_worktree): workspace already IS the worktree;
+    #    record its branch only, create nothing.
+    git_branch: str | None = None
+    # Set to the created worktree path ONLY when Omnigent creates one.
+    # Gates create-rollback: an existing worktree bound via
+    # existing_worktree must never be force-removed on failure — it is
+    # the user's, not an Omnigent orphan.
+    created_worktree_path: str | None = None
+    # Canonical root of a just-created worktree, recorded as the session
+    # worktree; ``None`` unless Omnigent created one above.
+    canonical_worktree_root: str | None = None
+    if body.git is not None:
+        if body.git.existing_worktree:
+            # Starting in a pre-existing worktree: no worktree is created, but
+            # record its branch so the sidebar shows it and the opt-in delete
+            # flow can offer to remove it. Validate the name (the host never
+            # runs git for this path, so the server is the only gate).
+            from omnigent.host.git_worktree import WorktreeError, validate_branch_name
+
+            try:
+                validate_branch_name(body.git.branch_name)
+            except WorktreeError as exc:
+                raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
+            from omnigent.server.routes._host_worktree import refresh_worktree_admission_fence
+
+            registry = getattr(request.app.state, "host_registry", None)
+            conn = registry.get(body.host_id) if registry is not None else None
+            if (
+                registry is not None
+                and conn is not None
+                and canonical_workspace is not None
+                and body.host_id is not None
+            ):
+                await refresh_worktree_admission_fence(
+                    host_registry=registry,
+                    host_conn=conn,
+                    conversation_store=conversation_store,
+                    host_id=body.host_id,
+                    workspace=canonical_workspace,
+                    branch=body.git.branch_name,
+                )
+            git_branch = body.git.branch_name
+        else:
+            # A worktree made from the entry is sourced from the project's
+            # checkout, not the entry itself.
+            source_repo = canonical_workspace
+            if (
+                project_resolution.worktree_entry is not None
+                and project_resolution.worktree_checkout is not None
+                and canonical_workspace is not None
+                and same_canonical_path(canonical_workspace, project_resolution.worktree_entry)
+            ):
+                source_repo = project_resolution.worktree_checkout
+                if not same_canonical_path(source_repo, canonical_workspace):
+                    # The checkout never passed the caller's workspace
+                    # validation; check it against the agent's boundary
+                    # before the host cuts from it.
+                    assert body.host_id is not None
+                    source_repo = await _validate_session_workspace(
+                        user_id=user_id,
+                        host_id=body.host_id,
+                        workspace=source_repo,
+                        agent=agent,
+                        agent_cache=agent_cache,
+                        request=request,
+                    )
+            # The owner's worktree location template rides the frame; an
+            # unset preference keeps the upstream sibling layout.
+            path_template = await asyncio.to_thread(
+                read_worktree_path_template,
+                getattr(request.app.state, "user_preferences_store", None),
+                user_id or RESERVED_USER_LOCAL,
+            )
+            # A new branch with no explicit base forks from the project's
+            # code repository when it has one; a child without its own
+            # project inherits the parent project's.
+            worktree_project = parent_project
+            if project_resolution.project_id is not None and project_store is not None:
+                worktree_project = await asyncio.to_thread(
+                    project_store.get,
+                    project_resolution.project_id,
+                    user_id=user_id,
+                )
+            created_worktree = await _create_session_worktree(
+                host_id=body.host_id,
+                source_repo=source_repo,
+                git=body.git,
+                request=request,
+                entry=project_resolution.worktree_entry,
+                path_template=path_template,
+                project=worktree_project,
+            )
+            # The host's path is canonicalised before any comparison or
+            # persistence; rollback keeps the raw path it returned.
+            created_worktree_path = created_worktree.worktree_path
+            try:
+                canonical_workspace = await _canonical_worktree_path(
+                    host_id=body.host_id,
+                    worktree_path=created_worktree.workspace or created_worktree_path,
+                    request=request,
+                )
+                # The recorded worktree is the canonical ROOT: the launch may
+                # relocate into a subdirectory of the new worktree, while
+                # delete cleanup, sharer checks and git readers key on the root.
+                # The host reports a workspace even for an unrelocated worktree;
+                # only a relocated one needs a second canonicalisation.
+                canonical_worktree_root = (
+                    await _canonical_worktree_path(
+                        host_id=body.host_id,
+                        worktree_path=created_worktree_path,
+                        request=request,
+                    )
+                    if created_worktree.workspace is not None
+                    and not same_canonical_path(created_worktree.workspace, created_worktree_path)
+                    else canonical_workspace
+                )
+                from omnigent.server.routes._host_worktree import refresh_worktree_admission_fence
+
+                registry = getattr(request.app.state, "host_registry", None)
+                conn = registry.get(body.host_id) if registry is not None else None
+                if registry is not None and conn is not None and body.host_id is not None:
+                    await refresh_worktree_admission_fence(
+                        host_registry=registry,
+                        host_conn=conn,
+                        conversation_store=conversation_store,
+                        host_id=body.host_id,
+                        workspace=canonical_worktree_root,
+                        branch=created_worktree.branch,
+                    )
+            except Exception:
+                # The host already created this worktree; a failure
+                # resolving its canonical path must not leak it. Same
+                # branch-preservation rule as the create_conversation
+                # rollback below: never -D a pre-existing branch.
+                if body.host_id is not None:
+                    await _remove_session_worktree_best_effort(
+                        host_id=body.host_id,
+                        worktree_path=created_worktree_path,
+                        branch=created_worktree.branch,
+                        delete_branch=body.git is None or not body.git.existing_branch,
+                        host_registry=getattr(request.app.state, "host_registry", None),
+                        reason="create-rollback",
+                    )
+                raise
+            git_branch = created_worktree.branch
+
+    # The launch directory and recorded worktree. A child created without
+    # an explicit workspace keeps its directory and takes the parent's
+    # worktree; everything else launches at the target.
+    inherit_parent: Conversation | None = None
+    if (
+        body.parent_session_id is not None
+        and "workspace" not in request_fields_set
+        and body.git is None
+        and parent_conv is not None
+    ):
+        inherit_parent = parent_conv
+
+    if body.git is None and inherit_parent is None and body.host_id is not None:
+        from omnigent.server.routes._host_worktree import (
+            existing_linked_worktree,
+            refresh_worktree_admission_fence,
+        )
+
+        registry = getattr(request.app.state, "host_registry", None)
+        bound = await existing_linked_worktree(
+            host_registry=registry, host_id=body.host_id, workspace=canonical_workspace
+        )
+        if bound is not None:
+            canonical_worktree_root, git_branch = bound
+            conn = registry.get(body.host_id) if registry is not None else None
+            if registry is not None and conn is not None:
+                await refresh_worktree_admission_fence(
+                    host_registry=registry,
+                    host_conn=conn,
+                    conversation_store=conversation_store,
+                    host_id=body.host_id,
+                    workspace=canonical_worktree_root,
+                    branch=git_branch,
+                )
+
+    workspace, worktree = _place_project_session(
+        target=canonical_workspace,
+        git_used=body.git is not None or git_branch is not None,
+        parent=inherit_parent,
+        worktree_root=canonical_worktree_root,
+    )
 
     if reasoning_effort is None and not effort_cleared:
         effort_spec: AgentSpec | None = sub_spec if sub_spec is not None else own_spec

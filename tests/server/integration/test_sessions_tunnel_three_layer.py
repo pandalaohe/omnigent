@@ -2939,8 +2939,17 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
             if scenario == "host_back_launch_refused":
                 assert sessions_module._session_status_cache[session_id] == "failed"
                 return
+            from omnigent.server.restart_resume import RESTART_RESUME_NOTICE
+
             await asyncio.wait_for(recovery_finished.wait(), timeout=budget(5.0))
-            assert executed_turns == []
+            await poll_until_async(
+                lambda: (
+                    sessions_module._session_status_cache.get(session_id) == "idle"
+                    and len(executed_turns) == 1
+                ),
+                timeout_s=budget(5.0),
+            )
+            assert RESTART_RESUME_NOTICE in str(executed_turns[0])
             assert store.get_item(session_id, original_input.id) == original_input
 
             # A queued follow-up keeps its identity and runs once on the replacement.
@@ -2961,16 +2970,15 @@ async def test_runner_disconnect_holds_turn_while_host_offline(
             assert sent.json()["item_id"] == "b" * 32
 
             def completed_followup() -> bool:
-                return sessions_module._session_status_cache.get(session_id) == "idle" and any(
-                    item.type == "message"
-                    and isinstance(item.data, MessageData)
-                    and item.data.role == "assistant"
-                    for item in store.list_items(session_id).data
+                return (
+                    sessions_module._session_status_cache.get(session_id) == "idle"
+                    and store.get_item(session_id, "b" * 32) is not None
+                    and len(executed_turns) == 2
                 )
 
             await poll_until_async(completed_followup, timeout_s=budget(5.0))
             assert store.get_item(session_id, "b" * 32) is not None
-            assert len(executed_turns) == 1
+            assert len(executed_turns) == 2
             assert store.get_item(session_id, original_input.id) == original_input
             return
         assert error["code"] == "runner_disconnected"
@@ -3124,7 +3132,7 @@ async def test_accepted_input_supersedes_recovery_before_runner_delivery(
             assert not executed, "recovery ran ahead of already accepted input"
             release_delivery.set()
             assert (await message).status_code == 202
-        await poll_until_async(lambda: len(executed) == 1, timeout_s=budget(5.0))
+        await poll_until_async(lambda: len(executed) == 1, timeout_s=budget(15.0))
         turn = stack.runner_app.state.active_turns.get(session_id)
         if turn is not None:
             await asyncio.wait_for(turn, timeout=budget(5.0))

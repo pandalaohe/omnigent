@@ -947,6 +947,7 @@ async def test_sharded_archive_requires_the_host_replica(
     _sessions_common._session_status_cache[session_id] = "running"
     try:
         with (
+            patch.object(_sessions_facade, "_ARCHIVE_IDLE_MAX_WAIT_S", 0.2),
             local_tunnel,
             patch.object(_sessions_orchestration, "_stop_session_via_runner", mock_stop),
             patch.object(_sessions_facade, "_stop_session_host_runner", mock_teardown),
