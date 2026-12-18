@@ -7,6 +7,7 @@ import {
   writeApprovalTimeoutPreferences,
 } from "@/lib/approvalTimeoutPreferences";
 import { Input } from "@/components/ui/input";
+import { interfaceText } from "@/lib/interfaceText";
 import { Switch } from "@/components/ui/switch";
 import { SettingRow } from "@/components/SettingsFields";
 import { APPROVAL_TIMEOUT_ENTRY } from "@/pages/settings/search/catalog/general";
@@ -35,8 +36,8 @@ export function ApprovalTimeoutSettings() {
   return (
     <section className="flex flex-col" data-testid="approval-timeout-settings">
       <SettingRow
-        label="Timeout"
-        note={preferences.asyncApprovals ? "Used when Async approvals is off." : null}
+        label={interfaceText("approvalTimeoutLabel")}
+        note={preferences.asyncApprovals ? interfaceText("approvalTimeoutNoteAsyncOff") : null}
       >
         <Input
           id="approval-timeout-minutes"
@@ -51,12 +52,14 @@ export function ApprovalTimeoutSettings() {
           onBlur={restoreMinutesDraft}
           className="h-9 w-20"
         />
-        <span className="text-sm text-muted-foreground">min</span>
+        <span className="text-sm text-muted-foreground">
+          {interfaceText("approvalTimeoutMinutesUnit")}
+        </span>
       </SettingRow>
       <div className="mt-5 border-t border-border pt-5">
         <SettingRow
-          label="Stop turn on timeout"
-          hint="Stop a turn when its blocking approval request times out."
+          label={interfaceText("approvalTimeoutStopLabel")}
+          hint={interfaceText("approvalTimeoutStopHint")}
         >
           <Switch
             {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "stop")}
@@ -70,8 +73,8 @@ export function ApprovalTimeoutSettings() {
       </div>
       <div className="mt-5 border-t border-border pt-5">
         <SettingRow
-          label="Async approvals"
-          hint="Let the agent continue while a call waits for approval, then retry it once approved. Blocking approval timeouts apply only when this is off."
+          label={interfaceText("approvalTimeoutAsyncLabel")}
+          hint={interfaceText("approvalTimeoutAsyncHint")}
         >
           <Switch
             {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "async")}

@@ -2880,7 +2880,10 @@ function GeneralSection() {
             <ProjectKanbanBoardControl />
           </SettingsGroup>
         )}
-        <SettingsGroup title="Approvals & Questions" testId="settings-group-approvals">
+        <SettingsGroup
+          title={interfaceText("approvalsQuestionsTitle")}
+          testId="settings-group-approvals"
+        >
           <SettingsItem entry={APPROVAL_TIMEOUT_ENTRY}>
             <ApprovalTimeoutSettings />
           </SettingsItem>

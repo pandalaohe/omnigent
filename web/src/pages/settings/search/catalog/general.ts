@@ -88,16 +88,14 @@ export const OPEN_AT_LATEST_ENTRY = settingsEntry({
 export const APPROVAL_TIMEOUT_ENTRY = settingsEntry({
   id: "approval-timeout",
   section: "general",
-  label: "Timeout",
-  description:
-    "Set the blocking approval timeout or let agents continue while waiting for approval.",
+  label: interfaceText("approvalTimeoutLabel"),
+  description: interfaceText("approvalTimeoutEntryDescription"),
   keywords: ["approval timeout", "async approvals", "stop turn"],
   parts: {
-    minutes: "Timeout",
-    stop: "Stop the turn when the timeout expires",
-    async: "Async Approvals",
+    minutes: interfaceText("approvalTimeoutLabel"),
+    stop: interfaceText("approvalTimeoutStopLabel"),
+    async: interfaceText("approvalTimeoutAsyncLabel"),
   },
-  partLabels: { stop: "Stop turn on timeout", async: "Async approvals" },
   focus: "minutes",
 });
 
@@ -455,7 +453,7 @@ export const AUTO_REVIEWER_ENTRY = settingsEntry({
   section: "general",
   label: "Auto reviewer",
   description:
-    "Configure the central auto-permission reviewer used by Omnigent auto (provider, model, fallback, reasoning effort, and review rules).",
+    "Configure the auto-permission reviewer for Pi's Auto mode and Antigravity's Omni auto (provider, model, fallback, reasoning effort, and review rules).",
   keywords: ["auto reviewer", "permission reviewer", "approvals", "omni auto", "pi", "自动审查员"],
   parts: {
     open: interfaceText("reviewerTitle"),

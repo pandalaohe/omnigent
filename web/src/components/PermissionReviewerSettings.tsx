@@ -353,10 +353,14 @@ export function PermissionReviewerSettings() {
         </span>
       </button>
 
+      <p data-testid="permission-reviewer-intro" className="text-sm text-muted-foreground">
+        {interfaceText("reviewerIntro")}
+      </p>
+
       <div id={panelId} hidden={!open} className="min-w-0 pl-1">
         <fieldset
           disabled={disabled}
-          className="grid min-w-0 grid-cols-1 items-center gap-x-3 gap-y-3 text-ui sm:grid-cols-[minmax(5.5rem,fit-content(11rem))_minmax(0,1fr)]"
+          className="grid min-w-0 grid-cols-1 items-center gap-x-3 gap-y-3 text-ui sm:grid-cols-[minmax(5.5rem,11rem)_minmax(0,1fr)]"
         >
           <div className={SUBGRID_ROW_CLASS}>
             <label htmlFor={enableId} className="min-w-0">
@@ -444,6 +448,12 @@ export function PermissionReviewerSettings() {
               }}
             />
           </SettingsOwner>
+          <p
+            data-testid="permission-reviewer-recommended-model"
+            className="-mt-1.5 text-sm text-muted-foreground sm:col-start-2"
+          >
+            {interfaceText("reviewerModelRecommendedHint")}
+          </p>
 
           <SettingsOwner entry={AUTO_REVIEWER_ENTRY} part="fallback">
             <ModelPicker
@@ -562,8 +572,16 @@ export function PermissionReviewerSettings() {
 
           <div className={SUBGRID_ROW_CLASS}>
             <span className="min-w-0">{interfaceText("reviewerStatusLabel")}</span>
-            <div className="flex min-w-0 items-center">
+            <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
               <StatusBadge status={effectiveStatus} />
+              {effectiveStatus === "not_configured" && (
+                <span
+                  data-testid="permission-reviewer-unconfigured-consequence"
+                  className="text-sm text-muted-foreground"
+                >
+                  {interfaceText("reviewerUnconfiguredConsequence")}
+                </span>
+              )}
             </div>
           </div>
         </fieldset>
