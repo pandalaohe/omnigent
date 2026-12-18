@@ -200,6 +200,8 @@ export interface SettingsAvailability {
   proactiveAgent: boolean;
   /** The server offers task board native attention settings. */
   taskBoardAttention: boolean;
+  /** The server offers task board test run notice settings. */
+  taskBoardTestNotices: boolean;
 }
 
 export interface SettingsEntry {

@@ -66,6 +66,7 @@ const SHOWN: SettingsAvailability = {
   floatingPanes: true,
   proactiveAgent: true,
   taskBoardAttention: true,
+  taskBoardTestNotices: true,
 };
 const HIDDEN: SettingsAvailability = {
   globalShortcut: false,
@@ -84,6 +85,7 @@ const HIDDEN: SettingsAvailability = {
   floatingPanes: false,
   proactiveAgent: false,
   taskBoardAttention: false,
+  taskBoardTestNotices: false,
 };
 
 const targets = settingsSearchTargets(

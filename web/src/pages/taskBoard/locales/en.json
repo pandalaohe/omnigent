@@ -1917,5 +1917,13 @@
   "organizer.loadFailed": "Could not load organizer settings.",
   "organizer.liveNotice": "No model is required for live status tracking — deterministic statuses, actions, and acceptance continue working either way.",
   "organizer.settingsLink": "Configure progress organizer, schedule, and prompt in Task board settings.",
-  "organizer.openSettings": "Open Organizer settings"
+  "organizer.openSettings": "Open Organizer settings",
+  "testNotices.title": "Test run notices",
+  "testNotices.help": "Only environments that report finished test runs can notify. Default: notify on failed or unfinished runs.",
+  "testNotices.policy.failures": "Only on failure",
+  "testNotices.policy.all": "Every finished run",
+  "testNotices.policy.off": "Never",
+  "testNotices.loadFailed": "Could not load test notice settings.",
+  "testNotices.saveFailed": "Could not save test notice settings.",
+  "testNotices.saved": "Saved"
 }

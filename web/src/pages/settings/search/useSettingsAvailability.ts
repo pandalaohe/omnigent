@@ -56,6 +56,7 @@ export function useSettingsAvailability(): SettingsAvailability {
   const sessionTitleInstructions = loaded?.session_title_instructions === true;
   const proactiveAgent = loaded?.proactive_agent_available === true;
   const taskBoardAttention = taskBoardAvailable(info) && taskBoardNativeAttentionAvailable(info);
+  const taskBoardTestNotices = taskBoardAvailable(info);
   const floatingPanes = usePaneCorners().available;
   return useMemo(
     () => ({
@@ -74,6 +75,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       sessionTitleInstructions,
       proactiveAgent,
       taskBoardAttention,
+      taskBoardTestNotices,
       floatingPanes,
     }),
     [
@@ -93,6 +95,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       sessionTitleInstructions,
       proactiveAgent,
       taskBoardAttention,
+      taskBoardTestNotices,
       floatingPanes,
     ],
   );

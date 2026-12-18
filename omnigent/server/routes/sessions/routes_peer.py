@@ -2696,6 +2696,7 @@ def register_peer_routes(
         from omnigent.server.auth import effective_admin
         from omnigent.server.auto_rotation_notices import AutoRotationNotices
         from omnigent.server.host_load_notices import HostLoadNotices
+        from omnigent.server.test_run_notices import TestRunNotices
 
         app_state.auto_rotation_notices = AutoRotationNotices(
             conversation_store=conversation_store,
@@ -2720,6 +2721,14 @@ def register_peer_routes(
                     owner is not None and effective_admin(permission_store.is_admin(owner))
                 )
             ),
+        )
+        app_state.test_run_notices = TestRunNotices(
+            conversation_store=conversation_store,
+            prefs_store=getattr(app_state, "user_preferences_store", None),
+            owner_for=lambda conv: effective_owner_id(conv, conversation_store, permission_store),
+            owns_parent=_owns_idle_parent,
+            true_state=_true_state,
+            post_event=post_event_impl,
         )
         app_state.peer_sweeper = sweeper
         app_state.child_keep_warm = child_keep_warm

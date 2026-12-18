@@ -638,6 +638,18 @@ export const TASK_BOARD_ATTENTION_ENTRY = settingsEntry({
   },
 });
 
+export const TEST_NOTICE_ENTRY = settingsEntry({
+  id: "test-run-notices",
+  section: "general",
+  available: (availability) => availability.taskBoardTestNotices,
+  label: "Test run notices",
+  description: "Choose when a finished test run notifies the session that submitted it.",
+  keywords: ["task board", "test runs", "notifications", "test environments"],
+  parts: { environment: "Test run notification policy" },
+  partChoices: { environment: ["Only on failure", "Every finished run", "Never"] },
+  nameTemplates: { environment: { before: "Notification policy for " } },
+});
+
 export const GENERAL_SETTINGS = [
   AUTO_REVIEWER_ENTRY,
   VOICE_INPUT_ENTRY,
@@ -666,6 +678,7 @@ export const GENERAL_SETTINGS = [
   TRUSTED_REMOTE_HOSTS_ENTRY,
   PROACTIVE_AGENT_ENTRY,
   TASK_BOARD_ATTENTION_ENTRY,
+  TEST_NOTICE_ENTRY,
 
   GLOBAL_SHORTCUT_ENTRY,
   FLOATING_COMPOSER_SHORTCUT_ENTRY,

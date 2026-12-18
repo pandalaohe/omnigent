@@ -150,6 +150,7 @@ _DRAIN_LOCKS_MAX_BYTES = 2 * 1024 * 1024
 # Stored outside the ``settings.`` prefix so older server revisions that
 # allowlist ``settings.*`` namespaces stay rollback-compatible (design §2.7).
 _PERMISSION_REVIEWER_KEY = "permission_reviewer"
+_TEST_NOTICES_KEY = "test_notices"
 
 PreferencesEnvelope: TypeAlias = dict[str, Any]
 
@@ -2950,6 +2951,61 @@ class SqlAlchemyUserPreferencesStore:
             return validated
 
         return run_write_transaction(self._write_session, "write_permission_reviewer", write)
+
+    def read_test_notices(self, user_id: str) -> tuple[dict[str, Any] | None, bool]:
+        """Return ``(document, unreadable)`` for ``test_notices`` with decode isolation."""
+        with self._session("read_test_notices") as session:
+            raw = session.scalar(
+                select(type_coerce(SqlPreference.value, LargeBinary)).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == user_id,
+                    SqlPreference.key == _TEST_NOTICES_KEY,
+                )
+            )
+        if raw is None:
+            return None, False
+        try:
+            text = decode(raw, max_decoded_bytes=USER_PREFERENCES_MAX_BYTES)
+            value = json.loads(text or "")
+            if not isinstance(value, dict):
+                raise ValueError("test_notices must be a JSON object")
+            return value, False
+        except (TypeError, ValueError, json.JSONDecodeError, zstandard.ZstdError):
+            logger.warning("Ignoring unreadable test_notices row for user %s", user_id)
+            return None, True
+
+    def write_test_notices(
+        self,
+        user_id: str,
+        value: dict[str, Any],
+        *,
+        create_if_missing: bool = True,
+    ) -> dict[str, Any]:
+        """Persist validated ``test_notices`` settings outside ``settings.*``."""
+        from omnigent.server.test_run_notices import TestNoticesSettings
+
+        try:
+            validated = TestNoticesSettings.model_validate(value).model_dump(mode="json")
+        except ValueError as exc:
+            raise UserPreferencesValidationError("Invalid test notice settings") from exc
+        _validate_json(validated)
+        encoded = _encode_value(validated)
+        if len(encoded.encode("utf-8")) > USER_PREFERENCES_MAX_BYTES:
+            raise UserPreferencesValidationError(
+                f"test_notices exceeds the {USER_PREFERENCES_MAX_BYTES // 1024} KiB limit"
+            )
+
+        def write(session: Session) -> dict[str, Any]:
+            _require_user_row(session, user_id, create_if_missing)
+            self._upsert_row(
+                session,
+                user_id=user_id,
+                key=_TEST_NOTICES_KEY,
+                value=encoded,
+            )
+            return validated
+
+        return run_write_transaction(self._write_session, "write_test_notices", write)
 
     def record_agent_control_failure(
         self,

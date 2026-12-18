@@ -354,6 +354,7 @@ const SHOWN: SettingsAvailability = {
   floatingPanes: true,
   proactiveAgent: true,
   taskBoardAttention: true,
+  taskBoardTestNotices: true,
 };
 
 describe("chord results in Settings search", () => {

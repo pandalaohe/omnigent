@@ -4201,3 +4201,37 @@ async def test_voice_namespace_persistence_validation_and_isolation(db_uri, tmp_
         assert (await client.get("/v1/me", headers=alice)).json()["preferences"]["settings"][
             "voice_input"
         ]["words"] == "ExampleApp"
+
+
+def test_test_notices_row_lives_outside_settings_envelope(db_uri: str) -> None:
+    """The notice policy row is absent by default and stays invisible to older builds."""
+    store = SqlAlchemyUserPreferencesStore(db_uri)
+    user = "alice@example.com"
+    assert store.read_test_notices(user) == (None, False)
+
+    envelope = {"version": 1, "settings": {}}
+    store.initialize(user, envelope)
+    saved = store.write_test_notices(user, {"v": 1, "environments": {"fn": "all"}})
+    assert saved == {"v": 1, "environments": {"fn": "all"}}
+    assert store.read_test_notices(user) == (saved, False)
+    with pytest.raises(UserPreferencesValidationError):
+        store.write_test_notices(user, {"v": 1, "environments": {"fn": "sometimes"}})
+    assert store.read_test_notices(user) == (saved, False)
+
+    # An older build reads and patches its settings envelope without seeing
+    # the test_notices row, and its write keeps the row intact.
+    assert store.get(user) == envelope
+    store.patch_namespace(user, "usage_context", {"visible": True})
+    current = store.get(user)
+    assert current is not None
+    assert set(current) == {"version", "settings"}
+    assert current["settings"]["usage_context"] == {"visible": True}
+    assert store.read_test_notices(user) == (saved, False)
+
+    with pytest.raises(UserPreferencesUserNotFoundError):
+        store.write_test_notices(
+            "ghost@example.com", {"v": 1, "environments": {}}, create_if_missing=False
+        )
+    created = store.write_test_notices("new@example.com", {"v": 1, "environments": {}})
+    assert created == {"v": 1, "environments": {}}
+    assert store.read_test_notices("new@example.com") == (created, False)

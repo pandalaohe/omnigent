@@ -554,6 +554,8 @@ const PROACTIVE_AGENT_OFF =
   "Shows only where the server offers the proactive agent, which no scenario sets up yet.";
 const TASK_BOARD_ATTENTION_OFF =
   "Shows only when the server turns on task board native attention, which no scenario sets up yet.";
+const TASK_BOARD_NOTICES_OFF =
+  "Shows only when the server turns on the task board, which no scenario sets up yet.";
 const OMNI_ADVISOR_OFF = "The server doesn't offer Omni Advisor.";
 const OMNI_ADVISOR_SETTINGS: SettingsRoute = {
   url: "/v1/proactive-agent/settings",
@@ -582,6 +584,7 @@ const GENERAL_WEB_HIDES = {
   "project-kanban-board": PROJECT_KANBAN_OFF,
   "proactive-agent": PROACTIVE_AGENT_OFF,
   "task-board-attention": TASK_BOARD_ATTENTION_OFF,
+  "test-run-notices": TASK_BOARD_NOTICES_OFF,
 };
 const GENERAL_STATES = {
   "auto-reviewer": ["no providers"],
@@ -1975,6 +1978,7 @@ const LEFT_OUT_ENTRIES: Readonly<Record<string, string>> = {
   "project-kanban-board": PROJECT_KANBAN_OFF,
   "proactive-agent": PROACTIVE_AGENT_OFF,
   "task-board-attention": TASK_BOARD_ATTENTION_OFF,
+  "test-run-notices": TASK_BOARD_NOTICES_OFF,
   // A page with tabs keeps its tab list above its rows, and its MCP list and Credential card in
   // tabs, so none of its rows is audited yet.
   ...Object.fromEntries(

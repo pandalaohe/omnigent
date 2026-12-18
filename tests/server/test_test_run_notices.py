@@ -1,0 +1,452 @@
+"""Test-run notice policy, routing, dedupe and successor delivery."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from omnigent.db.db_models import workspace_scope
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.host.test_results import RunResult
+from omnigent.server.test_run_notices import (
+    TestNoticesSettings,
+    TestRunNotices,
+    notice_text,
+    should_notify,
+)
+from omnigent.stores.conversation_store import SUCCEEDED_BY_LABEL_KEY
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+
+NOW = datetime(2026, 3, 1, 12, 0, tzinfo=UTC)
+OWNER = "alice@example.com"
+
+
+class _Prefs:
+    def __init__(self) -> None:
+        self.rows: dict[str, tuple[Any, bool]] = {}
+        self.fail = False
+
+    def read_test_notices(self, user_id: str) -> tuple[Any, bool]:
+        if self.fail:
+            raise RuntimeError("preferences unavailable")
+        return self.rows.get(user_id, (None, False))
+
+
+def _result(**overrides: Any) -> RunResult:
+    fields: dict[str, Any] = {
+        "run": "run-1",
+        "environment_id": "fn",
+        "environment_label": "Test server",
+        "label": "Related tests",
+        "conclusion": "failed",
+        "failed_count": 2,
+        "failed_first": ["tests/test_a.py::test_one", "tests/test_a.py::test_two"],
+        "preexisting_count": 0,
+        "preexisting_first": [],
+        "total": 40,
+        "session": None,
+        "task": None,
+        "record": None,
+        "finished_at": NOW - timedelta(minutes=1),
+        "expires_at": NOW + timedelta(hours=1),
+    }
+    fields.update(overrides)
+    return RunResult(**fields)
+
+
+@pytest.fixture
+def env(db_uri: str):
+    store = SqlAlchemyConversationStore(db_uri)
+    owners: dict[str, str] = {}
+    prefs = _Prefs()
+    clock = SimpleNamespace(now=NOW.timestamp(), state="idle", online=True, result={}, error=None)
+    posts: list[tuple[str, str, str | None]] = []
+    owns = {"value": True}
+
+    async def true_state(session: Any, **kwargs: Any) -> tuple[str, bool | None]:
+        return clock.state, clock.online
+
+    async def post_event(request: Any, session_id: str, event: Any, **kwargs: Any) -> Any:
+        posts.append((session_id, event.data["content"][0]["text"], kwargs.get("acting_user_id")))
+        if clock.error is not None:
+            raise clock.error
+        return clock.result
+
+    notices = TestRunNotices(
+        conversation_store=store,
+        owner_for=lambda conv: owners.get(conv.id, OWNER),
+        owns_parent=lambda parent: owns["value"],
+        true_state=true_state,
+        post_event=post_event,
+        prefs_store=prefs,
+        clock=lambda: clock.now,
+    )
+
+    def create(
+        *, title: str = "session", labels: dict[str, str] | None = None, owner: str = OWNER
+    ):
+        conv = store.create_conversation(title=title, labels=labels)
+        owners[conv.id] = owner
+        return conv
+
+    yield SimpleNamespace(
+        store=store,
+        owners=owners,
+        prefs=prefs,
+        clock=clock,
+        posts=posts,
+        owns=owns,
+        notices=notices,
+        create=create,
+    )
+    asyncio.run(notices.shutdown())
+
+
+def _policy(env: Any, policy: str, environment_id: str = "fn") -> None:
+    env.prefs.rows[OWNER] = ({"v": 1, "environments": {environment_id: policy}}, False)
+
+
+async def _receive(env: Any, result: RunResult, *, caller: str | None = OWNER) -> list[str]:
+    consumed = await env.notices.receive(
+        workspace_id=0,
+        caller=caller,
+        results=[result],
+        received_at=env.clock.now,
+    )
+    await _tick(env)
+    return consumed
+
+
+async def _tick(env: Any) -> None:
+    await env.notices.tick(None)
+    tasks = list(env.notices._tasks.values())
+    if tasks:
+        await asyncio.gather(*tasks)
+
+
+def test_should_notify_policies_and_text():
+    review = _result(
+        task="T261212-ABC-001",
+        record="/tmp/review.gate.json",
+        preexisting_count=1,
+        preexisting_first=["tests/test_base.py::test_old"],
+    )
+    assert should_notify(review, "failures") is True
+    assert should_notify(review, "all") is True
+    assert should_notify(review, "off") is False
+    assert should_notify(_result(conclusion="incomplete"), "failures") is True
+    assert should_notify(_result(conclusion="passed"), "failures") is False
+    assert should_notify(_result(conclusion="preexisting"), "failures") is False
+
+    text = notice_text(review, include_preexisting_info=True)
+    assert text.startswith("[System: test run finished] Related tests on Test server: failed")
+    assert "2 of 40 failed: tests/test_a.py::test_one, tests/test_a.py::test_two." in text
+    assert "Task T261212-ABC-001." in text
+    assert "Record: /tmp/review.gate.json." in text
+    assert "Also failing on base: tests/test_base.py::test_old." in text
+    assert text.endswith("Run run-1.")
+
+    passed = notice_text(_result(conclusion="passed", task=None), include_preexisting_info=True)
+    assert "passed." in passed
+    assert "Also failing on base" not in passed
+    only_base = notice_text(
+        _result(conclusion="preexisting", failed_count=0, failed_first=[], preexisting_count=1),
+        include_preexisting_info=True,
+    )
+    assert "only failures that also fail on base" in only_base
+
+
+async def test_default_policy_notifies_failures_only(env):
+    session = env.create()
+    failed = _result(session=session.id, run="failed")
+    passed = _result(
+        session=session.id, run="passed", conclusion="passed", failed_count=0, failed_first=[]
+    )
+    assert await _receive(env, failed) == []
+    assert await _receive(env, passed) == ["passed"]
+    assert len(env.posts) == 1
+    assert env.posts[0][0] == session.id
+    assert env.posts[0][2] == OWNER
+    assert "failed — 2 of 40 failed" in env.posts[0][1]
+
+
+@pytest.mark.parametrize(
+    "conclusion,policy,notified",
+    [
+        ("failed", "failures", True),
+        ("incomplete", "failures", True),
+        ("passed", "failures", False),
+        ("preexisting", "failures", False),
+        ("passed", "all", True),
+        ("preexisting", "all", True),
+        ("failed", "off", False),
+    ],
+)
+async def test_policy_table(env, conclusion: str, policy: str, notified: bool):
+    _policy(env, policy)
+    session = env.create()
+    result = _result(
+        session=session.id,
+        conclusion=conclusion,
+        failed_count=1 if conclusion in {"failed", "preexisting"} else 0,
+        failed_first=[],
+        preexisting_count=1 if conclusion in {"preexisting", "failed"} else 0,
+    )
+    consumed = await _receive(env, result)
+    assert consumed == ([] if notified else ["run-1"])
+    assert (len(env.posts) == 1) is notified
+    if notified:
+        assert "[System: test run finished]" in env.posts[0][1]
+
+
+async def test_policy_is_per_environment_and_bad_rows_fall_back(env):
+    env.prefs.rows[OWNER] = (
+        {"v": 1, "environments": {"fn": "all", "hds": "off"}},
+        False,
+    )
+    session = env.create()
+    passed = _result(
+        session=session.id, run="p1", conclusion="passed", failed_count=0, failed_first=[]
+    )
+    await _receive(env, passed)
+    assert len(env.posts) == 1
+
+    hds = _result(
+        session=session.id,
+        run="p2",
+        conclusion="passed",
+        failed_count=0,
+        failed_first=[],
+        environment_id="hds",
+        environment_label="Windows host",
+    )
+    assert await _receive(env, hds) == ["p2"]
+    assert len(env.posts) == 1
+
+    env.prefs.rows[OWNER] = ({"v": 99, "environments": {"fn": "off"}}, False)
+    assert await _receive(env, _result(session=session.id, run="p3")) == []
+    assert len(env.posts) == 2
+    env.prefs.rows[OWNER] = ({"v": 1, "environments": {"fn": "off"}}, True)
+    assert await _receive(env, _result(session=session.id, run="p4")) == []
+    assert len(env.posts) == 3
+    env.prefs.rows.clear()
+    env.prefs.fail = True
+    assert await _receive(env, _result(session=session.id, run="p5")) == []
+    assert len(env.posts) == 4
+
+
+async def test_duplicate_posts_and_republish_after_delivery(env):
+    session = env.create()
+    result = _result(session=session.id, run="same")
+    for _ in range(2):
+        assert (
+            await env.notices.receive(
+                workspace_id=0, caller=OWNER, results=[result], received_at=env.clock.now
+            )
+            == []
+        )
+    await _tick(env)
+    assert len(env.posts) == 1
+    assert await _receive(env, result) == ["same"]
+    assert len(env.posts) == 1
+    other_env = _result(
+        session=session.id, run="same", environment_id="hds", environment_label="Windows host"
+    )
+    assert await _receive(env, other_env) == []
+    assert len(env.posts) == 2
+
+
+async def test_successor_receives_when_old_session_moved(env):
+    old = env.create(title="old")
+    new = env.create(title="new")
+    env.store.set_labels(old.id, {SUCCEEDED_BY_LABEL_KEY: new.id})
+    assert await _receive(env, _result(session=old.id, run="moved")) == []
+    assert [post[0] for post in env.posts] == [new.id]
+
+
+@pytest.mark.parametrize("phase", ["moved", "rekeyed", "opened"])
+async def test_pre_release_succession_defers_until_done(env, phase: str):
+    old = env.create(title="old")
+    new = env.create(title="new")
+    env.store.set_labels(old.id, {SUCCEEDED_BY_LABEL_KEY: new.id})
+    env.store.reassign_live_children(old.id, new.id, "receipt-1", allow_empty=True)
+    env.store.update_succession(
+        "receipt-1",
+        expected_phase="moved",
+        phase=phase,
+        questions=[{"id": "q1"}] if phase == "opened" else None,
+    )
+    result = _result(session=old.id, run="deferred")
+    assert await _receive(env, result) == []
+    assert env.posts == []
+
+    env.store.update_succession("receipt-1", expected_phase=phase, phase="done")
+    await _tick(env)
+    assert [post[0] for post in env.posts] == [new.id]
+    assert await _receive(env, result) == ["deferred"]
+    assert len(env.posts) == 1
+
+
+async def test_follows_multiple_successor_hops(env):
+    first = env.create(title="first")
+    second = env.create(title="second")
+    third = env.create(title="third")
+    env.store.set_labels(first.id, {SUCCEEDED_BY_LABEL_KEY: second.id})
+    env.store.set_labels(second.id, {SUCCEEDED_BY_LABEL_KEY: third.id})
+    await _receive(env, _result(session=first.id, run="chain"))
+    assert [post[0] for post in env.posts] == [third.id]
+
+
+@pytest.mark.parametrize("kind", ["archived", "closed", "missing"])
+async def test_unavailable_target_is_terminal(env, kind: str):
+    session = env.create()
+    if kind == "archived":
+        env.store.update_conversation(session.id, archived=True)
+    elif kind == "closed":
+        env.store.set_labels(session.id, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+    elif kind == "missing":
+        env.store.set_labels(session.id, {SUCCEEDED_BY_LABEL_KEY: "0" * 32})
+    result = _result(session=session.id, run="gone")
+    assert await _receive(env, result) == ["gone"]
+    assert env.posts == []
+    assert await _receive(env, result) == ["gone"]
+
+
+async def test_busy_session_defers_and_retries_after_idle(env):
+    session = env.create()
+    result = _result(session=session.id, run="busy")
+    env.clock.state = "busy"
+    assert await _receive(env, result) == []
+    assert env.posts == []
+    await _tick(env)
+    assert env.posts == []
+    env.clock.state = "steerable"
+    await _tick(env)
+    assert len(env.posts) == 1
+    assert await _receive(env, result) == ["busy"]
+
+
+async def test_owner_mismatch_is_dropped(env):
+    session = env.create(owner="bob@example.com")
+    result = _result(session=session.id, run="foreign")
+    assert await _receive(env, result) == ["foreign"]
+    assert env.posts == []
+
+
+async def test_single_user_caller_none_delivers(env):
+    session = env.create(owner=None)
+    result = _result(session=session.id, run="single-user")
+    assert await _receive(env, result, caller=None) == []
+    assert len(env.posts) == 1
+    assert env.posts[0][0] == session.id
+    assert env.posts[0][2] is None
+
+
+async def test_unowned_parent_keeps_pending(env):
+    session = env.create()
+    env.owns["value"] = False
+    result = _result(session=session.id, run="owned-elsewhere")
+    assert await _receive(env, result) == []
+    assert env.posts == []
+    env.owns["value"] = True
+    await _tick(env)
+    assert len(env.posts) == 1
+
+
+async def test_retryable_errors_and_denials(env):
+    session = env.create()
+    result = _result(session=session.id, run="flaky")
+    env.clock.error = OmnigentError("quota", code=ErrorCode.QUOTA_STOPPED)
+    assert await _receive(env, result) == []
+    assert len(env.posts) == 1
+    env.clock.error = OmnigentError("runner down", code=ErrorCode.RUNNER_UNAVAILABLE)
+    await _tick(env)
+    assert len(env.posts) == 2
+    env.clock.error = RuntimeError("boot failed")
+    await _tick(env)
+    assert len(env.posts) == 3
+    env.clock.error = None
+    env.clock.result = {"forwarded": False}
+    await _tick(env)
+    assert len(env.posts) == 4
+    env.clock.result = {"queued": False}
+    await _tick(env)
+    assert len(env.posts) == 5
+    env.clock.result = {"denied": True}
+    await _tick(env)
+    assert len(env.posts) == 6
+    assert await _receive(env, result) == ["flaky"]
+    assert len(env.posts) == 6
+
+
+async def test_timeout_settles_as_delivered(env):
+    session = env.create()
+    result = _result(session=session.id, run="slow")
+    env.clock.error = TimeoutError("lost response")
+    assert await _receive(env, result) == []
+    assert len(env.posts) == 1
+    assert await _receive(env, result) == ["slow"]
+    assert len(env.posts) == 1
+
+
+async def test_absent_session_expired_and_unaddressed_results_are_consumed(env):
+    session = env.create()
+    assert await _receive(env, _result(session=None, run="unaddressed")) == ["unaddressed"]
+    expired = _result(session=session.id, run="expired", expires_at=NOW - timedelta(seconds=1))
+    assert await _receive(env, expired) == ["expired"]
+    assert await _receive(env, _result(session="f" * 32, run="missing")) == ["missing"]
+    assert env.posts == []
+
+
+async def test_expiry_prunes_pending_and_clamps_to_24_hours(env):
+    session = env.create()
+    env.clock.state = "busy"
+    long_result = _result(session=session.id, run="long", expires_at=NOW + timedelta(hours=72))
+    assert await _receive(env, long_result) == []
+    env.clock.now += 24 * 60 * 60 + 1
+    env.clock.state = "idle"
+    await _tick(env)
+    assert env.posts == []
+    assert await _receive(env, long_result) == []
+    assert len(env.posts) == 1
+
+
+async def test_workspace_is_part_of_dedupe_key(env):
+    session = env.create()
+    with workspace_scope(99):
+        other = env.store.create_conversation(title="other")
+    first = _result(session=session.id, run="ws")
+    second = _result(session=other.id, run="ws")
+    assert (
+        await env.notices.receive(
+            workspace_id=0, caller=OWNER, results=[first], received_at=env.clock.now
+        )
+        == []
+    )
+    assert (
+        await env.notices.receive(
+            workspace_id=99, caller=OWNER, results=[second], received_at=env.clock.now
+        )
+        == []
+    )
+    await _tick(env)
+    assert {post[0] for post in env.posts} == {session.id, other.id}
+    assert await env.notices.receive(
+        workspace_id=99, caller=OWNER, results=[second], received_at=env.clock.now
+    ) == ["ws"]
+
+
+def test_settings_validation_bounds():
+    with pytest.raises(ValueError):
+        TestNoticesSettings(v=2)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        TestNoticesSettings(environments={f"e{i}": "off" for i in range(33)})
+    with pytest.raises(ValueError):
+        TestNoticesSettings(environments={"": "off"})
+    parsed = TestNoticesSettings.model_validate({"v": 1, "environments": {"fn": "all"}})
+    assert parsed.environments == {"fn": "all"}
