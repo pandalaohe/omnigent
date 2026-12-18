@@ -69,8 +69,8 @@ export function UsageAnalysisRail({
   onChange: (filter: PageFilter) => void;
   showSections: boolean;
   rangePreviews?: Partial<Record<AnalysisRange, string>>;
-  sort?: { key: number; direction: 1 | -1 };
-  onSortChange?: (next: { key: number; direction: 1 | -1 }) => void;
+  sort: { key: number; direction: 1 | -1 };
+  onSortChange: (next: { key: number; direction: 1 | -1 }) => void;
 }) {
   const withDay = (day: string | null): PageFilter => ({
     ...filter,
@@ -129,32 +129,30 @@ export function UsageAnalysisRail({
             </button>
           ))}
         </div>
-        {sort && onSortChange ? (
-          <div className="ua-segment" role="group" aria-label={t("analysisSortLabel")}>
-            {(
-              [
-                [0, t("atApiPrice")],
-                [1, t("paidLabel")],
-                [2, t("overviewTokens")],
-                [3, t("requestsLabel")],
-              ] as const
-            ).map(([key, caption]) => (
-              <button
-                key={key}
-                type="button"
-                aria-pressed={sort.key === key}
-                onClick={() =>
-                  onSortChange({
-                    key,
-                    direction: sort.key === key && sort.direction === -1 ? 1 : -1,
-                  })
-                }
-              >
-                {caption}
-              </button>
-            ))}
-          </div>
-        ) : null}
+        <div className="ua-segment" role="group" aria-label={t("analysisSortLabel")}>
+          {(
+            [
+              [0, t("atApiPrice")],
+              [1, t("paidLabel")],
+              [2, t("overviewTokens")],
+              [3, t("requestsLabel")],
+            ] as const
+          ).map(([key, caption]) => (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={sort.key === key}
+              onClick={() =>
+                onSortChange({
+                  key,
+                  direction: sort.key === key && sort.direction === -1 ? 1 : -1,
+                })
+              }
+            >
+              {caption}
+            </button>
+          ))}
+        </div>
       </div>
       <div className="ua-filter-controls">
         {(["host", "agent", "model", "account"] as const).map((dimension) => {

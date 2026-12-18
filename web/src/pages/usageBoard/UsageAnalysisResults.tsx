@@ -180,8 +180,8 @@ export function UsageAnalysisResults({
   label: (dimension: FilterDimension, key: string) => string;
   change: (next: PageFilter) => void;
   toggle: (dimension: FilterDimension, value: string) => void;
-  sort?: { key: number; direction: 1 | -1 };
-  onSortChange?: (next: { key: number; direction: 1 | -1 }) => void;
+  sort: { key: number; direction: 1 | -1 };
+  onSortChange: (next: { key: number; direction: 1 | -1 }) => void;
 }): ReactNode {
   const sections = getAnalysisSections();
   return (

@@ -72,30 +72,44 @@ export function UsagePoolSignals({
       ? "warning"
       : undefined;
 
+  const kpiBody = (
+    <>
+      <span className="usage-attention-kpi-title">
+        {t("attentionCount", { count: attention.size })}
+      </span>
+      <span className="usage-attention-kpi-sub">
+        {attention.size > 0 ? t("attentionDialogTitle") : t("attentionAllClear")}
+      </span>
+    </>
+  );
+
   return (
     <>
       <div className="usage-pool-signals">
         {spend}
         <div className="usage-attention-wrap" ref={attentionWrapRef}>
-          <button
-            type="button"
-            className="usage-card usage-attention-kpi"
-            data-testid="usage-attention-trigger"
-            data-has-attention={attention.size > 0 ? "true" : "false"}
-            data-severity={highestSeverity}
-            aria-expanded={attention.size > 0 ? attentionOpen : undefined}
-            aria-haspopup={attention.size > 0 ? "dialog" : undefined}
-            onClick={() => {
-              if (attention.size > 0) setAttentionOpen((value) => !value);
-            }}
-          >
-            <span className="usage-attention-kpi-title">
-              {t("attentionCount", { count: attention.size })}
-            </span>
-            <span className="usage-attention-kpi-sub">
-              {attention.size > 0 ? t("attentionDialogTitle") : t("attentionAllClear")}
-            </span>
-          </button>
+          {attention.size > 0 ? (
+            <button
+              type="button"
+              className="usage-card usage-attention-kpi"
+              data-testid="usage-attention-trigger"
+              data-has-attention="true"
+              data-severity={highestSeverity}
+              aria-expanded={attentionOpen}
+              aria-haspopup="dialog"
+              onClick={() => setAttentionOpen((value) => !value)}
+            >
+              {kpiBody}
+            </button>
+          ) : (
+            <div
+              className="usage-card usage-attention-kpi"
+              data-testid="usage-attention-trigger"
+              data-has-attention="false"
+            >
+              {kpiBody}
+            </div>
+          )}
           {attention.size > 0 && attentionOpen ? (
             <div
               role="dialog"

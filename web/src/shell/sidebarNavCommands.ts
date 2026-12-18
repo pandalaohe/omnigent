@@ -17,7 +17,6 @@ import { useQuickPickPaletteCommands } from "./screenCommands/useQuickPickPalett
 export interface SidebarNavDestinations {
   canvas: { enabled: boolean; to: string };
   usage: { enabled: boolean; to: string };
-  sessionUsage?: { enabled: boolean; to: string };
 }
 
 export function useSidebarNavDestinations(): SidebarNavDestinations {
@@ -38,9 +37,8 @@ export function useSidebarNavDestinations(): SidebarNavDestinations {
     return {
       canvas: { enabled: canvasEnabled, to: canvas.pathname + canvas.search },
       usage: { enabled: usageEnabled, to: usageTo },
-      sessionUsage: { enabled: sessionUsageOn, to: "/usage" },
     };
-  }, [canvasId, canvasEnabled, sessionUsageOn, usageEnabled, usageTo]);
+  }, [canvasId, canvasEnabled, usageEnabled, usageTo]);
 }
 
 /** "Go to Canvas" and "Go to Usage", while the sidebar offers them. */

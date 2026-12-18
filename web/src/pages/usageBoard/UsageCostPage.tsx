@@ -51,10 +51,12 @@ export function UsageCostPage() {
     false,
   );
   const rangePreviews: Partial<Record<AnalysisRange, string>> = {};
-  for (const key of ["today", "h24", "d7", "d30"] as const) {
-    const entry = boardSpend.data?.[key];
-    if (entry && entry.state !== "unknown") {
-      rangePreviews[key] = analysisValueText(entry);
+  if (!hasSubFilters && accountKeys.length > 0) {
+    for (const key of ["today", "h24", "d7", "d30"] as const) {
+      const entry = boardSpend.data?.[key];
+      if (entry && entry.state !== "unknown") {
+        rangePreviews[key] = analysisValueText(entry);
+      }
     }
   }
   const accounts = new Map(overviewAccounts.map(({ id, display_name }) => [id, display_name]));

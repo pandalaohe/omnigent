@@ -31,7 +31,7 @@ import {
   seedBands,
   type RenderedBand,
 } from "./usageBoardLayout";
-import { bandPeakPercent, renewalOf } from "./usageBoardSelect";
+import { bandPeakPercent, mergeDisplayTiles, renewalOf } from "./usageBoardSelect";
 import { t } from "./usageText";
 import { usePoolArrangementDrag, type PoolDropTarget } from "./usePoolArrangementDrag";
 
@@ -75,12 +75,14 @@ function GroupNameForm({
 function GroupHeader({
   band,
   arranging,
+  displayCount,
   peakPct,
   onToggle,
   children,
 }: {
   band: RenderedBand;
   arranging: boolean;
+  displayCount?: number;
   peakPct: number | null;
   onToggle: () => void;
   children?: ReactNode;
@@ -106,7 +108,7 @@ function GroupHeader({
           </button>
           <span className="usage-band-title">
             {band.name}
-            <span className="usage-band-count">{band.accounts.length}</span>
+            <span className="usage-band-count">{displayCount ?? band.accounts.length}</span>
           </span>
           {children}
         </>
@@ -123,7 +125,7 @@ function GroupHeader({
             <ChevronRightIcon className="size-4" />
           )}
           {band.name}
-          <span className="usage-band-count">{band.accounts.length}</span>
+          <span className="usage-band-count">{displayCount ?? band.accounts.length}</span>
           {!band.open && peakPct !== null ? (
             <span className="usage-band-max tabular-nums">
               {t("bandPeakPct", { pct: peakPct })}
@@ -300,137 +302,170 @@ export function UsagePoolGroups({
             />
           ) : null}
         </div>
-        {bands.map((band, index) => (
-          <section key={band.id} className="usage-band">
-            {band.automatic ||
-            arranging ||
-            board.bands.length > 0 ||
-            band.id !== IMPLICIT_BAND_ID ||
-            bands.length > 1 ? (
-              <GroupHeader
-                band={band}
-                arranging={arranging && !band.automatic}
-                peakPct={bandPeakPercent(band.accounts, allAccountsById)}
-                onToggle={() => {
-                  if (band.automatic) {
-                    setDisabledOpen((value) => !value);
-                    return;
-                  }
-                  if (board.bands.length === 0) {
-                    setCollapsedBands((current) => ({ ...current, [band.id]: band.open }));
-                    return;
-                  }
-                  update((stored) =>
-                    stored.map((item) =>
-                      item.id === band.id ? { ...item, open: !item.open } : item,
-                    ),
-                  );
-                }}
-              >
-                {renaming === band.id ? (
-                  <GroupNameForm
-                    initial={band.name}
-                    onCancel={() => setRenaming(null)}
-                    onSubmit={(name) => {
-                      update((stored) =>
-                        stored.map((item) => (item.id === band.id ? { ...item, name } : item)),
-                      );
-                      setRenaming(null);
-                    }}
-                  />
-                ) : (
-                  <div className="flex flex-wrap items-center gap-1">
-                    <Button
-                      type="button"
-                      size="icon"
-                      variant="ghost"
-                      disabled={index === 0}
-                      aria-label={t("tileMoveBack", { name: band.name })}
-                      onClick={() => moveGroup(band.id, -1)}
-                    >
-                      <ChevronUpIcon />
-                    </Button>
-                    <Button
-                      type="button"
-                      size="icon"
-                      variant="ghost"
-                      disabled={index === editableCount - 1}
-                      aria-label={t("tileMoveForward", { name: band.name })}
-                      onClick={() => moveGroup(band.id, 1)}
-                    >
-                      <ChevronDownIcon />
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => setRenaming(band.id)}
-                    >
-                      {t("poolGroupRename")}
-                    </Button>
-                    {board.bands.length > 0 ? (
+        {bands.map((band, index) => {
+          const displayItems = arranging
+            ? band.accounts.map((bandAccount) => ({
+                account: bandAccount,
+                displayName: bandAccount.display_name,
+                mergedPools: null,
+              }))
+            : mergeDisplayTiles(band.accounts, allAccountsById);
+          return (
+            <section key={band.id} className="usage-band">
+              {band.automatic ||
+              arranging ||
+              board.bands.length > 0 ||
+              band.id !== IMPLICIT_BAND_ID ||
+              bands.length > 1 ? (
+                <GroupHeader
+                  band={band}
+                  arranging={arranging && !band.automatic}
+                  displayCount={displayItems.length}
+                  peakPct={bandPeakPercent(band.accounts, allAccountsById)}
+                  onToggle={() => {
+                    if (band.automatic) {
+                      setDisabledOpen((value) => !value);
+                      return;
+                    }
+                    if (board.bands.length === 0) {
+                      setCollapsedBands((current) => ({ ...current, [band.id]: band.open }));
+                      return;
+                    }
+                    update((stored) =>
+                      stored.map((item) =>
+                        item.id === band.id ? { ...item, open: !item.open } : item,
+                      ),
+                    );
+                  }}
+                >
+                  {renaming === band.id ? (
+                    <GroupNameForm
+                      initial={band.name}
+                      onCancel={() => setRenaming(null)}
+                      onSubmit={(name) => {
+                        update((stored) =>
+                          stored.map((item) => (item.id === band.id ? { ...item, name } : item)),
+                        );
+                        setRenaming(null);
+                      }}
+                    />
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-1">
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="ghost"
+                        disabled={index === 0}
+                        aria-label={t("tileMoveBack", { name: band.name })}
+                        onClick={() => moveGroup(band.id, -1)}
+                      >
+                        <ChevronUpIcon />
+                      </Button>
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="ghost"
+                        disabled={index === editableCount - 1}
+                        aria-label={t("tileMoveForward", { name: band.name })}
+                        onClick={() => moveGroup(band.id, 1)}
+                      >
+                        <ChevronDownIcon />
+                      </Button>
                       <Button
                         type="button"
                         size="sm"
                         variant="ghost"
-                        onClick={() => update((stored) => removePoolGroup(stored, band.id))}
+                        onClick={() => setRenaming(band.id)}
                       >
-                        {t("poolGroupRemove")}
+                        {t("poolGroupRename")}
                       </Button>
-                    ) : null}
-                  </div>
-                )}
-              </GroupHeader>
-            ) : null}
-            {(arranging && !band.automatic) || band.open ? (
-              <div
-                className={cn(
-                  "usage-tiles",
-                  !arranging && density === "mini" && "usage-tiles-compact",
-                )}
-                data-density={arranging ? "std" : density}
-              >
-                {band.accounts.map((account, position) => (
-                  <UsageTile
-                    key={account.id}
-                    account={account}
-                    density={arranging ? "std" : density}
-                    pinnedWindowId={board.windows[account.id]}
-                    renewal={renewalOf(account, board.renewals[account.id])}
-                    amount={amounts.get(account.id)}
-                    attention={attention.get(account.id)}
-                    selected={selected === account.id}
-                    boardAccountClasses={boardAccountClasses}
-                    boardAccountMoney={boardAccountMoney}
-                    boardSummaryPending={boardSummaryPending}
-                    boardSummaryReady={boardSummaryReady}
-                    boardMoneyReady={boardMoneyReady}
-                    allAccountsById={allAccountsById}
-                    onOpen={() => onOpen(account.id)}
-                    onOpenGroup={(group) => onOpen(account.id, group)}
-                    arrangement={
-                      arranging && !band.automatic
-                        ? {
-                            bandId: band.id,
-                            back: index > 0 || position > 0,
-                            forward:
-                              index < editableCount - 1 || position < band.accounts.length - 1,
-                          }
-                        : undefined
-                    }
-                    onMove={(direction) =>
-                      update(
-                        (stored, current) =>
-                          moveTile(stored, accounts, current, account.id, direction),
-                        { account, direction },
-                      )
-                    }
-                  />
-                ))}
-              </div>
-            ) : null}
-          </section>
-        ))}
+                      {board.bands.length > 0 ? (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => update((stored) => removePoolGroup(stored, band.id))}
+                        >
+                          {t("poolGroupRemove")}
+                        </Button>
+                      ) : null}
+                    </div>
+                  )}
+                </GroupHeader>
+              ) : null}
+              {(arranging && !band.automatic) || band.open ? (
+                <div
+                  className={cn(
+                    "usage-tiles",
+                    !arranging && density === "mini" && "usage-tiles-compact",
+                  )}
+                  data-density={arranging ? "std" : density}
+                >
+                  {displayItems.map((displayItem, position) => {
+                    const tileAccount = displayItem.account;
+                    const tileRenewal = displayItem.mergedPools
+                      ? (displayItem.mergedPools
+                          .map((poolEntry) =>
+                            renewalOf(poolEntry.account, board.renewals[poolEntry.account.id]),
+                          )
+                          .find(Boolean) ?? null)
+                      : renewalOf(tileAccount, board.renewals[tileAccount.id]);
+                    const tileSelected =
+                      selected === tileAccount.id ||
+                      Boolean(
+                        displayItem.mergedPools?.some(
+                          (poolEntry) => poolEntry.account.id === selected,
+                        ),
+                      );
+                    return (
+                      <UsageTile
+                        key={tileAccount.id}
+                        account={tileAccount}
+                        displayName={displayItem.displayName}
+                        mergedPools={displayItem.mergedPools}
+                        boardWindows={board.windows}
+                        density={arranging ? "std" : density}
+                        pinnedWindowId={board.windows[tileAccount.id]}
+                        renewal={tileRenewal}
+                        amount={amounts.get(tileAccount.id)}
+                        attention={attention.get(tileAccount.id)}
+                        amountsMap={amounts}
+                        attentionMap={attention}
+                        selected={tileSelected}
+                        boardAccountClasses={boardAccountClasses}
+                        boardAccountMoney={boardAccountMoney}
+                        boardSummaryPending={boardSummaryPending}
+                        boardSummaryReady={boardSummaryReady}
+                        boardMoneyReady={boardMoneyReady}
+                        allAccountsById={allAccountsById}
+                        onOpen={() => onOpen(tileAccount.id)}
+                        onOpenAccount={onOpen}
+                        onOpenGroup={(group) => onOpen(tileAccount.id, group)}
+                        arrangement={
+                          arranging && !band.automatic
+                            ? {
+                                bandId: band.id,
+                                back: index > 0 || position > 0,
+                                forward:
+                                  index < editableCount - 1 || position < band.accounts.length - 1,
+                              }
+                            : undefined
+                        }
+                        onMove={(direction) =>
+                          update(
+                            (stored, current) =>
+                              moveTile(stored, accounts, current, tileAccount.id, direction),
+                            { account: tileAccount, direction },
+                          )
+                        }
+                      />
+                    );
+                  })}
+                </div>
+              ) : null}
+            </section>
+          );
+        })}
       </div>
     </DndContext>
   );

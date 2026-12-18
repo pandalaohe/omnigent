@@ -1018,6 +1018,9 @@ main[data-shell-header="visible"] .usage-scroll {
   gap: 6px;
   padding: 0.75rem;
   text-align: start;
+}
+
+button.usage-attention-kpi {
   cursor: pointer;
 }
 

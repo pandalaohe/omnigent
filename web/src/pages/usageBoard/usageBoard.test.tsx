@@ -20,6 +20,7 @@ import {
 } from "./usageBoardFormat";
 import { boardBands, moveTile, seedBands } from "./usageBoardLayout";
 import { bandPeakPercent, stitchedCardPoolSummary } from "./usageBoardSelect";
+import { windowTip } from "./usageBoardTips";
 import { UsageBoardSettings } from "./UsageBoardSettings";
 import { UsageTipCard } from "./UsageTip";
 
@@ -1060,5 +1061,352 @@ describe("layout", () => {
     expect(await screen.findByRole("heading", { level: 2, name: "Sparse Pool" })).toBeTruthy();
     expect(screen.getByText("No window")).toBeTruthy();
     expect(screen.getByRole("link", { name: "Set pricing" })).toBeTruthy();
+  });
+
+  it("keeps crit severity over warning attention in mini view, renders non-button empty attention, and handles omitted age_s", () => {
+    const sampleData = usageBoardData();
+    const critWithWarn = {
+      ...sampleData.accounts[0],
+      id: "mini-crit",
+      display_name: "Mini Crit",
+      state: "low",
+      freshness: "fresh" as const,
+      windows: [{ ...sampleData.accounts[0].windows[0], state: "low" }],
+    };
+    mocks.board.current = { ...mocks.board.current, density: "mini" };
+    mocks.overview.current = {
+      ...LOADED,
+      data: {
+        ...sampleData,
+        accounts: [critWithWarn],
+        attention: [
+          {
+            account_id: "mini-crit",
+            severity: "warning",
+            reasons: ["over_70"],
+            window_id: critWithWarn.windows[0].id,
+            used_pct: 75,
+            reset_at: null,
+          },
+        ],
+      },
+    };
+    renderRoute();
+    expect(document.querySelector(".usage-mini")?.getAttribute("data-tone")).toBe("crit");
+
+    cleanup();
+    const staleOmittedAge = {
+      ...sampleData.accounts[0],
+      id: "stale-omitted-age",
+      display_name: "Stale Omitted Age",
+      freshness: "old" as const,
+    };
+    Reflect.deleteProperty(staleOmittedAge as unknown as Record<string, unknown>, "age_s");
+    mocks.board.current = { ...mocks.board.current, density: "std" };
+    mocks.overview.current = {
+      ...LOADED,
+      data: { ...sampleData, accounts: [staleOmittedAge], attention: [] },
+    };
+    renderRoute();
+    expect(screen.getByRole("button", { name: "Not read" })).toBeTruthy();
+    expect(
+      windowTip(staleOmittedAge, staleOmittedAge.windows[0], null, {
+        pinned: false,
+        stale: true,
+        auto: true,
+      }).rows.some((tipRow) => tipRow.label === "Last read"),
+    ).toBe(false);
+    const trigger = screen.getByTestId("usage-attention-trigger");
+    expect(trigger.tagName).toBe("DIV");
+    expect(trigger).toHaveAttribute("data-has-attention", "false");
+    expect(screen.queryByRole("button", { name: /Needs attention/i })).toBeNull();
+  });
+
+  it("excludes unread stitched members from usable count, clamps exhausted remaining with null used_value, and labels all-exhausted cards Used up", async () => {
+    const template = usageBoardData().accounts[0];
+    const windowTemplate = {
+      id: "card",
+      kind: "rolling",
+      label: "Card",
+      group: null,
+      percent_used: 100,
+      remaining_pct: 0,
+      window_minutes: 10080,
+      resets_at: 1_900_000_000,
+      time_left_s: 3600,
+      pace_pct: 100,
+      state: "exhausted",
+      ahead_pts: null,
+      used_value: null,
+      limit_value: 1162.5,
+      unit: "USD",
+      past_reset: false,
+    };
+    const mixedUnreadPool = {
+      ...template,
+      id: "mixed-unread-pool",
+      display_name: "Mixed Unread Pool",
+      windows: [windowTemplate],
+      group: {
+        total: 2,
+        usable: 0,
+        pick: null,
+        members: [
+          {
+            id: "card-exhausted-null",
+            kind: "account" as const,
+            label: "Exhausted Card",
+            status: "exhausted" as const,
+            windows: [windowTemplate],
+          },
+          {
+            id: "card-unread",
+            kind: "account" as const,
+            label: "Unread Card",
+            status: "unread" as const,
+            windows: [{ ...windowTemplate, percent_used: 0, remaining_pct: 100, state: "ok" }],
+          },
+        ],
+      },
+    };
+    const mixedSummary = stitchedCardPoolSummary(mixedUnreadPool)!;
+    expect(mixedSummary.usableCount).toBe(0);
+    expect(mixedSummary.cards[0].remaining).toBe(0);
+    expect(mixedSummary.cards[0].used).toBe(1162.5);
+    expect(mixedSummary.totalRemaining).toBeCloseTo(1162.5, 2);
+
+    const allExhaustedPool = {
+      ...mixedUnreadPool,
+      id: "exhausted-pool",
+      display_name: "Exhausted Pool",
+      group: {
+        total: 1,
+        usable: 0,
+        pick: null,
+        members: [mixedUnreadPool.group.members[0]],
+      },
+    };
+    mocks.overview.current = {
+      ...LOADED,
+      data: { ...usageBoardData(), accounts: [allExhaustedPool] },
+    };
+    renderRoute("/usage/board/exhausted-pool");
+    const breakdown = await screen.findByTestId("stitched-card-breakdown");
+    expect(within(breakdown).getByText("Used up")).toBeTruthy();
+    expect(within(breakdown).queryByText("Active")).toBeNull();
+  });
+
+  it("merges multi-pool accounts by distinct account_group while keeping same-group sub-cards separate and unmerging in arrange mode", async () => {
+    const sampleBoard = usageBoardData();
+    const baseLeaf = sampleBoard.accounts[0];
+    const groupA = {
+      ...baseLeaf,
+      id: "model-pool-a",
+      kind: "account" as const,
+      display_name: "Route Pool A",
+      source: "router",
+      windows: [],
+      group: {
+        total: 1,
+        usable: 1,
+        pick: "acct-alpha-a",
+        members: [
+          {
+            id: "acct-alpha-a",
+            kind: "account" as const,
+            label: "Provider Alpha (20x)",
+            status: "available" as const,
+            windows: [],
+          },
+        ],
+      },
+    };
+    const groupB = {
+      ...baseLeaf,
+      id: "model-pool-b",
+      kind: "account" as const,
+      display_name: "Route Pool B",
+      source: "router",
+      windows: [],
+      group: {
+        total: 1,
+        usable: 1,
+        pick: "acct-alpha-b",
+        members: [
+          {
+            id: "acct-alpha-b",
+            kind: "account" as const,
+            label: "Provider Alpha (20x)",
+            status: "available" as const,
+            windows: [],
+          },
+        ],
+      },
+    };
+    const poolA = {
+      ...baseLeaf,
+      id: "acct-alpha-a",
+      kind: "account" as const,
+      display_name: "Provider Alpha · Model A",
+      plan: null,
+      group: null,
+      source: "provider-alpha",
+      member_of: ["model-pool-a"],
+      state: "ok",
+      deciding_window: "d7",
+      windows: [
+        {
+          ...baseLeaf.windows[0],
+          id: "h5",
+          label: "5h",
+          percent_used: 15,
+          remaining_pct: 85,
+          state: "ok",
+        },
+        {
+          ...baseLeaf.windows[0],
+          id: "d7",
+          label: "7d",
+          percent_used: 30,
+          remaining_pct: 70,
+          state: "ok",
+        },
+      ],
+    };
+    const poolB = {
+      ...baseLeaf,
+      id: "acct-alpha-b",
+      kind: "account" as const,
+      display_name: "Provider Alpha · Model B",
+      plan: null,
+      group: null,
+      source: "provider-alpha",
+      member_of: ["model-pool-b"],
+      state: "exhausted",
+      deciding_window: "d7",
+      windows: [
+        {
+          ...baseLeaf.windows[0],
+          id: "h5",
+          label: "5h",
+          percent_used: 95,
+          remaining_pct: 5,
+          state: "low",
+        },
+        {
+          ...baseLeaf.windows[0],
+          id: "d7",
+          label: "7d",
+          percent_used: 100,
+          remaining_pct: 0,
+          state: "exhausted",
+        },
+      ],
+    };
+    const sameGroupOne = {
+      ...baseLeaf,
+      id: "card-one",
+      kind: "account" as const,
+      display_name: "Cycle Card 1",
+      group: null,
+      source: "card-provider",
+      member_of: ["card-pool"],
+    };
+    const sameGroupTwo = {
+      ...baseLeaf,
+      id: "card-two",
+      kind: "account" as const,
+      display_name: "Cycle Card 2",
+      group: null,
+      source: "card-provider",
+      member_of: ["card-pool"],
+    };
+
+    mocks.board.current = {
+      ...mocks.board.current,
+      hidden: ["model-pool-a", "model-pool-b"],
+      bands: [
+        {
+          id: "band-multi",
+          name: "Multi Pools",
+          accounts: ["acct-alpha-a", "acct-alpha-b"],
+          open: true,
+        },
+        {
+          id: "band-same-group",
+          name: "Same Group",
+          accounts: ["card-one", "card-two"],
+          open: true,
+        },
+      ],
+    };
+    mocks.overview.current = {
+      ...LOADED,
+      data: {
+        ...sampleBoard,
+        accounts: [groupA, groupB, poolA, poolB, sameGroupOne, sameGroupTwo],
+      },
+    };
+
+    renderRoute();
+    const overviewEl = screen.getByTestId("usage-overview");
+    const allTiles = within(overviewEl).getAllByTestId("usage-tile");
+    expect(allTiles).toHaveLength(3);
+
+    const mergedTile = overviewEl.querySelector<HTMLElement>(
+      '[data-merged-accounts="acct-alpha-a,acct-alpha-b"]',
+    );
+    expect(mergedTile).toBeTruthy();
+    expect(mergedTile).toHaveAttribute("data-span", "2");
+    expect(within(mergedTile!).getByRole("button", { name: "Provider Alpha (20x)" })).toBeTruthy();
+
+    const boxes = mergedTile!.querySelectorAll<HTMLElement>(".usage-box");
+    expect(boxes).toHaveLength(2);
+    expect(boxes[0]).toHaveAttribute("data-tone", "ok");
+    expect(boxes[1]).toHaveAttribute("data-tone", "crit");
+    expect(within(boxes[0]).getByText("Model A")).toBeTruthy();
+    expect(within(boxes[1]).getByText("Model B")).toBeTruthy();
+
+    const multiBandTitle = within(overviewEl).getByRole("button", { name: /Multi Pools/i });
+    expect(within(multiBandTitle).getByText("1")).toBeTruthy();
+    const sameGroupTitle = within(overviewEl).getByRole("button", { name: /Same Group/i });
+    expect(within(sameGroupTitle).getByText("2")).toBeTruthy();
+
+    // Arrange mode restores 1:1 underlying tiles so ordering edits target exact IDs.
+    fireEvent.click(within(overviewEl).getByRole("button", { name: "Arrange pools" }));
+    expect(within(overviewEl).getAllByTestId("usage-tile")).toHaveLength(4);
+    expect(overviewEl.querySelector("[data-merged-accounts]")).toBeNull();
+    fireEvent.click(within(overviewEl).getByRole("button", { name: "Done arranging" }));
+    expect(within(overviewEl).getAllByTestId("usage-tile")).toHaveLength(3);
+
+    // Clicking second pool box opens poolB in the drawer and renders the sibling switcher.
+    const liveBoxes = overviewEl.querySelectorAll<HTMLElement>(
+      '[data-merged-accounts="acct-alpha-a,acct-alpha-b"] .usage-box',
+    );
+    fireEvent.click(liveBoxes[1]);
+    await waitFor(() => {
+      expect(screen.getByTestId("board-location").textContent).toContain("pool=acct-alpha-b");
+    });
+    const switcher = await screen.findByTestId("merged-pool-switcher");
+    expect(within(switcher).getByRole("link", { name: "Model A" })).not.toHaveAttribute(
+      "aria-current",
+    );
+    expect(within(switcher).getByRole("link", { name: "Model B" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+
+    // Mini mode merges into one row showing the worst (exhausted crit) pool.
+    cleanup();
+    mocks.board.current = { ...mocks.board.current, density: "mini" };
+    renderRoute("/usage/board");
+    const miniTiles = within(screen.getByTestId("usage-overview")).getAllByTestId("usage-tile");
+    expect(miniTiles).toHaveLength(3);
+    const mergedMini = screen
+      .getByTestId("usage-overview")
+      .querySelector<HTMLElement>('[data-merged-accounts="acct-alpha-a,acct-alpha-b"]');
+    expect(mergedMini).toBeTruthy();
+    expect(mergedMini).toHaveAttribute("data-tone", "crit");
+    expect(within(mergedMini!).getByText("Provider Alpha (20x)")).toBeTruthy();
   });
 });

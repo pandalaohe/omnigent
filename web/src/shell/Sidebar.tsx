@@ -1106,9 +1106,7 @@ function SidebarImpl({
   // Canvas and Usage: the same gates and destinations for the nav links and ⌘K.
   const navDestinations = useSidebarNavDestinations();
   useSidebarNavCommands(navDestinations);
-  const usagePageEnabled =
-    navDestinations.sessionUsage?.enabled ??
-    (navDestinations.usage.enabled && navDestinations.usage.to === "/usage");
+  const usagePageEnabled = navDestinations.usage.enabled && navDestinations.usage.to === "/usage";
   const usageBoardEnabledPref = useUsageContextPreferences().board.enabled;
   const usageBoardOn = usageBoardAvailable(serverInfo) && usageBoardEnabledPref;
   const workflowsPageEnabled = isFeatureEnabled(serverInfo, "workflows");

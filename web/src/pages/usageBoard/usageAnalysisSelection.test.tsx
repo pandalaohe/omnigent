@@ -457,4 +457,8 @@ it("renders inline spend previews, syncs sort controls, and switches cumulative 
   });
   expect(cumulativeTable).toHaveTextContent("2026-11-18");
   expect(cumulativeTable).toHaveTextContent("600");
+
+  // Applying a subfilter must clear previously retained unfiltered range spend previews.
+  fireEvent.click(within(itemsTable.querySelector("tbody")!).getAllByRole("button")[0]);
+  await waitFor(() => expect(screen.queryByText("$1.20")).toBeNull());
 });

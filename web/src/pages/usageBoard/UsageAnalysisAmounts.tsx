@@ -14,7 +14,7 @@ import { UsageName } from "./UsageName";
 import { moneyText } from "./UsageAccountMoney";
 import { formatOverviewTokens, formatRingPercent } from "./usageBoardFormat";
 import { t, usageLocaleCode } from "./usageText";
-import { useState, type CSSProperties } from "react";
+import type { CSSProperties } from "react";
 import type { FilterDimension, PageFilter } from "./usageAnalysisFilters";
 import { getAnalysisSections } from "./UsageAnalysisRail";
 
@@ -296,22 +296,16 @@ export function AnalysisV2Items({
   filter,
   label,
   toggle,
-  sort: controlledSort,
-  onSortChange,
+  sort,
+  onSortChange: setSort,
 }: {
   data: UsageAnalysisV2;
   filter: PageFilter;
   label: (dimension: FilterDimension, value: string) => string;
   toggle: (dimension: FilterDimension, value: string) => void;
-  sort?: { key: number; direction: 1 | -1 };
-  onSortChange?: (next: { key: number; direction: 1 | -1 }) => void;
+  sort: { key: number; direction: 1 | -1 };
+  onSortChange: (next: { key: number; direction: 1 | -1 }) => void;
 }) {
-  const [localSort, setLocalSort] = useState<{ key: number; direction: 1 | -1 }>({
-    key: 0,
-    direction: -1,
-  });
-  const sort = controlledSort ?? localSort;
-  const setSort = onSortChange ?? setLocalSort;
   const restricted = paymentRestricted(filter) || filter.group !== "account";
   const metrics = [
     {

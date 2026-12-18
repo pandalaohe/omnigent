@@ -1,4 +1,4 @@
-import { usageAccountSubpagePath, useBoardPath } from "@/lib/boardFrame";
+import { usageAccountDetailPath, usageAccountSubpagePath, useBoardPath } from "@/lib/boardFrame";
 // One account in detail: every window the last read returned, in its group,
 // with the countdown and the reset written out, and the hosts that reported.
 
@@ -31,6 +31,7 @@ import {
   windowName,
 } from "./usageBoardFormat";
 import {
+  findMergedDisplayItem,
   groupWindows,
   isStale,
   neverRead,
@@ -278,9 +279,14 @@ export function UsageAccountQuota({
   focus?: string | null;
   allAccountsById?: Map<string, UsageAccountView>;
 }) {
+  const boardPath = useBoardPath();
+  const { state } = useLocation();
   const pinnedId = useUsageContextPreferences().board.windows[account.id];
   const stale = isStale(account);
   const empty = neverRead(account);
+  const merged = allAccountsById
+    ? findMergedDisplayItem(account, [...allAccountsById.values()])
+    : null;
   const stitched = stitchedCardPoolSummary(account, allAccountsById);
   const groups = groupWindows(account.windows);
   const focusKey = groups.find(
@@ -299,6 +305,33 @@ export function UsageAccountQuota({
           <span className="usage-caption">{t("readAgo", { age: formatAge(account.age_s) })}</span>
         ) : null}
       </div>
+      {merged?.mergedPools && merged.mergedPools.length > 1 ? (
+        <div
+          className="mb-3 flex flex-wrap items-center gap-1.5"
+          data-testid="merged-pool-switcher"
+        >
+          {merged.mergedPools.map((poolEntry) => {
+            const activePool = poolEntry.account.id === account.id;
+            return (
+              <Link
+                key={poolEntry.account.id}
+                to={boardPath(usageAccountDetailPath(poolEntry.account.id))}
+                replace
+                state={state}
+                aria-current={activePool ? "page" : undefined}
+                className={cn(
+                  "rounded-md border px-2.5 py-1 text-xs transition-colors",
+                  activePool
+                    ? "border-border bg-muted font-medium text-foreground"
+                    : "border-border/60 text-muted-foreground hover:bg-muted/50 hover:text-foreground",
+                )}
+              >
+                {poolEntry.tag}
+              </Link>
+            );
+          })}
+        </div>
+      ) : null}
       {groups.length === 0 ? (
         <div className="flex flex-col items-center gap-2 py-6">
           <UsageRing window={null} stale size={100} />
@@ -422,10 +455,10 @@ export function UsageAccountQuota({
                   <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
                     <UsageName>{card.label}</UsageName>
                     <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
-                      {card.isLead
-                        ? t("stitchedCardActive")
-                        : card.exhausted
-                          ? t("stitchedCardExhausted")
+                      {card.exhausted
+                        ? t("stitchedCardExhausted")
+                        : card.isLead
+                          ? t("stitchedCardActive")
                           : t("stitchedCardQueued")}
                     </span>
                   </div>

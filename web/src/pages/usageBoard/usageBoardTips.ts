@@ -74,7 +74,7 @@ export function windowTip(
           : t("tipAuto"),
     });
   }
-  if (options.stale && account.age_s !== null) {
+  if (options.stale && account.age_s != null) {
     rows.push({ label: t("tipLastRead"), value: t("tipAgo", { age: formatAge(account.age_s) }) });
   }
 
