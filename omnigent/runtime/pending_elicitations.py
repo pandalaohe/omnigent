@@ -168,6 +168,10 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
             return
         with _lock:
             ids = _pending.setdefault(conversation_id, {})
+            # Keep display metadata outside the fingerprinted request params.
+            # Mirrored events and restored cards already carry their raise time.
+            if event.get("created_at") is None:
+                event["created_at"] = time.time()
             ids[elicitation_id] = event
             _native_resolutions.pop((conversation_id, elicitation_id), None)
             _bump_revision_locked(conversation_id)

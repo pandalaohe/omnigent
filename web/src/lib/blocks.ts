@@ -883,6 +883,7 @@ export interface ElicitationBlock {
   approvalClass?: ApprovalClassStamp | null;
   approvalAdvice?: ApprovalAdvice | null;
   approvalExpiry?: ApprovalExpiryStamp | null;
+  createdAtS?: number;
   approvalBlind?: boolean;
 }
 

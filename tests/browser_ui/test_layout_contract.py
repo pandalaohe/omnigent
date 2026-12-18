@@ -3492,7 +3492,10 @@ def test_session_approval_layout(
             "event": "response.elicitation_request",
             "data": {
                 "elicitation_id": "layout-approval",
+                "created_at": time.time() - 750,
                 "params": {
+                    "approval_class": "C2",
+                    "approval_expiry": {"window_label": "1h", "timeout_action": "deny"},
                     "mode": "form",
                     "message": "Approve this operation?",
                     "phase": "pre_tool_use",
@@ -3504,6 +3507,9 @@ def test_session_approval_layout(
     )
     card = page.get_by_test_id("approval-card")
     expect(card.get_by_role("button", name="Approve", exact=True)).to_be_visible()
+    age = card.locator("time")
+    expect(age).to_contain_text("12 minutes ago")
+    expect(card.get_by_test_id("approval-card-expiry-badge")).to_be_visible()
     assert_layout(card, "session-approval", Path(output_path))
     shot_dir = Path(output_path)
     shot_dir.mkdir(parents=True, exist_ok=True)
@@ -3723,6 +3729,7 @@ def test_session_async_question_attachments_layout(
             "event": "response.elicitation_request",
             "data": {
                 "elicitation_id": "layout-async-question-files",
+                "created_at": time.time() - 750,
                 "params": {
                     "mode": "form",
                     "message": "Share your screenshots, recording, or spec.",
@@ -3745,6 +3752,7 @@ def test_session_async_question_attachments_layout(
     )
     card = page.get_by_test_id("approval-card")
     expect(card.get_by_role("button", name="Add file", exact=True)).to_be_visible()
+    expect(card.locator("time")).to_contain_text("12 minutes ago")
     png_1x1 = (
         b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
         b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"

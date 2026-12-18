@@ -998,6 +998,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
         ...(event.approvalClass !== undefined ? { approvalClass: event.approvalClass } : {}),
         ...(event.approvalAdvice !== undefined ? { approvalAdvice: event.approvalAdvice } : {}),
         ...(event.approvalExpiry !== undefined ? { approvalExpiry: event.approvalExpiry } : {}),
+        ...(event.createdAtS !== undefined ? { createdAtS: event.createdAtS } : {}),
         ...(event.approvalBlind ? { approvalBlind: true } : {}),
       } satisfies ElicitationBlock;
       return;

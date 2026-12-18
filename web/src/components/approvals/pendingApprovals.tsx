@@ -216,6 +216,7 @@ export function PendingApprovalCard({
       approvalClass={item.elicitation.approvalClass}
       approvalAdvice={item.elicitation.approvalAdvice}
       approvalExpiry={item.elicitation.approvalExpiry}
+      createdAtS={item.elicitation.createdAtS}
       approvalBlind={item.elicitation.approvalBlind}
       message={item.elicitation.message}
       phase={item.elicitation.phase}

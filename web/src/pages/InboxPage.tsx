@@ -1038,6 +1038,7 @@ export function InboxPage() {
             approvalClass={item.elicitation.approvalClass}
             approvalAdvice={item.elicitation.approvalAdvice}
             approvalExpiry={item.elicitation.approvalExpiry}
+            createdAtS={item.elicitation.createdAtS}
             approvalBlind={item.elicitation.approvalBlind}
             elicitationId={elicitationId}
             message={item.elicitation.message}

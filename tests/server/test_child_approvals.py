@@ -1707,24 +1707,18 @@ async def test_off_and_later_enabled_root_never_acquire_an_old_card(tree):
 async def test_repark_adopts_same_offer_but_changed_call_returns_to_user(tree):
     original = await _publish(tree, _claude_params())
     first_triage = dict(_pending(tree)["triage"])
-    await approvals.publish_request(
-        tree.child_id,
-        {
-            **original,
-            "params": _claude_params().model_dump(),
-        },
-        tree.store,
-    )
+    retry = {**original, "created_at": None, "params": _claude_params().model_dump()}
+    await approvals.publish_request(tree.child_id, retry, tree.store)
+    assert retry["created_at"] == original["created_at"]
     assert _pending(tree)["triage"] == first_triage
     tree.offer.assert_awaited_once()
-    await approvals.publish_request(
-        tree.child_id,
-        {
-            **original,
-            "params": _claude_params("echo different").model_dump(),
-        },
-        tree.store,
-    )
+    changed = {
+        **original,
+        "created_at": None,
+        "params": _claude_params("echo different").model_dump(),
+    }
+    await approvals.publish_request(tree.child_id, changed, tree.store)
+    assert changed["created_at"] != original["created_at"]
     assert _pending(tree)["triage"]["state"] == "unanswered"
     assert await _answer(tree) == {"status": "already_resolved"}
 

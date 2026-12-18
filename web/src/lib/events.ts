@@ -351,6 +351,7 @@ export interface ElicitationRequest {
   approvalAdvice?: ApprovalAdvice | null;
   /** Expiry deadline and configured timeout behavior. */
   approvalExpiry?: ApprovalExpiryStamp | null;
+  createdAtS?: number;
   /** True when agent visibility is stripped for this card. */
   approvalBlind?: boolean;
   /** True on a follow-up live SSE update carrying refreshed advice. */

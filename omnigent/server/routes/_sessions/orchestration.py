@@ -1289,6 +1289,7 @@ async def _publish_and_wait_for_harness_elicitation(
     tool_input: dict[str, Any] | None = None,
     timeout_policy: HarnessTimeoutPolicy | None = None,
     published: asyncio.Event | None = None,
+    created_at: float | None = None,
     user_preferences_store: Any | None = None,
     advice_owner_id: str | None = None,
 ) -> ElicitationResult | None:
@@ -1527,7 +1528,10 @@ async def _publish_and_wait_for_harness_elicitation(
                 None,
                 resolved_owner_id,
             )
+        if created_at is None and timeout_snapshot is not None:
+            created_at = timeout_snapshot.created_at
         event = ElicitationRequestEvent(
+            created_at=created_at,
             type="response.elicitation_request",
             elicitation_id=elicitation_id,
             params=params,
@@ -1860,6 +1864,7 @@ def start_detached_elicitation(
     timeout_policy: HarnessTimeoutPolicy | None = None,
     elicitation_id: str | None = None,
     published: asyncio.Event | None = None,
+    created_at: float | None = None,
 ) -> str:
     """
     Park an elicitation with no HTTP request attached and return immediately.
@@ -1903,6 +1908,7 @@ def start_detached_elicitation(
                 conversation_store=conversation_store,
                 elicitation_id=elicitation_id,
                 published=published,
+                created_at=created_at,
                 timeout_policy=timeout_policy,
             )
             if result is not None:
@@ -17344,6 +17350,7 @@ async def _relay_runner_stream_once(
                         # Only the server stamps offers and policy metadata. Strip runner-supplied
                         # policy fields on ingress; reconnects adopt the live indexed stamp.
                         event = {**event, "params": {**event.get("params", {})}}
+                        event.pop("created_at", None)
                         for server_only_k in (
                             "triage",
                             "approval_class",
