@@ -599,8 +599,24 @@ async def test_launch_catalog_resolves_effort_from_current_host_settings(
         encoding="utf-8",
     )
 
+    import threading
+
+    from omnigent.onboarding import ambient as ambient_mod
+
+    loop_thread = threading.get_ident()
+    lookup_threads: list[int] = []
+    real_settings_path = ambient_mod.claude_user_settings_path
+
+    def _track_settings_thread(
+        *, cwd: Path | None = None, env: dict[str, str] | None = None
+    ) -> Path:
+        lookup_threads.append(threading.get_ident())
+        return real_settings_path(cwd=cwd, env=env)
+
+    monkeypatch.setattr(ambient_mod, "claude_user_settings_path", _track_settings_thread)
     rows = await claude_native.claude_launch_catalog(None)
     assert rows is not None
+    assert lookup_threads and all(tid != loop_thread for tid in lookup_threads)
     assert {row["id"]: row.get("defaultReasoningEffort") for row in rows} == {
         "fable": "xhigh",
         "opus[1m]": "low",
@@ -608,8 +624,10 @@ async def test_launch_catalog_resolves_effort_from_current_host_settings(
     }
 
     settings.write_text('{"effortLevel": "invalid"}', encoding="utf-8")
+    lookup_threads.clear()
     rows = await claude_native.claude_launch_catalog(None)
     assert rows is not None
+    assert lookup_threads and all(tid != loop_thread for tid in lookup_threads)
     assert {row["id"]: row.get("defaultReasoningEffort") for row in rows} == {
         "fable": "medium",
         "opus[1m]": "xhigh",

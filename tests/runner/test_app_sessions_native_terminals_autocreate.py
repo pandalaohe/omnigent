@@ -9662,7 +9662,9 @@ async def _run_opencode_launch(
     monkeypatch.setattr(opencode_provider, "resolve_databricks_gateway", lambda *a, **k: None)
     monkeypatch.setattr(opencode_provider, "managed_connect_opencode_config", lambda *a, **k: None)
     monkeypatch.setattr(
-        opencode_provider, "maybe_merge_user_provider_config", lambda config, **_kwargs: config
+        opencode_provider,
+        "maybe_merge_user_provider_config",
+        lambda config, *, include_user_mcp_servers=True: config,
     )
     monkeypatch.delenv("RUNNER_SERVER_URL", raising=False)
 

@@ -1617,21 +1617,17 @@ async def claude_model_catalog(
     return out
 
 
-def _claude_catalog_efforts(
-    rows: list[dict[str, object]], claude_config: Any
-) -> list[dict[str, object]]:
-    """Add default effort metadata without caching the user's effort settings."""
+def _read_claude_effort_settings(claude_config: Any) -> dict[str, Any] | None:
+    """Resolve and read the user's effort settings for this launch config."""
     from omnigent.host.harness_startup import env_wrapper_chdir, env_wrapper_environment
-    from omnigent.models.model_fallbacks import CLAUDE_CODE_DEFAULT_EFFORT_BY_MODEL
     from omnigent.onboarding.ambient import claude_user_settings_path
-    from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
     command, args, env = _claude_model_probe_invocation(claude_config, stream_input=True)
     cwd = Path.home()
     if Path(command).name == "env":
         wrapper = env_wrapper_environment(command, args, env)
         if wrapper is None:
-            return rows
+            return None
         chdir = env_wrapper_chdir(command, args, env)
         if chdir is not None:
             cwd /= chdir
@@ -1643,9 +1639,19 @@ def _claude_catalog_efforts(
     try:
         saved = json.loads(claude_user_settings_path(cwd=cwd, env=env).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        saved = {}
-    if not isinstance(saved, dict):
-        saved = {}
+        return {}
+    return saved if isinstance(saved, dict) else {}
+
+
+def _apply_claude_catalog_efforts(
+    rows: list[dict[str, object]], saved: dict[str, Any] | None
+) -> list[dict[str, object]]:
+    """Apply pre-read user effort metadata to catalog rows without I/O."""
+    from omnigent.models.model_fallbacks import CLAUDE_CODE_DEFAULT_EFFORT_BY_MODEL
+    from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
+
+    if saved is None:
+        return rows
     per_model = saved.get("modelSettings")
     result = []
     for row in rows:
@@ -1670,6 +1676,13 @@ def _claude_catalog_efforts(
         )
         result.append({**row, "defaultReasoningEffort": effort} if effort is not None else row)
     return result
+
+
+def _claude_catalog_efforts(
+    rows: list[dict[str, object]], claude_config: Any
+) -> list[dict[str, object]]:
+    """Add default effort metadata without caching the user's effort settings."""
+    return _apply_claude_catalog_efforts(rows, _read_claude_effort_settings(claude_config))
 
 
 def stored_claude_catalog_rows(
@@ -1733,13 +1746,14 @@ async def claude_launch_catalog(
     """
     from omnigent.models import model_catalog_store
 
+    # Read user effort settings off-thread before ensure_catalog, then apply
+    # synchronously so an immediate reprobe_catalog call still joins the probe.
+    saved = await asyncio.to_thread(_read_claude_effort_settings, claude_config)
     fingerprint = claude_catalog_fingerprint(claude_config)
     rows = await model_catalog_store.ensure_catalog(
         "claude-native", fingerprint, lambda: claude_model_catalog(claude_config)
     )
-    # Apply local effort metadata inline without yielding so an immediate
-    # reprobe_catalog call still joins the background probe scheduled above.
-    return _claude_catalog_efforts(rows, claude_config) if rows else rows
+    return _apply_claude_catalog_efforts(rows, saved) if rows else rows
 
 
 async def claude_reprobed_launch_catalog(
