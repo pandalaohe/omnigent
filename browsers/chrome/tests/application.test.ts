@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AnnotationApp } from "../src/application";
+import { Connection } from "../src/auth";
 import { identityKey } from "../src/model";
 import type { CapturePreview } from "../src/protocol";
+import { TrayStore } from "../src/store";
 import {
+  browser,
   identity,
   item,
   key,
@@ -15,7 +18,10 @@ import {
 } from "./owners.fixture";
 import { selection } from "./fixtures";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 async function fixture() {
   const f = await owners();
   const changed = vi.fn();
@@ -75,6 +81,9 @@ describe("account-bound annotation application", () => {
   it("uses only a valid explicitly remembered same-account target when no receiver is set", async () => {
     const f = await fixture();
     await f.list(targets(null));
+    expect(f.requests[0]!.url).toBe(
+      "https://omni.example.test/base/v1/browser-annotations/sessions?query=&limit=50",
+    );
     expect((await f.app.view()).current!.target).toBeNull();
     const old = { ...identity, grantId: "old-grant" };
     await f.store.ensure(old);
@@ -82,11 +91,67 @@ describe("account-bound annotation application", () => {
       parts[0]!.rememberedTarget = { id: target.id, at: 1 };
     });
     f.replies.push(() => targets(null));
-    await f.app.handle({ type: "list", query: "Demo", cursor: "page-two" });
+    await f.app.handle({ type: "list", query: "" });
     expect((await f.app.view()).current!.target!.id).toBe(target.id);
     expect(f.requests[1]!.url).toBe(
+      "https://omni.example.test/base/v1/browser-annotations/sessions?query=&limit=50",
+    );
+    f.replies.push(() => targets(null));
+    await f.app.handle({ type: "list", query: "Demo", cursor: "page-two" });
+    expect(f.requests[2]!.url).toBe(
       "https://omni.example.test/base/v1/browser-annotations/sessions?query=Demo&cursor=page-two&limit=50",
     );
+  });
+  it("omits cursor after pairing poll and publishes connected state before listing targets", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const f = browser(false);
+    const connection = new Connection();
+    const store = new TrayStore(`test-${crypto.randomUUID()}`);
+    const changed = vi.fn();
+    const app = new AnnotationApp(store, connection, changed);
+    await app.initialize();
+    const authPayload = () => ({
+      device_code: "synthetic-device",
+      user_code: "ABCD",
+      verification_uri_complete: `${identity.server}/oauth/device?user_code=ABCD`,
+      expires_in: 600,
+      interval: 5,
+    });
+    const tokenPayload = () => ({
+      access_token: "synthetic-access-next",
+      refresh_token: "synthetic-refresh-next",
+      expires_in: 3600,
+      grant_id: identity.grantId,
+      user_id: identity.userId,
+      display_identity: identity.display,
+      protocol_version: 1,
+    });
+    f.replies.push(authPayload, tokenPayload, () => targets());
+    await app.handle({ type: "connect", server: identity.server, label: "Browser" });
+    vi.advanceTimersByTime(5000);
+    await app.handle({ type: "poll" });
+    expect(f.requests[2]!.url).toBe(
+      "https://omni.example.test/base/v1/browser-annotations/sessions?query=&limit=50",
+    );
+    const view = await app.view();
+    expect(view.auth.status).toBe("connected");
+    expect(view.targets.sessions).toEqual([target]);
+
+    const f2 = browser(false);
+    const connection2 = new Connection();
+    const store2 = new TrayStore(`test-${crypto.randomUUID()}`);
+    const changed2 = vi.fn();
+    const app2 = new AnnotationApp(store2, connection2, changed2);
+    await app2.initialize();
+    f2.replies.push(authPayload, tokenPayload, () =>
+      Response.json({ detail: "unavailable" }, { status: 503 }),
+    );
+    await app2.handle({ type: "connect", server: identity.server, label: "Browser" });
+    vi.advanceTimersByTime(5000);
+    await expect(app2.handle({ type: "poll" })).rejects.toThrow("503");
+    const published = changed2.mock.calls.at(-1)![0];
+    expect(published.auth.status).toBe("connected");
+    expect(published.auth.code).toBeUndefined();
   });
   it("pins an offline receiver without fallback and keeps a nonempty tray target across receiving revisions", async () => {
     const f = await fixture();

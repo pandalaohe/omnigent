@@ -215,15 +215,16 @@ export class AnnotationApp {
         : "Saved with a screenshot failure. Explicitly choose Send without screenshot or recapture.",
     );
   }
-  private async list(query: string, cursor: string): Promise<void> {
+  private async list(query: string, cursor?: string): Promise<void> {
     const key = this.currentKey();
     const identity = this.identity()!;
+    const params = new URLSearchParams({ query });
+    if (cursor) params.set("cursor", cursor);
+    params.set("limit", "50");
     const result = record(
-      await this.connection.request(
-        identity,
-        `v1/browser-annotations/sessions?${new URLSearchParams({ query, cursor, limit: "50" })}`,
-        { method: "POST" },
-      ),
+      await this.connection.request(identity, `v1/browser-annotations/sessions?${params}`, {
+        method: "POST",
+      }),
     );
     if (this.currentKey() !== key) throw new Error("Connection changed while refreshing targets.");
     if (
@@ -285,9 +286,14 @@ export class AnnotationApp {
     } else if (type === "poll") {
       if (await this.connection.poll()) {
         this.fullURL = (await this.store.ensure(this.identity()!)).includeFullURL;
-        await this.list("", "");
+        await this.publish();
+        await this.list("");
       }
-    } else if (type === "list") await this.list(string(command.query, 200), string(command.cursor));
+    } else if (type === "list")
+      await this.list(
+        string(command.query, 200),
+        command.cursor === undefined ? undefined : string(command.cursor),
+      );
     else if (type === "target")
       await this.edit(command, (part) => {
         const target = this.known.get(string(command.sessionId, 200));

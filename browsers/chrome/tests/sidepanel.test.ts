@@ -202,6 +202,35 @@ describe("extension panel DOM and API boundaries", () => {
     });
     expect(byId("send").textContent).toBe("Send 1 annotations to Demo · Workstation");
   });
+  it("omits empty cursor on search and refresh and sends More only when next_cursor is present", async () => {
+    const f = await panel();
+    const next = view();
+    f.push(next);
+    byId<HTMLInputElement>("search").value = "Review";
+    f.input(byId("search-form"), "submit");
+    expect(f.send).toHaveBeenCalledWith({
+      type: "panel-command",
+      command: { type: "list", query: "Review" },
+    });
+    f.send.mockClear();
+    f.input(byId("refresh"), "click");
+    expect(f.send).toHaveBeenCalledWith({
+      type: "panel-command",
+      command: { type: "list", query: "Review" },
+    });
+    f.send.mockClear();
+    f.input(byId("more"), "click");
+    expect(f.send).not.toHaveBeenCalled();
+    next.current!.revision++;
+    next.targets = { ...targets(), next_cursor: "cursor-page-2" };
+    f.push(next);
+    expect(byId("more").hidden).toBe(false);
+    f.input(byId("more"), "click");
+    expect(f.send).toHaveBeenCalledWith({
+      type: "panel-command",
+      command: { type: "list", query: "Review", cursor: "cursor-page-2" },
+    });
+  });
   it("keeps Unknown read-only by default, uses a constructed same-server session link and disables unavailable image copies", async () => {
     const f = await panel();
     const next = view();
