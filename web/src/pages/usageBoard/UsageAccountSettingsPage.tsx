@@ -1,5 +1,5 @@
 import { Segmented } from "@/components/ui/segmented";
-import { usageAccountDetailPath, usageAccountSubpagePath, useBoardPath } from "@/lib/boardFrame";
+import { usageAccountDetailPath, usageAccountSubpagePath, useBoardPath } from "./usageBoardLinks";
 // One account's settings. Reached only from its tile: the windows it shows, the
 // renewal countdown, and removing a reported source. Every change applies at
 // once — no save button — and the tile beside the rows is the preview.

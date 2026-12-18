@@ -1,5 +1,4 @@
 import { t } from "./taskBoardText";
-import { boardExitProps, isFramePath } from "@/lib/boardFrame";
 import { Link } from "@/lib/routing";
 import { lazy, Suspense, useState } from "react";
 import { useProjects } from "@/hooks/useConversations";
@@ -48,11 +47,7 @@ export function BoardRequestLink({
   sessionId: string;
   elicitationId: string;
 }) {
-  return (
-    <Link {...boardExitProps()} to={boardSessionLink(sessionId, elicitationId)}>
-      {t("actions.goHandle")}
-    </Link>
-  );
+  return <Link to={boardSessionLink(sessionId, elicitationId)}>{t("actions.goHandle")}</Link>;
 }
 
 export function TaskBoardActions({
@@ -68,7 +63,6 @@ export function TaskBoardActions({
     actions.length || fallbackPrompt === undefined
       ? actions
       : [{ kind: "new-session", label: t("actions.continueNew"), prompt: fallbackPrompt }];
-  const inFrame = isFramePath();
   const [creating, setCreating] = useState(false);
   const modal = useBoardModal();
   const [draft, setDraft] = useState<{ label: string; project: string; prompt: string } | null>(
@@ -86,27 +80,6 @@ export function TaskBoardActions({
       )?.name ?? ""
     );
   };
-  if (inFrame)
-    return available.map((action, index) => {
-      const project = projectName(action);
-      if (action.project && isLoading) {
-        return (
-          <Button key={JSON.stringify([action, index])} size="sm" disabled>
-            {actionLabel ?? action.label}
-          </Button>
-        );
-      }
-      return (
-        <Link
-          key={JSON.stringify([action, index])}
-          to={`/?${new URLSearchParams({ prompt: action.prompt, ...(project ? { project } : {}) })}`}
-          target="_blank"
-          rel="noopener"
-        >
-          {actionLabel ?? action.label}
-        </Link>
-      );
-    });
   return (
     <>
       {available.map((action, index) => (

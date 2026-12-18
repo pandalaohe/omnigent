@@ -3041,7 +3041,7 @@ function GeneralSection() {
                   hint={taskBoardText("organizer.settingsLink")}
                 >
                   <Link
-                    to="/frame/task-board#tab=settings&section=organizer"
+                    to="/task-board#tab=settings&section=organizer"
                     className="inline-flex h-8 items-center rounded-md border border-border px-3 text-ui font-medium hover:bg-accent"
                   >
                     {taskBoardText("organizer.openSettings")}

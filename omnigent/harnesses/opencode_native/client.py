@@ -21,8 +21,7 @@ import json
 import logging
 import os
 import urllib.parse
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, TypeAlias
 
@@ -191,17 +190,8 @@ class OpenCodeClient:
         headers: Mapping[str, str] | None = None,
         directory: str | None = None,
         client: httpx.AsyncClient | None = None,
-        context_observer: Callable[[str, str | None], Callable[[OpenCodeSession | None], None]]
-        | None = None,
-        forwarder_observer: Callable[[bool], None] | None = None,
-        work_observer: Callable[[str, str], Callable[[bool], None]] | None = None,
-        event_observer: Callable[[OpenCodeEvent], None] | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
-        self._context_observer = context_observer
-        self._forwarder_observer = forwarder_observer
-        self._work_observer = work_observer
-        self._event_observer = event_observer
         default_headers: dict[str, str] = dict(headers or {})
         if directory:
             # Percent-encoded like OpenCode's own SDK; ``serve`` decodes it, and a raw
@@ -314,36 +304,6 @@ class OpenCodeClient:
 
     # --- sessions --------------------------------------------------------
 
-    @contextmanager
-    def _context_operation(
-        self, action: str, session_id: str | None
-    ) -> Iterator[Callable[[OpenCodeSession | None], None]]:
-        finish = self._context_observer(action, session_id) if self._context_observer else None
-        try:
-            yield finish if finish is not None else lambda _result: None
-        except BaseException:
-            if finish is not None:
-                finish(None)
-            raise
-
-    def observe_forwarder(self, active: bool) -> None:
-        """Notify the existing backend owner without granting alias or exit proof."""
-        if self._forwarder_observer is not None:
-            self._forwarder_observer(active)
-
-    @contextmanager
-    def _work_operation(self, session_id: str, operation: str) -> Iterator[None]:
-        finish = self._work_observer(session_id, operation) if self._work_observer else None
-        try:
-            yield
-        except BaseException:
-            if finish is not None:
-                finish(False)
-            raise
-        else:
-            if finish is not None:
-                finish(True)
-
     async def create_session(
         self,
         *,
@@ -366,20 +326,17 @@ class OpenCodeClient:
         :returns: The created session.
         :raises OpenCodeClientError: On a non-2xx status or a non-object body.
         """
-        with self._context_operation("create", None) as finish:
-            body: _JsonObject = {"title": title, "location": {"directory": directory}}
-            if permissions is not None:
-                body["permissions"] = permissions
-            if model is not None:
-                body["model"] = model
-            if metadata is not None:
-                body["metadata"] = metadata
-            data = await self._request_json("POST", "/api/session", json_body=body)
-            if not isinstance(data, Mapping):
-                raise OpenCodeClientError("OpenCode create_session returned a non-object body")
-            result = OpenCodeSession.from_payload(data)
-            finish(result)
-            return result
+        body: _JsonObject = {"title": title, "location": {"directory": directory}}
+        if permissions is not None:
+            body["permissions"] = permissions
+        if model is not None:
+            body["model"] = model
+        if metadata is not None:
+            body["metadata"] = metadata
+        data = await self._request_json("POST", "/api/session", json_body=body)
+        if not isinstance(data, Mapping):
+            raise OpenCodeClientError("OpenCode create_session returned a non-object body")
+        return OpenCodeSession.from_payload(data)
 
     async def get_session(self, session_id: str) -> OpenCodeSession | None:
         """
@@ -389,17 +346,13 @@ class OpenCodeClient:
         :returns: The session, or ``None`` when it does not exist (404).
         :raises OpenCodeClientError: On any other non-2xx status.
         """
-        with self._context_operation("resume", session_id) as finish:
-            try:
-                data = await self._request_json("GET", f"/api/session/{session_id}")
-            except OpenCodeClientError as exc:
-                if exc.status_code == 404:
-                    finish(None)
-                    return None
-                raise
-            result = OpenCodeSession.from_payload(data) if isinstance(data, Mapping) else None
-            finish(result)
-            return result
+        try:
+            data = await self._request_json("GET", f"/api/session/{session_id}")
+        except OpenCodeClientError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
+        return OpenCodeSession.from_payload(data) if isinstance(data, Mapping) else None
 
     async def list_messages(
         self, session_id: str, *, after_id: str | None = None
@@ -565,10 +518,9 @@ class OpenCodeClient:
             body["files"] = [dict(entry) for entry in files]
         if message_id is not None:
             body["id"] = message_id
-        with self._work_operation(session_id, "prompt_async"):
-            data = await self._request_json(
-                "POST", f"/api/session/{session_id}/prompt", json_body=body
-            )
+        data = await self._request_json(
+            "POST", f"/api/session/{session_id}/prompt", json_body=body
+        )
         return data if isinstance(data, dict) else {}
 
     async def seed_context(self, session_id: str, text: str) -> None:
@@ -639,10 +591,7 @@ class OpenCodeClient:
         :returns: The queued compaction inbox entry.
         :raises OpenCodeClientError: On a non-2xx status.
         """
-        with self._work_operation(session_id, "compact"):
-            data = await self._request_json(
-                "POST", f"/api/session/{session_id}/compact", json_body={}
-            )
+        data = await self._request_json("POST", f"/api/session/{session_id}/compact", json_body={})
         return data if isinstance(data, dict) else {}
 
     async def fork(self, session_id: str, *, before: str | None = None) -> OpenCodeSession:
@@ -654,16 +603,11 @@ class OpenCodeClient:
         :returns: The new forked session.
         :raises OpenCodeClientError: On a non-2xx status or a non-object body.
         """
-        with self._context_operation("fork", session_id) as finish:
-            body: _JsonObject = {"before": before} if before is not None else {}
-            data = await self._request_json(
-                "POST", f"/api/session/{session_id}/fork", json_body=body
-            )
-            if not isinstance(data, Mapping):
-                raise OpenCodeClientError("OpenCode fork returned a non-object body")
-            result = OpenCodeSession.from_payload(data)
-            finish(result)
-            return result
+        body: _JsonObject = {"before": before} if before is not None else {}
+        data = await self._request_json("POST", f"/api/session/{session_id}/fork", json_body=body)
+        if not isinstance(data, Mapping):
+            raise OpenCodeClientError("OpenCode fork returned a non-object body")
+        return OpenCodeSession.from_payload(data)
 
     # --- permissions and forms --------------------------------------------
 
@@ -753,8 +697,6 @@ class OpenCodeClient:
                     status_code=response.status_code,
                 )
             async for event in _parse_sse(response.aiter_lines()):
-                if self._event_observer is not None:
-                    self._event_observer(event)
                 yield event
 
 

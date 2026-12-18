@@ -287,7 +287,7 @@ function renderWithClient(ui: React.ReactElement, initialHash = "") {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={[`/frame/task-board${initialHash}`]}>{ui}</MemoryRouter>
+      <MemoryRouter initialEntries={[`/task-board${initialHash}`]}>{ui}</MemoryRouter>
     </QueryClientProvider>,
   );
 }
@@ -832,7 +832,7 @@ describe("Task Board Digest S3", () => {
     const client1 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={client1}>
-        <MemoryRouter initialEntries={["/embed/frame/task-board"]}>
+        <MemoryRouter initialEntries={["/embed/task-board"]}>
           <RoutingProvider value={basenamedRouting("/embed")}>
             <TaskBoardAskDetail askId="ask-safe" onSelectTask={vi.fn()} onSelectSession={vi.fn()} />
           </RoutingProvider>
@@ -1344,7 +1344,7 @@ describe("Task Board Digest S3", () => {
       <QueryClientProvider
         client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
       >
-        <MemoryRouter initialEntries={["/frame/task-board?detail=ask%3Aask-blocked#tab=overview"]}>
+        <MemoryRouter initialEntries={["/task-board?detail=ask%3Aask-blocked#tab=overview"]}>
           <TaskBoardRoute />
         </MemoryRouter>
       </QueryClientProvider>,

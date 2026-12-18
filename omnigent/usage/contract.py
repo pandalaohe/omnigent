@@ -317,13 +317,6 @@ class UsageReport(_ReportFields):
         return self
 
 
-class QuotaSourceRejection(BaseModel):
-    last_valid_at: Annotated[_Number, Field(gt=0)] | None = None
-    reason: str | None = Field(
-        default=None, min_length=1, max_length=128, pattern=r"^[^\x00-\x1f\x7f]+$"
-    )
-
-
 class QuotaLockoutRetirement(BaseModel):
     """The publication order of an explicit recovery for one account window."""
 
@@ -512,29 +505,11 @@ class UsageReportV2(_ReportFields):
     pool_relation: PoolRelationClaim | None = None
     account_group: AccountGroupSection | None = None
     route: RouteClaim | None = None
-    quota_source_rejection: QuotaSourceRejection | None = None
     quota_lockout_retirement: QuotaLockoutRetirement | None = None
     pool_admission: PoolAdmissionReport | None = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
     def validate_sections(self) -> UsageReportV2:
-        rejection = self.quota_source_rejection
-        if rejection is not None and (
-            self.model_fields_set
-            & {
-                "windows",
-                "balances",
-                "activity",
-                "pinned_window",
-                "parent_account_id",
-                "pool_relation",
-                "account_group",
-                "route",
-            }
-            or self.status != "available"
-            or (rejection.last_valid_at is not None and rejection.last_valid_at > self.observed_at)
-        ):
-            raise ValueError("a quota source rejection must be a status-only report")
         if (
             self.parent_account_id is not None
             and self.pool_relation is not None
@@ -656,7 +631,6 @@ class UsageAccountView(BaseModel):
     renews_at: float | None = None
     state: str
     reason: str | None = None
-    quota_source_rejection: QuotaSourceRejection | None = None
     deciding_window: str | None = None
     pace_pct: float | None = None
     read_at: float | None = None

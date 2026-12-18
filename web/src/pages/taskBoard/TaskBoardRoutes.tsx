@@ -32,7 +32,6 @@ import { PaneResizeHandle } from "@/components/PaneResizeHandle";
 import { Segmented } from "@/components/ui/segmented";
 import { Spinner } from "@/components/ui/spinner";
 import { showToast } from "@/components/ui/toast";
-import { boardExitProps } from "@/lib/boardFrame";
 import { taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Link } from "@/lib/routing";
@@ -1575,9 +1574,7 @@ export function TaskBoardRoutes({
           <section className="tb-empty">
             <h2>{t("board.empty")}</h2>
             <p>{t("sources.empty")}</p>
-            <Link {...boardExitProps()} to="/settings/general#task-board-settings">
-              {t("sources.openSettings")}
-            </Link>
+            <Link to="/settings/general#task-board-settings">{t("sources.openSettings")}</Link>
           </section>
         ) : (
           <div

@@ -504,8 +504,9 @@
 .tb-docs-file-row {
   width: 100%;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 3px 6px;
   padding: 5px 7px;
   border-radius: 6px;
   font-size: 12.5px;
@@ -543,8 +544,8 @@
 }
 
 .tb-docs-file-name {
-  min-width: 0;
-  flex: 1;
+  min-width: min(130px, 100%);
+  flex: 1 1 130px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -552,12 +553,14 @@
 
 .tb-docs-file-meta {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  max-width: 100%;
   font-size: 11px;
   color: var(--muted-foreground);
   font-variant-numeric: tabular-nums;
-  flex: none;
+  flex: 0 1 auto;
 }
 
 .tb-docs-more {

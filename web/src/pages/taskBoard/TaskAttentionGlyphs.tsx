@@ -134,7 +134,10 @@ export function TaskBoardNavBadge({ isTaskBoardPage }: { isTaskBoardPage: boolea
 
 function TaskBoardNavBadgeBody({ isTaskBoardPage }: { isTaskBoardPage: boolean }) {
   const [preferences] = useBoardPreferences();
-  const tasksQuery = useTaskBoardData();
+  // TaskBoardPage owns which feeds load per tab (e.g. Overview/Documents skip full lists);
+  // read the shared cache on-board and poll only while navigating elsewhere.
+  const fetchOffBoard = !isTaskBoardPage;
+  const tasksQuery = useTaskBoardData(fetchOffBoard);
   const sessionsQuery = useQuery<{ rows: BoardSession[]; startedAt: number }>({
     queryKey: ["taskBoard", "sessions"],
     queryFn: async () => {
@@ -143,10 +146,11 @@ function TaskBoardNavBadgeBody({ isTaskBoardPage }: { isTaskBoardPage: boolean }
       const payload = (await response.json()) as { data?: BoardSession[] };
       return { rows: payload.data ?? [], startedAt: performance.now() };
     },
+    enabled: fetchOffBoard,
     staleTime: 60_000,
     retry: false,
   });
-  const attentionList = useAttentionList(undefined, undefined, true);
+  const attentionList = useAttentionList(undefined, undefined, fetchOffBoard);
   const sessions = sessionsQuery.data?.rows ?? [];
   const prompts = useBoardPromptSessions(sessions);
   const attention = boardAttention(

@@ -821,7 +821,7 @@ it("ignores archived session questions and shows recent near-context facts", () 
   const { rerender } = render(mountRows(boardAttention([task], [], new Set()).waiting));
   expect(screen.queryByRole("link")).toBeNull();
   const oldPath = window.location.pathname;
-  window.history.replaceState({}, "", "/frame/task-board");
+  window.history.replaceState({}, "", "/task-board");
   try {
     rerender(
       mountRows(
@@ -843,8 +843,6 @@ it("ignores archived session questions and shows recent near-context facts", () 
     );
     const link = screen.getByRole("link", { name: /Go to request/ });
     expect(link.getAttribute("href")).toBe("/c/session?elicitation=native-q");
-    expect(link.getAttribute("target")).toBe("_blank");
-    expect(link.getAttribute("rel")).toBe("noopener");
   } finally {
     window.history.replaceState({}, "", oldPath);
   }
@@ -1207,7 +1205,6 @@ it("honours Usage board hidden switches, omits windowless/disabled accounts, and
       display_name: "Cline Pass",
       freshness: "old",
       state: "paused",
-      quota_source_rejection: { last_valid_at: null, reason: "Account balance depleted" },
       windows: staleWin,
     },
   ];

@@ -1,5 +1,5 @@
 import { Link, useLocation } from "@/lib/routing";
-import { clearUsagePool, useBoardPath } from "@/lib/boardFrame";
+import { clearUsagePool, useBoardPath } from "./usageBoardLinks";
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import {
   analysisValueText,

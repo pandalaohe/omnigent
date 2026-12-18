@@ -15254,47 +15254,6 @@
         "title": "QuotaReportWindow",
         "type": "object"
       },
-      "QuotaSourceRejection": {
-        "properties": {
-          "last_valid_at": {
-            "anyOf": [
-              {
-                "anyOf": [
-                  {
-                    "format": "double",
-                    "type": "number"
-                  },
-                  {
-                    "format": "int64",
-                    "type": "integer"
-                  }
-                ],
-                "gt": 0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Last Valid At"
-          },
-          "reason": {
-            "anyOf": [
-              {
-                "maxLength": 128,
-                "minLength": 1,
-                "pattern": "^[^\\x00-\\x1f\\x7f]+$",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Reason"
-          }
-        },
-        "title": "QuotaSourceRejection",
-        "type": "object"
-      },
       "ReadStatePutRequest": {
         "additionalProperties": false,
         "description": "Request body for `PUT /v1/sessions/{session_id}/read-state`.\n\nSets the *calling user's* read tracking for one session. Mirrors the\ntwo values the web client keeps per session: a \"last seen\" wall-clock\nbaseline (seconds since epoch) and an explicit \"marked unread\"\noverride. The unread dot shows when `updated_at > last_seen` and the\nsession is finished; `unread` separately pins the override so the\nthread the user is *viewing* (or a running one) still surfaces the dot\nwhere the automatic \"seen\" logic would otherwise suppress it.",
@@ -29730,16 +29689,6 @@
             ],
             "title": "Product"
           },
-          "quota_source_rejection": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/QuotaSourceRejection"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "read_at": {
             "anyOf": [
               {
@@ -31538,6 +31487,18 @@
       },
       "UsagePoolSpendView": {
         "properties": {
+          "board": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Board"
+          },
           "d30": {
             "$ref": "#/components/schemas/UsagePoolSpendAmount"
           },
@@ -47290,52 +47251,6 @@
                               }
                             ]
                           },
-                          "quota_source_rejection": {
-                            "anyOf": [
-                              {
-                                "properties": {
-                                  "last_valid_at": {
-                                    "anyOf": [
-                                      {
-                                        "anyOf": [
-                                          {
-                                            "type": "number"
-                                          },
-                                          {
-                                            "type": "integer"
-                                          }
-                                        ],
-                                        "gt": 0
-                                      },
-                                      {
-                                        "type": "null"
-                                      }
-                                    ],
-                                    "title": "Last Valid At"
-                                  },
-                                  "reason": {
-                                    "anyOf": [
-                                      {
-                                        "maxLength": 128,
-                                        "minLength": 1,
-                                        "pattern": "^[^\\x00-\\x1f\\x7f]+$",
-                                        "type": "string"
-                                      },
-                                      {
-                                        "type": "null"
-                                      }
-                                    ],
-                                    "title": "Reason"
-                                  }
-                                },
-                                "title": "QuotaSourceRejection",
-                                "type": "object"
-                              },
-                              {
-                                "type": "null"
-                              }
-                            ]
-                          },
                           "renews_at": {
                             "anyOf": [
                               {
@@ -49743,52 +49658,6 @@
                           }
                         ]
                       },
-                      "quota_source_rejection": {
-                        "anyOf": [
-                          {
-                            "properties": {
-                              "last_valid_at": {
-                                "anyOf": [
-                                  {
-                                    "anyOf": [
-                                      {
-                                        "type": "number"
-                                      },
-                                      {
-                                        "type": "integer"
-                                      }
-                                    ],
-                                    "gt": 0
-                                  },
-                                  {
-                                    "type": "null"
-                                  }
-                                ],
-                                "title": "Last Valid At"
-                              },
-                              "reason": {
-                                "anyOf": [
-                                  {
-                                    "maxLength": 128,
-                                    "minLength": 1,
-                                    "pattern": "^[^\\x00-\\x1f\\x7f]+$",
-                                    "type": "string"
-                                  },
-                                  {
-                                    "type": "null"
-                                  }
-                                ],
-                                "title": "Reason"
-                              }
-                            },
-                            "title": "QuotaSourceRejection",
-                            "type": "object"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
                       "renews_at": {
                         "anyOf": [
                           {
@@ -50526,6 +50395,40 @@
             "schema": {
               "default": "UTC",
               "title": "Tz",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "const": "board",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Include"
+            }
+          },
+          {
+            "in": "query",
+            "name": "money_range",
+            "required": false,
+            "schema": {
+              "default": "d7",
+              "enum": [
+                "today",
+                "h24",
+                "d7",
+                "d30",
+                "d90"
+              ],
+              "title": "Money Range",
               "type": "string"
             }
           }

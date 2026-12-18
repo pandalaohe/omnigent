@@ -34,9 +34,6 @@ class _RecordingServerClient:
 class _FakeOpenCodeClient:
     """Fake v2 OpenCode client: one event batch per SSE connection."""
 
-    def observe_forwarder(self, active: bool) -> None:
-        pass
-
     def __init__(self) -> None:
         self.messages: list[dict[str, Any]] = []
         self.message_snapshots: list[list[dict[str, Any]]] = []

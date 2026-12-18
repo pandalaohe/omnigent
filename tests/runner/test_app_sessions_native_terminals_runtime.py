@@ -4795,23 +4795,16 @@ async def test_codex_discover_thread_and_forward_marks_its_pane_for_replacement(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("forwarder", ["discovery", "known_thread"])
-@pytest.mark.parametrize("inventory_mode", ["enabled", "disabled", "restart-before-binding"])
-async def test_codex_forwarder_client_close_keeps_backend_visible_on_second_cancel(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, forwarder: str, inventory_mode: str
+async def test_codex_forwarder_client_close_tears_down_backend_on_second_cancel(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, forwarder: str
 ) -> None:
     from omnigent.harnesses.codex_native import forwarder as codex_forwarder
     from omnigent.runner.native import orchestration
 
     entered, close_client, wait_thread = asyncio.Event(), asyncio.Event(), asyncio.Event()
     closed: list[str] = []
-    metadata_reads: list[int] = []
 
     class _Client:
-        @property
-        def resident_connection_generation(self):
-            metadata_reads.append(3)
-            return 3
-
         async def close(self) -> None:
             entered.set()
             try:
@@ -4834,7 +4827,6 @@ async def test_codex_forwarder_client_close_keeps_backend_visible_on_second_canc
     backend = _Backend()
     session_id = "closing_client"
     monkeypatch.setattr(orchestration, "_AUTO_CODEX_APP_SERVERS", {session_id: backend})
-    monkeypatch.setattr(orchestration, "_CODEX_INVENTORY_CLIENTS", {}, raising=False)
     monkeypatch.setattr(codex_forwarder, "wait_for_thread_started", wait)
     monkeypatch.setattr(codex_forwarder, "supervise_forwarder", wait)
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://server.test")
@@ -4846,12 +4838,6 @@ async def test_codex_forwarder_client_close_keeps_backend_visible_on_second_canc
         "app_server": backend,
     }
     client = _Client()
-    incarnation_id = backend.resident_incarnation_id if inventory_mode != "disabled" else None
-    if inventory_mode == "restart-before-binding":
-        backend.resident_incarnation_id = "restarted-backend"
-    orchestration._bind_codex_inventory_client(
-        session_id, backend, client, incarnation_id=incarnation_id
-    )
     if forwarder == "discovery":
         operation = orchestration._codex_discover_thread_and_forward(
             **common,
@@ -4869,20 +4855,8 @@ async def test_codex_forwarder_client_close_keeps_backend_visible_on_second_canc
     task = asyncio.create_task(operation)
     try:
         await asyncio.wait_for(wait_thread.wait(), timeout=1)
-        if inventory_mode == "disabled":
-            assert not orchestration._CODEX_INVENTORY_CLIENTS
-            assert not metadata_reads
-        before_close = orchestration.native_backend_resident_inventory()
-        assert before_close.owners[0].transport_generation == (
-            3 if inventory_mode == "enabled" else None
-        )
         task.cancel()
         await asyncio.wait_for(entered.wait(), timeout=1)
-        snapshot = orchestration.native_backend_resident_inventory()
-        assert len(snapshot.owners) == 1
-        assert snapshot.owners[0].closing
-        assert snapshot.owners[0].transport_generation is None
-        assert not orchestration._CODEX_INVENTORY_CLIENTS
         task.cancel()
     finally:
         close_client.set()
@@ -4890,14 +4864,7 @@ async def test_codex_forwarder_client_close_keeps_backend_visible_on_second_canc
         with pytest.raises(asyncio.CancelledError):
             await task
     assert closed == ["client", "backend"]
-    assert not orchestration.native_backend_resident_inventory().exit_coverage_complete
     assert not orchestration._CLOSING_NATIVE_BACKENDS
-    assert any(
-        owner.incarnation_id == backend.resident_incarnation_id
-        and owner.closing
-        and not owner.exit_confirmed
-        for owner in orchestration.native_backend_resident_inventory().owners
-    )
 
 
 async def test_codex_discover_thread_and_forward_cleans_up_on_discovery_failure(
@@ -6594,7 +6561,6 @@ async def test_codex_tui_recovery_preserves_live_control_plane(
     monkeypatch.setattr(native, "_AUTO_CODEX_APP_SERVERS", {session_id: fake_server})
     monkeypatch.setattr(native, "_AUTO_OPENCODE_SERVERS", {})
     monkeypatch.setattr(native, "_CLOSING_NATIVE_BACKENDS", {})
-    inventory = native.native_backend_resident_inventory()
     monkeypatch.setitem(native._AUTO_FORWARDER_TASKS, session_id, forwarder)
     monkeypatch.setattr(native, "_codex_native_launch_config", AsyncMock(return_value=config))
     cancel = AsyncMock()
@@ -6627,7 +6593,6 @@ async def test_codex_tui_recovery_preserves_live_control_plane(
         assert launch.await_args.kwargs["app_server"] is fake_server
         assert launch.await_args.kwargs["thread_id"] == thread_id
         assert launch.await_args.kwargs["bridge_dir"] == bridge_dir
-        assert native.native_backend_resident_inventory() == inventory
     finally:
         forwarder.cancel()
         with contextlib.suppress(asyncio.CancelledError):

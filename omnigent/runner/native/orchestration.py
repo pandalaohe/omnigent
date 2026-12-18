@@ -85,7 +85,6 @@ from omnigent.host.harness_startup import (
     env_wrapper_command,
     env_wrapper_environment,
 )
-from omnigent.host.recovery import RuntimeObservation
 from omnigent.inference_config import ModelNotAllowedError
 from omnigent.inner.terminal import build_terminal_os_env_spec, terminal_pane_environment
 from omnigent.models.model_override import validate_model_override
@@ -140,7 +139,6 @@ from omnigent.runner.session_instructions import latest_session_instructions
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.session_default_modes import CLAUDE_FAST_MODE_SETTINGS, SPEED_TIER_LABEL_KEY
 from omnigent.spec.types import AgentSpec
-from omnigent.startup_protocol import SourceEvidenceV2
 
 _logger = logging.getLogger("omnigent.runner.app")
 
@@ -849,35 +847,6 @@ _NativeBackendHarness = Literal["codex-native", "opencode-native"]
 
 
 @dataclasses.dataclass(frozen=True)
-class NativeBackendResidentSnapshot:
-    """An owned backend, independent of auxiliary terminals.
-
-    Session ids cover known backend associations only. Internal thread aliases
-    and unregistered external backends are not covered by this inventory.
-    Process exit alone does not confirm descendants or restore complete coverage.
-    """
-
-    incarnation_id: str
-    harness: _NativeBackendHarness
-    session_ids: tuple[str, ...]
-    registered: bool
-    closing: bool
-    process_exit_confirmed: bool
-    exit_confirmed: bool
-    aliases_complete: bool = False
-    transport_generation: int | None = None
-
-
-@dataclasses.dataclass(frozen=True)
-class NativeBackendInventorySnapshot:
-    """Native owners including starts and closes, with boot-scoped exit coverage."""
-
-    owners: tuple[NativeBackendResidentSnapshot, ...]
-    exit_coverage_complete: bool
-    aliases_complete: bool = False
-
-
-@dataclasses.dataclass(frozen=True)
 class _ClosingNativeBackend:
     incarnation_id: str
     session_id: str
@@ -887,410 +856,6 @@ class _ClosingNativeBackend:
 
 _CLOSING_NATIVE_BACKENDS: dict[object, _ClosingNativeBackend] = {}
 _STARTING_NATIVE_BACKENDS: dict[object, tuple[str, _NativeBackendHarness, _NativeBackend]] = {}
-_native_backend_exit_coverage_complete = True
-
-# Immutable evidence only: closing a backend must not keep SDK/process handles alive.
-_RETIRED_NATIVE_CONTEXTS: list[SourceEvidenceV2] = []
-_native_context_history_overflow = False
-_RETIRED_NATIVE_OWNERS: dict[tuple[_NativeBackendHarness, str], NativeBackendResidentSnapshot] = {}
-_MAX_RETIRED_NATIVE_OWNERS = 1000
-
-
-def native_context_source_v2(session_id: str) -> SourceEvidenceV2 | None:
-    return native_context_work_snapshot_v2(session_id)[0]
-
-
-def native_context_work_snapshot_v2(
-    session_id: str,
-) -> tuple[SourceEvidenceV2 | None, tuple[RuntimeObservation, ...]]:
-    """Sample backend work members, not startup reservations or capacity units."""
-    from omnigent.harnesses.codex_native.app_server import CodexNativeAppServer
-    from omnigent.harnesses.opencode_native.app_server import OpenCodeNativeServer
-    from omnigent.startup_protocol import UnresolvedContextV2, native_context_scope_v2
-
-    backends: list[_NativeBackend] = []
-    registered = _AUTO_OPENCODE_SERVERS.get(session_id)
-    if registered is not None:
-        backends.append(registered)
-    codex = _AUTO_CODEX_APP_SERVERS.get(session_id)
-    if codex is not None:
-        backends.append(codex)
-    backends.extend(
-        backend
-        for name, harness, backend in _STARTING_NATIVE_BACKENDS.values()
-        if name == session_id and harness in {"opencode-native", "codex-native"}
-    )
-    backends.extend(
-        row.backend
-        for row in _CLOSING_NATIVE_BACKENDS.values()
-        if row.session_id == session_id and row.harness in {"opencode-native", "codex-native"}
-    )
-    sources = []
-    observations = []
-    for backend in {id(b): b for b in backends}.values():
-        if isinstance(backend, CodexNativeAppServer):
-            source, row = backend.context_work_snapshot_v2(session_id)
-            if _AUTO_CODEX_APP_SERVERS.get(session_id) is not backend:
-                source = source.model_copy(
-                    update={"work_bindings": None, "age_upper_bound_s": None}
-                )
-                row = None
-            if row is not None:
-                observations.append(row)
-            sources.append(source)
-        elif isinstance(backend, OpenCodeNativeServer):
-            source, row = backend.context_work_snapshot_v2(session_id)
-            if _AUTO_OPENCODE_SERVERS.get(session_id) is not backend:
-                source = source.model_copy(
-                    update={"work_bindings": None, "age_upper_bound_s": None}
-                )
-                row = None
-            if row is not None:
-                observations.append(row)
-            sources.append(source)
-    sources.extend(
-        source.model_copy(update={"work_bindings": None, "age_upper_bound_s": None})
-        for source in _RETIRED_NATIVE_CONTEXTS
-        if source.scope.owner_id == session_id
-    )
-    gaps = [
-        UnresolvedContextV2(
-            candidate=owner.incarnation_id, reason="native_predecessor_exit_unconfirmed"
-        )
-        for owner in _RETIRED_NATIVE_OWNERS.values()
-        if session_id in owner.session_ids
-    ]
-    if not _native_backend_exit_coverage_complete:
-        gaps.append(
-            UnresolvedContextV2(candidate=None, reason="native_owner_exit_coverage_incomplete")
-        )
-    if not sources and not gaps:
-        return None, ()
-    current = (
-        sources[0]
-        if sources
-        else SourceEvidenceV2(
-            scope=native_context_scope_v2(session_id),
-            producer_incarnation=None,
-            coverage="unsupported",
-            contexts=(),
-            unresolved=tuple(gaps[:999]),
-            membership_revision=None,
-            context_revision=None,
-            work_revision=None,
-            revision_authority="observation_only",
-            age_upper_bound_s=None,
-            work_bindings=None,
-        )
-    )
-    unresolved = [*current.unresolved, *gaps] if sources else gaps
-    for source in sources[1:]:
-        if len(unresolved) + len(source.contexts) + len(source.unresolved) > 1000:
-            return current.model_copy(
-                update={
-                    "contexts": (),
-                    "work_bindings": None,
-                    "age_upper_bound_s": None,
-                    "unresolved": (
-                        UnresolvedContextV2(candidate=None, reason="context_history_budget"),
-                    ),
-                }
-            ), ()
-        unresolved.extend(source.unresolved)
-        unresolved.extend(
-            UnresolvedContextV2(
-                candidate=row.key.context_incarnation, reason="other_backend_unreconciled"
-            )
-            for row in source.contexts
-        )
-    if _native_context_history_overflow or len(unresolved) > 1000:
-        return current.model_copy(
-            update={
-                "contexts": (),
-                "work_bindings": None,
-                "age_upper_bound_s": None,
-                "unresolved": (
-                    UnresolvedContextV2(candidate=None, reason="context_history_budget"),
-                ),
-            }
-        ), ()
-    linked = {binding.context for binding in current.work_bindings or ()}
-    unresolved.extend(
-        UnresolvedContextV2(
-            candidate=record.key.context_incarnation,
-            reason="context_work_association_unconfirmed",
-        )
-        for record in current.contexts
-        if record.key not in linked
-    )
-    if len(unresolved) > 1000:
-        unresolved = [
-            *unresolved[:999],
-            UnresolvedContextV2(candidate=None, reason="context_work_association_reason_budget"),
-        ]
-    return current.model_copy(update={"unresolved": tuple(unresolved)}), tuple(observations)
-
-
-@dataclasses.dataclass(frozen=True)
-class _CodexInventoryClient:
-    incarnation_id: str
-    backend: CodexNativeAppServer
-    client: CodexAppServerClient
-    generation: int
-
-
-_CODEX_INVENTORY_CLIENTS: dict[int, _CodexInventoryClient] = {}
-
-
-def _bind_codex_inventory_client(
-    session_id: str,
-    backend: CodexNativeAppServer | None,
-    client: CodexAppServerClient | None,
-    *,
-    incarnation_id: str | None = None,
-) -> None:
-    """Observe the forwarder's existing client without taking over its lifecycle."""
-    from omnigent.harnesses.codex_native.app_server import (
-        CodexAppServerClient,
-        CodexNativeAppServer,
-    )
-
-    if (
-        isinstance(backend, CodexNativeAppServer)
-        and isinstance(client, CodexAppServerClient)
-        and _AUTO_CODEX_APP_SERVERS.get(session_id) is backend
-    ):
-        backend.bind_context_client(client)
-    if (
-        incarnation_id is None
-        or backend is None
-        or client is None
-        or _AUTO_CODEX_APP_SERVERS.get(session_id) is not backend
-        or backend.resident_incarnation_id != incarnation_id
-    ):
-        return
-    generation = getattr(client, "resident_connection_generation", None)
-    if type(generation) is int:
-        _CODEX_INVENTORY_CLIENTS[id(backend)] = _CodexInventoryClient(
-            incarnation_id, backend, client, generation
-        )
-
-
-def native_backend_resident_inventory() -> NativeBackendInventorySnapshot:
-    """Read registered, starting and unconfirmed closing owners without I/O."""
-    owners: dict[str, tuple[_NativeBackendHarness, _NativeBackend, set[str], bool, bool]] = {}
-    registries: tuple[tuple[_NativeBackendHarness, Mapping[str, _NativeBackend]], ...] = (
-        ("codex-native", _AUTO_CODEX_APP_SERVERS),
-        ("opencode-native", _AUTO_OPENCODE_SERVERS),
-    )
-    for harness, registry in registries:
-        for session_id, backend in registry.items():
-            key = backend.resident_incarnation_id
-            if key not in owners:
-                owners[key] = (harness, backend, set(), True, False)
-            elif owners[key][0] != harness or owners[key][1] is not backend:
-                return NativeBackendInventorySnapshot((), False)
-            owners[key][2].add(session_id)
-    for session_id, harness, backend in _STARTING_NATIVE_BACKENDS.values():
-        key = backend.resident_incarnation_id
-        if key in owners:
-            if owners[key][0] != harness or owners[key][1] is not backend:
-                return NativeBackendInventorySnapshot((), False)
-            owners[key][2].add(session_id)
-        else:
-            owners[key] = (harness, backend, {session_id}, False, False)
-    for owner in _CLOSING_NATIVE_BACKENDS.values():
-        key = owner.incarnation_id
-        if key in owners:
-            harness, backend, sessions, registered, _closing = owners[key]
-            if harness != owner.harness or backend is not owner.backend:
-                return NativeBackendInventorySnapshot((), False)
-            owners[key] = (harness, backend, sessions, registered, True)
-            sessions.add(owner.session_id)
-        else:
-            owners[key] = (owner.harness, owner.backend, {owner.session_id}, False, True)
-    snapshots = []
-    for key, (harness, backend, sessions, registered, closing) in owners.items():
-        binding = _CODEX_INVENTORY_CLIENTS.get(id(backend))
-        transport_generation = None
-        if (
-            harness == "codex-native"
-            and registered
-            and not closing
-            and not backend.process_exit_confirmed
-            and not backend.exit_confirmed
-            and binding is not None
-            and binding.backend is backend
-            and binding.incarnation_id == key == backend.resident_incarnation_id
-            and binding.client.resident_connection_generation == binding.generation
-        ):
-            transport_generation = binding.generation
-        snapshots.append(
-            NativeBackendResidentSnapshot(
-                incarnation_id=key,
-                harness=harness,
-                session_ids=tuple(sorted(sessions)),
-                registered=registered,
-                closing=closing,
-                process_exit_confirmed=(
-                    key == backend.resident_incarnation_id and backend.process_exit_confirmed
-                ),
-                exit_confirmed=key == backend.resident_incarnation_id and backend.exit_confirmed,
-                transport_generation=transport_generation,
-            )
-        )
-    positions = {
-        (owner.harness, owner.incarnation_id): index for index, owner in enumerate(snapshots)
-    }
-    for key, retired in _RETIRED_NATIVE_OWNERS.items():
-        if (index := positions.get(key)) is None:
-            snapshots.append(retired)
-        else:
-            current = snapshots[index]
-            snapshots[index] = dataclasses.replace(
-                current,
-                session_ids=tuple(sorted(set(current.session_ids) | set(retired.session_ids))),
-                closing=True,
-                exit_confirmed=False,
-                transport_generation=None,
-            )
-    return NativeBackendInventorySnapshot(tuple(snapshots), _native_backend_exit_coverage_complete)
-
-
-@dataclasses.dataclass(frozen=True)
-class NativeBackendThreadInventorySnapshot:
-    """Loaded IDs aligned with current owners; None is unknown, () is observed empty."""
-
-    inventory: NativeBackendInventorySnapshot
-    thread_ids: tuple[tuple[str, ...] | None, ...]
-    context_coverage_complete: bool = False
-
-
-async def prepare_native_backend_thread_inventory(
-    *, timeout_s: float = 5.0
-) -> Callable[[], NativeBackendThreadInventorySnapshot]:
-    """Read retained clients and return a synchronous final reconciliation.
-
-    Sample the returned reader after other sources finish awaiting. Loaded IDs
-    are vendor evidence, not independent-context, fresh-revision or alias proof.
-    """
-    selected = native_backend_resident_inventory()
-
-    def binding_for(owner: NativeBackendResidentSnapshot) -> _CodexInventoryClient | None:
-        if owner.transport_generation is None or not owner.session_ids:
-            return None
-        backend = _AUTO_CODEX_APP_SERVERS.get(owner.session_ids[0])
-        binding = _CODEX_INVENTORY_CLIENTS.get(id(backend))
-        if (
-            binding is not None
-            and binding.backend is backend
-            and binding.incarnation_id == owner.incarnation_id
-            and binding.generation == owner.transport_generation
-            and binding.client.resident_connection_generation == binding.generation
-            and all(_AUTO_CODEX_APP_SERVERS.get(key) is backend for key in owner.session_ids)
-        ):
-            return binding
-        return None
-
-    candidates = {
-        owner.incarnation_id: (owner, binding)
-        for owner in selected.owners
-        if (binding := binding_for(owner)) is not None
-    }
-    reads: dict[str, tuple[tuple[str, ...], int]] = {}
-    pending = iter(candidates.values())
-
-    async def read_owners() -> None:
-        for owner, binding in pending:
-            if (
-                binding_for(owner) is not binding
-                or owner not in native_backend_resident_inventory().owners
-            ):
-                continue
-            try:
-                ids = await binding.client.read_loaded_thread_ids(timeout_s=timeout_s)
-            except (ConnectionError, RuntimeError, TimeoutError):
-                continue
-            if ids is not None:
-                revision = getattr(binding.client, "resident_thread_observation_revision", None)
-                if type(revision) is int and revision >= 0:
-                    reads[owner.incarnation_id] = (ids, revision)
-
-    if 0 < timeout_s <= 5.0:
-        try:
-            async with asyncio.timeout(timeout_s), asyncio.TaskGroup() as workers:
-                for _ in range(min(4, len(candidates))):
-                    workers.create_task(read_owners())
-        except TimeoutError:
-            pass
-
-    def reconcile() -> NativeBackendThreadInventorySnapshot:
-        current = native_backend_resident_inventory()
-        thread_ids = tuple(
-            read[0]
-            if (
-                (candidate := candidates.get(owner.incarnation_id)) is not None
-                and candidate[0] == owner
-                and binding_for(owner) is candidate[1]
-                and (read := reads.get(owner.incarnation_id)) is not None
-                and type(
-                    revision := getattr(
-                        candidate[1].client, "resident_thread_observation_revision", None
-                    )
-                )
-                is int
-                and revision == read[1]
-            )
-            else None
-            for owner in current.owners
-        )
-        return NativeBackendThreadInventorySnapshot(current, thread_ids)
-
-    return reconcile
-
-
-async def read_native_backend_thread_inventory(
-    *, timeout_s: float = 5.0
-) -> NativeBackendThreadInventorySnapshot:
-    """Read native evidence when no other sources need to await before returning."""
-    return (await prepare_native_backend_thread_inventory(timeout_s=timeout_s))()
-
-
-def _native_owner_sessions(
-    session_id: str, harness: _NativeBackendHarness, backend: _NativeBackend
-) -> tuple[str, ...]:
-    registry = _AUTO_CODEX_APP_SERVERS if harness == "codex-native" else _AUTO_OPENCODE_SERVERS
-    return tuple(
-        sorted({session_id} | {name for name, current in registry.items() if current is backend})[
-            :1000
-        ]
-    )
-
-
-def _retain_native_owner(
-    harness: _NativeBackendHarness,
-    backend: _NativeBackend,
-    incarnation: str,
-    known_sessions: tuple[str, ...],
-) -> None:
-    global _native_backend_exit_coverage_complete
-    _native_backend_exit_coverage_complete = False
-    key = (harness, incarnation)
-    previous = _RETIRED_NATIVE_OWNERS.get(key)
-    if previous is None and len(_RETIRED_NATIVE_OWNERS) >= _MAX_RETIRED_NATIVE_OWNERS:
-        return
-    sessions = set(known_sessions) | (set(previous.session_ids) if previous is not None else set())
-    _RETIRED_NATIVE_OWNERS[key] = NativeBackendResidentSnapshot(
-        incarnation,
-        harness,
-        tuple(sorted(sessions)[:1000]),
-        registered=False,
-        closing=True,
-        process_exit_confirmed=(
-            incarnation == backend.resident_incarnation_id and backend.process_exit_confirmed
-        ),
-        exit_confirmed=False,
-    )
 
 
 async def _start_native_backend(
@@ -1301,24 +866,6 @@ async def _start_native_backend(
     _STARTING_NATIVE_BACKENDS[token] = (session_id, harness, backend)
     try:
         await backend.start()
-        registered = (
-            _AUTO_CODEX_APP_SERVERS if harness == "codex-native" else _AUTO_OPENCODE_SERVERS
-        ).get(session_id)
-        if registered is not None and registered is not backend:
-            _retain_native_owner(
-                harness,
-                registered,
-                registered.resident_incarnation_id,
-                _native_owner_sessions(session_id, harness, registered),
-            )
-    except BaseException:
-        _retain_native_owner(
-            harness,
-            backend,
-            backend.resident_incarnation_id,
-            _native_owner_sessions(session_id, harness, backend),
-        )
-        raise
     finally:
         _STARTING_NATIVE_BACKENDS.pop(token, None)
 
@@ -1330,11 +877,8 @@ async def _close_native_backend(
     *,
     close_client: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
-    """Keep an in-flight close visible; remember unknown exit without retaining owners."""
-    global _native_context_history_overflow
+    """Track in-flight native backend closes cleanly without retaining retired owners."""
     incarnation_id = backend.resident_incarnation_id
-    known_sessions = _native_owner_sessions(session_id, harness, backend)
-    _CODEX_INVENTORY_CLIENTS.pop(id(backend), None)
     close_backend = backend.close()
     token = object()
     _CLOSING_NATIVE_BACKENDS[token] = _ClosingNativeBackend(
@@ -1351,34 +895,6 @@ async def _close_native_backend(
             else:
                 close_backend.close()
     finally:
-        if incarnation_id != backend.resident_incarnation_id or not backend.exit_confirmed:
-            _retain_native_owner(harness, backend, incarnation_id, known_sessions)
-        if harness in {"opencode-native", "codex-native"}:
-            from omnigent.harnesses.codex_native.app_server import CodexNativeAppServer
-            from omnigent.harnesses.opencode_native.app_server import OpenCodeNativeServer
-
-            if isinstance(backend, (OpenCodeNativeServer, CodexNativeAppServer)):
-                source = backend.context_source_v2(session_id)
-                previous = next(
-                    (
-                        index
-                        for index, row in enumerate(_RETIRED_NATIVE_CONTEXTS)
-                        if (row.scope, row.producer_incarnation)
-                        == (source.scope, source.producer_incarnation)
-                    ),
-                    None,
-                )
-                if previous is not None:
-                    _RETIRED_NATIVE_CONTEXTS[previous] = source
-                elif (
-                    len(_RETIRED_NATIVE_CONTEXTS) < 1000
-                    and sum(len(row.contexts) for row in _RETIRED_NATIVE_CONTEXTS)
-                    + len(source.contexts)
-                    <= 1000
-                ):
-                    _RETIRED_NATIVE_CONTEXTS.append(source)
-                else:
-                    _native_context_history_overflow = True
         _CLOSING_NATIVE_BACKENDS.pop(token, None)
 
 
@@ -8261,7 +7777,6 @@ async def _codex_discover_thread_and_forward(
     sign_in_recorded = False
     cancelled = False
     try:
-        _bind_codex_inventory_client(session_id, app_server, event_client)
         while True:
             try:
                 if login_required or startup_pending_recorded:
@@ -8650,7 +8165,6 @@ async def _codex_forward_known_thread(
     owner = _track_codex_forwarder(session_id, subagent_router, turn_router, terminal_instance)
     cancelled = False
     try:
-        _bind_codex_inventory_client(session_id, app_server, client)
         server_url = _required_runner_env("RUNNER_SERVER_URL")
         auth_factory = await asyncio.to_thread(_make_auth_token_factory)
         auth_token = await asyncio.to_thread(auth_factory) if auth_factory is not None else None

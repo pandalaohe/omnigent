@@ -3,6 +3,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as IdentityModule from "@/lib/identity";
+import { getCurrentUserId } from "@/lib/identity";
+import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import { ApiError } from "@/lib/sessionsApi";
 import {
@@ -1421,8 +1423,13 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
       return Response.json({});
     });
 
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     clients.push(client);
+    const scope = JSON.stringify([
+      getOmnigentServerIdentity() ?? `mount:${getOmnigentHostGeneration()}`,
+      "/",
+      getCurrentUserId(),
+    ]);
     client.setQueryData(["taskBoard", "list"], {
       tasks: [task, waitingTask],
       sources: [{ id: "native", name: "Omnigent", source: null }],
@@ -1432,7 +1439,12 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
       rows: [waitingSession],
       startedAt: performance.now(),
     });
+    client.setQueryData(["taskBoard", "attention", scope, "all", ""], {
+      pages: [{ items: [watchedRecord], partial: [], has_more: false }],
+      pageParams: [undefined],
+    });
 
+    mocks.fetch.mockClear();
     const { rerender, container } = render(
       <QueryClientProvider client={client}>
         <TaskBoardNavBadge isTaskBoardPage={true} />
@@ -1441,14 +1453,16 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
     await waitFor(() =>
       expect(screen.getByTestId("task-board-nav-badge").textContent).toBe(String(expectedCount)),
     );
+    expect(mocks.fetch).not.toHaveBeenCalled();
 
-    // Navigating away from the Task Board preserves the exact same badge count
+    // Navigating away from the Task Board preserves the exact same badge count and starts polling
     rerender(
       <QueryClientProvider client={client}>
         <TaskBoardNavBadge isTaskBoardPage={false} />
       </QueryClientProvider>,
     );
     expect(screen.getByTestId("task-board-nav-badge").textContent).toBe(String(expectedCount));
+    await waitFor(() => expect(mocks.fetch).toHaveBeenCalled());
 
     // Turning the feature flag off immediately hides the badge
     mocks.info = { task_board_enabled: true, task_board_native_attention_enabled: false };

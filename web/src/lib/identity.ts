@@ -1,4 +1,3 @@
-import { isFramePath } from "./boardFrame";
 /**
  * User identity discovery and request header injection.
  *
@@ -447,16 +446,6 @@ export function captureIdentityFence(): () => boolean {
   return () => identityIsCurrent(epoch, connection) && currentUserId === owner;
 }
 
-let frameLoginUrl: string | null = null;
-const frameAuthListeners = new Set<() => void>();
-export const getFrameLoginUrl = () => frameLoginUrl;
-export function subscribeFrameAuth(listener: () => void): () => void {
-  frameAuthListeners.add(listener);
-  return () => {
-    frameAuthListeners.delete(listener);
-  };
-}
-
 export { clearAuthPollingPaused, isAuthPollingPaused, subscribeAuthPollingPaused };
 
 const AUTH_RECOVERY_INITIAL_MS = 5_000;
@@ -674,17 +663,6 @@ registerAuthRecoveryHook((connectionId) => {
  */
 function redirectToLogin(loginUrl: string, forceReauth = false): boolean {
   const reauth = forceReauth ? "&reauth=1" : "";
-  if (isFramePath()) {
-    const returnTo =
-      withBasePath(stripBasePath(window.location.pathname).slice("/frame".length)) +
-      window.location.search;
-    const url = `${withBasePath(loginUrl)}?return_to=${encodeURIComponent(returnTo)}${reauth}`;
-    if (frameLoginUrl !== url) {
-      frameLoginUrl = url;
-      frameAuthListeners.forEach((listener) => listener());
-    }
-    return false;
-  }
   if (loginRedirectPending) return false;
   loginRedirectPending = true;
   const returnTo = encodeURIComponent(window.location.pathname + window.location.search);

@@ -429,7 +429,7 @@ def test_task_board_documents_clickthrough_and_jump_in(
 ) -> None:
     calls = _setup_documents_contract(browser_contract)
     page.set_viewport_size({"width": width, "height": height})
-    page.goto(appearance_url + "/frame/task-board")
+    page.goto(appearance_url + "/task-board")
 
     # 1) Overview Documents · Today block filters in place & jumps to Documents
     overview = page.get_by_role("region", name="Overview", exact=True)
@@ -751,7 +751,7 @@ def test_task_board_documents_rows_chips_overflow_and_alias_live(
     )
 
     page.set_viewport_size({"width": width, "height": height})
-    page.goto(appearance_url + "/frame/task-board#tab=documents")
+    page.goto(appearance_url + "/task-board#tab=documents")
     docs_root = page.get_by_test_id("task-board-documents")
     expect(docs_root.get_by_role("button", name=re.compile("DOC-101"))).to_be_visible()
 

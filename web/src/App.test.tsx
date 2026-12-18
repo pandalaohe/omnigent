@@ -1,13 +1,5 @@
-import * as identity from "@/lib/identity";
-import { patchUsageBoardPreferences } from "@/lib/usageContextPreferences";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import {
-  Link,
-  Outlet,
-  MemoryRouter,
-  useLocation as useRouterLocation,
-  useNavigate,
-} from "react-router-dom";
+import { Link, Outlet, MemoryRouter, useNavigate } from "react-router-dom";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { PROJECT_KANBAN_BOARD_STORAGE_KEY } from "@/lib/projectKanbanPreferences";
@@ -609,98 +601,5 @@ describe("Settings routes", () => {
     expect(await screen.findByTestId("settings-location")).toHaveTextContent(
       "/settings/appearance",
     );
-  });
-});
-
-describe("board frame routes", () => {
-  beforeEach(() => patchUsageBoardPreferences({ enabled: false }));
-  afterEach(() => {
-    cleanup();
-    patchUsageBoardPreferences({ enabled: true });
-  });
-  it("keeps /frame/usage/board mounted without app chrome even when sidebar switch is off", async () => {
-    renderRoute("/frame/usage/board", {}, { ...FALLBACK_SERVER_INFO, usage_board_enabled: true });
-    await screen.findByRole("heading", { name: "Usage" });
-    expect(screen.queryByText("app shell")).toBeNull();
-    expect(screen.queryByText("not found")).toBeNull();
-  });
-  it("mounts /frame/task-board without app chrome", async () => {
-    renderRoute("/frame/task-board", {}, { ...FALLBACK_SERVER_INFO, usage_board_enabled: true });
-    await screen.findByRole("heading", { name: "Task board is off on this server" });
-    expect(screen.queryByText("app shell")).toBeNull();
-    expect(screen.queryByText("not found")).toBeNull();
-  });
-  it("keeps first-run setup outside the frame", () => {
-    renderRoute(
-      "/frame/task-board",
-      {},
-      { ...FALLBACK_SERVER_INFO, accounts_enabled: true, needs_setup: true },
-    );
-    expect(screen.getByRole("heading", { name: "Omnigent is not set up yet" })).toBeTruthy();
-    expect(screen.getByRole("link", { name: "Open Omnigent" }).getAttribute("target")).toBe(
-      "_blank",
-    );
-  });
-});
-
-describe("Usage frame capability transitions", () => {
-  beforeEach(() => patchUsageBoardPreferences({ enabled: true }));
-  afterEach(() => {
-    cleanup();
-    vi.restoreAllMocks();
-  });
-
-  function UsageLocation() {
-    const { pathname, search } = useRouterLocation();
-    return <output data-testid="usage-location">{pathname + search}</output>;
-  }
-
-  it.each([
-    ["/frame/usage/board", "Usage", "/frame/usage/board"],
-    ["/frame/usage/board/account", "Usage", "/frame/usage/board?pool=account"],
-    [
-      "/frame/usage/board/account?focus=group",
-      "Usage",
-      "/frame/usage/board?focus=group&pool=account",
-    ],
-  ])("keeps %s shell-free as capabilities resolve", async (path, heading, resolvedPath) => {
-    function route(info: typeof FALLBACK_SERVER_INFO | "loading") {
-      return (
-        <CapabilitiesProvider info={info}>
-          <MemoryRouter initialEntries={[path]}>
-            <App />
-            <UsageLocation />
-          </MemoryRouter>
-        </CapabilitiesProvider>
-      );
-    }
-    const view = render(route("loading"));
-    expect(await screen.findByRole("status", { name: "Loading" })).toBeInTheDocument();
-    expect(screen.queryByText("app shell")).toBeNull();
-    expect(screen.queryByText("not found")).toBeNull();
-    view.rerender(route({ ...FALLBACK_SERVER_INFO, usage_board_enabled: true }));
-    expect(await screen.findByRole("heading", { name: heading })).toBeInTheDocument();
-    expect(screen.getByTestId("usage-location")).toHaveTextContent(resolvedPath);
-    expect(screen.queryByText("app shell")).toBeNull();
-    expect(screen.queryByText("not found")).toBeNull();
-    view.rerender(route("loading"));
-    expect(await screen.findByRole("status", { name: "Loading" })).toBeInTheDocument();
-    view.rerender(route({ ...FALLBACK_SERVER_INFO, usage_board_enabled: false }));
-    expect(
-      await screen.findByRole("heading", { name: "Usage is off on this server" }),
-    ).toBeInTheDocument();
-    expect(screen.queryByText("app shell")).toBeNull();
-    expect(screen.queryByText("not found")).toBeNull();
-  });
-
-  it("shows an already-required sign-in while capabilities are still loading", () => {
-    vi.spyOn(identity, "getFrameLoginUrl").mockReturnValue("/login?return_to=%2Fusage%2Fboard");
-    renderRoute("/frame/usage/board/account", {}, "loading");
-    expect(screen.getByRole("link", { name: "Sign in to Omnigent" })).toHaveAttribute(
-      "target",
-      "_blank",
-    );
-    expect(screen.queryByText("app shell")).toBeNull();
-    expect(screen.queryByText("not found")).toBeNull();
   });
 });

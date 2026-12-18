@@ -114,24 +114,22 @@ function renderBoard(path = "/usage/board", prior?: string) {
       <MemoryRouter initialEntries={prior ? [prior, path] : [path]}>
         <BoardLocation />
         <Routes>
-          {["", "/frame"].flatMap((prefix) =>
-            (
-              [
-                ["", "board"],
-                ["/analysis", "cost"],
-                ["/issues", "issues"],
-                ["/:accountId", "account"],
-                ["/:accountId/settings", "account_settings"],
-                ["/:accountId/issues", "issues"],
-              ] as const
-            ).map(([suffix, view]) => (
-              <Route
-                key={prefix + suffix}
-                path={`${prefix}/usage/board${suffix}`}
-                element={<UsageBoardRoute view={view} />}
-              />
-            )),
-          )}
+          {(
+            [
+              ["", "board"],
+              ["/analysis", "cost"],
+              ["/issues", "issues"],
+              ["/:accountId", "account"],
+              ["/:accountId/settings", "account_settings"],
+              ["/:accountId/issues", "issues"],
+            ] as const
+          ).map(([suffix, view]) => (
+            <Route
+              key={suffix}
+              path={`/usage/board${suffix}`}
+              element={<UsageBoardRoute view={view} />}
+            />
+          ))}
         </Routes>
       </MemoryRouter>
     </QueryClientProvider>,
@@ -714,11 +712,11 @@ describe("UsageSettingsDrawer sections and dismissal", () => {
     const tabs = screen.getByRole("navigation", { name: "Usage pages", hidden: true });
     expect(within(tabs).getByText("Pools")).toHaveAttribute("href", "/usage/board");
     cleanup();
-    renderBoard("/frame/usage/board?theme=dark&account=codex&view=details");
-    const frameTabs = screen.getByRole("navigation", { name: "Usage pages", hidden: true });
-    expect(within(frameTabs).getByText("Pools")).toHaveAttribute(
+    renderBoard("/usage/board?theme=dark&account=codex&view=details");
+    const themedTabs = screen.getByRole("navigation", { name: "Usage pages", hidden: true });
+    expect(within(themedTabs).getByText("Pools")).toHaveAttribute(
       "href",
-      "/frame/usage/board?theme=dark",
+      "/usage/board?theme=dark",
     );
   });
 
@@ -736,13 +734,10 @@ describe("UsageSettingsDrawer sections and dismissal", () => {
   });
 });
 
-it.each([
-  ["/frame", "dark"],
-  ["", "light"],
-])(
+it.each(["dark", "light"])(
   "keeps the selected account, its settings and the %s theme navigation together",
-  (prefix, theme) => {
-    const path = `${prefix}/usage/board`;
+  (theme) => {
+    const path = "/usage/board";
     renderBoard(`${path}?theme=${theme}`);
     const board = within(screen.getByTestId("usage-overview"));
     const codex = board.getByRole("button", { name: "Codex" });
@@ -766,8 +761,8 @@ it.each([
   },
 );
 
-it("returns from account issues to the original focused detail and keeps the frame theme", () => {
-  const path = "/frame/usage/board";
+it("returns from account issues to the original focused detail and keeps the theme", () => {
+  const path = "/usage/board";
   renderBoard(`${path}/codex/issues?focus=Pool+B&theme=dark`);
   const drawer = screen.getByRole("dialog", { name: "Codex" });
   expect(within(drawer).getByRole("heading", { name: /issues/i })).toBeVisible();
@@ -802,8 +797,8 @@ it("loads event history for the open pool when Records is expanded", async () =>
   }
 });
 
-it.each(["", "/frame"])("keeps the analysis theme on the issues round trip under %j", (prefix) => {
-  const path = `${prefix}/usage/board`;
+it("keeps the analysis theme on the issues round trip", () => {
+  const path = "/usage/board";
   renderBoard(`${path}/analysis?theme=light`);
   fireEvent.click(screen.getByText("Analysis tools"));
   fireEvent.click(screen.getByRole("link", { name: "Issues" }));

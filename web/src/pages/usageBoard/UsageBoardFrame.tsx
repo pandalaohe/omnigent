@@ -1,4 +1,4 @@
-import { clearUsagePool, useBoardPath, usageBoardTheme } from "@/lib/boardFrame";
+import { clearUsagePool, useBoardPath, usageBoardTheme } from "./usageBoardLinks";
 // Page chrome shared by every Usage route: the title row, the actions on
 // its right, the in-module Settings drawer (?settings=1), and the loading / failed / off states.
 

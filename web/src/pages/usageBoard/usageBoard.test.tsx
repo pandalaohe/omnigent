@@ -86,8 +86,8 @@ function renderRoute(path = "/usage/board") {
         <LocationProbe />
         <Routes>
           <Route path="/usage/board" element={<UsageBoardRoute view="board" />} />
-          <Route path="/frame/usage/board/cost" element={<UsageBoardRoute view="cost" />} />
-          <Route path="/frame/usage/board/analysis" element={<UsageBoardRoute view="cost" />} />
+          <Route path="/usage/board/cost" element={<UsageBoardRoute view="cost" />} />
+          <Route path="/usage/board/analysis" element={<UsageBoardRoute view="cost" />} />
           <Route path="/usage/board/:accountId" element={<UsageBoardRoute view="account" />} />
           <Route
             path="/usage/board/:accountId/settings"
@@ -198,9 +198,9 @@ describe("board", () => {
 
   it("keeps default values and unknown parameters on a legacy analysis bookmark", () => {
     const suffix = "?range=d30&extra=keep&group=account&theme=invalid#summary";
-    renderRoute(`/frame/usage/board/cost${suffix}`);
+    renderRoute(`/usage/board/cost${suffix}`);
     expect(screen.getByTestId("board-location")).toHaveTextContent(
-      `/frame/usage/board/analysis${suffix}`,
+      `/usage/board/analysis${suffix}`,
     );
     const scroll = screen.getByRole("heading", { level: 1 }).closest(".usage-scroll");
     expect(scroll).not.toHaveClass("dark");

@@ -23,17 +23,16 @@ import base64
 import importlib.util
 import json
 import math
-import re
 import time
 from collections.abc import Iterator
-from dataclasses import asdict, dataclass, field, fields, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
 from os import PathLike
 from typing import Annotated, Any, Literal, NoReturn, cast
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from omnigent.codex_rate_limits import validate_codex_rate_limits_snapshot
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
@@ -72,15 +71,6 @@ from omnigent.inner.native_attachments import (
     CAP_PATH_ATTACHMENTS,
 )
 from omnigent.scheduled_context import parse_scheduled_run
-from omnigent.startup_protocol import (
-    CONTEXT_INVENTORY_MAX_BYTES,
-    CONTEXT_INVENTORY_V2,
-    ContextAuthorityV2,
-    ContextEvidenceV2,
-    SourceEvidenceV2,
-    UnresolvedContextV2,
-    host_context_scope_v2,
-)
 from omnigent.usage.contract import UsageReport
 from omnigent.usage.routes import HarnessRoutes, decode_harness_routes
 from omnigent.util.json_types import JsonObject as _JsonObject
@@ -202,7 +192,6 @@ HOST_CAPABILITIES: list[str] = [
     CAP_LOAD_LEVEL_V1,
     CAP_HARNESS_STARTUP,
     CAP_REFRESH_HARNESSES,
-    CONTEXT_INVENTORY_V2,
     CAP_WORKTREE_CREATE_BUDGET,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
@@ -411,10 +400,6 @@ class HostFrameKind(str, Enum):
     MCP_SERVERS_RESULT = "host.mcp_servers_result"
     AGENT_SETTINGS = "host.agent_settings"
     AGENT_SETTINGS_RESULT = "host.agent_settings_result"
-    OWNER_INVENTORY = "host.owner_inventory"
-    OWNER_INVENTORY_RESULT = "host.owner_inventory_result"
-    CONTEXT_INVENTORY_V2 = "host.context_inventory_v2"
-    CONTEXT_INVENTORY_V2_RESULT = "host.context_inventory_v2_result"
     IMPORT_LOCAL = "host.import_local"
     IMPORT_LOCAL_BY_ID = "host.import_local_by_id"
     IMPORT_LOCAL_SESSION = "host.import_local_session"
@@ -2072,70 +2057,6 @@ class HostMcpServersFrame:
     request_id: str
 
 
-@dataclass(frozen=True)
-class HostOwnedRunner:
-    runner_id: str
-    incarnation_id: str
-    session_id: str | None
-    stop_requested: bool
-
-
-@dataclass(frozen=True)
-class HostOwnerInventorySnapshot:
-    """Copied registrations, never complete runtime membership or absence proof."""
-
-    runners: tuple[HostOwnedRunner, ...]
-    pending_runner_ids: tuple[str, ...]
-    lifecycle_busy: bool
-    cleanup_pending: bool
-    registration_token: str
-    aliases_complete: bool = False
-    context_coverage_complete: bool = False
-
-
-_HOST_OWNER_INVENTORY_DECODER = TypeAdapter(HostOwnerInventorySnapshot)
-
-
-@dataclass
-class HostOwnerInventoryFrame:
-    request_id: str
-    connection_id: str
-    host_generation: str
-    expected_registration_token: str | None = None
-
-
-@dataclass
-class HostContextInventoryV2Frame:
-    """Server → host: read one session's owned membership at evidence version 2."""
-
-    request_id: str
-    connection_id: str
-    host_generation: str
-    read_id: str
-    session_id: str
-
-
-@dataclass
-class HostOwnerInventoryResultFrame:
-    request_id: str
-    connection_id: str
-    host_generation: str
-    inventory: HostOwnerInventorySnapshot | None = None
-
-
-@dataclass
-class HostContextInventoryV2ResultFrame:
-    """Host → server: owned membership plus a v2 envelope that names its own gaps."""
-
-    request_id: str
-    connection_id: str
-    host_generation: str
-    read_id: str
-    session_id: str
-    evidence: dict[str, Any] | None = None
-    inventory: HostOwnerInventorySnapshot | None = None
-
-
 @dataclass
 class HostMcpServersResultFrame:
     """Host → server: MCP server metadata and account state; no env, args, or server URLs."""
@@ -2515,10 +2436,6 @@ HostFrame = (
     | HostMcpServersResultFrame
     | HostAgentSettingsFrame
     | HostAgentSettingsResultFrame
-    | HostOwnerInventoryFrame
-    | HostOwnerInventoryResultFrame
-    | HostContextInventoryV2Frame
-    | HostContextInventoryV2ResultFrame
     | HostImportLocalFrame
     | HostImportLocalByIdFrame
     | HostImportLocalSessionFrame
@@ -3386,18 +3303,6 @@ def encode_host_frame(frame: HostFrame) -> str:
         return _encode_payload(
             {"kind": HostFrameKind.MCP_SERVERS.value, "request_id": frame.request_id}
         )
-    if isinstance(frame, HostOwnerInventoryFrame):
-        return _encode_payload({"kind": HostFrameKind.OWNER_INVENTORY.value, **asdict(frame)})
-    if isinstance(frame, HostOwnerInventoryResultFrame):
-        return _encode_payload(
-            {"kind": HostFrameKind.OWNER_INVENTORY_RESULT.value, **asdict(frame)}
-        )
-    if isinstance(frame, HostContextInventoryV2Frame):
-        return _encode_payload({"kind": HostFrameKind.CONTEXT_INVENTORY_V2.value, **asdict(frame)})
-    if isinstance(frame, HostContextInventoryV2ResultFrame):
-        return _encode_payload(
-            {"kind": HostFrameKind.CONTEXT_INVENTORY_V2_RESULT.value, **asdict(frame)}
-        )
     if isinstance(frame, HostMcpServersResultFrame):
         return _encode_payload(
             {
@@ -3768,24 +3673,8 @@ def decode_host_frame(text: str) -> HostFrame:
     :raises ValueError: On malformed JSON, missing ``kind``, unknown
         kind, or missing required fields.
     """
-    lexical_kind, evidence_span, evidence_over_budget = (
-        _scan_context_inventory_v2_wire(text)
-        if _may_name_context_inventory_v2(text)
-        else (None, None, False)
-    )
-    if lexical_kind in _CONTEXT_INVENTORY_V2_VALUES and evidence_over_budget:
-        # Every evidence copy is bounded before parsing; v1 keeps last-kind semantics.
-        raise ValueError("context inventory evidence exceeds its wire byte budget")
     msg = _parse_frame_object(text)
     kind = _parse_host_frame_kind(msg)
-    if kind in _CONTEXT_INVENTORY_V2_KINDS:
-        return _decode_known_host_frame(
-            kind,
-            msg,
-            context_inventory_wire_sound=_context_inventory_v2_wire_is_sound(
-                text, lexical_kind, evidence_span, msg
-            ),
-        )
     return _decode_known_host_frame(kind, msg)
 
 
@@ -3803,175 +3692,6 @@ def _parse_frame_object(text: str) -> _JsonObject:
     if not isinstance(msg, dict):
         raise ValueError(f"frame must be a JSON object, got {type(msg).__name__}")
     return msg
-
-
-_CONTEXT_INVENTORY_V2_KINDS = frozenset(
-    {HostFrameKind.CONTEXT_INVENTORY_V2, HostFrameKind.CONTEXT_INVENTORY_V2_RESULT}
-)
-_CONTEXT_INVENTORY_V2_VALUES = frozenset(kind.value for kind in _CONTEXT_INVENTORY_V2_KINDS)
-
-
-# Both v2 kind values contain this; a kind can only hide its letters, digits and
-# underscore behind ``\\u00XX`` escapes, so text with neither cannot name one.
-_CONTEXT_INVENTORY_V2_MARKER = "context_inventory_v2"
-_ESCAPED_ASCII_WORD_CHAR = re.compile(r"\\u00[3-7][0-9a-fA-F]")
-# Rest of a JSON string after its opening quote, through the closing quote.
-_JSON_STRING_REST = re.compile(r'[^"\\]*+(?:\\.[^"\\]*+)*+"', re.DOTALL)
-_JSON_STRUCTURE = re.compile(r'["\[\]{}]')
-_JSON_SCALAR_END = re.compile(r"[,}\] \t\r\n]")
-
-
-def _may_name_context_inventory_v2(text: str) -> bool:
-    """Whether *text* could carry a v2 kind; the lexical scan runs only then."""
-    return _CONTEXT_INVENTORY_V2_MARKER in text or bool(_ESCAPED_ASCII_WORD_CHAR.search(text))
-
-
-def _skip_json_string(text: str, start: int) -> int:
-    """Return the index just past the string that opens at *start*, or -1."""
-    match = _JSON_STRING_REST.match(text, start + 1)
-    return match.end() if match is not None else -1
-
-
-def _lexical_string_value(text: str, start: int) -> tuple[str | None, int]:
-    """Decode one JSON string token; never the enclosing document."""
-    end = _skip_json_string(text, start)
-    if end < 0:
-        return None, -1
-    try:
-        return json.loads(text[start:end]), end
-    except ValueError:
-        return None, -1
-
-
-def _lexical_value_end(text: str, start: int) -> int | None:
-    """End index of the JSON value at *start*, measured without building it."""
-    if start >= len(text):
-        return None
-    if text[start] == '"':
-        end = _skip_json_string(text, start)
-        return end if end >= 0 else None
-    if text[start] in "[{":
-        depth = 0
-        index = start
-        while (match := _JSON_STRUCTURE.search(text, index)) is not None:
-            index = match.start()
-            char = text[index]
-            if char == '"':
-                index = _skip_json_string(text, index)
-                if index < 0:
-                    return None
-                continue
-            if char in "[{":
-                depth += 1
-            else:
-                depth -= 1
-                if depth == 0:
-                    return index + 1
-            index += 1
-        return None
-    match = _JSON_SCALAR_END.search(text, start)
-    return match.start() if match is not None else len(text)
-
-
-def _scan_context_inventory_v2_wire(
-    text: str,
-) -> tuple[str | None, tuple[int, int] | None, bool]:
-    """Find the last top-level kind/span and bound every evidence value lexically.
-
-    Nothing outside a small key/kind string is decoded, so an oversized evidence
-    value is never built as an object before its budget is judged.
-    """
-    depth = 0
-    index = 0
-    kind: str | None = None
-    evidence_span: tuple[int, int] | None = None
-    evidence_over_budget = False
-    while (match := _JSON_STRUCTURE.search(text, index)) is not None:
-        index = match.start()
-        char = text[index]
-        if char == '"':
-            end = _skip_json_string(text, index)
-            if end < 0:
-                return kind, evidence_span, evidence_over_budget
-            if depth == 1:
-                name, _ = _lexical_string_value(text, index)
-                cursor = end
-                while cursor < len(text) and text[cursor].isspace():
-                    cursor += 1
-                if cursor < len(text) and text[cursor] == ":":
-                    cursor += 1
-                    while cursor < len(text) and text[cursor].isspace():
-                        cursor += 1
-                    value_end = _lexical_value_end(text, cursor)
-                    if value_end is not None:
-                        if name == "kind":
-                            kind = (
-                                _lexical_string_value(text, cursor)[0]
-                                if cursor < len(text) and text[cursor] == '"'
-                                else None
-                            )
-                        elif name == "evidence":
-                            evidence_span = (cursor, value_end)
-                            evidence_over_budget = evidence_over_budget or _utf8_size_exceeds(
-                                text, evidence_span, CONTEXT_INVENTORY_MAX_BYTES
-                            )
-                        index = value_end
-                        continue
-            index = end
-            continue
-        if char in "[{":
-            depth += 1
-        elif char in "]}":
-            depth -= 1
-        index += 1
-    return kind, evidence_span, evidence_over_budget
-
-
-def _utf8_size_exceeds(text: str, span: tuple[int, int], limit: int) -> bool:
-    """Whether the span's UTF-8 size passes *limit*; copies at most *limit* characters."""
-    start, end = span
-    # Every character takes one to four bytes; only the middle band is encoded.
-    if end - start > limit:
-        return True
-    if 4 * (end - start) <= limit:
-        return False
-    return len(text[start:end].encode("utf-8", "surrogatepass")) > limit
-
-
-def _has_repeated_json_fields(text: str) -> bool:
-    """Whether the frame repeats any member, which ``json.loads`` would collapse."""
-    repeated: list[str] = []
-
-    def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-        seen: set[str] = set()
-        for key, _value in pairs:
-            if key in seen:
-                repeated.append(key)
-            seen.add(key)
-        return dict(pairs)
-
-    json.loads(text, object_pairs_hook=unique_object)
-    return bool(repeated)
-
-
-def _context_inventory_v2_wire_is_sound(
-    text: str,
-    lexical_kind: str | None,
-    evidence_span: tuple[int, int] | None,
-    msg: _JsonObject,
-) -> bool:
-    """Judge the raw v2 payload after the parse, without trusting a rebuilt value.
-
-    The byte budget itself was already applied lexically, before this parse. What
-    remains here is ambiguity: the lexical kind must agree with the parsed one, a
-    parsed evidence member must have had a locateable span, and no member may
-    repeat anywhere in the document.
-    """
-    if lexical_kind != msg.get("kind"):
-        return False
-    if "evidence" in msg and evidence_span is None:
-        return False
-    return not _has_repeated_json_fields(text)
 
 
 def _parse_host_frame_kind(msg: _JsonObject) -> HostFrameKind:
@@ -3993,8 +3713,6 @@ def _parse_host_frame_kind(msg: _JsonObject) -> HostFrameKind:
 def _decode_known_host_frame(
     kind: HostFrameKind,
     msg: _JsonObject,
-    *,
-    context_inventory_wire_sound: bool = True,
 ) -> HostFrame:
     """Decode a host frame with a validated kind.
 
@@ -4292,31 +4010,6 @@ def _decode_known_host_frame(
             )
         case HostFrameKind.AGENT_SETTINGS_RESULT:
             return _decode_agent_settings_result(msg)
-        case HostFrameKind.OWNER_INVENTORY:
-            return HostOwnerInventoryFrame(
-                request_id=_required_str(msg, "request_id"),
-                connection_id=_required_str(msg, "connection_id"),
-                host_generation=_required_str(msg, "host_generation"),
-                expected_registration_token=_optional_nullable_str(
-                    msg, "expected_registration_token"
-                ),
-            )
-        case HostFrameKind.OWNER_INVENTORY_RESULT:
-            return _decode_owner_inventory_result(msg)
-        case HostFrameKind.CONTEXT_INVENTORY_V2:
-            if not context_inventory_wire_sound:
-                raise ValueError("context inventory request is not unambiguous on the wire")
-            return HostContextInventoryV2Frame(
-                request_id=_required_str(msg, "request_id"),
-                connection_id=_required_str(msg, "connection_id"),
-                host_generation=_required_str(msg, "host_generation"),
-                read_id=_required_str(msg, "read_id"),
-                session_id=_required_str(msg, "session_id"),
-            )
-        case HostFrameKind.CONTEXT_INVENTORY_V2_RESULT:
-            return _decode_context_inventory_v2_result(
-                msg, wire_sound=context_inventory_wire_sound
-            )
         case HostFrameKind.PLUGINS:
             return HostPluginsFrame(request_id=_required_str(msg, "request_id"))
         case HostFrameKind.PLUGINS_RESULT:
@@ -5259,125 +4952,6 @@ def mcp_account_fields(auth_status: object, sign_in_url: object) -> dict[str, st
         ):
             fields["sign_in_url"] = sign_in_url
     return fields
-
-
-def _decode_owner_inventory_snapshot(msg: _JsonObject) -> HostOwnerInventorySnapshot | None:
-    """Strict copied-registration snapshot; anything unexpected stays unknown."""
-    inventory = None
-    raw = msg.get("inventory")
-    try:
-        if (
-            isinstance(raw, dict)
-            and set(raw) == {item.name for item in fields(HostOwnerInventorySnapshot)}
-            and isinstance(raw["runners"], list)
-            and all(
-                isinstance(item, dict)
-                and set(item) == {part.name for part in fields(HostOwnedRunner)}
-                for item in raw["runners"]
-            )
-        ):
-            candidate = _HOST_OWNER_INVENTORY_DECODER.validate_json(json.dumps(raw), strict=True)
-            if (
-                not candidate.aliases_complete
-                and not candidate.context_coverage_complete
-                and candidate.registration_token
-                and len({item.runner_id for item in candidate.runners}) == len(candidate.runners)
-                and len({item.incarnation_id for item in candidate.runners})
-                == len(candidate.runners)
-                and all(item.runner_id and item.incarnation_id for item in candidate.runners)
-                and all(candidate.pending_runner_ids)
-                and len(set(candidate.pending_runner_ids)) == len(candidate.pending_runner_ids)
-            ):
-                inventory = candidate
-    except ValueError:
-        pass
-    return inventory
-
-
-def _decode_owner_inventory_result(msg: _JsonObject) -> HostOwnerInventoryResultFrame:
-    return HostOwnerInventoryResultFrame(
-        _required_str(msg, "request_id"),
-        _required_str(msg, "connection_id"),
-        _required_str(msg, "host_generation"),
-        _decode_owner_inventory_snapshot(msg),
-    )
-
-
-def _decode_context_inventory_v2_result(
-    msg: _JsonObject, *, wire_sound: bool = True
-) -> HostContextInventoryV2ResultFrame:
-    """Keep a v2 body only when it is closed, belongs to this read and this session."""
-    read_id = _required_str(msg, "read_id")
-    session_id = _required_str(msg, "session_id")
-    evidence = None
-    raw = msg.get("evidence")
-    if wire_sound and isinstance(raw, dict):
-        try:
-            candidate = ContextEvidenceV2.model_validate_json(json.dumps(raw), strict=True)
-        except (ValidationError, ValueError):
-            candidate = None
-        if (
-            candidate is not None
-            and candidate.wire_version == 2
-            and candidate.read_id == read_id
-            and candidate.authority.session_id == session_id
-        ):
-            evidence = candidate.model_dump(mode="json")
-    return HostContextInventoryV2ResultFrame(
-        _required_str(msg, "request_id"),
-        _required_str(msg, "connection_id"),
-        _required_str(msg, "host_generation"),
-        read_id,
-        session_id,
-        evidence,
-        _decode_owner_inventory_snapshot(msg) if evidence is not None else None,
-    )
-
-
-_HOST_CONTEXT_INVENTORY_REASON = "host_owns_membership_not_vendor_contexts"
-
-
-def host_context_inventory_evidence_v2(
-    *,
-    read_id: str,
-    session_id: str,
-    host_id: str,
-    connection_id: str,
-    host_generation: str,
-) -> ContextEvidenceV2:
-    """The host's own scope: it owns runner membership, never vendor contexts."""
-    scope = host_context_scope_v2(session_id)
-    return ContextEvidenceV2(
-        wire_version=2,
-        read_id=read_id,
-        authority=ContextAuthorityV2(
-            session_id=session_id,
-            account_id=None,
-            host_id=host_id,
-            host_generation=host_generation,
-            runner_id=None,
-            runner_generation=None,
-            connection_generation=connection_id,
-        ),
-        expected_scopes=(scope,),
-        sources=(
-            SourceEvidenceV2(
-                scope=scope,
-                producer_incarnation=None,
-                coverage="unsupported",
-                contexts=(),
-                unresolved=(
-                    UnresolvedContextV2(candidate=None, reason=_HOST_CONTEXT_INVENTORY_REASON),
-                ),
-                membership_revision=None,
-                context_revision=None,
-                work_revision=None,
-                revision_authority="observation_only",
-                age_upper_bound_s=0.0,
-                work_bindings=None,
-            ),
-        ),
-    )
 
 
 def _agent_settings_view_payload(raw_view: object) -> dict[str, Any] | None:

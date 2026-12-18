@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "@/lib/routing";
 import { ArrowLeftIcon, SettingsIcon } from "lucide-react";
 import { toast } from "sonner";
-import { clearUsagePool, usageBoardTheme } from "@/lib/boardFrame";
+import { clearUsagePool, usageBoardTheme } from "./usageBoardLinks";
 import {
   editUsageBoardArrangement,
   patchUsageBoardPreferences,

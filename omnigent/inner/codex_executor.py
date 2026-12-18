@@ -38,8 +38,7 @@ from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias, cast
-from uuid import uuid4
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
 
 import psutil
 from packaging.version import InvalidVersion, Version
@@ -68,7 +67,6 @@ from omnigent.harnesses.codex_egress import (
     is_connection_retry,
 )
 from omnigent.harnesses.codex_native.bridge import codex_auto_compact_token_limit
-from omnigent.harnesses.codex_native.context_inventory import CodexContextInventory
 from omnigent.harnesses.codex_native.keep_warm import (
     KeepWarmPingResult,
     drive_keep_warm_ping,
@@ -108,12 +106,6 @@ from omnigent.sdk_permission_modes import CODEX_SDK_TURN_POLICIES, codex_approva
 from omnigent.session_default_modes import codex_service_tier, valid_speed_tier
 from omnigent.spec.repo_scope import repo_scope_dirs
 from omnigent.spec.types import RetryPolicy
-from omnigent.startup_protocol import (
-    ContextEvidenceV2,
-    executor_context_scope_v2,
-    harness_context_authority_v2,
-    unknown_context_evidence_v2,
-)
 from omnigent.telemetry.surface import harness_client_surface
 from omnigent.util.codex_home_lock import (
     _UNSET,
@@ -124,7 +116,6 @@ from omnigent.util.codex_home_lock import (
     replace_config,
     write_config,
 )
-from omnigent.util.codex_inventory import read_loaded_codex_thread_ids
 from omnigent.util.reasoning_effort import (
     CODEX_EFFORTS,
     CODEX_NATIVE_EFFORTS,
@@ -177,9 +168,6 @@ from .executor import (
     ExecutorConfig,
     ExecutorError,
     ExecutorEvent,
-    ExecutorResidentInventory,
-    ExecutorResidentOwner,
-    ExecutorThreadInventorySnapshot,
     Message,
     ReasoningChunk,
     TextChunk,
@@ -285,8 +273,6 @@ _WORKER_CENSUS_STARTUP_WINDOW_SECONDS = 2.0
 _UNSET_HELPER_TURN: object = object()
 _STDERR_CHUNK_LIMIT = 65536
 _STREAM_READ_CHUNK_SIZE = 65536
-# Match the native websocket budget without limiting unobserved SDK streams.
-_SDK_INVENTORY_FRAME_LIMIT_BYTES = 128 << 20
 # Files symlinked from the real CODEX_HOME into the per-session temp home.
 # Symlinks (not copies) so credential refreshes in the real home propagate
 # to running sessions without any action from Omnigent. ``.credentials.json``
@@ -3810,15 +3796,6 @@ def _is_rejected_peer_steer(error: _CodexRPCResponseError, expected_turn_id: str
     )
 
 
-_ResidentStdioConnection = tuple[
-    int,
-    asyncio.subprocess.Process,
-    asyncio.StreamWriter,
-    asyncio.Task[None],
-    asyncio.AbstractEventLoop,
-]
-
-
 class _CodexAppServerSession:
     def __init__(
         self,
@@ -3842,8 +3819,6 @@ class _CodexAppServerSession:
     ) -> None:
         self._codex_path = codex_path
         self._launch_prepared = False
-        self._resident_incarnation_id = uuid4().hex
-        self._context_inventory: CodexContextInventory | None = None
         self._cwd = cwd
         self._env = env
         self._usage_session_id: str | None = None
@@ -3875,9 +3850,6 @@ class _CodexAppServerSession:
         self._proc: asyncio.subprocess.Process | None = None
         self._agent_pid: int | None = None
         self._reader_task: asyncio.Task[None] | None = None
-        self._resident_connection_generation = 0
-        self._resident_established_connection: _ResidentStdioConnection | None = None
-        self._resident_thread_started_revision: int | None = None
         self._stderr_task: asyncio.Task[None] | None = None
         self._worker_census_task: asyncio.Task[None] | None = None
         self._worker_census_wake: asyncio.Event | None = None
@@ -3885,8 +3857,6 @@ class _CodexAppServerSession:
         self._pending_requests: dict[int, asyncio.Future[CodexMessage]] = {}
         self._events: asyncio.Queue[CodexMessage | HarnessTransportClosedError] = asyncio.Queue()
         self._transport_error: HarnessTransportClosedError | None = None
-        self._resident_inventory_frame_limit: int | None = None
-        self._stdout_frame_buffer = bytearray()
         self._closing = False
         self._native_progress_observed = False
         self._reader_started_turn: str | None = None
@@ -3976,14 +3946,6 @@ class _CodexAppServerSession:
         self._helper_stop_lock = asyncio.Lock()
         self._approval_mode: str | None = None
         self._requested_approval_mode: str | None = None
-        self._resident_maintenance: dict[str, str | None] = {}
-        self._resident_maintenance_current: str | None = None
-        self._resident_maintenance_unknown = False
-
-    @property
-    def resident_incarnation_id(self) -> str:
-        """Identity of this owner object, independent of session keys and vendor thread."""
-        return self._resident_incarnation_id
 
     async def start(self) -> None:
         """Start signer and worker transactionally."""
@@ -4004,10 +3966,6 @@ class _CodexAppServerSession:
         if self._started:
             return
         self._usage_context_metadata_loaded = False
-        self._resident_connection_generation += 1
-        generation = self._resident_connection_generation
-        self._resident_established_connection = None
-        self._resident_thread_started_revision = None
         if not self._launch_prepared:
             self._codex_path = await asyncio.to_thread(
                 snapshot_codex_binary, self._codex_path, env=self._env
@@ -4024,7 +3982,7 @@ class _CodexAppServerSession:
         self._reader_completed_turn = None
         self._events = asyncio.Queue()
         self._cleaned = False
-        self._loop = loop = asyncio.get_running_loop()
+        self._loop = asyncio.get_running_loop()
         if self._signer_factory is not None:
             signer = self._signer_factory()
             self._signer = signer
@@ -4307,7 +4265,7 @@ class _CodexAppServerSession:
                 logger.warning(RELAUNCH_WITHOUT_OVERRIDES_EVENT)
                 await self._discard_early_exit_worker()
                 initialized, connection = await self._spawn_and_initialize(fallback, proc_env)
-            proc, stdin, reader = connection
+            proc, _stdin, _reader = connection
             # Tool processes report session liveness with the native server's
             # pid: the spawned shim can exit while the server lives on.
             if not (self._worker_launch.sandboxed and IS_LINUX):
@@ -4325,15 +4283,6 @@ class _CodexAppServerSession:
             ) >= (0, 142, 0)
             self._containment_confirmed = self._worker_launch.sandboxed
             self._started = True
-            if (
-                self._resident_connection_generation == generation
-                and self._proc is proc
-                and self._reader_task is reader
-                and proc.stdin is stdin
-                and stdin is not None
-                and self._loop is loop
-            ):
-                self._resident_established_connection = (generation, proc, stdin, reader, loop)
             if self._signer is None and not codex_minimal_config_requested():
                 from omnigent.harnesses.codex_native.app_server import inherit_codex_hook_approvals
 
@@ -4484,15 +4433,10 @@ class _CodexAppServerSession:
     async def close(self) -> None:
         self._helper_stopping = True
         self._parent_turn_open = False
-        self._mark_contexts("closing")
-        self._resident_connection_generation += 1
-        self._resident_established_connection = None
-        self._resident_thread_started_revision = None
         self._closing = True
         current_loop = asyncio.get_running_loop()
         if self._loop is not None and self._loop is not current_loop:
             self._close_cross_loop()
-            self._mark_contexts("unknown")
             return
 
         task = self._cleanup_task
@@ -4514,7 +4458,6 @@ class _CodexAppServerSession:
             # Propagate a cleanup bug to the caller; resource-specific expected
             # failures are handled inside _close_same_loop so siblings still run.
             task.result()
-        self._mark_contexts("unknown")
         if cancelled:
             raise asyncio.CancelledError
 
@@ -4524,8 +4467,6 @@ class _CodexAppServerSession:
         return self._cleaned
 
     async def _close_same_loop(self) -> None:
-        self._resident_established_connection = None
-        self._resident_thread_started_revision = None
         self._closing = True
         self._cleaned = False
         cleanup_complete = True
@@ -4699,8 +4640,6 @@ class _CodexAppServerSession:
 
     def _close_cross_loop(self) -> None:
         """Synchronous safety path used after the owning loop changed/died."""
-        self._resident_established_connection = None
-        self._resident_thread_started_revision = None
         self._closing = True
         self._close_worker_liveness()
         proc = self._proc
@@ -5270,21 +5209,7 @@ class _CodexAppServerSession:
         approval_mode: str | None = None,
         service_tier: str | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
-        if self.thread_id is None and self._context_inventory is not None:
-            self._context_inventory.begin(
-                "thread/start",
-                {},
-                domain=self.resident_incarnation_id,
-                current=lambda: False,
-                execution_keys=(self._usage_session_id,) if self._usage_session_id else (),
-                provenance="primary",
-                reserved=True,
-            )
-        try:
-            await self.start()
-        except BaseException:
-            self._mark_contexts("unknown")
-            raise
+        await self.start()
         assert self._proc is not None
         approval_mode = approval_mode or self._requested_approval_mode
         if self._containment_confirmed:
@@ -6321,133 +6246,7 @@ class _CodexAppServerSession:
         except Exception as exc:  # noqa: BLE001 — tool errors are surfaced to Codex via the JSON response envelope
             return {"error": str(exc)}
 
-    def _current_resident_connection(self) -> _ResidentStdioConnection | None:
-        connection = self._resident_established_connection
-        if connection is None:
-            return None
-        generation, proc, stdin, reader, loop = connection
-        if (
-            self._resident_connection_generation != generation
-            or self._proc is not proc
-            or self._reader_task is not reader
-            or proc.stdin is not stdin
-            or self._loop is not loop
-            or not self._started
-            or self._closing
-            or self._cleaned
-            or self._transport_error is not None
-            or proc.returncode is not None
-            or reader.done()
-            or reader.cancelling()
-        ):
-            return None
-        return connection
-
-    @property
-    def resident_connection_generation(self) -> int | None:
-        """Current initialized stdio identity; no vendor state is probed."""
-        connection = self._current_resident_connection()
-        return connection[0] if connection is not None else None
-
-    @property
-    def resident_thread_observation_revision(self) -> int | None:
-        """Locally observed thread additions after inventory starts, not vendor freshness."""
-        return (
-            self._resident_thread_started_revision
-            if self._current_resident_connection() is not None
-            else None
-        )
-
-    def _resident_transport_guard(self) -> Callable[[], bool]:
-        """Capture this initialized stdio pair for reads and later reconciliation."""
-        generation = self.resident_connection_generation
-        connection = self._resident_established_connection
-        if generation is None or connection is None:
-            return lambda: False
-        incarnation = self.resident_incarnation_id
-        loop = asyncio.get_running_loop()
-
-        def current() -> bool:
-            return (
-                self.resident_connection_generation == generation
-                and self._resident_established_connection is connection
-                and self.resident_incarnation_id == incarnation
-                and self._loop is loop
-            )
-
-        return current
-
-    async def read_loaded_thread_ids(self, *, timeout_s: float = 5.0) -> tuple[str, ...] | None:
-        """Read only an existing initialized stdio owner; never start or repair it."""
-        transport_current = self._resident_transport_guard()
-        reader = self._reader_task
-
-        async def request(method: str, params: CodexParams) -> CodexMessage:
-            return await self._request(method, params, transport_guard=current)
-
-        if reader is None or not 0 < timeout_s <= 5.0 or not transport_current():
-            return None
-        if self._resident_thread_started_revision is None:
-            self._resident_thread_started_revision = 0
-        revision = self.resident_thread_observation_revision
-
-        def current() -> bool:
-            return transport_current() and self.resident_thread_observation_revision == revision
-
-        # Keep the bound after timeout: the shared stdout reader may still hold
-        # an unfinished reply. This owner now shares native's frame budget.
-        self._resident_inventory_frame_limit = _SDK_INVENTORY_FRAME_LIMIT_BYTES
-        if len(self._stdout_frame_buffer) > self._resident_inventory_frame_limit:
-            self._note_transport_closed(
-                f"Codex stdout frame exceeds {self._resident_inventory_frame_limit} byte limit",
-                clean_eof=False,
-            )
-            self._stdout_frame_buffer.clear()
-            reader.cancel()
-            return None
-        try:
-            return await read_loaded_codex_thread_ids(request, current, timeout_s=timeout_s)
-        except OSError:
-            return None
-
-    async def _request(
-        self,
-        method: str,
-        params: CodexParams,
-        *,
-        transport_guard: Callable[[], bool] | None = None,
-    ) -> CodexMessage:
-        finish = (
-            self._context_inventory.begin(
-                method,
-                params,
-                domain=self.resident_incarnation_id,
-                current=self._resident_transport_guard(),
-                execution_keys=(self._usage_session_id,)
-                if self._usage_session_id and method != "thread/fork"
-                else (),
-                provenance="primary" if method in {"thread/start", "thread/resume"} else None,
-            )
-            if self._context_inventory is not None
-            else lambda _response: None
-        )
-        try:
-            response = await self._request_unobserved(
-                method, params, transport_guard=transport_guard
-            )
-        except BaseException:
-            finish(None)
-            raise
-        finish(response)
-        return response
-
-    async def _request_unobserved(
-        self,
-        method: str,
-        params: CodexParams,
-        *,
-        transport_guard: Callable[[], bool] | None = None,
-    ) -> CodexMessage:
+    async def _request(self, method: str, params: CodexParams) -> CodexMessage:
         if self._transport_error is not None:
             raise self._transport_error
         request_id = self._next_id
@@ -6458,10 +6257,7 @@ class _CodexAppServerSession:
         try:
             try:
                 message: CodexMessage = {"id": request_id, "method": method, "params": params}
-                if transport_guard is None:
-                    await self._send_message(message)
-                else:
-                    await self._send_message(message, transport_guard=transport_guard)
+                await self._send_message(message)
             except Exception as exc:
                 if self._transport_error is not None:
                     raise self._transport_error from exc
@@ -6489,13 +6285,9 @@ class _CodexAppServerSession:
     async def _send_error(self, request_id: int | str, code: int, message: str) -> None:
         await self._send_message({"id": request_id, "error": {"code": code, "message": message}})
 
-    async def _send_message(
-        self, payload: CodexMessage, *, transport_guard: Callable[[], bool] | None = None
-    ) -> None:
+    async def _send_message(self, payload: CodexMessage) -> None:
         assert self._proc is not None and self._proc.stdin is not None
         async with self._stdin_lock:
-            if transport_guard is not None and not transport_guard():
-                raise RuntimeError("Codex inventory transport changed before write")
             if executor_callback_scope.get() is not None and "method" not in payload:
                 # Claim the reply at the write boundary, so cancellation during
                 # drain cannot send a second verdict for the same request.
@@ -6517,22 +6309,13 @@ class _CodexAppServerSession:
             yield chunk
 
     @staticmethod
-    async def _iter_stream_lines(
-        stream: asyncio.StreamReader,
-        *,
-        frame_limit: Callable[[], int | None] | None = None,
-        buffer: bytearray | None = None,
-    ) -> AsyncIterator[bytes]:
-        if buffer is None:
-            buffer = bytearray()
+    async def _iter_stream_lines(stream: asyncio.StreamReader) -> AsyncIterator[bytes]:
+        buffer = bytearray()
         async for chunk in _CodexAppServerSession._iter_stream_chunks(stream):
             offset = 0
             while offset < len(chunk):
                 newline_index = chunk.find(b"\n", offset)
                 end = newline_index + 1 if newline_index >= 0 else len(chunk)
-                limit = frame_limit() if frame_limit is not None else None
-                if limit is not None and len(buffer) + end - offset > limit:
-                    raise RuntimeError(f"Codex stdout frame exceeds {limit} byte limit")
                 buffer.extend(chunk[offset:end])
                 offset = end
                 if newline_index >= 0:
@@ -6540,9 +6323,6 @@ class _CodexAppServerSession:
                     buffer.clear()
                     yield line
         if buffer:
-            limit = frame_limit() if frame_limit is not None else None
-            if limit is not None and len(buffer) > limit:
-                raise RuntimeError(f"Codex stdout frame exceeds {limit} byte limit")
             yield bytes(buffer)
 
     def _note_native_activity(self, message: CodexMessage) -> None:
@@ -6580,7 +6360,6 @@ class _CodexAppServerSession:
         self._native_progress_observed = True
 
     def _note_transport_closed(self, detail: str, *, clean_eof: bool) -> None:
-        self._mark_contexts("unknown")
         if self._closing or self._transport_error is not None:
             return
         error = HarnessTransportClosedError(
@@ -6593,10 +6372,6 @@ class _CodexAppServerSession:
         # Buffered terminal/output events must be consumed before EOF.
         self._events.put_nowait(error)
         self._wake_worker_census()
-
-    def _mark_contexts(self, lifecycle: Literal["closing", "unknown"]) -> None:
-        if self._context_inventory is not None:
-            self._context_inventory.mark(self.resident_incarnation_id, lifecycle)
 
     def _keep_warm_fork_id_for(self, message: CodexMessage) -> str | None:
         """
@@ -6619,13 +6394,6 @@ class _CodexAppServerSession:
             thread_id = thread.get("id") if isinstance(thread, dict) else None
             if isinstance(thread_id, str) and thread_id:
                 if thread_id not in self._keep_warm_retired:
-                    if (
-                        not isinstance(thread, dict)
-                        or thread.get("forkedFromId") != self.thread_id
-                    ):
-                        self._resident_maintenance_unknown = True
-                    else:
-                        self._observe_maintenance_context(thread_id)
                     self._keep_warm_queues.setdefault(thread_id, asyncio.Queue())
                 return thread_id
             return None
@@ -6641,17 +6409,6 @@ class _CodexAppServerSession:
     def keep_warm_busy(self) -> bool:
         """Whether a keep-warm ping currently owns this session (lock held)."""
         return self._keep_warm_lock.locked()
-
-    def _observe_maintenance_context(self, thread_id: str) -> None:
-        attempt = self._resident_maintenance_current
-        if attempt is None:
-            self._resident_maintenance_unknown = True
-            return
-        previous = self._resident_maintenance[attempt]
-        if previous is None:
-            self._resident_maintenance[attempt] = thread_id
-        elif previous != thread_id:
-            self._resident_maintenance_unknown = True
 
     async def keep_warm_ping(self) -> KeepWarmPingResult:
         """
@@ -6682,16 +6439,6 @@ class _CodexAppServerSession:
         :returns: The ping outcome and raw usage.
         """
         assert self.thread_id is not None  # the executor gates on a live thread
-        # Routing retirement and turn completion do not acknowledge context close.
-        if len(self._resident_maintenance) >= _KEEP_WARM_RETIRED_LIMIT:
-            self._resident_maintenance_unknown = True
-        else:
-            attempt = uuid4().hex
-            if attempt == self.resident_incarnation_id or attempt in self._resident_maintenance:
-                self._resident_maintenance_unknown = True
-            else:
-                self._resident_maintenance[attempt] = None
-                self._resident_maintenance_current = attempt
         queue: asyncio.Queue[CodexMessage] = asyncio.Queue()
         fork_id_holder: list[str] = []
         # The reader may divert the fork's early ``thread/started`` into its
@@ -6704,7 +6451,6 @@ class _CodexAppServerSession:
             # The reader may already have seen the fork's thread/started and
             # created its queue; reuse it so those messages are not stranded.
             fork_id_holder.append(fork_id)
-            self._observe_maintenance_context(fork_id)
             return _keep_warm_queue_events(self._keep_warm_queues.setdefault(fork_id, queue))
 
         try:
@@ -6715,11 +6461,6 @@ class _CodexAppServerSession:
                 parent_thread_id=self.thread_id,
             )
         finally:
-            self._resident_maintenance_current = None
-            if self._context_inventory is not None:
-                self._context_inventory.mark(
-                    self.resident_incarnation_id, "unknown", provenance="maintenance"
-                )
             retired_ids = set(fork_id_holder)
             retired_ids.update(
                 fork_id for fork_id in self._keep_warm_queues if fork_id not in registered_before
@@ -6734,26 +6475,13 @@ class _CodexAppServerSession:
         proc = self._proc
         assert proc is not None and proc.stdout is not None
         try:
-            async for line in self._iter_stream_lines(
-                proc.stdout,
-                frame_limit=lambda: self._resident_inventory_frame_limit,
-                buffer=self._stdout_frame_buffer,
-            ):
+            async for line in self._iter_stream_lines(proc.stdout):
                 raw = line.decode("utf-8", errors="replace").strip()
                 if not raw:
                     continue
                 message = json.loads(raw)
                 if not isinstance(message, dict):
                     raise ValueError("Codex app-server frame is not an object")
-                if (
-                    self._resident_thread_started_revision is not None
-                    and message.get("method") == "thread/started"
-                    and "id" not in message
-                    and (connection := self._current_resident_connection()) is not None
-                    and connection[1] is proc
-                    and connection[3] is asyncio.current_task()
-                ):
-                    self._resident_thread_started_revision += 1
                 from omnigent.usage_export.runtime import (
                     capture_codex_home,
                     capture_enabled,
@@ -6832,7 +6560,6 @@ class _CodexAppServerSession:
             logger.debug("Codex App Server reader loop ended: %s", exc)
             self._note_transport_closed(f"Codex app-server reader failed: {exc}", clean_eof=False)
         finally:
-            self._stdout_frame_buffer.clear()
             if not self._closing and not self._starting:
                 await self._close_signer()
 
@@ -7275,7 +7002,6 @@ class CodexExecutor(Executor):
         self._tool_executor: CodexToolExecutor | None = None
         self._raw_elicitation_handler: CodexElicitationHandler | None = None
         self._session_states: dict[str, _CodexSessionState] = {}
-        self._context_inventory = CodexContextInventory()
         self._app_session_factory: _AppSessionFactory
         if app_session_factory is not None:
             self._app_session_factory = app_session_factory
@@ -7392,197 +7118,6 @@ class CodexExecutor(Executor):
             return keep_warm_receipt(attempt_id, outcome="failed", reason="harness_error")
         return keep_warm_result_receipt(attempt_id, result)
 
-    async def prepare_context_inventory_v2(
-        self, session_id: str, read_id: str, *, timeout_s: float = 5.0
-    ) -> Callable[[], ContextEvidenceV2]:
-        if not 0 < timeout_s <= 5.0:
-            return lambda: unknown_context_evidence_v2(session_id, read_id, "invalid_read_budget")
-
-        def reconcile() -> ContextEvidenceV2:
-            reasons = []
-            for key, state in self._session_states.items():
-                app = state.app_session
-                if app is not None and (
-                    not isinstance(app, _CodexAppServerSession)
-                    or app._context_inventory is not self._context_inventory
-                    or app._usage_session_id != key
-                ):
-                    reasons.append("unbound_executor_context_owner")
-                elif isinstance(app, _CodexAppServerSession) and app._resident_maintenance_unknown:
-                    reasons.append("maintenance_association_unknown")
-            try:
-                return ContextEvidenceV2(
-                    wire_version=2,
-                    read_id=read_id,
-                    authority=harness_context_authority_v2(session_id),
-                    expected_scopes=(executor_context_scope_v2(session_id),),
-                    sources=(
-                        self._context_inventory.source(
-                            executor_context_scope_v2(session_id),
-                            *reasons,
-                        ),
-                    ),
-                )
-            except ValueError:
-                return unknown_context_evidence_v2(
-                    session_id, read_id, "context_identity_conflict"
-                )
-
-        return reconcile
-
-    def resident_inventory(self) -> ExecutorResidentInventory | None:
-        """Copy registered app-session owners, including unconfirmed closing owners.
-
-        Maintenance attempts remain uncertain after routing retirement. Unregistered
-        contexts and cross-owner aliases are not covered; equal IDs stay ambiguous.
-        """
-        owners: dict[str, tuple[_CodexAppServerSession, list[str], bool]] = {}
-        for session_key, state in tuple(self._session_states.items()):
-            app = state.app_session
-            if app is None:
-                continue
-            if not isinstance(app, _CodexAppServerSession):
-                return None
-            identity = app.resident_incarnation_id
-            previous = owners.get(identity)
-            if previous is None:
-                owners[identity] = (app, [session_key], state.closing)
-            else:
-                if previous[0] is not app:
-                    return None
-                previous[1].append(session_key)
-                owners[identity] = (app, previous[1], previous[2] or state.closing)
-        snapshots: list[ExecutorResidentOwner] = []
-        for identity, (app, keys, closing) in sorted(owners.items()):
-            if app._resident_maintenance_unknown:
-                return None
-            snapshots.append(
-                ExecutorResidentOwner(
-                    incarnation_id=identity,
-                    session_keys=tuple(sorted(keys)),
-                    vendor_context_id=app.thread_id,
-                    started=app._started,
-                    closing=closing or app._closing,
-                    cleanup_complete=app.cleaned,
-                    transport_generation=app.resident_connection_generation
-                    if not closing
-                    else None,
-                )
-            )
-            for attempt, thread_id in app._resident_maintenance.items():
-                snapshots.append(
-                    ExecutorResidentOwner(
-                        incarnation_id=attempt,
-                        session_keys=tuple(sorted(keys)),
-                        vendor_context_id=thread_id,
-                        started=thread_id is not None,
-                        closing=closing or app._closing,
-                        cleanup_complete=app.cleaned,
-                    )
-                )
-        if len({owner.incarnation_id for owner in snapshots}) != len(snapshots):
-            return None
-        snapshots.sort(key=lambda owner: owner.incarnation_id)
-        context_owners: dict[str, set[str]] = {}
-        for owner in snapshots:
-            if owner.vendor_context_id is not None:
-                context_owners.setdefault(owner.vendor_context_id, set()).add(owner.incarnation_id)
-        return ExecutorResidentInventory(
-            owners=tuple(snapshots),
-            ambiguous_context_ids=tuple(
-                sorted(
-                    context_id
-                    for context_id, identities in context_owners.items()
-                    if len(identities) > 1
-                )
-            ),
-        )
-
-    async def prepare_resident_thread_inventory(
-        self, *, timeout_s: float = 5.0
-    ) -> Callable[[], ExecutorThreadInventorySnapshot]:
-        """Read registered clients; reconcile synchronously after other sources await.
-
-        Loaded IDs establish neither independent-context nor alias coverage.
-        Maintenance attempts retain separate unknown evidence.
-        """
-        selected = self.resident_inventory()
-        candidates: dict[
-            str, tuple[ExecutorResidentOwner, _CodexAppServerSession, Callable[[], bool]]
-        ] = {}
-        if selected is not None:
-            for owner in selected.owners:
-                state = self._session_states.get(owner.session_keys[0])
-                app = state.app_session if state is not None else None
-                if (
-                    isinstance(app, _CodexAppServerSession)
-                    and app.resident_incarnation_id == owner.incarnation_id
-                    and owner.started
-                    and not owner.closing
-                    and not owner.cleanup_complete
-                ):
-                    candidates[owner.incarnation_id] = (
-                        owner,
-                        app,
-                        app._resident_transport_guard(),
-                    )
-
-        def current(
-            candidate: tuple[ExecutorResidentOwner, _CodexAppServerSession, Callable[[], bool]],
-        ) -> bool:
-            owner, app, guard = candidate
-            return guard() and all(
-                (state := self._session_states.get(key)) is not None and state.app_session is app
-                for key in owner.session_keys
-            )
-
-        reads: dict[str, tuple[tuple[str, ...], int]] = {}
-        pending = iter(candidates.values())
-
-        async def read_owners() -> None:
-            for candidate in pending:
-                owner, app, _ = candidate
-                inventory = self.resident_inventory()
-                if not current(candidate) or inventory is None or owner not in inventory.owners:
-                    continue
-                ids = await app.read_loaded_thread_ids(timeout_s=timeout_s)
-                if ids is not None:
-                    revision = app.resident_thread_observation_revision
-                    if type(revision) is int and revision >= 0:
-                        reads[owner.incarnation_id] = (ids, revision)
-
-        if 0 < timeout_s <= 5.0:
-            try:
-                async with asyncio.timeout(timeout_s), asyncio.TaskGroup() as workers:
-                    for _ in range(min(4, len(candidates))):
-                        workers.create_task(read_owners())
-            except TimeoutError:
-                pass
-
-        def reconcile() -> ExecutorThreadInventorySnapshot:
-            inventory = self.resident_inventory()
-            ids = (
-                tuple(
-                    read[0]
-                    if (
-                        (candidate := candidates.get(owner.incarnation_id)) is not None
-                        and candidate[0] == owner
-                        and current(candidate)
-                        and (read := reads.get(owner.incarnation_id)) is not None
-                        and type(revision := candidate[1].resident_thread_observation_revision)
-                        is int
-                        and revision == read[1]
-                    )
-                    else None
-                    for owner in inventory.owners
-                )
-                if inventory is not None
-                else None
-            )
-            return ExecutorThreadInventorySnapshot(inventory, ids)
-
-        return reconcile
-
     def _live_app_session(self) -> _CodexAppServerSession | None:
         """
         Return the live app-server session when one is usable; never starts one.
@@ -7639,8 +7174,6 @@ class CodexExecutor(Executor):
             return None
         if state.close_task is None:
             state.closing = True
-            if isinstance(app_session, _CodexAppServerSession):
-                app_session._mark_contexts("closing")
             state.close_task = asyncio.create_task(app_session.close())
         close_task = state.close_task
         try:
@@ -7649,9 +7182,6 @@ class CodexExecutor(Executor):
             if state.close_task is close_task:
                 state.close_task = None
             raise
-        finally:
-            if isinstance(app_session, _CodexAppServerSession):
-                app_session._mark_contexts("unknown")
         if state.close_task is close_task:
             state.close_task = None
         return app_session
@@ -7703,7 +7233,6 @@ class CodexExecutor(Executor):
         )
         if isinstance(app_session, _CodexAppServerSession):
             app_session._usage_session_id = session_key
-            app_session._context_inventory = self._context_inventory
             app_session._launch_prepared = state.codex_path is not None
             app_session._pinned_model = signature[0]
         state.app_session = app_session

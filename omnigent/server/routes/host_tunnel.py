@@ -47,7 +47,6 @@ from omnigent.host.frames import (
     HostCloneRepositoryResultFrame,
     HostCodexRateLimitsFrame,
     HostConnectionErrorFrame,
-    HostContextInventoryV2ResultFrame,
     HostCreateDirResultFrame,
     HostCreateWorktreeResultFrame,
     HostDetectCredentialsResultFrame,
@@ -72,7 +71,6 @@ from omnigent.host.frames import (
     HostMcpServersResultFrame,
     HostMcpToolsResultFrame,
     HostModelOptionsResultFrame,
-    HostOwnerInventoryResultFrame,
     HostPluginsResultFrame,
     HostPostBindHookResultFrame,
     HostProbeAccountsResultFrame,
@@ -1589,16 +1587,6 @@ async def _receive_loop(
             settings_future = conn.pending_agent_settings.pop(frame.request_id, None)
             if settings_future is not None and not settings_future.done():
                 settings_future.set_result(frame)
-            continue
-        if isinstance(frame, HostOwnerInventoryResultFrame):
-            owner_future = conn.pending_owner_inventory.pop(frame.request_id, None)
-            if owner_future is not None and not owner_future.done():
-                owner_future.set_result(frame)
-            continue
-        if isinstance(frame, HostContextInventoryV2ResultFrame):
-            context_future = conn.pending_context_inventory.pop(frame.request_id, None)
-            if context_future is not None and not context_future.done():
-                context_future.set_result(frame)
             continue
         if isinstance(frame, HostPluginsResultFrame):
             plugins_future = conn.pending_plugins.pop(frame.request_id, None)

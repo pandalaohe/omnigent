@@ -1,6 +1,6 @@
 import { Suspense, lazy, useEffect, useState } from "react";
 import { Link, useLocation, useSearchParams } from "@/lib/routing";
-import { boardExitProps, useBoardPath } from "@/lib/boardFrame";
+import { useBoardPath } from "./usageBoardLinks";
 import { UsageBoardFrame } from "./UsageBoardFrame";
 import { useUsageOverview } from "./usageBoardData";
 import { AnalysisFilterMismatch, analysisValueText, useUsageAnalysisV2 } from "./usageAnalysisData";
@@ -98,9 +98,7 @@ export function UsageCostPage({ requestsOnly = false }: { requestsOnly?: boolean
           <summary>{t("analysisTools")}</summary>
           <div className="flex flex-wrap gap-3">
             <Link to={boardPath("/usage/board/issues")}>{t("issuesTitle")}</Link>
-            <Link to="/usage" {...boardExitProps()}>
-              {t("sessionsLabel")}
-            </Link>
+            <Link to="/usage">{t("sessionsLabel")}</Link>
           </div>
         </details>
       }

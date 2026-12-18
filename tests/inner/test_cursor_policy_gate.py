@@ -388,10 +388,6 @@ async def test_launch_uses_private_home_and_cursor_sandbox(
     await executor._ensure_session(state, model="auto-smart", tools=[])
     try:
         assert state.policy_gate is not None
-        inventory = await executor.prepare_context_inventory_v2("sdk-session", "inventory")
-        (context,) = inventory().sources[0].contexts
-        assert context.execution_keys == ("sdk-session",)
-        assert context.lifecycle == "live"
         bridge = sdk["launch_kwargs"][-1]
         command = bridge["command"]
         assert isinstance(command, list)
@@ -477,9 +473,6 @@ async def test_interrupted_isolated_startup_closes_unpublished_resources(
     assert sdk["agent_closed"] == int(during != "bridge")
     assert sdk["create_models"] == ([] if during == "bridge" else ["auto-smart"])
     assert not list(home.glob(".omnigent-cursor-*"))
-    inventory = await executor.prepare_context_inventory_v2("sdk-session", "inventory")
-    (context,) = inventory().sources[0].contexts
-    assert context.lifecycle == "unknown"
 
 
 @requires_policy_gate

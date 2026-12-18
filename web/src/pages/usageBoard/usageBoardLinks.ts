@@ -1,18 +1,5 @@
 import { createPath, parsePath } from "react-router-dom";
-import { stripBasePath } from "./basePath";
-import { useLocation } from "./routing";
-
-export function isFramePath(path = window.location.pathname): boolean {
-  return stripBasePath(path).startsWith("/frame/");
-}
-
-export function boardPath(path: string, pathname?: string): string {
-  return isFramePath(pathname) ? `/frame${path}` : path;
-}
-
-export function boardExitProps(): { target?: "_blank"; rel?: "noopener" } {
-  return isFramePath() ? { target: "_blank", rel: "noopener" } : {};
-}
+import { useLocation } from "@/lib/routing";
 
 export function usageBoardTheme(search: URLSearchParams): "dark" | "light" | undefined {
   const theme = search.get("theme");
@@ -20,12 +7,11 @@ export function usageBoardTheme(search: URLSearchParams): "dark" | "light" | und
 }
 
 export function useBoardPath() {
-  const { pathname, search } = useLocation();
+  const { search } = useLocation();
   const theme = usageBoardTheme(new URLSearchParams(search));
   return (path: string) => {
-    const destination = boardPath(path, pathname);
-    if (!theme) return destination;
-    const target = parsePath(destination);
+    if (!theme) return path;
+    const target = parsePath(path);
     const next = new URLSearchParams(target.search);
     next.set("theme", theme);
     return createPath({ ...target, search: next.toString() });

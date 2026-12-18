@@ -815,27 +815,6 @@ def test_s5_resolve_quota_view_route_matching_and_fallbacks(db_uri):
     assert service.resolve_quota_view(OWNER, "own-pool", ep_route, NOW + 50).id == "cx-specific"  # type: ignore[union-attr]
     assert service.resolve_quota_view(OWNER, "own-pool", ep_route, NOW + 650).id == "own-pool"  # type: ignore[union-attr]
 
-    # Source-rejected member stays unread even in pool_readings (display_source_rejections=False).
-    service.report_account(
-        OWNER,
-        "m-gem",
-        UsageReportV2.model_validate(
-            {
-                "schema_version": 2,
-                "observed_at": NOW + 20,
-                "quota_source_rejection": {
-                    "status": "rejected",
-                    "reason": "bad",
-                    "last_valid_at": NOW,
-                },
-            }
-        ),
-        now=NOW + 20,
-    )
-    reading = service.pool_readings(QuotaContext(OWNER, None), now=NOW + 20)["ag-gemini"]
-    assert reading.state == "unknown"
-    assert reading.reason == "no_member_reading"
-
 
 def test_s5_nested_cx_over_krill_and_member_reserve(db_uri):
     service = service_with_store(db_uri)
@@ -1198,48 +1177,6 @@ def test_s5_review_guards_tile_line_sticky_liveness_and_tie_breaks(db_uri):
     assert sticky_view.state == "ok"
     assert sticky_view.group is not None and sticky_view.group.pick_source == "soonest_reset"
     assert "grp-sticky" in account(service.overview(OWNER, now=later), "m-pin").member_of
-
-    # 3. Rejected child group makes parent group classify child as unread.
-    service.report_account(
-        OWNER,
-        "child-rej",
-        UsageReportV2.model_validate(
-            {
-                "schema_version": 2,
-                "observed_at": later,
-                "account_group": {"members": [{"account_id": "m-pin"}]},
-            }
-        ),
-        now=later,
-    )
-    service.report_account(
-        OWNER,
-        "child-rej",
-        UsageReportV2.model_validate(
-            {
-                "schema_version": 2,
-                "observed_at": later + 1,
-                "fresh_until": later + 60,
-                "quota_source_rejection": {"last_valid_at": later, "reason": "bad"},
-            }
-        ),
-        now=later + 1,
-    )
-    service.report_account(
-        OWNER,
-        "parent-rej",
-        UsageReportV2.model_validate(
-            {
-                "schema_version": 2,
-                "observed_at": later + 1,
-                "account_group": {"members": [{"account_id": "child-rej"}]},
-            }
-        ),
-        now=later + 1,
-    )
-    parent_tile = service.pool_readings(QuotaContext(OWNER, None), now=later + 1)["parent-rej"]
-    assert parent_tile.state == "unknown"
-    assert parent_tile.reason == "no_member_reading"
 
 
 def test_s5_route_strict_parsing_codex_parity_native_host_and_krill_tie(db_uri):

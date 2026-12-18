@@ -181,10 +181,10 @@ def analysis_reads(page: Page, browser_contract: BrowserContract):
     return reads
 
 
-@pytest.mark.parametrize(("prefix", "width"), [("", 1280), ("/frame", 390)])
-def test_analysis_selection(page: Page, appearance_url: str, analysis_reads, prefix, width):
+@pytest.mark.parametrize("width", [1280, 390])
+def test_analysis_selection(page: Page, appearance_url: str, analysis_reads, width):
     page.set_viewport_size({"width": width, "height": 900})
-    base = appearance_url + prefix + "/usage/board/analysis"
+    base = appearance_url + "/usage/board/analysis"
     canonical = (
         "range=d7&group=model&model=Sonnet&host=example-host&day=2026-11-17&slot=2-14&theme=dark"
     )
@@ -240,10 +240,8 @@ def test_analysis_selection(page: Page, appearance_url: str, analysis_reads, pre
 def test_analysis_polls_visible_and_keeps_folded_reads_idle(
     page: Page, appearance_url: str, analysis_reads
 ):
-    page.goto(appearance_url + "/frame/usage/board/cost?range=d30&group=account")
-    expect(page).to_have_url(
-        appearance_url + "/frame/usage/board/analysis?range=d30&group=account"
-    )
+    page.goto(appearance_url + "/usage/board/cost?range=d30&group=account")
+    expect(page).to_have_url(appearance_url + "/usage/board/analysis?range=d30&group=account")
     expect(page.get_by_test_id("analysis-results")).to_be_visible()
     assert len(analysis_reads) == 1
     page.clock.fast_forward(298_000)

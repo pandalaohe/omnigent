@@ -1,5 +1,3 @@
-import { StatusBadge, StatusDetails } from "@/components/StatusBlock";
-import { retryMetric } from "./UsageStatus";
 // One account on the board: its rings, the window name inside each, the
 // countdown under it, and the renewal in the footer. The whole tile is the way
 // into the account's detail page — on a phone a tap anywhere on it goes
@@ -14,7 +12,7 @@ import {
   ReceiptIcon,
   TriangleAlertIcon,
 } from "lucide-react";
-import { usageAccountDetailPath, useBoardPath } from "@/lib/boardFrame";
+import { usageAccountDetailPath, useBoardPath } from "./usageBoardLinks";
 import { Link } from "@/lib/routing";
 import type { ReactNode } from "react";
 
@@ -34,13 +32,11 @@ import {
 } from "./usageBoardSelect";
 import {
   formatAge,
-  formatFullDate,
   formatRingIntegerPercent,
   formatShortMonthDay,
   formatTileAmount,
   formatTimeLeft,
   formatUsageValue,
-  quotaSourceRejectionLabel,
   windowName,
   stateTone,
 } from "./usageBoardFormat";
@@ -215,8 +211,7 @@ export function UsageTile({
     : amount;
 
   const readingAccount = activePools
-    ? (activePools.find((poolEntry) => poolEntry.account.quota_source_rejection)?.account ??
-      activePools.find((poolEntry) => poolEntry.stale)?.account ??
+    ? (activePools.find((poolEntry) => poolEntry.stale)?.account ??
       activePools.find((poolEntry) => poolEntry.empty)?.account ??
       account)
     : account;
@@ -395,9 +390,7 @@ export function UsageTile({
             </span>
           ) : null}
         </div>
-        {isStale(readingAccount) || readingAccount.quota_source_rejection ? (
-          <ReadingButton account={readingAccount} />
-        ) : null}
+        {isStale(readingAccount) ? <ReadingButton account={readingAccount} /> : null}
       </div>
     );
   }
@@ -481,12 +474,11 @@ export function UsageTile({
               aria-label={alert === "crit" ? t("tileAlertCrit") : t("tileAlertWarn")}
             />
           ) : null}
-          {!readingAccount.quota_source_rejection && <ReadingButton account={readingAccount} />}
+          <ReadingButton account={readingAccount} />
           <UsageErrorMark account={markAccount} />
         </span>
         <UsageName className="usage-tile-plan">{planDisplay || "\u00a0"}</UsageName>
       </div>
-      {readingAccount.quota_source_rejection && <ReadingButton account={readingAccount} />}
       {effectiveAttention?.reasons[0] ? (
         <span
           className="usage-attention-label self-start"
@@ -834,26 +826,6 @@ export function UsageTile({
 
 /** The state of the reading: how old it is when it is not current. */
 function ReadingButton({ account }: { account: UsageAccountView }) {
-  const rejection = account.quota_source_rejection;
-  if (rejection) {
-    const time = formatFullDate(rejection.last_valid_at);
-    return (
-      <div className="grid min-w-0 basis-full gap-1 text-xs wrap-anywhere">
-        <StatusBadge state="warn">{t("quotaSourceRejected")}</StatusBadge>
-        <span>{time ? t("quotaLastValidReading", { time }) : t("quotaNoValidReading")}</span>
-        {rejection.reason && (
-          <>
-            {retryMetric(rejection.reason).map(([label, value]) => (
-              <span key={label}>
-                {label} · {value}
-              </span>
-            ))}
-            <StatusDetails>{rejection.reason}</StatusDetails>
-          </>
-        )}
-      </div>
-    );
-  }
   if (account.freshness === "fresh") return null;
   const label =
     account.age_s == null
@@ -896,8 +868,6 @@ function tileLabel(
   picks: { group: UsageWindowGroup; window: UsageAccountView["windows"][number] | null }[],
   stale: boolean,
 ): string {
-  const rejection = quotaSourceRejectionLabel(account);
-  if (rejection) return `${account.display_name}. ${rejection}`;
   const parts = picks.map(({ window }) => {
     if (!window) return t("tileNoReading");
     if (window.percent_used !== null) {

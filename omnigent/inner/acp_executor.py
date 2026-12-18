@@ -90,7 +90,6 @@ from omnigent.debug_logging import debug_event
 from omnigent.inner import _proc
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
-from omnigent.inner.acp_context_inventory import AcpContextAttempt, AcpProcessContextSource
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
 from omnigent.inner.acp_subagents import SubAgentActivity, SubAgentStart, read_subagent_events
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
@@ -141,7 +140,6 @@ from omnigent.router_refusal import (
 from omnigent.runner.identity import OMNIGENT_SESSION_ID_ENV_VAR
 from omnigent.runtime.content_resolver import MAX_ATTACHMENT_UPLOAD_BYTES
 from omnigent.runtime.tool_call_deadline import pause_tool_call_deadline
-from omnigent.startup_protocol import ContextEvidenceV2
 from omnigent.tools.exposure import CALL_TOOL, SEARCH_TOOL, unwrap_meta_call
 
 from .sandbox import (
@@ -2686,7 +2684,6 @@ class AcpExecutor(Executor):
         self._agy_runtime_temp_dir: Path | None = None
 
         self._proc: asyncio.subprocess.Process | None = None
-        self._context_source = AcpProcessContextSource("acp", lambda: self._proc)
         self._queue: asyncio.Queue[_AcpJsonObject] = asyncio.Queue()
         self._prompt_frames: deque[_AcpJsonObject] | None = None
         self._last_prompt_receive_at: float | None = None
@@ -2834,16 +2831,6 @@ class AcpExecutor(Executor):
     # ------------------------------------------------------------------
 
     async def _start_process(self, *, requested_model: str | None = None) -> None:
-        attempt = self._context_source.begin_process()
-        try:
-            await self._start_process_unobserved(requested_model=requested_model)
-        except BaseException:
-            self._context_source.failed(attempt)
-            raise
-        finally:
-            self._context_source.process_started()
-
-    async def _start_process_unobserved(self, *, requested_model: str | None = None) -> None:
         """Start the configured ACP agent as an asyncio subprocess.
 
         The StreamReader limit is raised to 16 MiB so a large ``session/new``
@@ -3309,7 +3296,7 @@ class AcpExecutor(Executor):
             logger.debug("acp[%s] stderr reader stopped: %s", self._config.name, exc)
 
     async def _read_stdout(self) -> None:
-        process, generation = self._proc, self._context_source.generation
+        process = self._proc
         try:
             await self._read_stdout_unobserved()
         finally:
@@ -3323,10 +3310,7 @@ class AcpExecutor(Executor):
                     )
             # The peer may close stdout while it still holds stdin open. Abort
             # buffered writes so a caller blocked in drain also observes EOF.
-            try:
-                _abort_stdin(process)
-            finally:
-                self._context_source.transport_ended(process, generation)
+            _abort_stdin(process)
 
     async def _read_stdout_unobserved(self) -> None:
         """Continuously read NDJSON lines from the agent's stdout.
@@ -3912,7 +3896,7 @@ class AcpExecutor(Executor):
 
     def _bind_session_result(
         self,
-        attempt: AcpContextAttempt,
+        proc: asyncio.subprocess.Process | None,
         resp: _AcpJsonObject,
         *,
         fallback_session_id: str | None,
@@ -3926,11 +3910,8 @@ class AcpExecutor(Executor):
             raise RuntimeError(
                 f"ACP {method} response missing sessionId: " + json.dumps(resp)[:200]
             )
-        if not self._context_source.accepts_reply(attempt):
+        if self._proc is not proc or (proc is not None and proc.returncode is not None):
             raise RuntimeError(f"ACP {method} crossed process generation")
-        # A new client-assigned ID can route the session before the agent confirms it.
-        observed_id = server_session_id if method == _AGENT_METHOD_SESSION_NEW else session_id
-        self._context_source.bind(attempt, observed_id)
         self._session_id = session_id
         if self._startup_session_updates:
             buffered = list(self._startup_session_updates)
@@ -3961,28 +3942,6 @@ class AcpExecutor(Executor):
         system_prompt: str = "",
         instruction_parts: Sequence[Any] | None = None,
     ) -> str:
-        if self._session_id is not None:
-            return self._session_id
-        attempt = self._context_source.begin_session()
-        try:
-            return await self._ensure_session_unobserved(
-                attempt,
-                resume_session_id=resume_session_id,
-                system_prompt=system_prompt,
-                instruction_parts=instruction_parts,
-            )
-        except BaseException:
-            self._context_source.failed(attempt)
-            raise
-
-    async def _ensure_session_unobserved(
-        self,
-        attempt: AcpContextAttempt,
-        *,
-        resume_session_id: str | None = None,
-        system_prompt: str = "",
-        instruction_parts: Sequence[Any] | None = None,
-    ) -> str:
         """Reattach (``session/resume`` or ``session/load``) or create an ACP session.
 
         When a prior session id is known and the agent advertises resume/load,
@@ -3991,6 +3950,8 @@ class AcpExecutor(Executor):
         """
         if self._session_id is not None:
             return self._session_id
+
+        proc = self._proc
 
         mcp_servers = self._session_mcp_servers()
         effective_system_prompt, sp_has_browser, sp_has_panel = self._effective_system_prompt(
@@ -4042,7 +4003,7 @@ class AcpExecutor(Executor):
                     resp = {"error": {"message": str(exc) or "session/resume timed out"}}
                 if "error" not in resp:
                     session_id = self._bind_session_result(
-                        attempt,
+                        proc,
                         resp,
                         fallback_session_id=candidate_id,
                         method=_AGENT_METHOD_SESSION_RESUME,
@@ -4104,7 +4065,7 @@ class AcpExecutor(Executor):
                     self._replaying_load = False
                 if "error" not in resp:
                     session_id = self._bind_session_result(
-                        attempt,
+                        proc,
                         resp,
                         fallback_session_id=candidate_id,
                         method=_AGENT_METHOD_SESSION_LOAD,
@@ -4156,7 +4117,7 @@ class AcpExecutor(Executor):
                 f"ACP session/new failed: {resp['error'].get('message', resp['error'])}"
             )
         session_id = self._bind_session_result(
-            attempt,
+            proc,
             resp,
             fallback_session_id=client_id,
             method=_AGENT_METHOD_SESSION_NEW,
@@ -6487,7 +6448,6 @@ class AcpExecutor(Executor):
 
     def _reset_session_state(self) -> None:
         """Forget state that is only valid for the current ACP session."""
-        self._context_source.reset_session()
         self._session_id = None
         self._session_context_established = False
         self._initial_model = None
@@ -9111,7 +9071,6 @@ class AcpExecutor(Executor):
     async def close_session(self, session_key: str) -> None:
         """Close a named session (no-op; the ACP session is per-process)."""
         del session_key
-        self._context_source.per_key_close()
 
     async def clear_session(self, session_key: str) -> bool:
         """Close the current ACP session and open a fresh one on the same process."""
@@ -9340,22 +9299,10 @@ class AcpExecutor(Executor):
             self._keep_warm_active = False
             self._keep_warm_tool_attempted = False
 
-    async def prepare_context_inventory_v2(
-        self, session_id: str, read_id: str, *, timeout_s: float = 5.0
-    ) -> Callable[[], ContextEvidenceV2]:
-        return await self._context_source.prepare(session_id, read_id, timeout_s=timeout_s)
-
     def close_timeout(self) -> float:
         return ACP_REAP_TIMEOUT_SECONDS
 
     async def close(self) -> None:
-        keys = self._context_source.begin_close()
-        try:
-            await self._close_unobserved()
-        finally:
-            self._context_source.end_close(keys)
-
-    async def _close_unobserved(self) -> None:
         """Terminate the agent subprocess and clean up."""
         """Allow a cancelled prompt to answer, then terminate the agent subprocess."""
         if self._cancel_grace_deadline is not None and self._active_prompt_request_id is not None:

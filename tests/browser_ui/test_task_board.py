@@ -791,7 +791,7 @@ def test_task_board_display_switch_and_source_list(
         path=str(output / f"task-board-settings-{width}-{theme}.png")
     )
     detail_query = urlencode({"detail": json.dumps(["example", "retry"], separators=(",", ":"))})
-    page.goto(f"{appearance_url}/frame/task-board?{detail_query}")
+    page.goto(f"{appearance_url}/task-board?{detail_query}")
     expect(linked_session).to_be_visible()
     linked_session.click()
     frame_overlay = panel.get_by_role(
@@ -799,7 +799,6 @@ def test_task_board_display_switch_and_source_list(
     )
     frame_open = frame_overlay.get_by_role("link", name="Open session")
     expect(frame_open).to_have_attribute("href", "/c/parent")
-    expect(frame_open).to_have_attribute("target", "_blank")
     if width == 390:
         browser_contract.json(
             "/v1/me/tasks",
@@ -834,66 +833,63 @@ def test_task_board_display_switch_and_source_list(
             },
         )
         board_settings.update(theme="dark", defaultView="log")
-        for route in ("/task-board", "/frame/task-board"):
-            page.goto(appearance_url + route)
-            expect(
-                page.get_by_role("region", name="History", exact=True).get_by_role(
-                    "button", name="Done in the last 24 hours", exact=True
-                )
-            ).to_be_visible()
-            expect(
-                page.get_by_text(
-                    "Nothing is loaded until you search or pick a common query.", exact=True
-                )
-            ).to_have_count(0)
+        page.goto(appearance_url + "/task-board")
+        expect(
             page.get_by_role("region", name="History", exact=True).get_by_role(
-                "radio", name="Summary", exact=True
-            ).click()
-            expect(
-                page.locator(".s-list").get_by_text("No project has tasks yet.", exact=True)
-            ).to_be_visible()
-            navigation = page.get_by_role("navigation", name="Board views")
-            tabs = navigation.get_by_role("radio")
-            expect(tabs).to_have_count(6)
-            geometry = tabs.evaluate_all(
-                """controls => {
-                  const header = controls[0].closest('.tb-page-header');
-                  const title = header.querySelector('h1').getBoundingClientRect();
-                  const actions = header.querySelector('.tb-header-controls')
-                    .getBoundingClientRect();
-                  const nav = controls[0].closest('nav').getBoundingClientRect();
-                  return controls.map(control => {
-                    const rect = control.getBoundingClientRect();
-                    const hit = document.elementFromPoint(
-                      rect.left + rect.width / 2, rect.top + rect.height / 2
-                    );
-                    return {
-                      firstRowBottom: Math.max(title.bottom, actions.bottom),
-                      navTop: nav.top, top: rect.top,
-                      left: rect.left, right: rect.right, width: rect.width,
-                      viewport: innerWidth, clickable: control.contains(hit),
-                    };
-                  });
-                }"""
+                "button", name="Done in the last 24 hours", exact=True
             )
-            assert all(
-                tab["top"] >= tab["firstRowBottom"] - 1
-                and abs(tab["top"] - geometry[0]["top"]) <= 1
-                and tab["top"] >= tab["navTop"] - 1
-                and tab["left"] >= -1
-                and tab["right"] <= tab["viewport"] + 1
-                and tab["width"] > 0
-                and tab["clickable"]
-                for tab in geometry
-            ), geometry
-            page.screenshot(
-                path=str(output / f"empty-{route.strip('/').replace('/', '-')}-dark.png")
+        ).to_be_visible()
+        expect(
+            page.get_by_text(
+                "Nothing is loaded until you search or pick a common query.", exact=True
             )
-            for label in ("Overview", "Tasks", "Timeline", "Documents", "History", "Sessions"):
-                tab = navigation.get_by_role("radio", name=label, exact=True)
-                tab.click()
-                expect(tab).to_be_checked()
-            expect(page.get_by_role("region", name="Sessions", exact=True)).to_be_visible()
+        ).to_have_count(0)
+        page.get_by_role("region", name="History", exact=True).get_by_role(
+            "radio", name="Summary", exact=True
+        ).click()
+        expect(
+            page.locator(".s-list").get_by_text("No project has tasks yet.", exact=True)
+        ).to_be_visible()
+        navigation = page.get_by_role("navigation", name="Board views")
+        tabs = navigation.get_by_role("radio")
+        expect(tabs).to_have_count(6)
+        geometry = tabs.evaluate_all(
+            """controls => {
+              const header = controls[0].closest('.tb-page-header');
+              const title = header.querySelector('h1').getBoundingClientRect();
+              const actions = header.querySelector('.tb-header-controls')
+                .getBoundingClientRect();
+              const nav = controls[0].closest('nav').getBoundingClientRect();
+              return controls.map(control => {
+                const rect = control.getBoundingClientRect();
+                const hit = document.elementFromPoint(
+                  rect.left + rect.width / 2, rect.top + rect.height / 2
+                );
+                return {
+                  firstRowBottom: Math.max(title.bottom, actions.bottom),
+                  navTop: nav.top, top: rect.top,
+                  left: rect.left, right: rect.right, width: rect.width,
+                  viewport: innerWidth, clickable: control.contains(hit),
+                };
+              });
+            }"""
+        )
+        assert all(
+            tab["top"] >= tab["firstRowBottom"] - 1
+            and abs(tab["top"] - geometry[0]["top"]) <= 1
+            and tab["top"] >= tab["navTop"] - 1
+            and tab["left"] >= -1
+            and tab["right"] <= tab["viewport"] + 1
+            and tab["width"] > 0
+            and tab["clickable"]
+            for tab in geometry
+        ), geometry
+        page.screenshot(path=str(output / "empty-task-board-dark.png"))
+        for label in ("Overview", "Tasks", "Timeline", "Documents", "History", "Sessions"):
+            tab = navigation.get_by_role("radio", name=label, exact=True)
+            tab.click()
+            expect(tab).to_be_checked()
+        expect(page.get_by_role("region", name="Sessions", exact=True)).to_be_visible()
     observed = now.isoformat()
     ref = {"source": "example", "uid": "observations"}
     checks = [
@@ -2052,7 +2048,7 @@ def test_task_board_attention_ui_layout(
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
     page.set_viewport_size({"width": width, "height": height})
-    page.goto(appearance_url + "/frame/task-board")
+    page.goto(appearance_url + "/task-board")
 
     header = page.locator(".tb-page-header")
     expect(header.get_by_role("button", name="1 Waiting on me", exact=True)).to_be_visible()
@@ -2793,7 +2789,7 @@ def test_task_board_ws_session_delta_network_log(
     )
 
     page.set_viewport_size({"width": 1440, "height": 900})
-    page.goto(appearance_url + "/frame/task-board")
+    page.goto(appearance_url + "/task-board")
     # Both sessions are idle: the Sessions view lists them under Online, not Running.
     with page.expect_response(lambda res: "/v1/sessions/alpha?" in res.url):
         with page.expect_response(lambda res: "/v1/sessions/beta?" in res.url):
@@ -3227,7 +3223,7 @@ def test_task_board_s16c_stopped_and_inbox_reminder(
     page.set_viewport_size({"width": width, "height": height})
 
     # 1. Tasks tree with Stopped sessions pane + paused count.
-    page.goto(appearance_url + "/frame/task-board#tab=routes")
+    page.goto(appearance_url + "/task-board#tab=routes")
     tasks_region = page.get_by_role("region", name="Tasks", exact=True)
     expect(
         tasks_region.get_by_role("heading", name="Stopped sessions", exact=True)
