@@ -585,6 +585,9 @@ def test_task_board_display_switch_and_source_list(
             close()
             expect(page.get_by_test_id("sidebar-scrim")).not_to_be_visible()
         menu.click()
+        page.get_by_test_id("sidebar-primary-nav").get_by_role(
+            "button", name=re.compile(r"^More menus\b"), expanded=False
+        ).click()
     page.get_by_role("link", name="Task board", exact=True).click()
     overview_region = page.get_by_role("region", name="Overview", exact=True)
     expect(overview_region).to_be_visible()
@@ -3251,15 +3254,15 @@ def test_task_board_s16c_stopped_and_inbox_reminder(
     assert native_patches == [{"waiting": None}]
     page.get_by_role("button", name="Close details panel", exact=True).click()
 
-    # 3. Overview stalled drawer: Shelve reported task via board_mark.
+    # 3. Overview progress Needs action: Shelve reported task via board_mark.
     page.get_by_role("navigation", name="Board views").get_by_role(
         "radio", name="Overview", exact=True
     ).click()
     overview = page.get_by_role("region", name="Overview", exact=True)
-    overview.get_by_role("button", name=re.compile(r"^Nobody working ")).click()
-    stalled_drawer = page.get_by_role("region", name="Nobody working", exact=True)
-    expect(stalled_drawer.get_by_text("Reported idle cleanup")).to_be_visible()
-    assert_layout(stalled_drawer, f"s16c-stalled-drawer-{width}", output)
+    progress = overview.get_by_test_id("overview-project-progress")
+    progress.get_by_role("button", name=re.compile(r"^Needs action · 1\b")).click()
+    expect(progress.get_by_text("Reported idle cleanup")).to_be_visible()
+    assert_layout(progress, f"s16c-stalled-drawer-{width}", output)
     page.screenshot(path=str(output / f"s16c-stalled-drawer-{width}.png"), full_page=True)
 
     def is_overview_refresh(response: Response) -> bool:
@@ -3276,13 +3279,11 @@ def test_task_board_s16c_stopped_and_inbox_reminder(
         page.expect_response(is_overview_refresh) as shelved_overview,
         page.expect_response(is_attention_patch),
     ):
-        stalled_drawer.get_by_role("button", name="Shelve", exact=True).click()
+        progress.get_by_role("button", name="Shelve", exact=True).click()
     assert attention_patches == [{"board_mark": "shelved"}]
     assert shelved_overview.value.json()["waiting"]["stalled"] == []
-    expect(stalled_drawer.get_by_text("Reported idle cleanup")).to_have_count(0)
-    shelved_notice = page.locator("[data-sonner-toast]").filter(
-        has_text="Task shelved on this board until its source updates it."
-    )
+    expect(progress.get_by_text("Reported idle cleanup")).to_have_count(0)
+    shelved_notice = page.locator("[data-sonner-toast]").filter(has_text="Shelved.")
     with (
         page.expect_response(is_overview_refresh) as restored_overview,
         page.expect_response(is_attention_patch),
@@ -3290,7 +3291,7 @@ def test_task_board_s16c_stopped_and_inbox_reminder(
         shelved_notice.get_by_role("button", name="Undo", exact=True).click()
     assert attention_patches == [{"board_mark": "shelved"}, {"board_mark": None}]
     assert restored_overview.value.json()["waiting"]["stalled"] == [stalled_task]
-    expect(stalled_drawer.get_by_text("Reported idle cleanup")).to_be_visible()
+    expect(progress.get_by_text("Reported idle cleanup")).to_be_visible()
 
     # 4. Inbox: Reminder confirmation card with Confirm receipt.
     page.goto(appearance_url + "/inbox")
