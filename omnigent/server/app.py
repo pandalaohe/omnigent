@@ -7046,6 +7046,8 @@ def create_app(
             conversation_store=conversation_store,
             dispatcher=_disc_dispatcher,
             permission_store=permission_store,
+            runner_router=runner_router,
+            app_state=app.state,
         )
         app.state.discussion_store = _disc_store
         app.state.discussion_coordinator = _disc_coordinator

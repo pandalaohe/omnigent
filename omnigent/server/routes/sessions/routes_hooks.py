@@ -1161,12 +1161,15 @@ def _render_card_verdict(kind: str, payload: dict[str, Any], result: Elicitation
     """
     Render the ``[System: …]`` message one detached card's verdict owes.
 
-    :param kind: ``"approval"`` or ``"question"``.
+    :param kind: ``"approval"``, ``"question"``, or ``"discussion_ask"``.
     :param payload: The card's record payload: ``{aid, action}`` for an
         approval, ``{questions, qid}`` for a question card.
     :param result: The web verdict.
-    :returns: The message for the asking session.
+    :returns: The message for the asking session, or ``""`` for
+        coordinator-consumed cards.
     """
+    if kind == "discussion_ask":
+        return ""
     if kind == "question":
         qid = payload["qid"]
         if result.action == "accept":
@@ -1431,6 +1434,16 @@ def _detached_card_callback(
         if pending_task is not None:
             pending_task.cancel()
             await asyncio.gather(pending_task, return_exceptions=True)
+        if card.kind == "discussion_ask":
+            from omnigent.server.discussions.asks import consume_discussion_ask_card_result
+
+            await consume_discussion_ask_card_result(
+                card,
+                result,
+                conversation_store=conversation_store,
+                wake_app_state=wake_app_state,
+            )
+            return
         if result is None:
             await _write_card_record(conversation_store.delete_detached_card, card.elicitation_id)
             return
@@ -1562,6 +1575,8 @@ async def _open_detached_card(
     conversation_store: ConversationStore,
     runner_router: RunnerRouter | None,
     wake_app_state: State | None = None,
+    ttl_s: float | None = None,
+    published: asyncio.Event | None = None,
 ) -> None:
     """
     Record a new detached card durably, then park it.
@@ -1572,7 +1587,7 @@ async def _open_detached_card(
     :param session_id: Session the card belongs to.
     :param params: Params to publish.
     :param elicitation_id: The card's id, already stamped into ``params``.
-    :param kind: ``"approval"`` or ``"question"``.
+    :param kind: ``"approval"``, ``"question"``, or ``"discussion_ask"``.
     :param payload: What renders the verdict text later.
     :param grant_key: Re-issued call's match key (approvals), else ``None``.
     :param mirror: Whether ancestors mirror the card.
@@ -1581,6 +1596,7 @@ async def _open_detached_card(
     :returns: None.
     """
     now = int(time.time())
+    card_ttl_s = _DETACHED_CARD_TTL_S if ttl_s is None else float(ttl_s)
     card = DetachedCard(
         elicitation_id=elicitation_id,
         session_id=session_id,
@@ -1593,15 +1609,16 @@ async def _open_detached_card(
         verdict=None,
         delivery_text=None,
         created_at=now,
-        expires_at=now + int(_DETACHED_CARD_TTL_S),
+        expires_at=now + max(1, math.ceil(card_ttl_s)),
     )
     if not await _write_card_record(conversation_store.add_detached_card, card):
         raise RuntimeError("Could not persist detached card")
     _park_detached_card(
         card,
-        timeout_s=_DETACHED_CARD_TTL_S,
+        timeout_s=card_ttl_s,
         conversation_store=conversation_store,
         runner_router=runner_router,
+        published=published,
         wake_app_state=wake_app_state,
     )
 
@@ -1740,6 +1757,26 @@ async def restore_detached_cards(
             continue
         remaining = card.expires_at - time.time()
         conv = await asyncio.to_thread(conversation_store.get_conversation, card.session_id)
+        if card.kind == "discussion_ask":
+            if conv is None or card.state != "pending" or remaining <= 0:
+                await _write_card_record(
+                    conversation_store.delete_detached_card, card.elicitation_id
+                )
+                continue
+            from omnigent.server.discussions.asks import register_restored_discussion_ask_card
+
+            register_restored_discussion_ask_card(card.elicitation_id, app_state)
+            published.append(asyncio.Event())
+            _park_detached_card(
+                card,
+                timeout_s=remaining,
+                conversation_store=conversation_store,
+                runner_router=runner_router,
+                published=published[-1],
+                wake_app_state=app_state,
+                restored=True,
+            )
+            continue
         verdict = (
             ElicitationResult.model_validate(card.verdict) if card.verdict is not None else None
         )

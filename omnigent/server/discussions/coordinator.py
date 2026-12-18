@@ -15,8 +15,15 @@ from typing import Any
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.db.discussion_models import DISCUSSION_SUMMARY_MAX_BYTES
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner.routing import RunnerRouter
+from omnigent.server.discussions.asks import (
+    DISCUSSION_ASK_CARD_TTL_S,
+    DiscussionAskManager,
+    resolve_and_validate_ask_extension,
+)
 from omnigent.server.discussions.evidence import derive_and_save_evidence
 from omnigent.server.discussions.store import SqlAlchemyDiscussionStore
+from omnigent.server.discussions.summary import route_summary_cards
 from omnigent.server.discussions.types import (
     ALLOWED_ANSWER_CHOICES,
     ArtifactState,
@@ -233,6 +240,9 @@ class DiscussionCoordinator:
         permission_store: PermissionStore | None = None,
         worker_id: str | None = None,
         clock_ms: Any | None = None,
+        runner_router: RunnerRouter | None = None,
+        app_state: Any | None = None,
+        ask_card_ttl_s: float = DISCUSSION_ASK_CARD_TTL_S,
     ) -> None:
         self._store = store
         self._conversations = conversation_store
@@ -245,6 +255,13 @@ class DiscussionCoordinator:
         self._wakeup_event: asyncio.Event | None = None
         self._wakeup_loop: asyncio.AbstractEventLoop | None = None
         self._notified = False
+        self._ask_manager = DiscussionAskManager(
+            coordinator=self,
+            conversation_store=conversation_store,
+            runner_router=runner_router,
+            app_state=app_state,
+            card_ttl_s=ask_card_ttl_s,
+        )
 
     def notify(self) -> None:
         """Wake any active background worker waiting in :meth:`wait_for_tick`."""
@@ -514,6 +531,7 @@ class DiscussionCoordinator:
         rounds: int | None = None,
         minutes: int | None = None,
         user_id: str | None = None,
+        answered_card_elicitation_id: str | None = None,
     ) -> tuple[DiscussionAskRecord, DiscussionRecord]:
         """Validate changed-axis extension arithmetic, resolve ask idempotently, and resume."""
         if choice not in ALLOWED_ANSWER_CHOICES:
@@ -528,6 +546,10 @@ class DiscussionCoordinator:
         if ask is None:
             raise OmnigentError("Discussion ask not found", code=ErrorCode.NOT_FOUND)
         if ask.status.wire == "answered":
+            if ask.card_elicitation_id and ask.card_elicitation_id != answered_card_elicitation_id:
+                await self._ask_manager.retire_card(
+                    disc.starting_session_id, ask.card_elicitation_id
+                )
             return ask, disc
         if disc.status != DiscussionStatus.ASKING or disc.open_ask_id != ask_id:
             raise OmnigentError("Ask is no longer open", code=ErrorCode.CONFLICT)
@@ -557,25 +579,30 @@ class DiscussionCoordinator:
                 latest_ask = await asyncio.to_thread(self._store.get_ask, discussion_id, ask_id)
                 latest_disc = await asyncio.to_thread(self._store.get_discussion, discussion_id)
                 assert latest_ask is not None and latest_disc is not None
+                if (
+                    latest_ask.card_elicitation_id
+                    and latest_ask.card_elicitation_id != answered_card_elicitation_id
+                ):
+                    await self._ask_manager.retire_card(
+                        latest_disc.starting_session_id, latest_ask.card_elicitation_id
+                    )
                 return latest_ask, latest_disc
-            closed = await self._enter_closing(res[1], gen=gen, reason="user_wrap_up", now_ms=now)
-            return res[0], closed
+            ans_ask, upd_disc = res
+            if (
+                ans_ask.card_elicitation_id
+                and ans_ask.card_elicitation_id != answered_card_elicitation_id
+            ):
+                await self._ask_manager.retire_card(
+                    upd_disc.starting_session_id, ans_ask.card_elicitation_id
+                )
+            closed = await self._enter_closing(
+                upd_disc, gen=gen, reason="user_wrap_up", now_ms=now
+            )
+            return ans_ask, closed
 
-        add_rounds, add_minutes = _resolve_extension_amounts(
-            disc.settings, choice=choice, rounds=rounds, minutes=minutes
+        add_rounds, add_minutes = resolve_and_validate_ask_extension(
+            disc, choice=choice, rounds=rounds, minutes=minutes
         )
-        # Validate ONLY the axes the answer actually modifies (#8).
-        if add_rounds > 0 and (disc.max_rounds + add_rounds) < (disc.round + 1):
-            raise OmnigentError(
-                f"rounds extension +{add_rounds} does not reach next round {disc.round + 1}",
-                code=ErrorCode.INVALID_INPUT,
-            )
-        if add_minutes > 0 and (disc.max_time_s + 60 * add_minutes) <= disc.clock_checkpoint_s:
-            raise OmnigentError(
-                f"minutes extension +{add_minutes} does not clear elapsed "
-                f"{disc.clock_checkpoint_s}s overshoot",
-                code=ErrorCode.INVALID_INPUT,
-            )
 
         new_max_rounds = disc.max_rounds + add_rounds
         new_max_time_s = disc.max_time_s + 60 * add_minutes
@@ -619,8 +646,22 @@ class DiscussionCoordinator:
             latest_ask = await asyncio.to_thread(self._store.get_ask, discussion_id, ask_id)
             latest_disc = await asyncio.to_thread(self._store.get_discussion, discussion_id)
             assert latest_ask is not None and latest_disc is not None
+            if (
+                latest_ask.card_elicitation_id
+                and latest_ask.card_elicitation_id != answered_card_elicitation_id
+            ):
+                await self._ask_manager.retire_card(
+                    latest_disc.starting_session_id, latest_ask.card_elicitation_id
+                )
             return latest_ask, latest_disc
         ans_ask, upd_disc = result
+        if (
+            ans_ask.card_elicitation_id
+            and ans_ask.card_elicitation_id != answered_card_elicitation_id
+        ):
+            await self._ask_manager.retire_card(
+                upd_disc.starting_session_id, ans_ask.card_elicitation_id
+            )
         if remaining_limits:
             # Re-open a renewed ask for the remaining unlifted axis/axes.
             await asyncio.to_thread(
@@ -631,7 +672,9 @@ class DiscussionCoordinator:
                 now_ms=now,
             )
             refreshed = await asyncio.to_thread(self._store.get_discussion, discussion_id)
-            return ans_ask, refreshed or upd_disc
+            target_disc = refreshed or upd_disc
+            await self._ask_manager.ensure_card_for_open_ask(target_disc, now_ms=now)
+            return ans_ask, target_disc
 
         if upd_disc.deferred_transition != DeferredTransition.NONE:
             gen = await asyncio.to_thread(
@@ -914,6 +957,9 @@ class DiscussionCoordinator:
             )
             if adj is None:
                 raise OmnigentError("Closing transition conflicted", code=ErrorCode.CONFLICT)
+            await route_summary_cards(
+                adj, seats, summary_dict, conversation_store=self._conversations
+            )
             return adj
 
         member_letters = {s.letter for s in seats if s.role == SeatRole.MEMBER}
@@ -1031,7 +1077,10 @@ class DiscussionCoordinator:
         if disc.status in (DiscussionStatus.PAUSED, DiscussionStatus.ASKING):
             await self._settle_expired_wakes_without_retry(disc, seats, gen=gen, now_ms=now)
             await self._deliver_due_interjections(disc, seats, now_ms=now)
-            return await asyncio.to_thread(self._store.get_discussion, discussion_id)
+            latest_disc = await asyncio.to_thread(self._store.get_discussion, discussion_id)
+            if latest_disc is not None and latest_disc.status == DiscussionStatus.ASKING:
+                await self._ask_manager.ensure_card_for_open_ask(latest_disc, now_ms=now)
+            return latest_disc
 
         if disc.status == DiscussionStatus.CLOSING:
             return await self._tick_closing(disc, seats, gen=gen, now_ms=now)
@@ -1203,6 +1252,12 @@ class DiscussionCoordinator:
                     summary = _assemble_summary(
                         disc, seats, [e.evidence_id for e in ev_page.items], auto_assembled=True
                     )
+                    open_card_eid: str | None = None
+                    if disc.open_ask_id is not None:
+                        open_ask = await asyncio.to_thread(
+                            self._store.get_ask, did, disc.open_ask_id
+                        )
+                        open_card_eid = open_ask.card_elicitation_id if open_ask else None
                     res = await asyncio.to_thread(
                         self._store.apply_coordinator_transition,
                         did,
@@ -1218,8 +1273,16 @@ class DiscussionCoordinator:
                         },
                         ensure_obligations=True,
                         release_active_guards=True,
+                        supersede_open_ask=disc.open_ask_id is not None,
                     )
                     if res is not None:
+                        if open_card_eid:
+                            await self._ask_manager.retire_card(
+                                res.starting_session_id, open_card_eid
+                            )
+                        await route_summary_cards(
+                            res, seats, summary, conversation_store=self._conversations
+                        )
                         count += 1
             if not page.has_more:
                 break
@@ -1325,6 +1388,10 @@ class DiscussionCoordinator:
                 ensure_obligations=True,
                 release_active_guards=True,
             )
+            if res is not None:
+                await route_summary_cards(
+                    res, seats, summary, conversation_store=self._conversations
+                )
             return res or disc
 
         for m in member_ok:
@@ -1718,7 +1785,10 @@ class DiscussionCoordinator:
             discussion_updates=updates,
             open_ask_hit_limits=sorted(hit_limits),
         )
-        return res or disc
+        updated = res or disc
+        if updated.status == DiscussionStatus.ASKING:
+            await self._ask_manager.ensure_card_for_open_ask(updated, now_ms=now_ms)
+        return updated
 
     async def _advance_round(
         self,
@@ -1788,6 +1858,10 @@ class DiscussionCoordinator:
             if s.role == SeatRole.MEMBER and s.owes_round
         ]
         ckpt_s, elapsed_ms, _ = _accumulate_clock(disc, now_ms=now_ms)
+        open_card_eid: str | None = None
+        if disc.open_ask_id is not None:
+            open_ask = await asyncio.to_thread(self._store.get_ask, disc.id, disc.open_ask_id)
+            open_card_eid = open_ask.card_elicitation_id if open_ask is not None else None
         updates = {
             **(extra_updates or {}),
             "status": DiscussionStatus.CLOSING,
@@ -1804,7 +1878,10 @@ class DiscussionCoordinator:
             discussion_updates=updates,
             seat_updates=seat_updates,
             ensure_obligations=True,
+            supersede_open_ask=disc.open_ask_id is not None,
         )
+        if open_card_eid:
+            await self._ask_manager.retire_card(disc.starting_session_id, open_card_eid)
         updated = res or disc
         return await self._tick_closing(updated, seats, gen=gen, now_ms=now_ms)
 
@@ -1898,6 +1975,8 @@ class DiscussionCoordinator:
             ensure_obligations=True,
             release_active_guards=True,
         )
+        if res is not None:
+            await route_summary_cards(res, seats, summary, conversation_store=self._conversations)
         return res or disc
 
     async def _next_attempt_no(
@@ -2072,26 +2151,3 @@ def _extract_latest_assistant_text(
 
 def _moderator_letter(seats: Sequence[DiscussionSeatRecord]) -> str | None:
     return next((s.letter for s in seats if s.role == SeatRole.MODERATOR), None)
-
-
-def _resolve_extension_amounts(
-    settings: DiscussionSettings,
-    *,
-    choice: str,
-    rounds: int | None,
-    minutes: int | None,
-) -> tuple[int, int]:
-    if choice == "extend_rounds":
-        return settings.extend_rounds_step, 0
-    if choice == "extend_minutes":
-        return 0, settings.extend_minutes_step
-    if choice == "extend_both":
-        return settings.extend_rounds_step, settings.extend_minutes_step
-    r_val = int(rounds or 0)
-    m_val = int(minutes or 0)
-    if r_val < 0 or m_val < 0 or (r_val + m_val) < 1:
-        raise OmnigentError(
-            "Custom extension must supply non-negative rounds/minutes with rounds + minutes >= 1",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    return r_val, m_val

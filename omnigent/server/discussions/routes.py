@@ -6,11 +6,13 @@ import asyncio
 from typing import Any, Literal
 
 from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, AuthProvider
+from omnigent.server.discussions.approvals import snapshot_discussion_pending_approvals
+from omnigent.server.discussions.asks import project_open_ask
 from omnigent.server.discussions.coordinator import DiscussionCoordinator
 from omnigent.server.discussions.evidence import can_read_evidence
 from omnigent.server.discussions.packets import render_discussion_record_for_viewer
@@ -61,6 +63,13 @@ class DiscussionActionRequest(BaseModel):
     ) = None
     rounds: int | None = None
     minutes: int | None = None
+
+    @field_validator("rounds", "minutes", mode="before")
+    @classmethod
+    def _reject_bool_extensions(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("Extension amount must be an integer, not a boolean")
+        return value
 
 
 class ContributeToolRequest(BaseModel):
@@ -242,6 +251,19 @@ def create_discussions_router(
             store.list_contributions, discussion_id, limit=limit, after=after
         )
         evs = await asyncio.to_thread(store.list_evidence, discussion_id, limit=200)
+        open_ask = (
+            await asyncio.to_thread(store.get_ask, discussion_id, disc.open_ask_id)
+            if disc.open_ask_id is not None
+            else None
+        )
+        pending_approvals = await asyncio.to_thread(
+            snapshot_discussion_pending_approvals,
+            discussion=disc,
+            seats=seats,
+            user_id=user_id,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+        )
         payload = await asyncio.to_thread(
             render_discussion_record_for_viewer,
             discussion=disc,
@@ -252,6 +274,8 @@ def create_discussions_router(
             conversation_store=conversation_store,
             permission_store=permission_store,
         )
+        payload["open_ask"] = project_open_ask(disc, open_ask)
+        payload["pending_approvals"] = pending_approvals
         payload["contributions_next_cursor"] = contribs.next_cursor
         payload["contributions_has_more"] = contribs.has_more
         return payload

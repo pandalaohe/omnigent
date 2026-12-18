@@ -665,6 +665,7 @@ class SqlAlchemyDiscussionStore:
         release_active_guards: bool = False,
         ensure_obligations: bool = False,
         open_ask_hit_limits: Sequence[str] | None = None,
+        supersede_open_ask: bool = False,
     ) -> DiscussionRecord | None:
         """Apply state/seat updates (and optional ask opening) atomically under CAS."""
         ws = current_workspace_id()
@@ -673,6 +674,8 @@ class SqlAlchemyDiscussionStore:
         ask_id = uuid.uuid4().hex if open_ask_hit_limits is not None else None
         if ask_id is not None:
             encoded_updates["open_ask_id"] = ask_id
+        elif supersede_open_ask:
+            encoded_updates["open_ask_id"] = None
 
         def write(session: Session) -> DiscussionRecord | None:
             disc_before = session.get(SqlDiscussion, (ws, norm_did))
@@ -722,6 +725,16 @@ class SqlAlchemyDiscussionStore:
                         answered_at=None,
                         created_at=now_ms,
                     )
+                )
+            elif supersede_open_ask:
+                session.execute(
+                    update(SqlDiscussionAsk)
+                    .where(
+                        SqlDiscussionAsk.workspace_id == ws,
+                        SqlDiscussionAsk.discussion_id == norm_did,
+                        SqlDiscussionAsk.status == int(AskStatus.OPEN),
+                    )
+                    .values(status=int(AskStatus.SUPERSEDED))
                 )
 
             for letter, fields in seat_updates:
@@ -1644,6 +1657,52 @@ class SqlAlchemyDiscussionStore:
         with self._session("get_ask") as session:
             row = session.get(SqlDiscussionAsk, (ws, norm_did, norm_aid))
             return None if row is None else _row_to_ask(row)
+
+    _UNSET_CARD = object()
+
+    def update_ask_card(
+        self,
+        *,
+        discussion_id: str,
+        ask_id: str,
+        card_elicitation_id: str | None,
+        card_expires_at: int | None,
+        expected_card_elicitation_id: Any = _UNSET_CARD,
+    ) -> DiscussionAskRecord | None:
+        """Attach, renew, or clear the detached card pointer on an open ask via CAS."""
+        ws = current_workspace_id()
+        norm_did = _norm_uuid(discussion_id)
+        norm_aid = _norm_uuid(ask_id)
+        unset = self._UNSET_CARD
+
+        def write(session: Session) -> DiscussionAskRecord | None:
+            predicates = [
+                SqlDiscussionAsk.workspace_id == ws,
+                SqlDiscussionAsk.discussion_id == norm_did,
+                SqlDiscussionAsk.ask_id == norm_aid,
+                SqlDiscussionAsk.status == int(AskStatus.OPEN),
+            ]
+            if expected_card_elicitation_id is not unset:
+                if expected_card_elicitation_id is None:
+                    predicates.append(SqlDiscussionAsk.card_elicitation_id.is_(None))
+                else:
+                    predicates.append(
+                        SqlDiscussionAsk.card_elicitation_id == expected_card_elicitation_id
+                    )
+            res = session.execute(
+                update(SqlDiscussionAsk)
+                .where(*predicates)
+                .values(
+                    card_elicitation_id=card_elicitation_id,
+                    card_expires_at=card_expires_at,
+                )
+            )
+            if (getattr(res, "rowcount", 0) or 0) != 1:
+                return None
+            row = session.get(SqlDiscussionAsk, (ws, norm_did, norm_aid))
+            return None if row is None else _row_to_ask(row)
+
+        return run_write_transaction(self._session, "update_ask_card", write)
 
     def record_ask_answer(
         self,
