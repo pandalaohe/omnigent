@@ -1,5 +1,3 @@
-import { StatusBadge, StatusDetails } from "@/components/StatusBlock";
-import { retryMetric } from "./UsageStatus";
 // One account on the board: its rings, the window name inside each, the
 // countdown under it, and the renewal in the footer. The whole tile is the way
 // into the account's detail page — on a phone a tap anywhere on it goes
@@ -32,12 +30,10 @@ import {
 } from "./usageBoardSelect";
 import {
   formatAge,
-  formatFullDate,
   formatRingPercent,
   formatTileAmount,
   splitPercentReading,
   formatTimeLeft,
-  quotaSourceRejectionLabel,
   windowName,
   stateTone,
 } from "./usageBoardFormat";
@@ -189,7 +185,7 @@ export function UsageTile({
             </span>
           ) : null}
         </div>
-        {stale || account.quota_source_rejection ? <ReadingButton account={account} /> : null}
+        {stale ? <ReadingButton account={account} /> : null}
       </div>
     );
   }
@@ -236,12 +232,11 @@ export function UsageTile({
               aria-label={alert === "crit" ? t("tileAlertCrit") : t("tileAlertWarn")}
             />
           ) : null}
-          {!account.quota_source_rejection && <ReadingButton account={account} />}
+          <ReadingButton account={account} />
           <UsageErrorMark account={account} />
         </span>
         <UsageName className="usage-tile-plan">{plan || "\u00a0"}</UsageName>
       </div>
-      {account.quota_source_rejection && <ReadingButton account={account} />}
       {attention?.reasons[0] ? (
         <span className="usage-attention-label self-start" data-severity={attention.severity}>
           {attentionLabel(attention.reasons[0])}
@@ -436,26 +431,6 @@ export function UsageTile({
 
 /** The state of the reading: how old it is when it is not current. */
 function ReadingButton({ account }: { account: UsageAccountView }) {
-  const rejection = account.quota_source_rejection;
-  if (rejection) {
-    const time = formatFullDate(rejection.last_valid_at);
-    return (
-      <div className="grid min-w-0 basis-full gap-1 text-xs wrap-anywhere">
-        <StatusBadge state="warn">{t("quotaSourceRejected")}</StatusBadge>
-        <span>{time ? t("quotaLastValidReading", { time }) : t("quotaNoValidReading")}</span>
-        {rejection.reason && (
-          <>
-            {retryMetric(rejection.reason).map(([label, value]) => (
-              <span key={label}>
-                {label} · {value}
-              </span>
-            ))}
-            <StatusDetails>{rejection.reason}</StatusDetails>
-          </>
-        )}
-      </div>
-    );
-  }
   if (account.freshness === "fresh") return null;
   const label =
     account.age_s === null
@@ -473,8 +448,6 @@ function tileLabel(
   picks: { group: UsageWindowGroup; window: UsageAccountView["windows"][number] | null }[],
   stale: boolean,
 ): string {
-  const rejection = quotaSourceRejectionLabel(account);
-  if (rejection) return `${account.display_name}. ${rejection}`;
   const parts = picks.map(({ window }) => {
     if (!window) return t("tileNoReading");
     if (window.percent_used !== null) {

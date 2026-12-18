@@ -4596,9 +4596,7 @@ class ChoiceState:
         for (user, pool), until in exhausted.items():
             if user == owner and until > now:
                 reported = readings.get(pool)
-                if reported is not None and (
-                    reported.state == "disabled" or reported.quota_source_rejection is not None
-                ):
+                if reported is not None and reported.state == "disabled":
                     continue
                 result[pool] = UsageAccountView(
                     id=pool,

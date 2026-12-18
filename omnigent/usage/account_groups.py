@@ -673,11 +673,7 @@ def _evaluate_member(
                 windows = raw_windows
                 member_state = account_view.state
                 pace_pct = account_view.pace_pct
-            readable = (
-                account_view.quota_source_rejection is None
-                and account_view.freshness == "fresh"
-                and member_state != "unknown"
-            )
+            readable = account_view.freshness == "fresh" and member_state != "unknown"
 
     deciding_ref = _deciding_window(windows, deciding_id) if readable else None
     resets_at = deciding_ref.resets_at if deciding_ref is not None else None

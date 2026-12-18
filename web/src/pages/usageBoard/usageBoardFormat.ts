@@ -1,20 +1,8 @@
 // Text and colour for the Usage board's readings. The server already decided
 // pace and state (``omnigent/quota_pace.py``); nothing here recomputes them.
 
-import type { UsageAccountView, UsageWindowView } from "./usageBoardData";
+import type { UsageWindowView } from "./usageBoardData";
 import { isChineseUi, t } from "./usageText";
-
-export function quotaSourceRejectionLabel(account: UsageAccountView): string | null {
-  const rejection = account.quota_source_rejection;
-  if (!rejection) return null;
-  const time = formatFullDate(rejection.last_valid_at);
-  return [
-    t("quotaSourceRejected"),
-    time ? t("quotaLastValidReading", { time }) : t("quotaNoValidReading"),
-  ]
-    .filter(Boolean)
-    .join(" · ");
-}
 
 /** The one colour reading a ring, a tile or a chip may take. */
 export type UsageTone = "ok" | "warn" | "crit" | "mute";

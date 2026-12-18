@@ -1207,7 +1207,6 @@ it("honours Usage board hidden switches, omits windowless/disabled accounts, and
       display_name: "Cline Pass",
       freshness: "old",
       state: "paused",
-      quota_source_rejection: { last_valid_at: null, reason: "Account balance depleted" },
       windows: staleWin,
     },
   ];

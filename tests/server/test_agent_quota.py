@@ -13,7 +13,7 @@ from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.server.agent_quota import AgentQuotaService, QuotaContext, UsageAccountLimitError
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.routes.agent_quota import create_agent_quota_router
-from omnigent.server.session_choice import Reserve, TileLimits, state_for, tile_line
+from omnigent.server.session_choice import Reserve, TileLimits, tile_line
 from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
@@ -1114,122 +1114,6 @@ def test_restart_hydrates_accounts_and_native_readings(db_uri, usage_enabled):
     assert "codex" not in second.quotas(QuotaContext(OWNER, HOST), now=NOW)[1]
 
 
-@pytest.mark.parametrize("last_valid_at", [NOW, None], ids=["retained", "cold"])
-@pytest.mark.parametrize("report_version", [1, 2], ids=["v1", "v2"])
-def test_quota_source_rejection_is_durable_and_display_only(
-    db_uri, monkeypatch, last_valid_at, report_version
-):
-    first = service_with_store(db_uri)
-    context = QuotaContext(OWNER, None)
-    account_id = "gemini"
-    accepted = UsageReportV2.model_validate(
-        usage_report(account_product="antigravity").model_dump(exclude_none=True)
-        | {"schema_version": 2, "fresh_until": NOW + 60}
-    )
-    first.report_account(
-        OWNER, "claude-gpt", accepted.model_copy(update={"product": None}), now=NOW
-    )
-    if last_valid_at is not None:
-        first.report_account(OWNER, account_id, accepted, now=NOW)
-    baseline = first.quotas(context, now=NOW + 2)
-    baseline_pools = first.pool_readings(context, now=NOW + 2)
-
-    def verify_rejection(observed):
-        first.report_account(
-            OWNER,
-            account_id,
-            UsageReportV2(
-                schema_version=2,
-                observed_at=observed,
-                fresh_until=observed + 10,
-                product="antigravity",
-                quota_source_rejection={"last_valid_at": last_valid_at, "reason": "reset_changed"},
-            ),
-            now=observed,
-        )
-
-    verify_rejection(NOW + 1)
-    verify_rejection(NOW + 2)
-    assert first.quotas(context, now=NOW + 2) == baseline
-    assert first.pool_readings(context, now=NOW + 2) == baseline_pools
-
-    restarted = service_with_store(db_uri)
-    overview = restarted.overview(OWNER, now=NOW + 3)
-    gemini = account(overview, account_id)
-    assert gemini.reason == "source_rejected"
-    assert gemini.state == "unknown"
-    assert gemini.read_at == last_valid_at
-    assert gemini.age_s == (3 if last_valid_at is not None else None)
-    assert gemini.quota_source_rejection.reason == "reset_changed"
-    assert gemini.windows == [] and gemini.pace_pct is None and gemini.deciding_window is None
-    assert account(overview, "claude-gpt").windows[0].percent_used == 40
-    monkeypatch.setattr("omnigent.server.agent_quota.time.time", lambda: NOW + 3)
-    assert "antigravity: source rejected" in restarted.context_line(context)
-
-    # A repeated or stale accepted reading does not remove rejection metadata.
-    if last_valid_at is not None:
-        restarted.report_account(OWNER, account_id, accepted, now=NOW + 4)
-        assert (
-            account(restarted.overview(OWNER, now=NOW + 4), account_id).reason == "source_rejected"
-        )
-    after_expiry = restarted.overview(OWNER, now=NOW + 13)
-    assert all(item.quota_source_rejection is None for item in after_expiry.accounts)
-
-    # A fresh accepted reading clears the status before expiry on either report path.
-    recovery = accepted.model_copy(update={"observed_at": NOW + 5})
-    if report_version == 1:
-        recovery = usage_report(
-            account_product="antigravity", observed_at=NOW + 5, fresh_until=NOW + 60
-        )
-    restarted.report_account(OWNER, account_id, recovery, now=NOW + 5)
-    recovered = account(restarted.overview(OWNER, now=NOW + 5), account_id)
-    assert recovered.quota_source_rejection is None
-    assert recovered.windows[0].percent_used == 40
-    assert restarted.pool_readings(context, now=NOW + 13)[account_id].freshness == "fresh"
-    restarted.flush(now=NOW + 5, force=True)
-    reloaded = service_with_store(db_uri)
-    assert (
-        account(reloaded.overview(OWNER, now=NOW + 13), account_id).quota_source_rejection is None
-    )
-
-
-async def test_quota_source_rejection_route_requires_status_only_report(db_uri):
-    app = FastAPI()
-    service = service_with_store(db_uri)
-    app.include_router(
-        create_agent_quota_router(service, auth_provider=None, host_store=None),
-        prefix="/v1",
-    )
-    now = time.time()
-    body = {"schema_version": 2, "observed_at": now, "quota_source_rejection": {}}
-    pool_relation = {
-        "parent_account_id": "subscription",
-        "pool_id": "source:pool",
-        "channel": "quota",
-        "effective_from_hour": 0,
-    }
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        path = "/v1/me/usage/accounts/gemini"
-        assert (await client.put(path, json=body | {"windows": []})).status_code == 422
-        invalid_claim = await client.put(path, json=body | {"pool_relation": pool_relation})
-        assert invalid_claim.status_code == 422
-        assert invalid_claim.json()["detail"] == "Invalid usage report"
-        assert (await client.put(path, json=body)).status_code == 200
-        state = state_for(app)
-        state.exhausted[(RESERVED_USER_LOCAL, "gemini")] = now + 60
-        context = QuotaContext(RESERVED_USER_LOCAL, None)
-        raw = service.pool_readings(context, now=now)
-        assert state.quota_readings(RESERVED_USER_LOCAL, raw, now)["gemini"].state == "exhausted"
-        accounts = (await client.get("/v1/me/usage")).json()["accounts"]
-        tile = next(item for item in accounts if item["id"] == "gemini")
-        assert tile["state"] == "unknown"
-        assert tile["reason"] == "source_rejected"
-        assert tile["quota_source_rejection"] == {"last_valid_at": None, "reason": None}
-        assert tile["windows"] == [] and tile["read_at"] is None
-
-
 async def test_quota_lockout_retirement_put_replaces_legacy_block(db_uri):
     app = FastAPI()
     service = service_with_store(db_uri)
@@ -1960,27 +1844,6 @@ def test_v1_activity_backfill_keeps_meter_silent_until_recent_measurement(db_uri
     )
     service.report_account(OWNER, "legacy", body, now=now)
     assert account(service.overview(OWNER, now=now), "legacy").state != "disabled"
-
-
-def test_expired_rejection_only_account_is_listed_as_disabled(service):
-    day = 86400
-    for observed in (NOW, NOW + 8 * day):
-        service.report_account(
-            OWNER,
-            "former-source",
-            UsageReportV2(
-                schema_version=2,
-                observed_at=observed,
-                fresh_until=observed + 30,
-                quota_source_rejection={"reason": "reset_changed"},
-            ),
-            now=observed,
-        )
-    late = observed + 60
-    assert account(service.overview(OWNER, now=late), "former-source").state == "disabled"
-    assert service.pool_readings(QuotaContext(OWNER, None), now=late)["former-source"].state == (
-        "disabled"
-    )
 
 
 @pytest.mark.asyncio
@@ -3681,12 +3544,6 @@ def test_codex_overview_and_empty_route_map_isolate_external_pools(db_uri, monke
     saved_after_clear = service.payload(conv_saved)
     assert saved_after_clear["agents"]["codex"]["state"] == "ok"
 
-    # 5. context_line derives source rejections from the single evaluated snapshot.
-    monkeypatch.setattr(
-        service,
-        "_fresh_source_rejections",
-        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not re-read rejections")),
-    )
     line = service.context_line(service.context(conv_saved))
     assert "codex: ok" in line
     assert "codex: low" not in line

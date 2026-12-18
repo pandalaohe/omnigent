@@ -293,23 +293,3 @@ def test_v2_account_group_and_route_claim_validation():
 
     valid_ep = RouteClaim.model_validate({"product": "codex", "endpoint": "ep-0123456789ab"})
     assert valid_ep.endpoint == "ep-0123456789ab"
-
-    # Rejection reports remain status-only.
-    with pytest.raises(ValidationError):
-        UsageReportV2.model_validate(
-            {
-                "schema_version": 2,
-                "observed_at": 1_999_000,
-                "quota_source_rejection": {},
-                "account_group": None,
-            }
-        )
-    with pytest.raises(ValidationError):
-        UsageReportV2.model_validate(
-            {
-                "schema_version": 2,
-                "observed_at": 1_999_000,
-                "quota_source_rejection": {},
-                "route": {"product": "codex", "endpoint": "ep-0123456789ab"},
-            }
-        )

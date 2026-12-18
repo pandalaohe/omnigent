@@ -14,7 +14,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
-from datetime import UTC, date, datetime
+from datetime import date
 from typing import Any, Literal, cast
 from zoneinfo import ZoneInfo
 
@@ -89,7 +89,6 @@ from omnigent.usage.contract import (
     PoolScope,
     PoolTotalView,
     QuotaResolution,
-    QuotaSourceRejection,
     RouteClaim,
     RouteView,
     UsageAccountView,
@@ -261,7 +260,6 @@ def _report_is_windowless_attachment(report: UsageReportV2) -> bool:
         and not report.balances
         and report.account_group is None
         and report.route is None
-        and report.quota_source_rejection is None
     )
 
 
@@ -599,7 +597,6 @@ _GATEWAY_CARD_ID = re.compile(r"gw-[0-9a-f]{28}")
 def _first_account_observation(record: dict[str, Any], default: float) -> float:
     if record.get("first_seen_at") is not None:
         return record["first_seen_at"]
-    rejection = record.get("quota_source_rejection") or {}
     return min(
         (
             float(at)
@@ -608,8 +605,6 @@ def _first_account_observation(record: dict[str, Any], default: float) -> float:
                 record.get("read_at"),
                 record.get("last_attempt_at"),
                 record.get("last_report_at"),
-                rejection.get("first_verified_at"),
-                rejection.get("captured_at"),
             )
             if at is not None
         ),
@@ -1005,34 +1000,6 @@ def _translated_native_last_windows(
                 "read_at": entry_read_at,
             }
     return translated
-
-
-def _source_rejection_text(rejection: dict[str, Any]) -> str:
-    observed = rejection.get("last_valid_at")
-    detail = (
-        f"last valid {datetime.fromtimestamp(observed, UTC):%Y-%m-%d %H:%M} UTC"
-        if observed is not None
-        else "no valid reading"
-    )
-    reason = rejection.get("reason")
-    if reason and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}", reason):
-        detail += f", {reason}"
-    return f"source rejected ({detail})"
-
-
-def _clear_source_rejection(
-    record: dict[str, Any], report: UsageReport | UsageReportV2, now: float
-) -> None:
-    rejection = record.get("quota_source_rejection")
-    if (
-        rejection
-        and report.status == "available"
-        and report.observed_at > (rejection.get("last_valid_at") or rejection["first_verified_at"])
-        and _fresh({"captured_at": report.observed_at, "fresh_until": report.fresh_until}, now)
-        and any(window.resets_at is None or window.resets_at > now for window in report.windows)
-    ):
-        record.pop("quota_source_rejection", None)
-        record.pop("quota_source_only", None)
 
 
 def _safe_id(value: object, fallback: str) -> str:
@@ -1628,11 +1595,7 @@ class AgentQuotaService:
                         self.snapshot_store.write_in_session(
                             session, owner, self._account_key(account_id), result[1]
                         )
-                    if (
-                        self.quota_closing_store is not None
-                        and report.status == "available"
-                        and report.quota_source_rejection is None
-                    ):
+                    if self.quota_closing_store is not None and report.status == "available":
                         assert session is not None
                         retirements = result[1].get("quota_lockout_retirements") or {}
                         self.quota_closing_store.record_in_session(
@@ -1999,31 +1962,21 @@ class AgentQuotaService:
         ):
             raise UsagePoolRelationError("parent_account_id must match stored pool_relation")
         record.setdefault("first_seen_at", _first_account_observation(record, observed))
-        if report.quota_source_rejection is None:
-            record.pop("quota_source_only", None)
-        elif previous is None:
-            record["quota_source_only"] = True
         record.setdefault(
             "activity_schema_version", (record.get("report") or {}).get("schema_version", 1)
         )
         older_report = previous is not None and observed < float(
             previous.get("last_report_at") or previous.get("last_attempt_at") or 0
         )
-        if report.quota_source_rejection is None:
-            record["last_report_at"] = max(
-                observed, float(record.get("last_report_at") or record.get("last_attempt_at") or 0)
-            )
+        record["last_report_at"] = max(
+            observed, float(record.get("last_report_at") or record.get("last_attempt_at") or 0)
+        )
         stored = dict(record.get("report") or {})
         # Activity lives in usage_hours; old v1 payloads need not satisfy v2 validation.
         stored.pop("activity", None)
         stored.update(schema_version=2)
-        if report.quota_source_rejection is None:
-            stored["observed_at"] = max(observed, float(stored.get("observed_at") or 0))
-        else:
-            stored.setdefault("observed_at", observed)
+        stored["observed_at"] = max(observed, float(stored.get("observed_at") or 0))
         fields = report.model_fields_set
-        if report.quota_source_rejection is not None and not record.get("quota_source_only"):
-            fields = set()
         data = report.model_dump(mode="json")
         for name in fields - {
             "windows",
@@ -2032,7 +1985,6 @@ class AgentQuotaService:
             "status",
             "observed_at",
             "fresh_until",
-            "quota_source_rejection",
             "quota_lockout_retirement",
             "account_group",
             "route",
@@ -2055,11 +2007,7 @@ class AgentQuotaService:
         explicit_source = report.source or (event or {}).get("source")
         effective_source = explicit_source or record.get("source") or source
         publisher_source = explicit_source or source
-        if (
-            effective_source is not None
-            and report.quota_source_rejection is None
-            and (not older_report or record.get("source") is None)
-        ):
+        if effective_source is not None and (not older_report or record.get("source") is None):
             record["source"] = str(effective_source)[:64]
             record["source_at"] = observed
             stored["source"] = record["source"]
@@ -2259,21 +2207,6 @@ class AgentQuotaService:
                 }
             stored[name] = value.model_dump(mode="json", exclude_none=True)
         record["sections"] = sections
-        previous_rejection = record.get("quota_source_rejection") or {}
-        rejection = report.quota_source_rejection
-        if rejection is not None:
-            last_valid = rejection.last_valid_at
-            if observed >= (previous_rejection.get("captured_at") or 0) and (
-                record.get("read_at") or 0
-            ) <= (last_valid if last_valid is not None else observed):
-                record["quota_source_rejection"] = {
-                    **rejection.model_dump(),
-                    "captured_at": observed,
-                    "fresh_until": report.fresh_until,
-                    "first_verified_at": previous_rejection.get("first_verified_at", observed),
-                }
-        elif windows_changed:
-            _clear_source_rejection(record, report, now)
         stored.setdefault("windows", [])
         stored.setdefault("balances", [])
         if "pinned_window" in fields:
@@ -2527,9 +2460,6 @@ class AgentQuotaService:
                     record["reserve_read_at"] = _reserve_read_at(record, observed, now)
                     record["read_at"] = observed
                     record["fresh_until"] = report.fresh_until
-                    _clear_source_rejection(
-                        record, report.model_copy(update={"windows": windows_written}), now
-                    )
                     marks = dict(record.get("reset_marks") or {})
                     for window in windows_written:
                         span = window_start(window, now)
@@ -3307,9 +3237,6 @@ class AgentQuotaService:
                 return raw_native_codex, True
             return AgentQuota("unknown", None, None, (), reason="no_report"), False
         _, _, matched_id, record = max(matching, key=lambda item: (item[0], item[1]))
-        rejection = record.get("quota_source_rejection")
-        if isinstance(rejection, dict) and _fresh(rejection, now):
-            return AgentQuota("unknown", None, None, (), reason="source_rejected"), True
         if _has_active_account_group(record) is not None and context is not None:
             group_view = self.resolve_quota_view(context.owner_id, matched_id, None, now)
             if group_view is not None:
@@ -3689,13 +3616,6 @@ class AgentQuotaService:
         has_group_source = False
         if matching:
             _, _, matched_id, record = max(matching, key=lambda item: (item[0], item[1]))
-            rejection = record.get("quota_source_rejection")
-            if isinstance(rejection, dict) and _fresh(rejection, now):
-                return {
-                    "rate_limits": None,
-                    "provider_usage_limits": None,
-                    "pool": active_pool,
-                }
             if _has_active_account_group(record) is not None:
                 has_group_source = True
                 group_view = self.resolve_quota_view(owner_id, matched_id, None, now)
@@ -4106,7 +4026,6 @@ class AgentQuotaService:
                     member_of_map[member.account_id].append(account_id)
 
         leaf_views: dict[str, UsageAccountView] = {}
-        raw_rejections: dict[str, QuotaSourceRejection] = {}
         scopes_by_id = account_scopes or {}
         borrowed_hosts: dict[str, str] = {}
         for account_id, record in sorted(account_records):
@@ -4164,9 +4083,6 @@ class AgentQuotaService:
             ):
                 borrowed_hosts[account_id] = str(record["host_id"])
             leaf_views[account_id] = view
-            raw_rej = record.get("quota_source_rejection")
-            if isinstance(raw_rej, dict) and _fresh(raw_rej, now):
-                raw_rejections[account_id] = QuotaSourceRejection.model_validate(raw_rej)
 
         limits_map = {
             **settings.session_choice.limits,
@@ -4175,28 +4091,16 @@ class AgentQuotaService:
         }
         resolved_member_floors = member_floors or {}
         top_resolved: dict[str, UsageAccountView] = {}
-        member_resolved: dict[str, UsageAccountView] = {}
 
-        def _decorate_rejected(aid: str, view: UsageAccountView) -> UsageAccountView:
-            rejection = raw_rejections.get(aid)
-            if rejection is not None and view.quota_source_rejection is None:
-                return view.model_copy(update={"quota_source_rejection": rejection})
-            return view
-
-        def eval_view(
-            aid: str, visiting: set[str], *, for_member: bool
-        ) -> UsageAccountView | None:
+        def eval_view(aid: str, visiting: set[str]) -> UsageAccountView | None:
             if aid in top_resolved:
-                return member_resolved[aid] if for_member else top_resolved[aid]
+                return top_resolved[aid]
             if aid not in group_decls:
-                leaf = leaf_views.get(aid)
-                if leaf is None:
-                    return None
-                return _decorate_rejected(aid, leaf) if for_member else leaf
+                return leaf_views.get(aid)
             record = by_id_record[aid]
             base_leaf = leaf_views[aid]
             if aid in visiting:
-                return _decorate_rejected(aid, base_leaf) if for_member else base_leaf
+                return base_leaf
             decl = group_decls[aid]
             next_visiting = visiting | {aid}
             group_scope = scopes_by_id.get(aid) or resolve_pool_scope(
@@ -4222,7 +4126,7 @@ class AgentQuotaService:
                         and member.account_id not in visible_account_ids
                     ):
                         continue
-                    member_view = eval_view(member.account_id, next_visiting, for_member=True)
+                    member_view = eval_view(member.account_id, next_visiting)
                     if member_view is not None:
                         member_views[member.account_id] = member_view
             group_sec = (record.get("sections") or {}).get("account_group") or {}
@@ -4297,7 +4201,7 @@ class AgentQuotaService:
                 )
                 obs_list.append((inline_fresh, group_sec.get("observed_at")))
             for mv in member_views.values():
-                if mv.state == "disabled" or mv.quota_source_rejection is not None:
+                if mv.state == "disabled":
                     continue
                 if mv._pool_observations is not None and (mv.windows or mv.balances):
                     obs_list.append(mv._pool_observations)
@@ -4309,14 +4213,13 @@ class AgentQuotaService:
                     max((ts for _, ts in obs_list if ts is not None), default=None),
                 )
             top_resolved[aid] = combined
-            member_resolved[aid] = _decorate_rejected(aid, combined)
-            return member_resolved[aid] if for_member else combined
+            return combined
 
         all_views: dict[str, UsageAccountView] = {}
         for account_id, _ in sorted(account_records):
             if target_ids is not None and account_id not in target_ids:
                 continue
-            view = eval_view(account_id, set(), for_member=False) or leaf_views[account_id]
+            view = eval_view(account_id, set()) or leaf_views[account_id]
             if account_scopes and account_id in account_scopes:
                 view._pool_scope = account_scopes[account_id]
             all_views[account_id] = view
@@ -4369,9 +4272,6 @@ class AgentQuotaService:
             if visible_account_ids is not None and account_id not in visible_account_ids:
                 continue
             if _silent_account(record, now) and _has_active_account_group(record) is None:
-                continue
-            rejection = record.get("quota_source_rejection")
-            if isinstance(rejection, dict) and _fresh(rejection, now):
                 continue
             raw_route = (record.get("report") or {}).get("route")
             route_sec = (record.get("sections") or {}).get("route") or {}
@@ -4995,7 +4895,6 @@ class AgentQuotaService:
         *,
         now: float | None = None,
         include_marks: bool = True,
-        display_source_rejections: bool = True,
         record_evidence: bool = True,
         host_id: str | None = None,
         settings: Any = None,
@@ -5005,7 +4904,6 @@ class AgentQuotaService:
             owner,
             now=now,
             include_marks=include_marks,
-            display_source_rejections=display_source_rejections,
             record_evidence=record_evidence,
             host_id=host_id,
             settings=settings,
@@ -5018,7 +4916,6 @@ class AgentQuotaService:
         *,
         now: float | None = None,
         include_marks: bool = True,
-        display_source_rejections: bool = True,
         record_evidence: bool = True,
         host_id: str | None = None,
         settings: Any = None,
@@ -5060,14 +4957,6 @@ class AgentQuotaService:
                 or aid != "claude"
                 or _has_active_account_group(record) is not None
                 or bool((record.get("report") or {}).get("route"))
-            )
-            and (
-                not record.get("quota_source_only")
-                or _silent_account(record, now)
-                or (
-                    display_source_rejections
-                    and _fresh(record.get("quota_source_rejection") or {}, now)
-                )
             )
         ]
         from omnigent.models.model_reference import canonical_pool
@@ -5209,33 +5098,6 @@ class AgentQuotaService:
                 self.event_store.record_quota_tiers(owner, accounts, tiers, now)
             except Exception:
                 _logger.exception("Recording quota tier changes failed for owner %s", owner)
-        if display_source_rejections:
-            records = dict(account_records)
-            for account in accounts:
-                record = records.get(account.id, {})
-                observation = record.get("quota_source_rejection")
-                if (
-                    account.state == "disabled"
-                    or observation is None
-                    or not _fresh(observation, now)
-                ):
-                    continue
-                rejection = QuotaSourceRejection.model_validate(observation)
-                account.quota_source_rejection = rejection
-                account.state = "unknown"
-                account.reason = "source_rejected"
-                account.pace_pct = None
-                account.deciding_window = None
-                account.windows = []
-                account.hosts = []
-                account.period = None
-                account.read_at = rejection.last_valid_at
-                account.age_s = (
-                    max(0.0, now - rejection.last_valid_at)
-                    if rejection.last_valid_at is not None
-                    else None
-                )
-                account.freshness = "old" if account.read_at is not None else "none"
         result = UsageOverview(
             generated_at=now,
             tiers=asdict(tiers),
@@ -5252,7 +5114,7 @@ class AgentQuotaService:
                     range_key="h24",
                     now=now,
                     record_evidence=record_evidence,
-                    overview=result if display_source_rejections else None,
+                    overview=result,
                 )
                 marks = {item["account"]: item["error_mark"] for item in projected["accounts"]}
                 for account in accounts:
@@ -6087,7 +5949,6 @@ class AgentQuotaService:
             context.owner_id,
             now=now,
             include_marks=False,
-            display_source_rejections=False,
             record_evidence=record_evidence,
             host_id=context.host_id,
             settings=settings,
@@ -6815,20 +6676,6 @@ class AgentQuotaService:
             written += 1
         return written
 
-    def _fresh_source_rejections(
-        self, context: QuotaContext, now: float
-    ) -> dict[str, tuple[str | None, dict[str, Any]]]:
-        workspace = current_workspace_id()
-        with self._lock:
-            return {
-                key[2]: (record.get("product"), rejection)
-                for key, record in self._accounts.items()
-                if key[:2] == (workspace, context.owner_id)
-                and record.get("host_id") in {None, context.host_id}
-                and (rejection := record.get("quota_source_rejection")) is not None
-                and _fresh(rejection, now)
-            }
-
     def context_line(self, context: QuotaContext) -> str:
         now = time.time()
         (
@@ -6841,57 +6688,11 @@ class AgentQuotaService:
             raw_native_codex,
             raw_native_codex_ts,
         ) = self._evaluate_scoped(context, now=now)
-        raw_rejections = {
-            account_id: (record.get("product"), rejection)
-            for account_id, record in accounts
-            if record.get("host_id") in {None, context.host_id}
-            and (rejection := record.get("quota_source_rejection")) is not None
-            and _fresh(rejection, now)
-        }
         choice = collab.session_choice
         if not choice.codex_route_pools:
-            from omnigent.models.model_reference import canonical_pool
-
-            codex_rejection_pool: str | None = None
-            filter_codex_rejection = False
-            if context.product == "codex":
-                default_pool, _ = self._codex_official_pool(choice, groups, accounts)
-                active_pool = self._resolve_session_codex_pool(
-                    context, choice, groups, default_pool
-                )
-                if (
-                    active_pool is None
-                    or context.pool is not None
-                    or context.saved_pool is not None
-                    or active_pool != default_pool
-                ):
-                    filter_codex_rejection = True
-                    codex_rejection_pool = active_pool
-            rejections = {}
-            for account_id, (product, observation) in raw_rejections.items():
-                if product is None:
-                    continue
-                if product == "codex" and filter_codex_rejection:
-                    if (
-                        codex_rejection_pool is None
-                        or canonical_pool(account_id, groups) != codex_rejection_pool
-                    ):
-                        continue
-                rejections[product] = _source_rejection_text(observation)
-            base_line = quota_line(quotas, tiers, now=now, source_rejections=rejections) or ""
+            base_line = quota_line(quotas, tiers, now=now) or ""
         else:
-            from omnigent.models.model_reference import canonical_pool
-
             line_quotas = {k: v for k, v in quotas.items() if k != "codex"}
-            line_rejections = {
-                product: _source_rejection_text(observation)
-                for product, observation in raw_rejections.values()
-                if product is not None and product != "codex"
-            }
-            pool_rejections = {
-                canonical_pool(account_id, groups): _source_rejection_text(observation)
-                for account_id, (_, observation) in raw_rejections.items()
-            }
             default_pool, catalog = self._codex_route_pools_info(
                 context,
                 choice,
@@ -6911,22 +6712,12 @@ class AgentQuotaService:
                 label = f"codex ({active_pool})" if active_pool else "codex"
                 if "codex" in quotas:
                     line_quotas[label] = quotas["codex"]
-                if active_pool and active_pool in pool_rejections:
-                    line_rejections[label] = pool_rejections[active_pool]
             else:
-                any_codex_source = any(
-                    has_source or pool_id in pool_rejections
-                    for pool_id, (_, _, has_source) in catalog.items()
-                )
+                any_codex_source = any(has_source for _, (_, _, has_source) in catalog.items())
                 if any_codex_source:
                     for pool_id, (pool_quota, _, _) in catalog.items():
-                        label = f"codex ({pool_id})"
-                        line_quotas[label] = pool_quota
-                        if pool_id in pool_rejections:
-                            line_rejections[label] = pool_rejections[pool_id]
-            base_line = (
-                quota_line(line_quotas, tiers, now=now, source_rejections=line_rejections) or ""
-            )
+                        line_quotas[f"codex ({pool_id})"] = pool_quota
+            base_line = quota_line(line_quotas, tiers, now=now) or ""
         if not context.host_id:
             return base_line
         group_tags: list[str] = []

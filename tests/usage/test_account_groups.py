@@ -8,7 +8,6 @@ from omnigent.quota_pace import QuotaTiers
 from omnigent.usage.account_groups import account_group_view, build_window_views
 from omnigent.usage.contract import (
     AccountGroupSection,
-    QuotaSourceRejection,
     UsageAccountView,
     UsageWindow,
     UsageWindowView,
@@ -43,7 +42,6 @@ def _member_view(
     window_id: str = "weekly",
     kind: str = "weekly",
     window_minutes: int | None = 10080,
-    rejection: QuotaSourceRejection | None = None,
 ) -> UsageAccountView:
     windows = (
         []
@@ -68,7 +66,6 @@ def _member_view(
         kind="account",
         display_name=account_id,
         state=state,
-        quota_source_rejection=rejection,
         deciding_window=window_id if windows else None,
         pace_pct=pace_pct if windows else None,
         read_at=NOW if freshness == "fresh" else None,
@@ -500,23 +497,6 @@ def test_scenario_34_inline_names_only_and_inline_windows_and_rejections():
     )
     assert view_inline_timed.read_at == NOW - 120
     assert view_inline_timed.age_s == 120.0
-
-    # Source-rejected account member classifies unread.
-    rejected_view = account_group_view(
-        "grp-rej",
-        AccountGroupSection.model_validate({"members": [{"account_id": "bad"}]}),
-        {
-            "bad": _member_view(
-                "bad",
-                rejection=QuotaSourceRejection(status="rejected", reason="bad source"),
-            )
-        },
-        router_fresh=True,
-        member_limits={},
-        now=NOW,
-    )
-    assert rejected_view.state == "unknown"
-    assert rejected_view.reason == "no_member_reading"
 
 
 def test_s4_combined_blockers_short_window_daily_reserve_and_timed_windows():
