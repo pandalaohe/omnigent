@@ -606,10 +606,6 @@ def _antigravity_usage_environment(scratch: Path) -> dict[str, str]:
     return env
 
 
-def _remove_tree(path: Path) -> None:
-    shutil.rmtree(path)
-
-
 def _sweep_stale_ag_usage_dirs(base: Path | None = None, *, now: float | None = None) -> None:
     """Remove abandoned Antigravity probe dirs older than an hour, never other paths."""
     root = Path(tempfile.gettempdir()) if base is None else base
@@ -630,14 +626,17 @@ def _sweep_stale_ag_usage_dirs(base: Path | None = None, *, now: float | None = 
         except OSError:
             continue
         with contextlib.suppress(OSError):
-            _remove_tree(Path(entry.path))
+            shutil.rmtree(Path(entry.path))
 
 
-async def _cleanup_ag_usage_scratch(path: Path) -> None:
+async def _cleanup_ag_usage_scratch(
+    path: Path, *, remove: Callable[[Path], None] | None = None
+) -> None:
     """Delete one probe scratch dir, retrying while a killed process releases handles."""
+    remover = shutil.rmtree if remove is None else remove
     for attempt in range(_SCRATCH_CLEANUP_ATTEMPTS):
         try:
-            _remove_tree(path)
+            remover(path)
         except FileNotFoundError:
             return
         except OSError:

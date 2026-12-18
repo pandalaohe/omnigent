@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -193,7 +194,6 @@ async def test_antigravity_locked_scratch_cleanup_retries_until_removed(tmp_path
     scratch = tmp_path / "omnigent-ag-usage-locked"
     scratch.mkdir()
     (scratch / "usage.log").write_text("locked")
-    real_remove = usage_limits._remove_tree
     locked = [PermissionError("WinError 32"), PermissionError("WinError 32")]
     calls: list[Path] = []
 
@@ -201,11 +201,10 @@ async def test_antigravity_locked_scratch_cleanup_retries_until_removed(tmp_path
         calls.append(path)
         if locked:
             raise locked.pop(0)
-        real_remove(path)
+        shutil.rmtree(path)
 
-    monkeypatch.setattr(usage_limits, "_remove_tree", flaky_remove)
     monkeypatch.setattr(usage_limits, "_SCRATCH_CLEANUP_DELAY_S", 0)
-    await usage_limits._cleanup_ag_usage_scratch(scratch)
+    await usage_limits._cleanup_ag_usage_scratch(scratch, remove=flaky_remove)
     assert calls == [scratch, scratch, scratch]
     assert not scratch.exists()
 
@@ -219,13 +218,73 @@ async def test_antigravity_scratch_cleanup_warns_once_when_locked(tmp_path, monk
         calls.append(path)
         raise PermissionError("WinError 32")
 
-    monkeypatch.setattr(usage_limits, "_remove_tree", deny_remove)
     monkeypatch.setattr(usage_limits, "_SCRATCH_CLEANUP_DELAY_S", 0)
     with caplog.at_level(logging.WARNING, logger=usage_limits.__name__):
-        await usage_limits._cleanup_ag_usage_scratch(scratch)
+        await usage_limits._cleanup_ag_usage_scratch(scratch, remove=deny_remove)
     assert len(calls) == usage_limits._SCRATCH_CLEANUP_ATTEMPTS
     assert [record.levelno for record in caplog.records] == [logging.WARNING]
     assert scratch.exists()
+
+
+def test_antigravity_stale_sweep_continues_after_locked_entry(tmp_path, monkeypatch):
+    now = 2_000_000_000.0
+    old = now - usage_limits._STALE_AG_USAGE_SECONDS - 1
+    locked = tmp_path / "omnigent-ag-usage-locked"
+    free = tmp_path / "omnigent-ag-usage-free"
+    for path in (locked, free):
+        path.mkdir()
+        os.utime(path, (old, old))
+
+    real_rmtree = shutil.rmtree
+
+    def flaky_remove(path: Path) -> None:
+        if Path(path) == locked:
+            raise PermissionError("locked")
+        real_rmtree(path)
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(usage_limits.shutil, "rmtree", flaky_remove)
+        usage_limits._sweep_stale_ag_usage_dirs(tmp_path, now=now)
+    assert locked.is_dir()
+    assert not free.exists()
+
+
+@pytest.mark.posix_only
+def test_antigravity_stale_sweep_does_not_follow_symlinks(tmp_path):
+    target = tmp_path / "target"
+    target.mkdir()
+    marker = target / "keep"
+    marker.write_text("x")
+    old = time.time() - usage_limits._STALE_AG_USAGE_SECONDS - 60
+    os.utime(target, (old, old))
+    link = tmp_path / "omnigent-ag-usage-link"
+    link.symlink_to(target, target_is_directory=True)
+    usage_limits._sweep_stale_ag_usage_dirs(tmp_path)
+    assert link.is_symlink()
+    assert target.is_dir()
+    assert marker.exists()
+
+
+@pytest.mark.posix_only
+async def test_antigravity_probe_keeps_reading_when_cleanup_fails(
+    tmp_path, monkeypatch, antigravity_reply, caplog
+):
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path))
+    cli = tmp_path / "agy"
+    cli.write_text(f"#!/bin/sh\nprintf '%s' '{json.dumps(antigravity_reply)}'\n")
+    cli.chmod(0o700)
+
+    def deny_remove(_path: Path) -> None:
+        raise PermissionError("WinError 32")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(usage_limits.shutil, "rmtree", deny_remove)
+        scoped.setattr(usage_limits, "_SCRATCH_CLEANUP_DELAY_S", 0)
+        with caplog.at_level(logging.WARNING, logger=usage_limits.__name__):
+            readings = await usage_limits.probe_antigravity(str(cli), timeout_s=5)
+    assert len(readings) == 2
+    assert [record.levelno for record in caplog.records] == [logging.WARNING]
+    assert len([p for p in tmp_path.iterdir() if p.name.startswith("omnigent-ag-usage-")]) == 1
 
 
 @pytest.mark.posix_only
