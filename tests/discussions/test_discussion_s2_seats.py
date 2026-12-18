@@ -66,6 +66,7 @@ def _build_s2_app(
     tmp_path: Path,
     db_uri: str,
     *,
+    conv_db_uri: str | None = None,
     auth_provider: Any = None,
     with_permissions: bool = True,
     with_projects: bool = True,
@@ -74,7 +75,7 @@ def _build_s2_app(
     features: dict[str, str] | None = None,
 ) -> Any:
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
-    conv_store = SqlAlchemyConversationStore(db_uri)
+    conv_store = SqlAlchemyConversationStore(db_uri, conversation_storage_location=conv_db_uri)
     perm_store = SqlAlchemyPermissionStore(db_uri) if with_permissions else None
     if with_permissions and auth_provider is None:
         auth_provider = UnifiedAuthProvider(source="header", local_single_user=True)
@@ -256,16 +257,21 @@ async def test_s2_seat_sourcing_modes_bounds_owner_and_rollback(tmp_path: Path) 
         assert conv_store.list_child_conversation_ids_by_parent([starter.id])[starter.id] == []
         assert app.state.discussion_store.get_active_discussion_by_starter(starter.id) is None
 
-        # Cancellation mid-seat-creation also rolls back created seats and SETUP row.
+        # Cancellation mid-seat-creation rolls back created seats, files, and SETUP row.
+        assert app.state.file_store is not None
         orig_session_create = app.state.session_create
         create_calls = 0
+        rolled_file_ids: list[str] = []
 
         async def _cancel_on_second(*args: Any, **kwargs: Any) -> Any:
             nonlocal create_calls
             create_calls += 1
             if create_calls == 2:
                 raise asyncio.CancelledError()
-            return await orig_session_create(*args, **kwargs)
+            created = await orig_session_create(*args, **kwargs)
+            stored = app.state.file_store.create("rolled.txt", 3, session_id=created.id)
+            rolled_file_ids.append(stored.id)
+            return created
 
         from starlette.requests import Request
 
@@ -315,6 +321,8 @@ async def test_s2_seat_sourcing_modes_bounds_owner_and_rollback(tmp_path: Path) 
             app.state.session_create = orig_session_create
         assert conv_store.list_child_conversation_ids_by_parent([starter.id])[starter.id] == []
         assert app.state.discussion_store.get_active_discussion_by_starter(starter.id) is None
+        assert len(rolled_file_ids) == 1
+        assert app.state.file_store.get(rolled_file_ids[0]) is None
 
         # Active deletion claim on starter refuses concurrent discussion open (409).
         import time
@@ -1040,3 +1048,72 @@ async def test_s2_archive_at_adjourn_and_active_starter_archive_delete_fence(
         assert conv_store.get_conversation(c3_id) is None
         assert disc_store.get_discussion(d3["id"]) is None
         assert app.state.artifact_store.exists(ev_key) is False
+
+
+async def test_s2_split_db_delete_claim_and_concurrent_fence_adjourn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Split-DB claim checks hit AP DB, and concurrent active fence-misses adjourn cleanly."""
+    om_uri = f"sqlite:///{tmp_path / 'omnigent.db'}"
+    ap_uri = f"sqlite:///{tmp_path / 'ap.db'}"
+    app = _build_s2_app(tmp_path, om_uri, conv_db_uri=ap_uri, with_permissions=True)
+    conv_store: SqlAlchemyConversationStore = app.state.conversation_store
+    perm_store: SqlAlchemyPermissionStore = app.state.permission_store
+    disc_store: SqlAlchemyDiscussionStore = app.state.discussion_store
+    coord: DiscussionCoordinator = app.state.discussion_coordinator
+    monkeypatch.setattr(sessions_routes, "_get_runner_client", AsyncMock(return_value=None))
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        agent = await create_test_agent(client, name="split-db-agent")
+        perm_store.ensure_user(RESERVED_USER_LOCAL)
+        starter = conv_store.create_conversation(agent_id=agent["id"], title="split-starter")
+        perm_store.grant(RESERVED_USER_LOCAL, starter.id, LEVEL_OWNER)
+
+        import time
+
+        assert (
+            conv_store.claim_conversation_deletion(
+                starter.id, "split-claim", claimed_at=int(time.time()), stale_before=0
+            )
+            == "claimed"
+        )
+        try:
+            refused = await client.post(
+                "/v1/discussions",
+                json={
+                    "starting_session_id": starter.id,
+                    "question": "Split DB claim?",
+                    "settings": {"seat_sourcing": "fresh_all"},
+                    "seats": [{"role": "moderator"}, {}, {}],
+                },
+            )
+            assert refused.status_code == 409
+        finally:
+            conv_store.release_conversation_deletion(starter.id, "split-claim")
+
+        # Concurrent active race: simulate active starter missed by initial active scan
+        # so fence_discussions_for_starters returns it in still_active.
+        raced_resp = await client.post(
+            "/v1/discussions",
+            json={
+                "starting_session_id": starter.id,
+                "question": "Raced active?",
+                "settings": {"seat_sourcing": "fresh_others"},
+                "seats": [{"letter": "A", "role": "moderator"}, {"letter": "B"}, {"letter": "C"}],
+            },
+        )
+        assert raced_resp.status_code == 200, raced_resp.text
+        raced = raced_resp.json()
+        seat_b_id = next(s["session_id"] for s in raced["seats"] if s["letter"] == "B")
+        monkeypatch.setattr(disc_store, "list_active_starters_for_sessions", lambda _sids: [])
+        await coord.prepare_starter_delete([starter.id])
+
+        raced_row = disc_store.get_discussion(raced["id"])
+        assert raced_row is not None
+        assert raced_row.status == DiscussionStatus.ADJOURNED
+        assert raced_row.stop_reason == "starter_deleted"
+        assert raced_row.delete_fenced_at is not None
+        assert disc_store.get_active_discussion_by_starter(starter.id) is None
+        assert conv_store.get_conversation(seat_b_id).archived is True

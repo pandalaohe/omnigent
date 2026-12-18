@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import json
-import time
 import uuid
 from collections.abc import Iterable, Sequence
 from typing import Any
@@ -13,7 +12,7 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import SqlConversation, current_workspace_id
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.discussion_models import (
     DISCUSSION_CONTRIBUTION_CITES_MAX_BYTES,
     DISCUSSION_CONTRIBUTION_OPS_MAX_BYTES,
@@ -81,7 +80,6 @@ from omnigent.server.discussions.types import (
     mask_to_hit_limits,
 )
 from omnigent.stores.artifact_store import ArtifactStore
-from omnigent.stores.conversation_store import DELETION_CLAIM_STALE_AFTER_S
 from omnigent.util.uuid import uuid_to_bytes
 
 _MAX_LATE_SUBMISSIONS_PER_DISCUSSION = 50
@@ -393,18 +391,6 @@ class SqlAlchemyDiscussionStore:
         )
 
         def write(session: Session) -> tuple[DiscussionRecord, tuple[DiscussionSeatRecord, ...]]:
-            starter_row = session.get(SqlConversation, (ws, norm_starter))
-            stale_before = int(time.time()) - DELETION_CLAIM_STALE_AFTER_S
-            if (
-                starter_row is not None
-                and starter_row.deletion_claim_token is not None
-                and starter_row.deletion_claimed_at is not None
-                and int(starter_row.deletion_claimed_at) >= stale_before
-            ):
-                raise OmnigentError(
-                    "Starting session deletion is in progress",
-                    code=ErrorCode.CONFLICT,
-                )
             session.add(
                 SqlDiscussionActiveStarter(
                     workspace_id=ws,
@@ -713,23 +699,28 @@ class SqlAlchemyDiscussionStore:
                         SqlDiscussion.starting_session_id.in_(chunk),
                     )
                 ).all()
-                chunk_dids = [str(row[0]) for row in rows]
-                if chunk_dids:
+                adjourned_dids = [
+                    str(row[0]) for row in rows if int(row[2]) == int(DiscussionStatus.ADJOURNED)
+                ]
+                if adjourned_dids:
                     session.execute(
                         update(SqlDiscussion)
                         .where(
                             SqlDiscussion.workspace_id == ws,
-                            SqlDiscussion.id.in_(chunk_dids),
+                            SqlDiscussion.id.in_(adjourned_dids),
                         )
                         .values(
                             delete_fenced_at=func.coalesce(SqlDiscussion.delete_fenced_at, now_ms),
                             updated_at=now_ms,
                         )
                     )
-                    fenced_dids.extend(chunk_dids)
-                for _, starter_id, status_val in rows:
+                    fenced_dids.extend(adjourned_dids)
+                for did_val, starter_id, status_val in rows:
                     if int(status_val) != int(DiscussionStatus.ADJOURNED):
                         still_active.append(str(starter_id))
+                    # Adjourned rows now carry delete_fenced_at; non-adjourned rows wait
+                    # until the caller adjourns them atomically with fence_delete=True.
+                    del did_val
             return fenced_dids, list(dict.fromkeys(still_active))
 
         return run_write_transaction(self._session, "fence_discussions_for_starters", write)

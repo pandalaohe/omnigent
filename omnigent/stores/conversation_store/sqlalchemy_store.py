@@ -3636,6 +3636,23 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             return "busy"
 
+    def has_active_deletion_claim(self, conversation_id: str, *, stale_before: int) -> bool:
+        """Return whether *conversation_id* holds an unexpired deletion claim."""
+        workspace_id = current_workspace_id()
+        with self._conv_session("has_active_deletion_claim") as session:
+            row = session.execute(
+                select(
+                    SqlConversation.deletion_claim_token,
+                    SqlConversation.deletion_claimed_at,
+                ).where(
+                    SqlConversation.workspace_id == workspace_id,
+                    SqlConversation.id == conversation_id,
+                )
+            ).first()
+        if row is None or row[0] is None or row[1] is None:
+            return False
+        return int(row[1]) >= stale_before
+
     def list_pending_archive_closes(self, *, limit: int = 200) -> list[Conversation]:
         """Return bounded durable archive teardown work in stable order."""
         with self._conv_session("list_pending_archive_closes") as session:

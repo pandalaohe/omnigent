@@ -4549,6 +4549,11 @@ class ConversationStore(ABC):
         """
         ...
 
+    def has_active_deletion_claim(self, conversation_id: str, *, stale_before: int) -> bool:
+        """Return whether *conversation_id* holds an unexpired deletion claim."""
+        del conversation_id, stale_before
+        return False
+
     def install_subtree_cancel(
         self,
         root_id: str,

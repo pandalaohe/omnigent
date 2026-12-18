@@ -4196,6 +4196,7 @@ def create_app(
     host_registry.route_launch_authorizer = _admit_ordinary_route
     app.state.agent_store = agent_store
     app.state.artifact_store = artifact_store
+    app.state.file_store = file_store
     app.state.conversation_store = conversation_store
     app.state.permission_store = permission_store
     app.state.sandbox_config = sandbox_config

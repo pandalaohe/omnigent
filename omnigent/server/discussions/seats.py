@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -42,7 +43,7 @@ from omnigent.server.session_choice_runtime import (
     choice_settings_snapshot,
 )
 from omnigent.server.session_live_state import forget_live_status
-from omnigent.stores.conversation_store import ConversationStore
+from omnigent.stores.conversation_store import DELETION_CLAIM_STALE_AFTER_S, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 
 _logger = logging.getLogger(__name__)
@@ -500,6 +501,17 @@ async def create_discussion_with_seats(
         for entry in plan
     ]
 
+    stale_before = int(time.time()) - DELETION_CLAIM_STALE_AFTER_S
+    if await asyncio.to_thread(
+        conversation_store.has_active_deletion_claim,
+        starting_session_id,
+        stale_before=stale_before,
+    ):
+        raise OmnigentError(
+            "Starting session deletion is in progress",
+            code=ErrorCode.CONFLICT,
+        )
+
     initial_status = DiscussionStatus.SETUP if needs_create else DiscussionStatus.STARTING
     disc, seats = await asyncio.to_thread(
         discussion_store.create_discussion,
@@ -609,6 +621,13 @@ async def _rollback_created_seats_and_setup(
 
             with contextlib.suppress(RuntimeError):
                 await get_terminal_registry().cleanup_conversation(sid)
+        except Exception:
+            _logger.warning(
+                "Best-effort runtime cleanup failed during rollback of discussion seat %s",
+                sid,
+                exc_info=True,
+            )
+        try:
             await conversation_store.delete_conversation(sid)
             forget_live_status(sid)
             if file_store is not None and artifact_store is not None:

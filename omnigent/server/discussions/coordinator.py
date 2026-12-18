@@ -1261,13 +1261,22 @@ class DiscussionCoordinator:
             await self._adjourn_for_starter_lifecycle(
                 sid, reason="starter_deleted", fence_delete=True
             )
-        owned_dids, still_active = await asyncio.to_thread(
-            self._store.fence_discussions_for_starters, session_ids, now_ms=now
-        )
-        # If a concurrent POST /v1/discussions slipped in before fencing, adjourn it too.
-        for sid in still_active:
-            await self._adjourn_for_starter_lifecycle(
-                sid, reason="starter_deleted", fence_delete=True
+        owned_dids: list[str] = []
+        for _ in range(4):
+            fenced_batch, still_active = await asyncio.to_thread(
+                self._store.fence_discussions_for_starters, session_ids, now_ms=now
+            )
+            owned_dids.extend(fenced_batch)
+            if not still_active:
+                break
+            for sid in still_active:
+                await self._adjourn_for_starter_lifecycle(
+                    sid, reason="starter_deleted", fence_delete=True
+                )
+        else:
+            raise OmnigentError(
+                "Concurrent discussions are still active on deleted session subtree",
+                code=ErrorCode.CONFLICT,
             )
         unique_dids = list(dict.fromkeys(owned_dids))
         if not unique_dids:
