@@ -2927,6 +2927,7 @@ function FileViewerBody({
               commentPath={commentPath}
               onCopyCommentLink={copyCommentLink}
               onAddComment={async (body) => {
+                if (!canEdit || isServerFolderPath(commentPath)) return;
                 const selection = activeSelection;
                 if (selection == null) return;
                 // Reject to the panel on failure so it keeps the draft for retry.

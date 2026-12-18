@@ -152,6 +152,7 @@ function renderViewer(
     truncated?: boolean;
     embedded?: boolean;
     comments?: Comment[];
+    canEdit?: boolean;
     onFrameChange?: (frame: { path: string; source: string } | null) => void;
     onAnnotationOrphansChange?: (ids: ReadonlySet<string>) => void;
     onSetActiveSelection?: (
@@ -176,6 +177,7 @@ function renderViewer(
             content={props.content ?? ENTRY_SOURCE}
             truncated={props.truncated ?? false}
             comments={props.comments ?? []}
+            canEdit={props.canEdit}
             activeSelection={null}
             onSetActiveSelection={onSetActiveSelection}
             onFrameChange={onFrameChange}
@@ -1231,6 +1233,13 @@ describe("HtmlCommentViewer annotation toggle", () => {
     } finally {
       vi.mocked(useCanEdit).mockReturnValue(true);
     }
+  });
+
+  it("offers no toggle when caller-narrowed canEdit={false} overrides session edit access", async () => {
+    renderViewer({ canEdit: false });
+    const { postMessage } = await openFrame();
+    await sendAnnotateFromFrame(postMessage, { type: "annotate:ready" });
+    expect(screen.queryByRole("button", { name: "Annotate" })).toBeNull();
   });
 
   it("withdraws the toggle when the viewer unmounts", async () => {

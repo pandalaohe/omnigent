@@ -1391,6 +1391,7 @@ export function CodeViewer({
               path={path}
               onAnnotateControlChange={onAnnotateControlChange}
               onAnnotationStacked={onAnnotationStacked}
+              canEdit={canEdit}
             />
           </Suspense>
         );
@@ -1530,6 +1531,7 @@ export function CodeViewer({
           path={path}
           onAnnotateControlChange={onAnnotateControlChange}
           onAnnotationStacked={onAnnotationStacked}
+          canEdit={canEdit}
         />
       </Suspense>
     );
@@ -1662,6 +1664,7 @@ export function CodeViewer({
         onAnnotationStacked={onAnnotationStacked}
         onContentFitWidth={onContentFitWidth}
         contentFitBaselineOffsetPx={contentFitBaselineOffsetPx}
+        canEdit={canEdit}
       />
     );
   }

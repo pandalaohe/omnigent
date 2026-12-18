@@ -97,6 +97,8 @@ interface HtmlCommentViewerProps {
   onContentFitWidth?: (width: number | null) => void;
   /** Extra undocked width (e.g. a docked file tree) added to iframe overflow checks. */
   contentFitBaselineOffsetPx?: number;
+  /** Optional caller-narrowed edit permission (falls back to session permission when omitted). */
+  canEdit?: boolean;
 }
 
 /** Annotation mode state and toggle, rendered by the file panel toolbar. */
@@ -367,8 +369,10 @@ export function HtmlCommentViewer({
   onAnnotationStacked,
   onContentFitWidth,
   contentFitBaselineOffsetPx = 0,
+  canEdit: canEditProp,
 }: HtmlCommentViewerProps) {
-  const canEdit = useCanEdit(conversationId);
+  const hookCanEdit = useCanEdit(conversationId);
+  const canEdit = canEditProp ?? hookCanEdit;
   const isEmbed = hasOmnigentHostFetcher();
   const HtmlPreviewFrame = isEmbed ? getOmnigentHtmlPreviewFrame() : null;
   const openFile = useFileViewer();
