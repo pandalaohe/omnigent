@@ -8,12 +8,31 @@ import subprocess
 import tempfile
 import uuid
 from pathlib import Path
+from typing import Literal
 
 import yaml
 
 from omnigent.host.identity import host_config_path
 from omnigent.terminals.conpty import registered_user_environment, windows_terminal_environment
-from omnigent.terminals.windows_ssh import SSH_ENV_UNSET, WindowsSshLauncher, windows_ssh_launcher
+from omnigent.terminals.windows_ssh import (
+    SSH_ENV_UNSET,
+    WindowsSshLauncher,
+    read_enrollment_marker,
+    windows_ssh_launcher,
+)
+
+
+class _PreMutationInstallError(RuntimeError):
+    """Raised when elevated install fails in preflight before mutating host state."""
+
+
+def installed_enrollment_mode() -> Literal["fresh", "attached"] | None:
+    """Return the enrolled mode when a valid marker exists locally."""
+    try:
+        marker = read_enrollment_marker()
+    except (OSError, ValueError):
+        return None
+    return marker.mode if marker is not None else None
 
 
 def _read_host_config(path: Path) -> tuple[dict[str, object], dict[str, object]]:
@@ -83,7 +102,10 @@ def _service(action: str, launcher: WindowsSshLauncher, *, enrollment_id: str = 
         except OSError:
             detail = ""
         if detail and detail != result_path.name:
-            raise RuntimeError(f"Windows admin-terminal {action} failed at {detail}")
+            message = f"Windows admin-terminal {action} failed at {detail}"
+            if action == "Install" and detail.startswith(("preflight:", "attach preflight:")):
+                raise _PreMutationInstallError(message)
+            raise RuntimeError(message)
         raise RuntimeError(
             f"Windows admin-terminal {action} failed (PowerShell exit {result.returncode}). "
             "No diagnostic was returned. "
@@ -168,7 +190,7 @@ def install_windows_admin_terminal() -> None:
     enrollment_id = uuid.uuid4().hex
     try:
         _service("Install", launcher, enrollment_id=enrollment_id)
-        _check_launcher(launcher)
+        _check_launcher(windows_ssh_launcher())
         _configure(True)
     except BaseException as install_error:
         incomplete = []
@@ -177,7 +199,8 @@ def install_windows_admin_terminal() -> None:
         except (OSError, ValueError):
             incomplete.append("host configuration")
         try:
-            _service("Remove", launcher, enrollment_id=enrollment_id)
+            if not isinstance(install_error, _PreMutationInstallError):
+                _service("Remove", launcher, enrollment_id=enrollment_id)
             _remove_key_files(launcher)
         except (OSError, RuntimeError) as cleanup_error:
             incomplete.append(f"SSH service or key files ({cleanup_error})")
