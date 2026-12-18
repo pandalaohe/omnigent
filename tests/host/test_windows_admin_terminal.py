@@ -410,9 +410,15 @@ def test_check_owned_distinguishes_marker_refusals():
     assert "Omnigent enrollment marker is missing; refusing removal." in check_owned
     assert "Omnigent enrollment marker at $marker is not readable" in check_owned
     assert "Omnigent enrollment marker is not valid JSON; refusing removal." in check_owned
-    assert "Enrollment marker kind is not omnigent-admin-terminal-v1" in check_owned
+    assert "Enrollment marker kind is invalid; refusing removal." in check_owned
     assert "Enrollment marker id is missing or invalid" in check_owned
     assert "Enrollment marker mode is invalid; refusing removal." in check_owned
+    assert "Enrollment marker port is invalid; refusing removal." in check_owned
+    assert (
+        "Enrollment marker leading_separator_length is invalid; refusing removal." in check_owned
+    )
+    assert "Fresh enrollment marker contains unexpected fields" in check_owned
+    assert "Attached enrollment marker contains unexpected fields" in check_owned
     assert "Enrollment marker id does not match this installation" in check_owned
 
 
@@ -630,13 +636,18 @@ def test_classify_default_shell_refuses_unsupported_values_with_fix(
     assert r"HKLM\SOFTWARE\OpenSSH" in str(raised.value)
 
 
-def test_read_openssh_default_shell_reads_registry_and_handles_missing(monkeypatch):
-    def import_missing(name):
-        if name == "winreg":
-            raise ImportError("no winreg")
-        return importlib.import_module(name)
+def test_read_openssh_default_shell_reads_registry_and_handles_missing(enrolled, monkeypatch):
+    real_import = importlib.import_module
 
-    monkeypatch.setattr(importlib, "import_module", import_missing)
+    def stub_winreg(provider):
+        def import_hook(name, *args, **kwargs):
+            if name == "winreg":
+                return provider()
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(importlib, "import_module", import_hook)
+
+    stub_winreg(lambda: (_ for _ in ()).throw(ImportError("no winreg")))
     assert read_openssh_default_shell() == (None, None)
 
     class _FakeKey:
@@ -666,11 +677,49 @@ def test_read_openssh_default_shell_reads_registry_and_handles_missing(monkeypat
         OpenKey=lambda *_args: _FakeKey(fake_values),
         QueryValueEx=query_value,
     )
-    monkeypatch.setattr(importlib, "import_module", lambda name: fake_winreg)
+    stub_winreg(lambda: fake_winreg)
     assert read_openssh_default_shell() == (
         r"C:\Program Files\PowerShell\7\pwsh.exe",
         "-Command",
     )
+
+    missing_key_winreg = SimpleNamespace(
+        HKEY_LOCAL_MACHINE=object(),
+        KEY_READ=1,
+        KEY_WOW64_64KEY=2,
+        OpenKey=lambda *_args: (_ for _ in ()).throw(FileNotFoundError("no key")),
+        QueryValueEx=query_value,
+    )
+    stub_winreg(lambda: missing_key_winreg)
+    assert read_openssh_default_shell() == (None, None)
+
+    denied_winreg = SimpleNamespace(
+        HKEY_LOCAL_MACHINE=object(),
+        KEY_READ=1,
+        KEY_WOW64_64KEY=2,
+        OpenKey=lambda *_args: (_ for _ in ()).throw(PermissionError("denied")),
+        QueryValueEx=query_value,
+    )
+    stub_winreg(lambda: denied_winreg)
+    with pytest.raises(PermissionError):
+        read_openssh_default_shell()
+    with pytest.raises(ValueError, match="denied"):
+        windows_ssh_launcher().validate()
+    assert not elevation.elevated_method_supported("windows_ssh")
+
+    bad_registry = SimpleNamespace(
+        HKEY_LOCAL_MACHINE=object(),
+        KEY_READ=1,
+        KEY_WOW64_64KEY=2,
+        OpenKey=lambda *_args: _FakeKey({"DefaultShell": "   ", "DefaultShellCommandOption": 1}),
+        QueryValueEx=query_value,
+    )
+    stub_winreg(lambda: bad_registry)
+    with pytest.raises(ValueError, match="DefaultShell"):
+        read_openssh_default_shell()
+    with pytest.raises(ValueError, match="DefaultShell"):
+        windows_ssh_launcher().validate()
+    assert not elevation.elevated_method_supported("windows_ssh")
 
 
 def test_launcher_remote_command_quotes_per_default_shell_and_rejects_unsafe(enrolled, tmp_path):
@@ -724,16 +773,17 @@ def test_read_enrollment_marker_and_attached_port_handling(enrolled, monkeypatch
     marker_path.write_text(
         json.dumps(
             {
-                "kind": "omnigent-admin-terminal-v1",
+                "kind": "omnigent-admin-terminal-attached-v1",
                 "id": enrollment_id,
                 "mode": "attached",
                 "port": 2222,
+                "leading_separator_length": 0,
             }
         ),
         encoding="ascii",
     )
     assert read_enrollment_marker() == EnrollmentMarker(
-        id=enrollment_id, mode="attached", port=2222
+        id=enrollment_id, mode="attached", port=2222, leading_separator_length=0
     )
     monkeypatch.setattr(
         "omnigent.terminals.windows_ssh.read_openssh_default_shell",
@@ -755,21 +805,71 @@ def test_read_enrollment_marker_and_attached_port_handling(enrolled, monkeypatch
         "[]",
         json.dumps({"kind": "wrong", "id": enrollment_id}),
         json.dumps({"kind": "omnigent-admin-terminal-v1", "id": "bad"}),
-        json.dumps({"kind": "omnigent-admin-terminal-v1", "id": enrollment_id, "mode": "other"}),
+        json.dumps(
+            {"kind": "omnigent-admin-terminal-v1", "id": enrollment_id, "mode": "attached"}
+        ),
+        json.dumps({"kind": "omnigent-admin-terminal-v1", "id": enrollment_id, "port": 22}),
         json.dumps(
             {
-                "kind": "omnigent-admin-terminal-v1",
+                "kind": "omnigent-admin-terminal-attached-v1",
                 "id": enrollment_id,
-                "mode": "attached",
-                "port": True,
+                "mode": "other",
+                "port": 2222,
+                "leading_separator_length": 0,
             }
         ),
         json.dumps(
             {
-                "kind": "omnigent-admin-terminal-v1",
+                "kind": "omnigent-admin-terminal-attached-v1",
+                "id": enrollment_id,
+                "mode": "attached",
+                "leading_separator_length": 0,
+            }
+        ),
+        json.dumps(
+            {
+                "kind": "omnigent-admin-terminal-attached-v1",
+                "id": enrollment_id,
+                "mode": "attached",
+                "port": True,
+                "leading_separator_length": 0,
+            }
+        ),
+        json.dumps(
+            {
+                "kind": "omnigent-admin-terminal-attached-v1",
                 "id": enrollment_id,
                 "mode": "attached",
                 "port": 70000,
+                "leading_separator_length": 0,
+            }
+        ),
+        json.dumps(
+            {
+                "kind": "omnigent-admin-terminal-attached-v1",
+                "id": enrollment_id,
+                "mode": "attached",
+                "port": 2222,
+                "leading_separator_length": False,
+            }
+        ),
+        json.dumps(
+            {
+                "kind": "omnigent-admin-terminal-attached-v1",
+                "id": enrollment_id,
+                "mode": "attached",
+                "port": 2222,
+                "leading_separator_length": 3,
+            }
+        ),
+        json.dumps(
+            {
+                "kind": "omnigent-admin-terminal-attached-v1",
+                "id": enrollment_id,
+                "mode": "attached",
+                "port": 2222,
+                "leading_separator_length": 0,
+                "extra": 1,
             }
         ),
     ):
@@ -804,10 +904,11 @@ def test_attach_install_reloads_port_and_default_shell_for_probe(enrolled, monke
         marker.write_text(
             json.dumps(
                 {
-                    "kind": "omnigent-admin-terminal-v1",
+                    "kind": "omnigent-admin-terminal-attached-v1",
                     "id": enrollment_id,
                     "mode": "attached",
                     "port": 2222,
+                    "leading_separator_length": 0,
                 }
             ),
             encoding="ascii",
@@ -828,6 +929,7 @@ def test_attach_install_reloads_port_and_default_shell_for_probe(enrolled, monke
 @pytest.mark.parametrize(
     "stage_detail",
     [
+        "elevation: The operation was canceled by the user.",
         "attach preflight: Existing sshd config has PubkeyAuthentication 'no' (must be 'yes').",
         "preflight: Existing ProgramData\\ssh entries without an sshd service",
     ],
@@ -841,6 +943,11 @@ def test_elevated_preflight_failure_skips_service_remove_and_cleans_local_keys(
     monkeypatch.setattr("omnigent._platform.IS_WINDOWS", True)
     enrolled.key.unlink()
     enrolled.key.with_suffix(".pub").unlink()
+    config = host_config_path()
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text("host:\n  name: kept\n  elevated_terminals: custom\n")
+    known_hosts = enrolled.key.parent / "known_hosts"
+    known_hosts.write_text("prior-known-host\n")
     calls = _process_boundary(monkeypatch, enrolled, service_failures={"Install": stage_detail})
 
     result = CliRunner().invoke(cli, ["host", "admin-terminal", "install"], input="y\n")
@@ -850,8 +957,10 @@ def test_elevated_preflight_failure_skips_service_remove_and_cleans_local_keys(
     actions = [argv[argv.index("-Action") + 1] for argv, _ in calls if "-Action" in argv]
     assert actions == ["Preflight", "Install"]
     assert not enrolled.key.exists() and not enrolled.key.with_suffix(".pub").exists()
-    config = yaml.safe_load(host_config_path().read_text()) if host_config_path().exists() else {}
-    assert config.get("host", {}).get("elevated_terminals") is None
+    assert known_hosts.read_text() == "prior-known-host\n"
+    assert yaml.safe_load(config.read_text()) == {
+        "host": {"name": "kept", "elevated_terminals": "custom"}
+    }
 
 
 def test_attach_probe_failure_rolls_back_via_remove_with_enrollment_id(enrolled, monkeypatch):
@@ -875,6 +984,28 @@ def test_attach_probe_failure_rolls_back_via_remove_with_enrollment_id(enrolled,
     assert not enrolled.key.exists() and not enrolled.key.with_suffix(".pub").exists()
 
 
+def test_failed_rollback_remove_still_cleans_local_keys(enrolled, monkeypatch):
+    from omnigent.cli import cli
+
+    monkeypatch.setattr("omnigent._platform.IS_WINDOWS", True)
+    enrolled.key.unlink()
+    enrolled.key.with_suffix(".pub").unlink()
+    _process_boundary(
+        monkeypatch,
+        enrolled,
+        service_failures={"Install": "authorized keys: locked", "Remove": "removal denied"},
+    )
+
+    result = CliRunner().invoke(cli, ["host", "admin-terminal", "install"], input="y\n")
+
+    assert result.exit_code == 1
+    assert (
+        "Automatic cleanup incomplete for SSH service (Windows admin-terminal Remove failed"
+        in result.output
+    )
+    assert not enrolled.key.exists() and not enrolled.key.with_suffix(".pub").exists()
+
+
 def test_cli_remove_in_attached_mode_uses_non_destructive_copy(enrolled, monkeypatch):
     from omnigent.cli import cli
 
@@ -884,10 +1015,11 @@ def test_cli_remove_in_attached_mode_uses_non_destructive_copy(enrolled, monkeyp
     marker.write_text(
         json.dumps(
             {
-                "kind": "omnigent-admin-terminal-v1",
+                "kind": "omnigent-admin-terminal-attached-v1",
                 "id": "b" * 32,
                 "mode": "attached",
                 "port": 2222,
+                "leading_separator_length": 0,
             }
         ),
         encoding="ascii",
@@ -906,99 +1038,16 @@ def test_cli_remove_in_attached_mode_uses_non_destructive_copy(enrolled, monkeyp
     assert [argv[argv.index("-Action") + 1] for argv, _ in calls] == ["CheckOwned", "Remove"]
 
 
-def test_ps1_delimiters_are_balanced():
-    script = Path(admin_terminal.__file__).with_name("windows_admin_terminal.ps1").read_text()
-    stack: list[str] = []
-    pairs = {"{": "}", "(": ")", "[": "]"}
-    closing = {value: key for key, value in pairs.items()}
-    state = "code"
-    brace_depth_stack: list[int] = []
-    i = 0
-    length = len(script)
-
-    while i < length:
-        ch = script[i]
-        nxt = script[i : i + 2]
-        if state == "comment":
-            if ch == "\n":
-                state = "code"
-            i += 1
-        elif state == "single":
-            if nxt == "''":
-                i += 2
-            elif ch == "'":
-                state = "code"
-                i += 1
-            else:
-                i += 1
-        elif state == "double":
-            if ch == "`":
-                i += 2
-            elif nxt == "$(":
-                stack.append("(")
-                brace_depth_stack.append(len(stack) - 1)
-                state = "code"
-                i += 2
-            elif ch == '"':
-                state = "code"
-                i += 1
-            else:
-                i += 1
-        elif state == "here_single":
-            if ch == "\n" and script[i + 1 : i + 3] == "'@":
-                state = "code"
-                i += 3
-            else:
-                i += 1
-        elif state == "here_double":
-            if ch == "\n" and script[i + 1 : i + 3] == '"@':
-                state = "code"
-                i += 3
-            else:
-                i += 1
-        else:
-            if nxt == "@'":
-                nl = script.find("\n", i)
-                assert nl != -1
-                state = "here_single"
-                i = nl + 1
-            elif nxt == '@"':
-                nl = script.find("\n", i)
-                assert nl != -1
-                state = "here_double"
-                i = nl + 1
-            elif ch == "#":
-                state = "comment"
-                i += 1
-            elif ch == "'":
-                state = "single"
-                i += 1
-            elif ch == '"':
-                state = "double"
-                i += 1
-            elif ch in pairs:
-                stack.append(ch)
-                i += 1
-            elif ch in closing:
-                assert stack and stack[-1] == closing[ch], f"unmatched {ch!r} at {i}"
-                stack.pop()
-                if brace_depth_stack and len(stack) == brace_depth_stack[-1]:
-                    brace_depth_stack.pop()
-                    state = "double"
-                i += 1
-            else:
-                i += 1
-
-    assert state == "code" and not stack
-
-
 def test_ps1_attach_checks_refusal_messages_and_elevation_gate():
     script = Path(admin_terminal.__file__).with_name("windows_admin_terminal.ps1").read_text()
+    spec_fn = script.split("function Get-SshdServiceSpec", 1)[1].split(
+        "function Assert-SupportedDefaultShell", 1
+    )[0]
     attachable = script.split("function Assert-Attachable", 1)[1].split(
         "function Assert-Owned {", 1
     )[0]
     dump_fn = script.split("function Invoke-SshdDumpConfig", 1)[1].split(
-        "function Assert-AdminKeysAcl", 1
+        "function ConvertFrom-SshdConfigDump", 1
     )[0]
     acl_fn = script.split("function Assert-AdminKeysAcl", 1)[1].split(
         "function Assert-Attachable", 1
@@ -1007,13 +1056,14 @@ def test_ps1_attach_checks_refusal_messages_and_elevation_gate():
         "if ($Action -eq 'CheckOwned') {", 1
     )[0]
 
+    assert "unsupported argument" in spec_fn
     assert "-T -f $ConfigPath -C $context" in dump_fn
-    assert (
-        "user=$($User.ToLowerInvariant()),addr=127.0.0.1,host=localhost,laddr=127.0.0.1" in dump_fn
-    )
+    assert "lport=$LocalPort" in dump_fn
+    assert "return $stdoutLines" in dump_fn and "return ,$stdoutLines" not in dump_fn
     assert "Get-Acl -LiteralPath $Path" in acl_fn
     assert "Set-Acl" not in acl_fn
     assert "'S-1-5-18'" in acl_fn and "'S-1-5-32-544'" in acl_fn
+    assert "S-1-5-80-" not in acl_fn
     assert "icacls" in acl_fn
 
     assert "PubkeyAuthentication" in attachable and "Restart-Service sshd" in attachable
@@ -1021,7 +1071,7 @@ def test_ps1_attach_checks_refusal_messages_and_elevation_gate():
     assert "__programdata__/ssh/administrators_authorized_keys" in attachable
     assert "__programdata__/ssh/ssh_host_ed25519_key" in attachable
     assert "127\\.0\\.0\\.1:(\\d+)" in attachable and "0\\.0\\.0\\.0:(\\d+)" in attachable
-    assert "no IPv4 loopback-reachable ListenAddress" in attachable
+    assert "does not exist; attach mode only appends" in attachable
     assert "UTF-16 encoded" in attachable
     assert "Assert-Attachable -RunSshdConfigCheck:(Test-IsAdministrator)" in preflight_dispatch
 
@@ -1044,18 +1094,14 @@ def test_ps1_attach_install_and_remove_preserve_existing_ssh_setup():
         "$step = 'service removal'", 1
     )[0]
 
-    assert (
-        'from="127.0.0.1",no-port-forwarding,no-agent-forwarding,no-X11-forwarding '
-        + "' +\n        $PublicBlob + ' omnigent-admin-terminal:' + $EnrollmentId"
-        in add_fn
-    )
-    assert "[IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None" in add_fn
-    assert "[Text.UTF8Encoding]::new($false)" in add_fn
-    # Protect-File runs only on brand-new key files, never when appending to an existing one.
-    assert add_fn.index("Protect-File $Path") < add_fn.index("[IO.FileMode]::Open")
+    assert 'from="127.0.0.1",no-port-forwarding,no-agent-forwarding,no-X11-forwarding ' in add_fn
+    assert "CreateNew" not in add_fn and "Protect-File" not in add_fn
+    assert "Assert-AdminKeysAcl $Path" in add_fn
+    assert "Assert-AdminKeysAcl $Path" in remove_fn
+    assert "$matchesFound.Count -gt 1" in remove_fn
 
     assert "Write-EnrollmentMarker -Mode 'attached' -Port $attachPort" in attach_install
-    assert "Add-AttachedAuthorizedKey" in attach_install
+    assert "omnigent-admin-terminal-attached-v1" in script
     for forbidden in (
         "Add-WindowsCapability",
         "Set-Content -LiteralPath $configPath",
@@ -1067,8 +1113,87 @@ def test_ps1_attach_install_and_remove_preserve_existing_ssh_setup():
         assert forbidden not in attach_install
 
     assert "Remove-AttachedAuthorizedKey" in attach_remove
-    assert "Remove-Item -LiteralPath $marker -Force" in attach_remove
-    assert "exit 0" in attach_remove
-    assert "'^\\s*[^#\\s].*\\s+' + [regex]::Escape($tag) + '\\s*$'" in remove_fn
-    assert "$file.SetLength($total)" in remove_fn
+    assert "omnigent-admin-terminal-attached-v1" in attach_remove
     assert "Remove-Item" not in remove_fn
+
+
+_PS_RUNTIME = shutil.which("pwsh") or shutil.which("powershell")
+
+
+@pytest.mark.skipif(_PS_RUNTIME is None, reason="requires PowerShell runtime")
+def test_ps1_native_parser_and_attached_key_byte_roundtrip(tmp_path):
+    assert _PS_RUNTIME is not None
+    ps1_path = Path(admin_terminal.__file__).with_name("windows_admin_terminal.ps1")
+    ps1_text = ps1_path.read_text(encoding="utf-8")
+    defs = ps1_text.split("$step = $Action", 1)[0]
+    eid = "c" * 32
+    pub = "ssh-ed25519 " + base64.b64encode(b"x" * 32).decode("ascii")
+    harness = tmp_path / "harness.ps1"
+    harness.write_text(
+        "\n".join(
+            [
+                "param([string]$ScriptPath, [string]$DefsPath, [string]$WorkDir)",
+                "$p = [System.Management.Automation.Language.Parser]",
+                "$toks = $null; $errs = $null",
+                "[void]$p::ParseFile($ScriptPath, [ref]$toks, [ref]$errs)",
+                "if ($errs.Count -ne 0) { throw $errs[0].Message }",
+                ". $DefsPath",
+                "function Assert-AdminKeysAcl([string]$Path) {}",
+                "$d = @('port 2222', 'pubkeyauthentication yes', 'listenaddress 127.0.0.1:2222')",
+                "$parsed = ConvertFrom-SshdConfigDump $d",
+                "if ($parsed.Single['pubkeyauthentication'] -ne 'yes') { throw 'parse single' }",
+                "if ($parsed.ListenAddresses.Count -ne 1) { throw 'parse listen' }",
+                "$missing = Join-Path $WorkDir 'missing_keys'",
+                "$threw = $false",
+                f"try {{ Add-AttachedAuthorizedKey -Path $missing -PublicBlob '{pub}' "
+                + f"-EnrollmentId '{eid}' }} catch {{ $threw = $true }}",
+                "if (-not $threw) { throw 'expected missing-file refusal' }",
+                "foreach ($c in @(",
+                "  @{ N='cr'; B=\"ssh-ed25519 AAA a`r\"; S=1 },",
+                "  @{ N='crlf'; B=\"ssh-ed25519 AAA a`r`nssh-ed25519 BBB b\"; S=2 }",
+                ")) {",
+                "  $fp = Join-Path $WorkDir $c.N",
+                "  $raw = [byte[]][Text.Encoding]::ASCII.GetBytes($c.B)",
+                "  [IO.File]::WriteAllBytes($fp, $raw)",
+                f"  $s = Add-AttachedAuthorizedKey -Path $fp -PublicBlob '{pub}' "
+                + f"-EnrollmentId '{eid}'",
+                '  if ($s -ne $c.S) { throw "Bad sep $s" }',
+                "  Remove-AttachedAuthorizedKey -Path $fp "
+                + f"-EnrollmentId '{eid}' -LeadingSeparatorLength $s",
+                "  $after = [Convert]::ToBase64String([IO.File]::ReadAllBytes($fp))",
+                "  if ($after -cne [Convert]::ToBase64String($raw)) { throw 'byte drift' }",
+                "}",
+                "$dup = Join-Path $WorkDir 'dup'",
+                f'$dupText = "ssh-ed25519 AAA k1 omnigent-admin-terminal:{eid}`n'
+                + f'ssh-ed25519 BBB k2 omnigent-admin-terminal:{eid}`n"',
+                "[IO.File]::WriteAllText($dup, $dupText, [Text.UTF8Encoding]::new($false))",
+                "$threwDup = $false",
+                f"try {{ Remove-AttachedAuthorizedKey -Path $dup -EnrollmentId '{eid}' "
+                + "-LeadingSeparatorLength 0 } catch { $threwDup = $true }",
+                "if (-not $threwDup) { throw 'expected dup refusal' }",
+                "if ([IO.File]::ReadAllText($dup) -cne $dupText) { throw 'dup mutated' }",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    defs_file = tmp_path / "defs.ps1"
+    defs_file.write_text(defs, encoding="utf-8")
+    proc = subprocess.run(
+        [
+            _PS_RUNTIME,
+            "-NoLogo",
+            "-NoProfile",
+            "-File",
+            str(harness),
+            "-ScriptPath",
+            str(ps1_path),
+            "-DefsPath",
+            str(defs_file),
+            "-WorkDir",
+            str(tmp_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr

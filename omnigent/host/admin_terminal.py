@@ -103,7 +103,9 @@ def _service(action: str, launcher: WindowsSshLauncher, *, enrollment_id: str = 
             detail = ""
         if detail and detail != result_path.name:
             message = f"Windows admin-terminal {action} failed at {detail}"
-            if action == "Install" and detail.startswith(("preflight:", "attach preflight:")):
+            if action == "Install" and detail.startswith(
+                ("elevation:", "preflight:", "attach preflight:")
+            ):
                 raise _PreMutationInstallError(message)
             raise RuntimeError(message)
         raise RuntimeError(
@@ -171,6 +173,7 @@ def install_windows_admin_terminal() -> None:
         raise ValueError(
             "admin key already exists; preserve it and resolve enrollment before retrying"
         )
+    known_hosts_preexisted = (launcher.key.parent / "known_hosts").exists()
     launcher.key.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         [
@@ -188,22 +191,33 @@ def install_windows_admin_terminal() -> None:
 
     validate_encrypted_key(launcher.key.read_bytes(), launcher.key.with_suffix(".pub").read_text())
     enrollment_id = uuid.uuid4().hex
+    probe_started = False
+    configure_attempted = False
     try:
         _service("Install", launcher, enrollment_id=enrollment_id)
+        probe_started = True
         _check_launcher(windows_ssh_launcher())
+        configure_attempted = True
         _configure(True)
     except BaseException as install_error:
         incomplete = []
-        try:
-            _configure(False)
-        except (OSError, ValueError):
-            incomplete.append("host configuration")
-        try:
-            if not isinstance(install_error, _PreMutationInstallError):
+        if configure_attempted:
+            try:
+                _configure(False)
+            except (OSError, ValueError):
+                incomplete.append("host configuration")
+        if not isinstance(install_error, _PreMutationInstallError):
+            try:
                 _service("Remove", launcher, enrollment_id=enrollment_id)
-            _remove_key_files(launcher)
-        except (OSError, RuntimeError) as cleanup_error:
-            incomplete.append(f"SSH service or key files ({cleanup_error})")
+            except (OSError, RuntimeError) as cleanup_error:
+                incomplete.append(f"SSH service ({cleanup_error})")
+        try:
+            _remove_key_files(
+                launcher,
+                remove_known_hosts=probe_started and not known_hosts_preexisted,
+            )
+        except OSError as cleanup_error:
+            incomplete.append(f"key files ({cleanup_error})")
         if incomplete:
             raise RuntimeError(
                 f"{install_error}\nAutomatic cleanup incomplete for "
@@ -213,12 +227,11 @@ def install_windows_admin_terminal() -> None:
         raise
 
 
-def _remove_key_files(launcher: WindowsSshLauncher) -> None:
-    for path in (
-        launcher.key,
-        launcher.key.with_suffix(".pub"),
-        launcher.key.parent / "known_hosts",
-    ):
+def _remove_key_files(launcher: WindowsSshLauncher, *, remove_known_hosts: bool = True) -> None:
+    paths = [launcher.key, launcher.key.with_suffix(".pub")]
+    if remove_known_hosts:
+        paths.append(launcher.key.parent / "known_hosts")
+    for path in paths:
         path.unlink(missing_ok=True)
     if launcher.key.parent.exists() and not any(launcher.key.parent.iterdir()):
         launcher.key.parent.rmdir()

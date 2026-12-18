@@ -21,38 +21,115 @@ function Test-IsAdministrator {
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function Get-SshdExecutable {
-    $cim = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction SilentlyContinue
-    $pathName = if ($null -ne $cim -and $cim.PathName) { [string]$cim.PathName } else { '' }
-    $pathName = $pathName.Trim()
-    $candidate = ''
-    if ($pathName -match '^\s*"([^"]+)"') {
-        $candidate = $Matches[1]
-    } elseif ($pathName -match '^\s*(.+?\.exe)(?:\s|$)') {
-        $candidate = $Matches[1]
-    } elseif ($pathName) {
-        $candidate = ($pathName -split '\s+', 2)[0]
+function Split-CommandLine([string]$CommandLine) {
+    $tokens = [Collections.Generic.List[string]]::new()
+    $current = [Text.StringBuilder]::new()
+    $inToken = $false
+    $inQuotes = $false
+    for ($i = 0; $i -lt $CommandLine.Length; $i++) {
+        $ch = $CommandLine[$i]
+        if ($ch -eq '"') {
+            $inQuotes = -not $inQuotes
+            $inToken = $true
+        } elseif (-not $inQuotes -and [char]::IsWhiteSpace($ch)) {
+            if ($inToken) {
+                $tokens.Add($current.ToString())
+                $null = $current.Clear()
+                $inToken = $false
+            }
+        } else {
+            $null = $current.Append($ch)
+            $inToken = $true
+        }
     }
-    if (-not $candidate) {
-        $candidate = Join-Path $systemSsh 'sshd.exe'
+    if ($inQuotes) {
+        throw "Existing sshd service PathName has an unterminated quote: $CommandLine"
     }
-    if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+    if ($inToken) {
+        $tokens.Add($current.ToString())
+    }
+    return $tokens.ToArray()
+}
+
+function Get-SshdServiceSpec {
+    $cim = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction Stop
+    if ($null -eq $cim) {
+        throw 'Existing sshd service was not found via Win32_Service; cannot attach.'
+    }
+    $pathName = if ($cim.PathName) { ([string]$cim.PathName).Trim() } else { '' }
+    if (-not $pathName) {
+        throw ("Existing sshd service has an empty ImagePath/PathName; repair the Windows OpenSSH Server " +
+            "service (or remove it with Remove-WindowsCapability -Online -Name $capability) and retry.")
+    }
+    if ($pathName -notmatch '["]' -and (Test-Path -LiteralPath $pathName -PathType Leaf)) {
+        return @{
+            Executable = $pathName
+            ConfigPath = (Join-Path $sshDirectory 'sshd_config')
+        }
+    }
+    $tokens = @(Split-CommandLine $pathName)
+    $candidate = if ($tokens.Count -gt 0) { $tokens[0] } else { '' }
+    if (-not $candidate -or -not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
         throw ("Existing sshd service executable was not found at '$candidate'; " +
             "repair the Windows OpenSSH Server installation (or remove it with " +
             "Remove-WindowsCapability -Online -Name $capability) and retry.")
     }
-    return $candidate
+    $configPath = Join-Path $sshDirectory 'sshd_config'
+    $seenConfigFlag = $false
+    for ($idx = 1; $idx -lt $tokens.Count; $idx++) {
+        $arg = $tokens[$idx]
+        if ($arg -ceq '-f') {
+            if ($seenConfigFlag -or ($idx + 1) -ge $tokens.Count -or -not $tokens[$idx + 1].Trim()) {
+                throw "Existing sshd service command line has an invalid -f argument ('$pathName'); fix the sshd service path and retry."
+            }
+            $configPath = $tokens[$idx + 1].Trim()
+            $seenConfigFlag = $true
+            $idx++
+        } elseif ($arg.Length -gt 2 -and $arg.StartsWith('-f', [StringComparison]::Ordinal)) {
+            if ($seenConfigFlag) {
+                throw "Existing sshd service command line specifies multiple -f arguments ('$pathName'); fix the sshd service path and retry."
+            }
+            $configPath = $arg.Substring(2).Trim()
+            $seenConfigFlag = $true
+        } else {
+            throw ("Existing sshd service command line uses unsupported argument '$arg' ('$pathName'); " +
+                "remove command-line overrides from the sshd service and put settings in $sshDirectory\sshd_config instead, then retry.")
+        }
+    }
+    return @{
+        Executable = $candidate
+        ConfigPath = $configPath
+    }
 }
 
 function Assert-SupportedDefaultShell([bool]$RequireCmdOnly) {
-    $props = Get-ItemProperty 'HKLM:\SOFTWARE\OpenSSH' -ErrorAction SilentlyContinue
-    $shell = if ($null -ne $props) { [string]$props.DefaultShell } else { '' }
-    $shell = $shell.Trim()
-    $cmdOption = if ($null -ne $props) { [string]$props.DefaultShellCommandOption } else { '' }
-    $cmdOption = $cmdOption.Trim()
+    $regPath = 'HKLM:\SOFTWARE\OpenSSH'
+    $shell = ''
+    $cmdOption = ''
+    if (Test-Path -LiteralPath $regPath -ErrorAction Stop) {
+        $props = Get-ItemProperty -LiteralPath $regPath -ErrorAction Stop
+        $shellProp = $props.PSObject.Properties['DefaultShell']
+        if ($null -ne $shellProp) {
+            if ($shellProp.Value -isnot [string] -or -not $shellProp.Value.Trim()) {
+                throw 'Invalid HKLM:\SOFTWARE\OpenSSH\DefaultShell value; set it to a valid shell path or remove it to use cmd.exe, then retry.'
+            }
+            $shell = $shellProp.Value.Trim()
+        }
+        $optProp = $props.PSObject.Properties['DefaultShellCommandOption']
+        if ($null -ne $optProp) {
+            if ($optProp.Value -isnot [string] -or -not $optProp.Value.Trim()) {
+                throw 'Invalid HKLM:\SOFTWARE\OpenSSH\DefaultShellCommandOption value; set it to a non-empty option or remove it, then retry.'
+            }
+            $cmdOption = $optProp.Value.Trim()
+        }
+    }
     if ($RequireCmdOnly) {
         if ($shell -and $shell -ine (Join-Path $env:SystemRoot 'System32\cmd.exe')) {
             throw "Existing OpenSSH DefaultShell '$shell' is not cmd.exe; refusing to change it."
+        }
+        if ($cmdOption -and $cmdOption.ToLowerInvariant() -ne '/c') {
+            throw ("Unsupported OpenSSH DefaultShellCommandOption '$cmdOption' for cmd.exe; " +
+                "remove HKLM:\SOFTWARE\OpenSSH\DefaultShellCommandOption or set it to '/c', then retry.")
         }
         return
     }
@@ -110,11 +187,14 @@ function Read-StreamAllBytes([IO.Stream]$Stream) {
     }
 }
 
-function Invoke-SshdDumpConfig([string]$SshdPath, [string]$ConfigPath, [string]$User) {
+function Invoke-SshdDumpConfig([string]$SshdPath, [string]$ConfigPath, [string]$User, [int]$LocalPort) {
     if ($User -notmatch '^[\w .-]+$' -or $User.StartsWith('-')) {
         throw 'Invalid local username.'
     }
-    $context = "user=$($User.ToLowerInvariant()),addr=127.0.0.1,host=localhost,laddr=127.0.0.1"
+    if ($LocalPort -lt 1 -or $LocalPort -gt 65535) {
+        throw "Invalid OpenSSH local port: $LocalPort"
+    }
+    $context = "user=$($User.ToLowerInvariant()),addr=127.0.0.1,host=localhost,laddr=127.0.0.1,lport=$LocalPort"
     $ErrorActionPreference = 'Continue'
     $output = & $SshdPath -T -f $ConfigPath -C $context 2>&1
     if ($LASTEXITCODE -ne 0) {
@@ -128,15 +208,44 @@ function Invoke-SshdDumpConfig([string]$SshdPath, [string]$ConfigPath, [string]$
     $stdoutLines = @($output | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | ForEach-Object {
         [string]$_
     })
-    return ,$stdoutLines
+    return $stdoutLines
+}
+
+function ConvertFrom-SshdConfigDump([string[]]$DumpLines) {
+    $single = @{}
+    $listenAddresses = [Collections.Generic.List[string]]::new()
+    $hostKeys = [Collections.Generic.List[string]]::new()
+    foreach ($rawLine in $DumpLines) {
+        $trimmed = ([string]$rawLine).Trim()
+        if (-not $trimmed) { continue }
+        if ($trimmed -match '^(\S+)\s+(.*)$') {
+            $key = $Matches[1].ToLowerInvariant()
+            $val = $Matches[2].Trim()
+            if ($key -eq 'listenaddress') {
+                $listenAddresses.Add($val)
+            } elseif ($key -eq 'hostkey') {
+                $hostKeys.Add($val)
+            } else {
+                $single[$key] = $val
+            }
+        }
+    }
+    return @{
+        Single = $single
+        ListenAddresses = $listenAddresses
+        HostKeys = $hostKeys
+    }
 }
 
 function Assert-AdminKeysAcl([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.PSIsContainer -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
+        throw "$Path must be a regular file (not a directory or reparse point)."
+    }
     $acl = Get-Acl -LiteralPath $Path
     $allowedSids = @(
         'S-1-5-18',
-        'S-1-5-32-544',
-        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+        'S-1-5-32-544'
     )
     $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
     if ($ownerSid -notin $allowedSids) {
@@ -168,10 +277,11 @@ function Assert-Attachable([bool]$RunSshdConfigCheck) {
             "or remove it with `"Remove-WindowsCapability -Online -Name $capability`" in elevated PowerShell " +
             'and restart Windows if asked.')
     }
-    $sshdPath = Get-SshdExecutable
-    $configPath = Join-Path $sshDirectory 'sshd_config'
+    $serviceSpec = Get-SshdServiceSpec
+    $sshdPath = $serviceSpec.Executable
+    $configPath = $serviceSpec.ConfigPath
     if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
-        throw ("Existing sshd service has no $configPath; initialize or configure sshd_config " +
+        throw ("Existing sshd service has no $configPath; initialize or configure $configPath " +
             "(or remove $capability and restart Windows if asked), then retry.")
     }
     $hostPubPath = Join-Path $sshDirectory 'ssh_host_ed25519_key.pub'
@@ -188,25 +298,64 @@ function Assert-Attachable([bool]$RunSshdConfigCheck) {
     if (-not $RunSshdConfigCheck) {
         return 0
     }
-    $dumpLines = @(Invoke-SshdDumpConfig -SshdPath $sshdPath -ConfigPath $configPath -User $Username)
-    $single = @{}
-    $listenAddresses = [Collections.Generic.List[string]]::new()
-    $hostKeys = [Collections.Generic.List[string]]::new()
-    foreach ($rawLine in $dumpLines) {
-        $trimmed = $rawLine.Trim()
-        if (-not $trimmed) { continue }
-        if ($trimmed -match '^(\S+)\s+(.*)$') {
-            $key = $Matches[1].ToLowerInvariant()
-            $val = $Matches[2].Trim()
-            if ($key -eq 'listenaddress') {
-                $listenAddresses.Add($val)
-            } elseif ($key -eq 'hostkey') {
-                $hostKeys.Add($val)
-            } else {
-                $single[$key] = $val
-            }
+    $servicePid = (Get-CimInstance Win32_Service -Filter "Name='sshd'").ProcessId
+    if (-not $servicePid) {
+        throw ("Existing sshd service has no active process ID (status: $((Get-Service sshd).Status)). " +
+            'Run "Restart-Service sshd", then retry.')
+    }
+    $allListeners = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $_.State -eq 'Listen' })
+    $probePort = 22
+    $sshdIpv4 = @($allListeners | Where-Object {
+        $_.OwningProcess -eq $servicePid -and $_.LocalAddress -in @('127.0.0.1', '0.0.0.0') -and
+        $_.LocalPort -ge 1 -and $_.LocalPort -le 65535
+    })
+    $sshdLoopbackSeed = @($sshdIpv4 | Where-Object { $_.LocalAddress -eq '127.0.0.1' })
+    if ($sshdLoopbackSeed.Count -gt 0) {
+        $probePort = [int]$sshdLoopbackSeed[0].LocalPort
+    } elseif ($sshdIpv4.Count -gt 0) {
+        $probePort = [int]$sshdIpv4[0].LocalPort
+    }
+    $parsed = ConvertFrom-SshdConfigDump @(Invoke-SshdDumpConfig -SshdPath $sshdPath -ConfigPath $configPath -User $Username -LocalPort $probePort)
+    $listenAddresses = $parsed.ListenAddresses
+    $loopbackPort = $null
+    $wildcardPort = $null
+    foreach ($entry in $listenAddresses) {
+        $addrToken = ($entry -split '\s+', 2)[0]
+        if ($addrToken -match '^127\.0\.0\.1:(\d+)$') {
+            $parsedPort = [int]$Matches[1]
+            if ($parsedPort -ge 1 -and $parsedPort -le 65535 -and $null -eq $loopbackPort) { $loopbackPort = $parsedPort }
+        } elseif ($addrToken -match '^0\.0\.0\.0:(\d+)$') {
+            $parsedPort = [int]$Matches[1]
+            if ($parsedPort -ge 1 -and $parsedPort -le 65535 -and $null -eq $wildcardPort) { $wildcardPort = $parsedPort }
         }
     }
+    $attachPort = if ($null -ne $loopbackPort) { $loopbackPort } else { $wildcardPort }
+    if ($null -eq $attachPort) {
+        throw ("Existing sshd config has no IPv4 loopback-reachable ListenAddress " +
+            "(effective ListenAddress: $($listenAddresses -join ', ')). Add `"ListenAddress 127.0.0.1`" " +
+            "(or `"ListenAddress 0.0.0.0`") to $configPath and run `"Restart-Service sshd`", then retry.")
+    }
+    $listeners = @($allListeners | Where-Object { $_.LocalPort -eq $attachPort })
+    $squatters = @($listeners | Where-Object {
+        $_.OwningProcess -ne $servicePid -and $_.LocalAddress -in @('127.0.0.1', '0.0.0.0')
+    })
+    if ($squatters.Count) {
+        $pids = ($squatters.OwningProcess | Select-Object -Unique) -join ', '
+        throw ("Port $attachPort on 127.0.0.1/0.0.0.0 is bound by another process (PID: $pids), not sshd (PID: $servicePid). " +
+            "Stop the conflicting listener or move sshd to an unused port in $configPath and run `"Restart-Service sshd`", then retry.")
+    }
+    $sshdLoopback = @($listeners | Where-Object {
+        $_.OwningProcess -eq $servicePid -and $_.LocalAddress -in @('127.0.0.1', '0.0.0.0')
+    })
+    if (-not $sshdLoopback.Count) {
+        throw ("sshd (PID: $servicePid) is not listening on 127.0.0.1:$attachPort or 0.0.0.0:$attachPort. " +
+            "Run `"Restart-Service sshd`" and confirm $configPath binds 127.0.0.1:$attachPort, then retry.")
+    }
+    if ($attachPort -ne $probePort) {
+        $parsed = ConvertFrom-SshdConfigDump @(Invoke-SshdDumpConfig -SshdPath $sshdPath -ConfigPath $configPath -User $Username -LocalPort $attachPort)
+    }
+    $single = $parsed.Single
+    $hostKeys = $parsed.HostKeys
     $pubkeyAuth = if ($single.ContainsKey('pubkeyauthentication')) { $single['pubkeyauthentication'] } else { '' }
     if ($pubkeyAuth.ToLowerInvariant() -ne 'yes') {
         throw ("Existing sshd config has PubkeyAuthentication '$pubkeyAuth' (must be 'yes'). " +
@@ -245,63 +394,30 @@ function Assert-Attachable([bool]$RunSshdConfigCheck) {
                 "to $configPath and run `"Restart-Service sshd`", then retry.")
         }
     }
-    $loopbackPort = $null
-    $wildcardPort = $null
-    foreach ($entry in $listenAddresses) {
-        $addrToken = ($entry -split '\s+', 2)[0]
-        if ($addrToken -match '^127\.0\.0\.1:(\d+)$') {
-            $parsed = [int]$Matches[1]
-            if ($parsed -ge 1 -and $parsed -le 65535 -and $null -eq $loopbackPort) { $loopbackPort = $parsed }
-        } elseif ($addrToken -match '^0\.0\.0\.0:(\d+)$') {
-            $parsed = [int]$Matches[1]
-            if ($parsed -ge 1 -and $parsed -le 65535 -and $null -eq $wildcardPort) { $wildcardPort = $parsed }
-        }
-    }
-    $attachPort = if ($null -ne $loopbackPort) { $loopbackPort } else { $wildcardPort }
-    if ($null -eq $attachPort) {
-        throw ("Existing sshd config has no IPv4 loopback-reachable ListenAddress " +
-            "(effective ListenAddress: $($listenAddresses -join ', ')). Add `"ListenAddress 127.0.0.1`" " +
-            "(or `"ListenAddress 0.0.0.0`") to $configPath and run `"Restart-Service sshd`", then retry.")
-    }
-    $servicePid = (Get-CimInstance Win32_Service -Filter "Name='sshd'").ProcessId
-    if (-not $servicePid) {
-        throw ("Existing sshd service has no active process ID (status: $((Get-Service sshd).Status)). " +
-            'Run "Restart-Service sshd", then retry.')
-    }
-    $listeners = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object {
-        $_.LocalPort -eq $attachPort -and $_.State -eq 'Listen'
-    })
-    $squatters = @($listeners | Where-Object {
-        $_.OwningProcess -ne $servicePid -and $_.LocalAddress -in @('127.0.0.1', '0.0.0.0')
-    })
-    if ($squatters.Count) {
-        $pids = ($squatters.OwningProcess | Select-Object -Unique) -join ', '
-        throw ("Port $attachPort on 127.0.0.1/0.0.0.0 is bound by another process (PID: $pids), not sshd (PID: $servicePid). " +
-            "Stop the conflicting listener or move sshd to an unused port in $configPath and run `"Restart-Service sshd`", then retry.")
-    }
-    $sshdLoopback = @($listeners | Where-Object {
-        $_.OwningProcess -eq $servicePid -and $_.LocalAddress -in @('127.0.0.1', '0.0.0.0')
-    })
-    if (-not $sshdLoopback.Count) {
-        throw ("sshd (PID: $servicePid) is not listening on 127.0.0.1:$attachPort or 0.0.0.0:$attachPort. " +
-            "Run `"Restart-Service sshd`" and confirm $configPath binds 127.0.0.1:$attachPort, then retry.")
-    }
     $authorization = Join-Path $sshDirectory 'administrators_authorized_keys'
-    if (Test-Path -LiteralPath $authorization) {
-        $item = Get-Item -LiteralPath $authorization -Force
-        if ($item.PSIsContainer) {
-            throw "$authorization is a directory, not a file. Replace it with a regular file (ACL: SYSTEM and Administrators only), then retry."
-        }
-        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-            throw "$authorization is a reparse point (symlink/junction); refusing to modify it. Replace it with a regular file, then retry."
-        }
-        Assert-AdminKeysAcl $authorization
-        [byte[]]$existingBytes = [IO.File]::ReadAllBytes($authorization)
-        if (($existingBytes.Length -ge 2 -and $existingBytes[0] -eq 0xFF -and $existingBytes[1] -eq 0xFE) -or
-            ($existingBytes.Length -ge 2 -and $existingBytes[0] -eq 0xFE -and $existingBytes[1] -eq 0xFF)) {
-            throw ("$authorization is UTF-16 encoded (BOM present), which OpenSSH cannot parse. " +
-                'Convert it to UTF-8 without BOM while keeping its SYSTEM/Administrators ACL, then retry.')
-        }
+    try {
+        $authItem = Get-Item -LiteralPath $authorization -Force -ErrorAction Stop
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        $authItem = $null
+    }
+    if ($null -eq $authItem) {
+        throw ("$authorization does not exist; attach mode only appends to an existing regular file with " +
+            "SYSTEM and Administrators ACL. Create an empty UTF-8 file there (e.g. New-Item -ItemType File " +
+            "-Path `"$authorization`"; icacls `"$authorization`" /setowner `"*S-1-5-32-544`" /inheritance:r " +
+            '/grant "*S-1-5-18:F" /grant "*S-1-5-32-544:F"), then retry.')
+    }
+    if ($authItem.PSIsContainer) {
+        throw "$authorization is a directory, not a file. Replace it with a regular file (ACL: SYSTEM and Administrators only), then retry."
+    }
+    if (($authItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "$authorization is a reparse point (symlink/junction); refusing to modify it. Replace it with a regular file, then retry."
+    }
+    Assert-AdminKeysAcl $authorization
+    [byte[]]$existingBytes = [IO.File]::ReadAllBytes($authorization)
+    if (($existingBytes.Length -ge 2 -and $existingBytes[0] -eq 0xFF -and $existingBytes[1] -eq 0xFE) -or
+        ($existingBytes.Length -ge 2 -and $existingBytes[0] -eq 0xFE -and $existingBytes[1] -eq 0xFF)) {
+        throw ("$authorization is UTF-16 encoded (BOM present), which OpenSSH cannot parse. " +
+            'Convert it to UTF-8 without BOM while keeping its SYSTEM/Administrators ACL, then retry.')
     }
     return [int]$attachPort
 }
@@ -320,14 +436,44 @@ function Assert-Owned {
     } catch {
         throw 'Omnigent enrollment marker is not valid JSON; refusing removal.'
     }
-    if ($record.kind -cne 'omnigent-admin-terminal-v1') {
-        throw 'Enrollment marker kind is not omnigent-admin-terminal-v1; refusing removal.'
+    if ($null -eq $record -or $record -is [System.Array] -or $record -is [string] -or $record -is [ValueType]) {
+        throw 'Omnigent enrollment marker must be a JSON object; refusing removal.'
     }
-    if ($record.id -isnot [string] -or $record.id -notmatch '^[a-f0-9]{32}$') {
+    $idProp = $record.PSObject.Properties['id']
+    if (-not $idProp -or $idProp.Value -isnot [string] -or $idProp.Value -notmatch '^[a-f0-9]{32}$') {
         throw 'Enrollment marker id is missing or invalid; refusing removal.'
     }
-    if ($record.PSObject.Properties['mode'] -and ($record.mode -isnot [string] -or $record.mode -cnotin @('fresh', 'attached'))) {
-        throw 'Enrollment marker mode is invalid; refusing removal.'
+    $propNames = @($record.PSObject.Properties | ForEach-Object { $_.Name })
+    $kindProp = $record.PSObject.Properties['kind']
+    $kind = if ($kindProp -and $kindProp.Value -is [string]) { $kindProp.Value } else { '' }
+    if ($kind -ceq 'omnigent-admin-terminal-v1') {
+        $unexpected = @($propNames | Where-Object { $_ -cnotin @('kind', 'id') })
+        if ($unexpected.Count -gt 0) {
+            throw "Fresh enrollment marker contains unexpected fields ($($unexpected -join ', ')); refusing removal."
+        }
+    } elseif ($kind -ceq 'omnigent-admin-terminal-attached-v1') {
+        $modeProp = $record.PSObject.Properties['mode']
+        if (-not $modeProp -or $modeProp.Value -isnot [string] -or $modeProp.Value -cne 'attached') {
+            throw 'Enrollment marker mode is invalid; refusing removal.'
+        }
+        $portProp = $record.PSObject.Properties['port']
+        if (-not $portProp -or ($portProp.Value -isnot [int] -and $portProp.Value -isnot [long]) -or
+            $portProp.Value -lt 1 -or $portProp.Value -gt 65535) {
+            throw 'Enrollment marker port is invalid; refusing removal.'
+        }
+        $sepProp = $record.PSObject.Properties['leading_separator_length']
+        if (-not $sepProp -or ($sepProp.Value -isnot [int] -and $sepProp.Value -isnot [long]) -or
+            $sepProp.Value -lt 0 -or $sepProp.Value -gt 2) {
+            throw 'Enrollment marker leading_separator_length is invalid; refusing removal.'
+        }
+        $unexpected = @($propNames | Where-Object {
+            $_ -cnotin @('kind', 'id', 'mode', 'port', 'leading_separator_length')
+        })
+        if ($unexpected.Count -gt 0) {
+            throw "Attached enrollment marker contains unexpected fields ($($unexpected -join ', ')); refusing removal."
+        }
+    } else {
+        throw 'Enrollment marker kind is invalid; refusing removal.'
     }
     if ($EnrollmentId -and $record.id -cne $EnrollmentId) {
         throw 'Enrollment marker id does not match this installation; refusing removal.'
@@ -346,7 +492,7 @@ function Protect-File([string]$Path) {
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
-function Write-EnrollmentMarker([string]$Mode, [int]$Port = 22, [bool]$AddedLeadingNewline = $false) {
+function Write-EnrollmentMarker([string]$Mode, [int]$Port = 22, [int]$LeadingSeparatorLength = 0) {
     New-Item -ItemType Directory -Path (Split-Path $marker) -Force | Out-Null
     $handle = [IO.File]::Open($marker, [IO.FileMode]::CreateNew)
     $handle.Dispose()
@@ -355,11 +501,11 @@ function Write-EnrollmentMarker([string]$Mode, [int]$Port = 22, [bool]$AddedLead
     if ($LASTEXITCODE -ne 0) { throw 'Could not make enrollment marker readable.' }
     $payload = if ($Mode -ceq 'attached') {
         @{
-            kind = 'omnigent-admin-terminal-v1'
+            kind = 'omnigent-admin-terminal-attached-v1'
             id = $EnrollmentId
             mode = 'attached'
             port = $Port
-            added_leading_newline = $AddedLeadingNewline
+            leading_separator_length = $LeadingSeparatorLength
         }
     } else {
         @{ kind = 'omnigent-admin-terminal-v1'; id = $EnrollmentId }
@@ -368,30 +514,32 @@ function Write-EnrollmentMarker([string]$Mode, [int]$Port = 22, [bool]$AddedLead
 }
 
 function Add-AttachedAuthorizedKey([string]$Path, [string]$PublicBlob, [string]$EnrollmentId) {
+    $tag = 'omnigent-admin-terminal:' + $EnrollmentId
     $entry = 'from="127.0.0.1",no-port-forwarding,no-agent-forwarding,no-X11-forwarding ' +
-        $PublicBlob + ' omnigent-admin-terminal:' + $EnrollmentId
+        $PublicBlob + ' ' + $tag
     $utf8 = [Text.UTF8Encoding]::new($false)
-    if (-not (Test-Path -LiteralPath $Path)) {
-        $created = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-        try {
-            $data = $utf8.GetBytes($entry + "`n")
-            $created.Write($data, 0, $data.Length)
-        } finally {
-            $created.Dispose()
-        }
-        Protect-File $Path
-        return $false
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        $item = $null
     }
-    $item = Get-Item -LiteralPath $Path -Force
+    if ($null -eq $item) {
+        throw "$Path does not exist; attach mode requires an existing regular file with SYSTEM and Administrators ACL."
+    }
     if ($item.PSIsContainer -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
         throw "$Path must be a regular file."
     }
+    Assert-AdminKeysAcl $Path
     $file = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
     try {
         [byte[]]$existing = Read-StreamAllBytes $file
         if (($existing.Length -ge 2 -and $existing[0] -eq 0xFF -and $existing[1] -eq 0xFE) -or
             ($existing.Length -ge 2 -and $existing[0] -eq 0xFE -and $existing[1] -eq 0xFF)) {
             throw "$Path is UTF-16 encoded (BOM present); convert to UTF-8 without BOM, then retry."
+        }
+        $existingText = $utf8.GetString($existing)
+        if ($existingText -cmatch ('(?m)^\s*[^#\s].*\s+' + [regex]::Escape($tag) + '\s*$')) {
+            throw "Enrollment tag '$tag' already exists in $Path; refusing duplicate entry."
         }
         $usesCrlf = $false
         for ($i = 0; $i -lt ($existing.Length - 1); $i++) {
@@ -401,83 +549,94 @@ function Add-AttachedAuthorizedKey([string]$Path, [string]$PublicBlob, [string]$
             }
         }
         $eol = if ($usesCrlf) { "`r`n" } else { "`n" }
-        $addedLeadingNewline = ($existing.Length -gt 0 -and $existing[$existing.Length - 1] -ne 0x0A)
-        $prefix = if ($addedLeadingNewline) { $eol } else { '' }
-        $appendBytes = $utf8.GetBytes($prefix + $entry + $eol)
+        $leadingSeparator = if ($existing.Length -gt 0 -and $existing[$existing.Length - 1] -ne 0x0A) { $eol } else { '' }
+        $prefixBytes = $utf8.GetBytes($leadingSeparator)
+        $entryBytes = $utf8.GetBytes($entry + $eol)
         $file.Position = $file.Length
-        $file.Write($appendBytes, 0, $appendBytes.Length)
+        if ($prefixBytes.Length -gt 0) {
+            $file.Write($prefixBytes, 0, $prefixBytes.Length)
+        }
+        $file.Write($entryBytes, 0, $entryBytes.Length)
         $file.Flush()
-        return $addedLeadingNewline
+        return [int]$prefixBytes.Length
     } finally {
         $file.Dispose()
     }
 }
 
-function Remove-AttachedAuthorizedKey([string]$Path, [string]$EnrollmentId, [bool]$TrimLeadingNewline) {
-    if (-not (Test-Path -LiteralPath $Path)) { return }
-    $item = Get-Item -LiteralPath $Path -Force
+function Remove-AttachedAuthorizedKey([string]$Path, [string]$EnrollmentId, [int]$LeadingSeparatorLength) {
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        return
+    }
     if ($item.PSIsContainer -or (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) {
         throw "$Path must be a regular file; refusing removal."
     }
+    Assert-AdminKeysAcl $Path
     $file = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
     try {
         [byte[]]$bytes = Read-StreamAllBytes $file
         if ($bytes.Length -eq 0) { return }
-        $segments = [Collections.Generic.List[byte[]]]::new()
+        if (($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) -or
+            ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF)) {
+            throw "$Path is UTF-16 encoded (BOM present); refusing removal."
+        }
+        $segments = [Collections.Generic.List[hashtable]]::new()
         $start = 0
         for ($i = 0; $i -lt $bytes.Length; $i++) {
             if ($bytes[$i] -eq 0x0A) {
-                $len = $i - $start + 1
-                $slice = [byte[]]::new($len)
-                [Array]::Copy($bytes, $start, $slice, 0, $len)
-                $segments.Add($slice)
+                $segments.Add(@{ Start = $start; End = $i + 1 })
                 $start = $i + 1
             }
         }
         if ($start -lt $bytes.Length) {
-            $len = $bytes.Length - $start
-            $slice = [byte[]]::new($len)
-            [Array]::Copy($bytes, $start, $slice, 0, $len)
-            $segments.Add($slice)
+            $segments.Add(@{ Start = $start; End = $bytes.Length })
         }
         $utf8 = [Text.UTF8Encoding]::new($false)
         $tag = 'omnigent-admin-terminal:' + $EnrollmentId
         $pattern = '^\s*[^#\s].*\s+' + [regex]::Escape($tag) + '\s*$'
-        $kept = [Collections.Generic.List[byte[]]]::new()
-        $removedAny = $false
-        $removedLast = $false
+        $matchesFound = [Collections.Generic.List[int]]::new()
         for ($idx = 0; $idx -lt $segments.Count; $idx++) {
             $seg = $segments[$idx]
-            $lineText = $utf8.GetString($seg).TrimStart([char]0xFEFF).TrimEnd("`r", "`n")
+            $segLen = [int]$seg.End - [int]$seg.Start
+            $lineText = $utf8.GetString($bytes, [int]$seg.Start, $segLen).TrimStart([char]0xFEFF).TrimEnd("`r", "`n")
             if ($lineText -cmatch $pattern) {
-                $removedAny = $true
-                $removedLast = ($idx -eq ($segments.Count - 1))
-                continue
+                $matchesFound.Add($idx)
             }
-            $kept.Add($seg)
         }
-        if (-not $removedAny) { return }
-        if ($TrimLeadingNewline -and $removedLast -and $kept.Count -gt 0) {
-            $last = $kept[$kept.Count - 1]
-            $newLen = $last.Length
-            if ($newLen -ge 2 -and $last[$newLen - 2] -eq 0x0D -and $last[$newLen - 1] -eq 0x0A) {
-                $newLen -= 2
-            } elseif ($newLen -ge 1 -and $last[$newLen - 1] -eq 0x0A) {
-                $newLen -= 1
+        if ($matchesFound.Count -eq 0) { return }
+        if ($matchesFound.Count -gt 1) {
+            throw ("Found $($matchesFound.Count) matching enrollment lines for '$tag' in $Path; " +
+                'refusing removal to avoid altering unrelated entries.')
+        }
+        $matchIdx = $matchesFound[0]
+        $removeStart = [int]$segments[$matchIdx].Start
+        $removeEnd = [int]$segments[$matchIdx].End
+        $isLastSegment = ($matchIdx -eq ($segments.Count - 1))
+        if ($isLastSegment -and $LeadingSeparatorLength -gt 0 -and $removeStart -ge $LeadingSeparatorLength) {
+            $sepMatches = if ($LeadingSeparatorLength -eq 2) {
+                ($bytes[$removeStart - 2] -eq 0x0D -and $bytes[$removeStart - 1] -eq 0x0A)
+            } elseif ($LeadingSeparatorLength -eq 1) {
+                ($bytes[$removeStart - 1] -eq 0x0A)
+            } else {
+                $false
             }
-            $trimmed = [byte[]]::new($newLen)
-            if ($newLen -gt 0) { [Array]::Copy($last, 0, $trimmed, 0, $newLen) }
-            $kept[$kept.Count - 1] = $trimmed
+            if ($sepMatches) {
+                $removeStart -= $LeadingSeparatorLength
+            }
         }
+        $prefixLen = $removeStart
+        $suffixLen = $bytes.Length - $removeEnd
         $file.Position = 0
-        $total = [int64]0
-        foreach ($seg in $kept) {
-            if ($seg.Length -gt 0) {
-                $file.Write($seg, 0, $seg.Length)
-                $total += $seg.Length
-            }
+        if ($prefixLen -gt 0) {
+            $file.Write($bytes, 0, $prefixLen)
         }
-        $file.SetLength($total)
+        if ($suffixLen -gt 0) {
+            $file.Write($bytes, $removeEnd, $suffixLen)
+        }
+        $newLength = [int64]($prefixLen + $suffixLen)
+        $file.SetLength($newLength)
         $file.Flush()
     } finally {
         $file.Dispose()
@@ -561,24 +720,29 @@ try {
             $step = 'attach preflight'
             $attachPort = Assert-Attachable -RunSshdConfigCheck:$true
             $authorization = Join-Path $sshDirectory 'administrators_authorized_keys'
-            $addedLeadingNewline = $false
-            if (Test-Path -LiteralPath $authorization -PathType Leaf) {
-                [byte[]]$existingBytes = [IO.File]::ReadAllBytes($authorization)
-                if ($existingBytes.Length -gt 0 -and $existingBytes[$existingBytes.Length - 1] -ne 0x0A) {
-                    $addedLeadingNewline = $true
+            $expectedSepLen = 0
+            [byte[]]$preBytes = [IO.File]::ReadAllBytes($authorization)
+            if ($preBytes.Length -gt 0 -and $preBytes[$preBytes.Length - 1] -ne 0x0A) {
+                $usesCrlf = $false
+                for ($i = 0; $i -lt ($preBytes.Length - 1); $i++) {
+                    if ($preBytes[$i] -eq 0x0D -and $preBytes[$i + 1] -eq 0x0A) {
+                        $usesCrlf = $true
+                        break
+                    }
                 }
+                $expectedSepLen = if ($usesCrlf) { 2 } else { 1 }
             }
             $step = 'enrollment marker'
-            Write-EnrollmentMarker -Mode 'attached' -Port $attachPort -AddedLeadingNewline $addedLeadingNewline
+            Write-EnrollmentMarker -Mode 'attached' -Port $attachPort -LeadingSeparatorLength $expectedSepLen
             $step = 'authorized keys'
-            $actualAdded = Add-AttachedAuthorizedKey -Path $authorization -PublicBlob $publicBlob -EnrollmentId $EnrollmentId
-            if ($actualAdded -ne $addedLeadingNewline) {
+            $actualSepLen = Add-AttachedAuthorizedKey -Path $authorization -PublicBlob $publicBlob -EnrollmentId $EnrollmentId
+            if ($actualSepLen -ne $expectedSepLen) {
                 @{
-                    kind = 'omnigent-admin-terminal-v1'
+                    kind = 'omnigent-admin-terminal-attached-v1'
                     id = $EnrollmentId
                     mode = 'attached'
                     port = $attachPort
-                    added_leading_newline = $actualAdded
+                    leading_separator_length = $actualSepLen
                 } | ConvertTo-Json | Set-Content -LiteralPath $marker -Encoding ascii
             }
             exit 0
@@ -660,11 +824,11 @@ Match Group administrators
     }
     $step = 'ownership check'
     $record = Assert-Owned
-    if ($record.PSObject.Properties['mode'] -and $record.mode -ceq 'attached') {
+    if ($record.kind -ceq 'omnigent-admin-terminal-attached-v1') {
         $authorization = Join-Path $sshDirectory 'administrators_authorized_keys'
-        $trimLeadingNewline = [bool]($record.PSObject.Properties['added_leading_newline'] -and $record.added_leading_newline)
+        $sepLen = [int]$record.leading_separator_length
         $step = 'authorized keys'
-        Remove-AttachedAuthorizedKey -Path $authorization -EnrollmentId $record.id -TrimLeadingNewline $trimLeadingNewline
+        Remove-AttachedAuthorizedKey -Path $authorization -EnrollmentId $record.id -LeadingSeparatorLength $sepLen
         $step = 'enrollment marker'
         Remove-Item -LiteralPath $marker -Force
         exit 0

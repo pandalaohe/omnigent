@@ -13,7 +13,7 @@ import struct
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal
 
 SSH_ENV_UNSET = ["SSH_ASKPASS", "SSH_ASKPASS_REQUIRE", "SSH_AUTH_SOCK", "SSH_AGENT_PID"]
 _MAGIC = b"openssh-key-v1\0"
@@ -118,11 +118,16 @@ def validate_encrypted_key(key: bytes, public_key: str) -> None:
         raise ValueError(_KEY_ERROR) from exc
 
 
+_FRESH_MARKER_KIND = "omnigent-admin-terminal-v1"
+_ATTACHED_MARKER_KIND = "omnigent-admin-terminal-attached-v1"
+
+
 @dataclass(frozen=True)
 class EnrollmentMarker:
     id: str
     mode: Literal["fresh", "attached"] = "fresh"
     port: int = 22
+    leading_separator_length: int = 0
 
 
 def enrollment_marker_path() -> Path:
@@ -149,22 +154,36 @@ def read_enrollment_marker(path: Path | None = None) -> EnrollmentMarker | None:
         raise ValueError("Omnigent enrollment marker is not valid JSON") from exc
     if not isinstance(record, dict):
         raise ValueError("Omnigent enrollment marker must be a JSON object")
-    if record.get("kind") != "omnigent-admin-terminal-v1":
-        raise ValueError("Enrollment marker kind is not omnigent-admin-terminal-v1")
     enrollment_id = record.get("id")
     if not isinstance(enrollment_id, str) or not re.fullmatch(r"[a-f0-9]{32}", enrollment_id):
         raise ValueError("Enrollment marker id is missing or invalid")
-    mode = record.get("mode", "fresh")
-    if not isinstance(mode, str) or mode not in {"fresh", "attached"}:
-        raise ValueError("Enrollment marker mode is invalid")
-    port = record.get("port", 22)
-    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
-        raise ValueError("Enrollment marker port is invalid")
-    return EnrollmentMarker(
-        id=enrollment_id,
-        mode=cast(Literal["fresh", "attached"], mode),
-        port=port,
-    )
+    kind = record.get("kind")
+    if kind == _FRESH_MARKER_KIND:
+        if set(record.keys()) != {"kind", "id"}:
+            raise ValueError("Fresh enrollment marker contains unexpected fields")
+        return EnrollmentMarker(id=enrollment_id, mode="fresh", port=22)
+    if kind == _ATTACHED_MARKER_KIND:
+        if record.get("mode") != "attached":
+            raise ValueError("Enrollment marker mode is invalid")
+        port = record.get("port")
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise ValueError("Enrollment marker port is invalid")
+        leading_sep = record.get("leading_separator_length")
+        if (
+            isinstance(leading_sep, bool)
+            or not isinstance(leading_sep, int)
+            or leading_sep not in (0, 1, 2)
+        ):
+            raise ValueError("Enrollment marker leading_separator_length is invalid")
+        if set(record.keys()) != {"kind", "id", "mode", "port", "leading_separator_length"}:
+            raise ValueError("Attached enrollment marker contains unexpected fields")
+        return EnrollmentMarker(
+            id=enrollment_id,
+            mode="attached",
+            port=port,
+            leading_separator_length=leading_sep,
+        )
+    raise ValueError("Enrollment marker kind is invalid")
 
 
 def read_openssh_default_shell() -> tuple[str | None, str | None]:
@@ -175,18 +194,24 @@ def read_openssh_default_shell() -> tuple[str | None, str | None]:
         return None, None
     access = getattr(winreg, "KEY_READ", 0x20019) | getattr(winreg, "KEY_WOW64_64KEY", 0x0100)
     try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\OpenSSH", 0, access) as key:
-            values: list[str | None] = []
-            for value_name in ("DefaultShell", "DefaultShellCommandOption"):
-                try:
-                    raw, _reg_type = winreg.QueryValueEx(key, value_name)
-                except OSError:
-                    values.append(None)
-                else:
-                    values.append(raw.strip() if isinstance(raw, str) and raw.strip() else None)
-            return values[0], values[1]
-    except OSError:
+        key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\OpenSSH", 0, access)
+    except FileNotFoundError:
         return None, None
+    with key:
+        values: list[str | None] = []
+        for value_name in ("DefaultShell", "DefaultShellCommandOption"):
+            try:
+                raw, _reg_type = winreg.QueryValueEx(key, value_name)
+            except FileNotFoundError:
+                values.append(None)
+            else:
+                if not isinstance(raw, str) or not raw.strip():
+                    raise ValueError(
+                        f"Invalid HKLM\\SOFTWARE\\OpenSSH\\{value_name} registry value; "
+                        "expected a non-empty string."
+                    )
+                values.append(raw.strip())
+        return values[0], values[1]
 
 
 def classify_default_shell(
@@ -229,10 +254,13 @@ class WindowsSshLauncher:
     default_shell: str | None = None
     default_shell_command_option: str | None = None
     marker_error: str | None = None
+    shell_error: str | None = None
 
     def validate(self) -> None:
         if self.marker_error is not None:
             raise ValueError(self.marker_error)
+        if self.shell_error is not None:
+            raise ValueError(self.shell_error)
         if (
             isinstance(self.port, bool)
             or not isinstance(self.port, int)
@@ -261,6 +289,8 @@ class WindowsSshLauncher:
 
     def remote_command(self, *, probe: bool = False) -> str:
         """Format the remote PowerShell command for the OpenSSH server's DefaultShell."""
+        if self.shell_error is not None:
+            raise ValueError(self.shell_error)
         shell_kind = classify_default_shell(self.default_shell, self.default_shell_command_option)
         suffix = " -NoLogo -NoProfile"
         if probe:
@@ -342,7 +372,13 @@ def windows_ssh_launcher() -> WindowsSshLauncher:
     else:
         if marker is not None:
             port = marker.port
-    default_shell, command_option = read_openssh_default_shell()
+    default_shell: str | None = None
+    command_option: str | None = None
+    shell_error: str | None = None
+    try:
+        default_shell, command_option = read_openssh_default_shell()
+    except (OSError, ValueError) as exc:
+        shell_error = str(exc)
     return WindowsSshLauncher(
         system / "ssh.exe",
         key,
@@ -353,4 +389,5 @@ def windows_ssh_launcher() -> WindowsSshLauncher:
         default_shell=default_shell,
         default_shell_command_option=command_option,
         marker_error=marker_error,
+        shell_error=shell_error,
     )
