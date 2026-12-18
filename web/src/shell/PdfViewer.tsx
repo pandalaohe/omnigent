@@ -187,6 +187,8 @@ export interface PdfViewerProps {
   onAnnotateControlChange?: (control: AnnotateControl | null) => void;
   /** Called after a box annotation is stacked while this PDF still shows it. */
   onAnnotationStacked?: () => void;
+  /** Optional caller-narrowed edit permission (falls back to session permission when omitted). */
+  canEdit?: boolean;
 }
 
 const EMPTY_SAVED_BOXES: SavedSurfaceBox[] = [];
@@ -420,8 +422,10 @@ export function PdfViewer({
   path,
   onAnnotateControlChange,
   onAnnotationStacked,
+  canEdit: canEditProp,
 }: PdfViewerProps) {
-  const canEdit = useCanEdit(conversationId);
+  const hookCanEdit = useCanEdit(conversationId);
+  const canEdit = canEditProp ?? hookCanEdit;
   const addCommentShortcut = useShortcutHint("addComment");
   const annotatePreviewRef = useRef<HTMLDivElement>(null);
   const truncated = data?.truncated ?? false;

@@ -347,12 +347,20 @@ export const HOST_COLORS_ENTRY = settingsEntry({
   section: "appearance",
   label: "Host colors",
   description:
-    "The badge beside a sub-agent in the Agents rail takes its colour from its host. Hosts without a pick get a stable automatic colour from their name.",
+    "The badge beside a sub-agent in the Agents rail takes its colour from its host. File location dropdowns also show the host badge's border pattern and optional short label.",
   regions: {
     hosts: {
       rowActions: {
         ...Object.fromEntries(HOST_COLORS.map(({ key }) => [key, { dataName: true as const }])),
+        "pattern-auto": { dataName: true as const },
+        "pattern-solid": { dataName: true as const },
+        "pattern-dashed": { dataName: true as const },
+        "pattern-dotted": { dataName: true as const },
+        "pattern-double": { dataName: true as const },
         reset: "Reset to automatic",
+      },
+      rowFields: {
+        label: { before: "", after: " badge label" },
       },
     },
   },

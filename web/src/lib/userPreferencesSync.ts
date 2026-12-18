@@ -25,6 +25,8 @@ export type UserPreferenceNamespace =
   | "session_collab"
   | "instruction_grid"
   | "host_colors"
+  | "host_badges"
+  | "file_browser"
   | "task_board"
   | "keep_warm"
   | "child_idle"
@@ -122,6 +124,14 @@ const CATEGORY_CONFIG: Record<UserPreferenceNamespace, { storageKey: string; eve
     host_colors: {
       storageKey: "omnigent:host-colors",
       eventName: "omnigent:host-colors-changed",
+    },
+    host_badges: {
+      storageKey: "omnigent:host-badges",
+      eventName: "omnigent:host-badges-changed",
+    },
+    file_browser: {
+      storageKey: "omnigent:file-browser",
+      eventName: "omnigent:file-browser-change",
     },
     task_board: {
       storageKey: TASK_BOARD_STORAGE_KEY,
@@ -595,6 +605,38 @@ function sessionCollabSyncValue(value: unknown): unknown {
   };
 }
 
+function isShallowMergeNamespace(
+  namespace: UserPreferenceNamespace,
+): namespace is "host_colors" | "host_badges" | "file_browser" {
+  return namespace === "host_colors" || namespace === "host_badges" || namespace === "file_browser";
+}
+
+function asPlainRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function mergeShallowDictPatch(base: unknown, patch: unknown): Record<string, unknown> | null {
+  if (patch === null) return null;
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+    return base === null ? null : { ...asPlainRecord(base) };
+  }
+  return { ...asPlainRecord(base), ...(patch as Record<string, unknown>) };
+}
+
+function shallowDictDifference(acknowledged: unknown, current: unknown): Record<string, unknown> {
+  const sent = asPlainRecord(acknowledged);
+  const latest = asPlainRecord(current);
+  const diff: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(latest)) {
+    if (!(key in sent) || JSON.stringify(sent[key]) !== JSON.stringify(value)) {
+      diff[key] = value;
+    }
+  }
+  return diff;
+}
+
 function normalizedSyncValue(
   namespace: UserPreferenceNamespace,
   value: unknown | null,
@@ -879,7 +921,9 @@ function hydrateServerEnvelope(
                 ? mergeUsagePreferencePatch(serverNamespace, retained.value, true)
                 : namespace === "prompt_snippets"
                   ? applyPromptSnippetDelta(serverNamespace, retained.value)
-                  : retained.value,
+                  : isShallowMergeNamespace(namespace)
+                    ? mergeShallowDictPatch(serverNamespace, retained.value)
+                    : retained.value,
           );
         }
         pendingDirty.push(namespace);
@@ -1623,8 +1667,9 @@ function schedulePatch(
           if (!response?.ok) throw new Error("preference patch failed");
           const usage = namespace === "usage_context" && syncValue !== null;
           const promptSnippets = namespace === "prompt_snippets";
+          const shallowMerge = isShallowMergeNamespace(namespace) && syncValue !== null;
           const body =
-            mobile || usage || promptSnippets
+            mobile || usage || promptSnippets || shallowMerge
               ? ((await response.json().catch(() => null)) as unknown)
               : null;
           if (!isCurrentPreferenceGeneration(generation)) return;
@@ -1651,10 +1696,21 @@ function schedulePatch(
                 ? isEnvelope(body)
                   ? normalizedSyncValue("prompt_snippets", body.settings.prompt_snippets ?? null)
                   : applyPromptSnippetDelta(serverBeforePatch, syncValue)
-                : syncValue;
+                : shallowMerge
+                  ? isEnvelope(body)
+                    ? (body.settings[namespace] ?? null)
+                    : mergeShallowDictPatch(serverBeforePatch, syncValue)
+                  : syncValue;
           lastAcknowledged.set(namespace, serialized);
           const usageOverlapped = usage && serverBeforePatch !== lastServerValues.get(namespace);
-          if (!refreshOverlapped && !usageOverlapped && !snippetRefreshOverlapped) {
+          const shallowOverlapped =
+            shallowMerge && serverBeforePatch !== lastServerValues.get(namespace);
+          if (
+            !refreshOverlapped &&
+            !usageOverlapped &&
+            !snippetRefreshOverlapped &&
+            !shallowOverlapped
+          ) {
             lastServerValues.set(namespace, serverValue);
           }
           let snippetAckDetail:
@@ -1721,6 +1777,7 @@ function schedulePatch(
             } else {
               clearDirty(namespace);
               cancelQueuedPatch(namespace);
+              lastAcknowledged.set(namespace, serializedNamespaceValue(namespace, serverValue));
             }
             if (usageOverlapped) {
               void refreshUserPreferencesFromServer();
@@ -1772,6 +1829,42 @@ function schedulePatch(
                     ? applyMobilePatch(serverValue, remaining)
                     : deletePending
                       ? null
+                      : serverValue,
+                );
+              } finally {
+                applyingServerPreferences = false;
+              }
+            }
+          } else if (shallowMerge) {
+            const remaining =
+              currentSerialized === serialized ? {} : shallowDictDifference(syncValue, current);
+            const deletePending = current === null && currentSerialized !== serialized;
+            const pending = Object.keys(remaining).length > 0;
+            if (pending || deletePending) {
+              const next = deletePending ? null : remaining;
+              markDirty(namespace, next);
+              patchesAfterFlight.set(namespace, {
+                syncValue: next,
+                serialized: serializedNamespaceValue(namespace, next),
+                delayMs: 0,
+                attempt: 0,
+              });
+            } else {
+              clearDirty(namespace);
+              cancelQueuedPatch(namespace);
+              lastAcknowledged.set(namespace, serializedNamespaceValue(namespace, serverValue));
+            }
+            if (shallowOverlapped) {
+              void refreshUserPreferencesFromServer();
+            } else {
+              applyingServerPreferences = true;
+              try {
+                applyNamespace(
+                  namespace,
+                  deletePending
+                    ? null
+                    : pending
+                      ? mergeShallowDictPatch(serverValue, remaining)
                       : serverValue,
                 );
               } finally {
@@ -1865,7 +1958,9 @@ export function queueUserPreferencePatch(
         ? mergeUsagePreferencePatch(readDirtyValue(namespace).value, value)
         : namespace === "prompt_snippets"
           ? mergePromptSnippetDelta(readDirtyValue(namespace).value, value)
-          : normalizedSyncValue(namespace, value);
+          : isShallowMergeNamespace(namespace)
+            ? mergeShallowDictPatch(readDirtyValue(namespace).value, value)
+            : normalizedSyncValue(namespace, value);
   const serialized = serializedNamespaceValue(namespace, syncValue);
   for (const waiter of patchWaiters) {
     if (waiter.namespace === namespace && waiter.serialized !== serialized) {

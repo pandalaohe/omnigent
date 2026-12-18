@@ -28,6 +28,7 @@ import {
 } from "@/lib/codeFontPreferences";
 import type { Comment } from "@/hooks/useComments";
 import { useCanEdit } from "@/hooks/usePermissions";
+import { isServerFolderPath } from "@/lib/serverFolderPaths";
 import { detectLang, type ActiveSelection, type SaveStatus } from "./codeViewerHelpers";
 import { TruncatedBanner } from "./TruncatedBanner";
 import { useMonacoFilePosition } from "./useMonacoFilePosition";
@@ -81,6 +82,8 @@ interface MonacoCodeEditorProps extends CommentProps {
   content: string;
   conversationId: string;
   path: string;
+  /** Callers may narrow editability (for example server-folder read-only views). */
+  canEdit?: boolean;
   /** True once the file query has settled (fileQuery.isSuccess). */
   isSettled: boolean;
   /**
@@ -128,6 +131,7 @@ export function MonacoCodeEditor({
   content,
   conversationId,
   path,
+  canEdit: canEditProp,
   isSettled,
   truncated = false,
   largeMarkdown = false,
@@ -143,8 +147,9 @@ export function MonacoCodeEditor({
   pendingBodyRef,
   attachToAgent,
 }: MonacoCodeEditorProps) {
-  // A truncated buffer must never be editable, regardless of permission.
-  const canEdit = useCanEdit(conversationId) && !truncated;
+  // A truncated buffer or server shared folder must never be editable.
+  const hookCanEdit = useCanEdit(conversationId);
+  const canEdit = !isServerFolderPath(path) && !truncated && (canEditProp ?? hookCanEdit);
 
   // Lets the sync hook push external content into the live editor without a
   // full remount, preserving scroll/cursor.

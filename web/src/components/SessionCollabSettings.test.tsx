@@ -2,6 +2,11 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 
+import {
+  readHostBadgePreferences,
+  patchHostBadge,
+  resetHostBadgeAndColor,
+} from "@/lib/hostBadgePreferences";
 import { readHostColorPreferences } from "@/lib/hostColorPreferences";
 import { readSessionCollabPreferences } from "@/lib/sessionCollabPreferences";
 import { HostColorsSettings, SessionCollabSettings } from "./SessionCollabSettings";
@@ -126,12 +131,14 @@ describe("SessionCollabSettings", () => {
     expect(rows).toHaveLength(2);
     expect(rows[0]).toHaveTextContent("laptop");
     expect(rows[0]).toHaveTextContent("Automatic");
-    // Eight palette swatches per host.
-    expect(within(rows[0]).getAllByRole("button")).toHaveLength(8);
+    // Eight palette swatches and five border-pattern buttons per host.
+    expect(within(rows[0]).getAllByRole("button", { name: /colour:/i })).toHaveLength(8);
+    expect(within(rows[0]).getAllByRole("button", { name: /pattern:/i })).toHaveLength(5);
+    expect(screen.getByRole("textbox", { name: "laptop badge label" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Reset to automatic" })).toBeNull();
   });
 
-  it("picks one host colour and resets it to automatic", () => {
+  it("picks one host colour, pattern, and label and resets all fields to automatic", () => {
     render(
       <MemoryRouter>
         <HostColorsSettings />
@@ -139,8 +146,15 @@ describe("SessionCollabSettings", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "laptop colour: purple" }));
+    fireEvent.click(screen.getByRole("button", { name: "laptop pattern: dashed" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "laptop badge label" }), {
+      target: { value: "LP" },
+    });
 
     expect(readHostColorPreferences()).toEqual({ "host-1": "purple" });
+    expect(readHostBadgePreferences()).toEqual({
+      "host-1": { pattern: "dashed", label: "LP" },
+    });
     expect(screen.getByRole("button", { name: "Reset to automatic" })).toBeInTheDocument();
     // The other host stays automatic.
     expect(screen.getAllByTestId("host-color-row")[1]).toHaveTextContent("Automatic");
@@ -148,7 +162,20 @@ describe("SessionCollabSettings", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reset to automatic" }));
 
     expect(readHostColorPreferences()).toEqual({ "host-1": "auto" });
+    expect(readHostBadgePreferences()).toEqual({
+      "host-1": { pattern: "auto", label: "" },
+    });
     expect(screen.queryByRole("button", { name: "Reset to automatic" })).toBeNull();
     expect(screen.getAllByTestId("host-color-row")[0]).toHaveTextContent("Automatic");
+
+    // Validation keeps invalid labels out of saved preferences.
+    fireEvent.change(screen.getByRole("textbox", { name: "laptop badge label" }), {
+      target: { value: "TOO-LONG" },
+    });
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+    expect(readHostBadgePreferences()["host-1"]?.label).toBe("");
+    patchHostBadge("host-2", { label: "S2" });
+    resetHostBadgeAndColor("host-2");
+    expect(readHostBadgePreferences()["host-2"]).toEqual({ pattern: "auto", label: "" });
   });
 });

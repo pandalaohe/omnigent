@@ -103,4 +103,23 @@ describe("fileCommandTargetKey", () => {
       fileCommandTargetKey(resolveFileCommandTarget("a.md", options)),
     );
   });
+
+  it("resolves server shared folder paths and relative children under a server folder root", () => {
+    const direct = resolveFileCommandTarget("server:sf_shared/docs/guide.md", options);
+    expect(direct).toMatchObject({
+      relativePath: null,
+      absolutePath: "server:sf_shared/docs/guide.md",
+      serverFolder: { folderId: "sf_shared", relativePath: "docs/guide.md" },
+    });
+
+    const child = resolveFileCommandTarget("reports/q1.md", {
+      ...options,
+      base: "server:sf_shared",
+    });
+    expect(child).toMatchObject({
+      relativePath: null,
+      absolutePath: "server:sf_shared/reports/q1.md",
+      serverFolder: { folderId: "sf_shared", relativePath: "reports/q1.md" },
+    });
+  });
 });

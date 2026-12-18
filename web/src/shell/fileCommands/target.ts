@@ -4,7 +4,13 @@
 // wrote them), so each resolves its path here before asking for an action.
 
 import { useContext, useMemo, useSyncExternalStore } from "react";
+import { joinBrowseLocation } from "@/hooks/useWorkspaceChangedFiles";
 import { absoluteWorkspacePath, isAbsoluteComposerPath } from "@/lib/composerContext";
+import {
+  isServerFolderPath,
+  parseServerFolderPath,
+  type ParsedServerFolderPath,
+} from "@/lib/serverFolderPaths";
 import { getSessionHost, subscribeSessionHostChanges } from "@/lib/sessionHost";
 import { FileViewerContext, useFileViewerConversationId } from "../FileViewerContext";
 import { RevealBaseContext } from "../RevealInFileManager";
@@ -22,6 +28,8 @@ export interface FileCommandTarget {
   deleted: boolean;
   /** A file in a repository, such as a pull request's: its repository path is its path. */
   repositoryFile?: boolean;
+  /** Present only when the target lives in a server shared folder (`server:<id>[/<rel>]`). */
+  serverFolder?: ParsedServerFolderPath;
 }
 
 function trimTrailingSeparators(path: string): string {
@@ -31,6 +39,8 @@ function trimTrailingSeparators(path: string): string {
 /** `path` joined onto `base` with the base's separator, unless it's absolute. */
 function join(base: string, path: string): string {
   if (!path) return base;
+  if (isServerFolderPath(path)) return path;
+  if (isServerFolderPath(base)) return joinBrowseLocation(base, path);
   return absoluteWorkspacePath(path, base) ?? path;
 }
 
@@ -70,6 +80,19 @@ export function resolveFileCommandTarget(
 ): FileCommandTarget {
   const joined = join(base, path);
   const kind = repositoryFile ? { repositoryFile } : {};
+  const parsedServer = parseServerFolderPath(joined);
+  if (parsedServer) {
+    return {
+      relativePath: null,
+      absolutePath: joined,
+      conversationId,
+      hostId,
+      directory,
+      deleted,
+      ...kind,
+      serverFolder: parsedServer,
+    };
+  }
   if (isAbsoluteComposerPath(joined)) {
     return {
       relativePath: root ? relativeTo(root, joined) : null,

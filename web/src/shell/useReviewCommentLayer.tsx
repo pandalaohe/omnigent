@@ -8,6 +8,7 @@ import { positionAt } from "@/components/diff-review/textAnchors";
 import type { ReviewTextEvent } from "@/components/diff-review/useReviewTextLayer";
 import { useComments, type Comment } from "@/hooks/useComments";
 import { useCanEdit } from "@/hooks/usePermissions";
+import { isServerFolderPath } from "@/lib/serverFolderPaths";
 import type { ActiveSelection } from "./codeViewerHelpers";
 import {
   attachLinesToAgent,
@@ -65,6 +66,10 @@ export function actionsOnlyCommentContext({
   };
 }
 
+function canCommentOnPath(targetPath: string, ctx: ReviewCommentContext | undefined): boolean {
+  return !isServerFolderPath(targetPath) && (ctx?.canCommentOn(targetPath) ?? false);
+}
+
 interface PendingSelection {
   path: string;
   start: number;
@@ -81,6 +86,7 @@ export function useReviewCommentLayer({
   context,
   currentLines,
   active = true,
+  canEdit: canEditProp,
 }: {
   conversationId: string;
   currentPath: string;
@@ -89,11 +95,14 @@ export function useReviewCommentLayer({
   currentLines: ReadonlyMap<string, readonly string[]>;
   /** False while the review is mounted but hidden. */
   active?: boolean;
+  /** Optional caller-narrowed edit permission (falls back to session permission when omitted). */
+  canEdit?: boolean;
 }) {
   const showsStored = context !== undefined && context.storedComments !== false;
   const commentsQuery = useComments(showsStored ? conversationId : undefined);
   // The same permission gate as the Monaco diff.
-  const canEdit = useCanEdit(conversationId);
+  const hookCanEdit = useCanEdit(conversationId);
+  const canEdit = (canEditProp ?? hookCanEdit) && !isServerFolderPath(currentPath);
   const canEditRef = useRef(canEdit);
   canEditRef.current = canEdit;
   const currentComments = context?.currentComments;
@@ -146,7 +155,7 @@ export function useReviewCommentLayer({
           !event.position ||
           !text.slice(event.start, event.end).trim() ||
           !canEditRef.current ||
-          !state.context.canCommentOn(event.path)
+          !canCommentOnPath(event.path, state.context)
         ) {
           clearPending();
           return;
@@ -189,7 +198,7 @@ export function useReviewCommentLayer({
   );
   // Commenting can also stop being allowed while a selection is pending.
   const pendingAllowed =
-    pending !== null && pendingCurrent && canEdit && (context?.canCommentOn(pending.path) ?? false);
+    pending !== null && pendingCurrent && canEdit && canCommentOnPath(pending.path, context);
   useEffect(() => {
     if (pending && !pendingAllowed) clearPending();
   }, [pending, pendingAllowed, clearPending]);
@@ -201,7 +210,8 @@ export function useReviewCommentLayer({
       !pendingAllowed ||
       active === false ||
       !canEditRef.current ||
-      !state.context?.canCommentOn(pending.path)
+      !state.context ||
+      !canCommentOnPath(pending.path, state.context)
     ) {
       clearPending();
       return false;

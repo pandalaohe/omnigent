@@ -1,6 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
 import { browseLocationBase, browseLocationSegment } from "@/hooks/useWorkspaceChangedFiles";
+import { isServerFolderPath } from "@/lib/serverFolderPaths";
 import { evictLargeTextFirstScreen, largeTextCacheKey } from "@/shell/largeTextHelpers";
 import type { FileContentResponse } from "./useFileContent";
 
@@ -44,6 +45,9 @@ async function writeFileContent(
   path: string,
   content: string,
 ): Promise<void> {
+  if (isServerFolderPath(path)) {
+    throw new Error("Server shared folders are read-only in the web viewer.");
+  }
   // Same slash-merge-safe wire form as the read path, via the shared helpers:
   // a bare per-segment-encoded path, and `?base=host` for an absolute location
   // (saving a file edited outside the workspace). See `browseLocationSegment`.

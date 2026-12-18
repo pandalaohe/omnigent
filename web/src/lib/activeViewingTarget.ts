@@ -8,6 +8,7 @@ import { useSyncExternalStore } from "react";
 
 import { readAvailableViewingMarkerMode, type ViewingMarkerMode } from "./fileBrowserPreferences";
 import { readComposerDraft, type StoredReplyDraft } from "./replyDraft";
+import { parseServerFolderPath } from "./serverFolderPaths";
 import { isStorageEventFor } from "./storedChoicePreference";
 
 /** Target file surfaced in the composer's Viewing chip and outgoing marker. */
@@ -74,6 +75,14 @@ export function normalizeViewingTarget(
 ): ViewingTarget | null {
   if (!target) return null;
   if (typeof target === "string") {
+    const serverPath = parseServerFolderPath(target.trim());
+    if (serverPath) {
+      return {
+        kind: "shared",
+        folderId: serverPath.folderId,
+        path: serverPath.relativePath,
+      };
+    }
     return target.trim().length > 0 ? { kind: "workspace", path: target } : null;
   }
   if (target.kind === "workspace") {

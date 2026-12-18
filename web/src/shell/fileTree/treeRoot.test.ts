@@ -129,10 +129,25 @@ describe("planActiveFolderAsTreeRoot", () => {
 });
 
 describe("planWorkingFolderReturn", () => {
-  it("is offered only while the tree browses another folder", () => {
+  it("is offered only while the tree browses another folder or a server shared folder", () => {
     expect(planWorkingFolderReturn({ browsed: "/repo/src", workspaceRoot: "/repo" })).toEqual({
       availability: { available: true },
       root: null,
+    });
+    expect(planWorkingFolderReturn({ browsed: "server:sf_shared", workspaceRoot: null })).toEqual({
+      availability: { available: true },
+      root: null,
+    });
+    expect(
+      planFolderAsTreeRoot({
+        folder: "server:sf_shared/docs",
+        browsed: null,
+        workspaceRoot: null,
+        canBrowseOutside: false,
+      }),
+    ).toEqual({
+      availability: { available: true },
+      root: "server:sf_shared/docs",
     });
     for (const browsed of [null, "/repo", "/repo/"]) {
       expect(planWorkingFolderReturn({ browsed, workspaceRoot: "/repo" }).availability).toEqual({

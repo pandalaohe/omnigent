@@ -103,6 +103,7 @@ import {
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { matchesShortcut } from "@/lib/shortcuts/registry";
 import { eventMatchesShortcutAction, ownsShortcutKey } from "@/lib/keyboardShortcutPreferences";
+import { isServerFolderPath } from "@/lib/serverFolderPaths";
 import { ANNOTATION_SHORTCUT_INPUT_ATTRIBUTE } from "./AnnotationComposer";
 import {
   downloadWorkspaceFile,
@@ -586,7 +587,7 @@ function FileViewerBody({
 }: FileViewerProps) {
   // null = single-user mode (no enforcement); undefined = prop not provided (treat as unrestricted).
   // LEVEL_EDIT = 2; levels below 2 are read-only.
-  const canEdit = permissionLevel == null || permissionLevel >= 2;
+  const canEdit = !isServerFolderPath(path) && (permissionLevel == null || permissionLevel >= 2);
   // Embed hosts carry API calls through a fetcher that an iframe `src` or a
   // top-level artifact URL cannot travel; those surfaces stay on srcdoc.
   const isEmbed = hasOmnigentHostFetcher();
@@ -854,7 +855,10 @@ function FileViewerBody({
   // navigation may already have pointed the viewer at another page.
   const commentPathRef = useRef(commentPath);
   commentPathRef.current = commentPath;
-  const commentsQuery = useComments(conversationId, commentPath);
+  const commentsQuery = useComments(
+    isServerFolderPath(path) ? undefined : conversationId,
+    commentPath,
+  );
   const sessionCommentsQuery = useComments(conversationId);
   const addComment = useAddComment(conversationId);
   const updateComment = useUpdateComment(conversationId);
@@ -2860,6 +2864,7 @@ function FileViewerBody({
                   position={filePosition}
                   conversationId={conversationId}
                   path={path}
+                  canEdit={canEdit}
                   fileQuery={fileQuery}
                   binaryQuery={isRawBinaryPreview ? binaryQuery : undefined}
                   largeText={
@@ -2902,7 +2907,9 @@ function FileViewerBody({
                   wrapLines={wrapLines}
                   tocOpen={tocOpen}
                   onTocToggle={() => setTocOpen((prev) => !prev)}
-                  onRequestEditMode={lang === "markdown" ? handleRequestEditMode : undefined}
+                  onRequestEditMode={
+                    canEdit && lang === "markdown" ? handleRequestEditMode : undefined
+                  }
                   onFrameChange={setFrame}
                   onAnnotationOrphansChange={setOrphanIds}
                   onAnnotateControlChange={setAnnotateControl}
@@ -2926,6 +2933,7 @@ function FileViewerBody({
               commentPath={commentPath}
               onCopyCommentLink={copyCommentLink}
               onAddComment={async (body) => {
+                if (!canEdit || isServerFolderPath(commentPath)) return;
                 const selection = activeSelection;
                 if (selection == null) return;
                 // Reject to the panel on failure so it keeps the draft for retry.

@@ -4,6 +4,7 @@ import { type KeyboardEvent, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import type { WorkspaceReach } from "@/hooks/useWorkspaceChangedFiles";
+import { isServerFolderPath, serverFolderParent } from "@/lib/serverFolderPaths";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 
 interface BrowseLocationBarProps {
@@ -74,6 +75,7 @@ export function BrowseLocationBar({
   const shownError = commitError ?? error;
 
   function startEditing() {
+    if (isServerFolderPath(current)) return;
     attempt.current += 1;
     committing.current = false;
     setDraft(current);
@@ -268,6 +270,13 @@ export function browseNavigation({
   BrowseLocationBarProps,
   "current" | "workspace" | "hostId" | "canBrowseOutside" | "reach"
 >): { canRoam: boolean; parent: string | null; workspaceRoot: string | null } {
+  if (isServerFolderPath(current)) {
+    return {
+      canRoam: false,
+      parent: serverFolderParent(current),
+      workspaceRoot: workspace,
+    };
+  }
   const canRoam = canBrowseOutside && (reach?.unconfined ?? false) && hostId !== null;
   const parent = parentPath(current);
   return {
