@@ -1758,6 +1758,7 @@ async def test_devin_image_guidance_leaves_the_rule_for_authored_sessions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, latest_instructions: dict[str, str]
 ) -> None:
     from omnigent.harnesses.devin_native import bridge
+    from omnigent.native.native_bridge_common import read_agent_instructions_preamble
     from omnigent.runner.native import orchestration
 
     workspace = tmp_path / "workspace"
@@ -1796,14 +1797,9 @@ async def test_devin_image_guidance_leaves_the_rule_for_authored_sessions(
             await orchestration._auto_create_devin_terminal(
                 session_id, Registry(), lambda *_args: None, server_client=None, agent_spec=spec
             )
-        preamble = bridge.read_agent_instructions_preamble(
-            bridge.bridge_dir_for_session_id(session_id)
-        )
-        expected = (
-            f"{authored}\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
-            if session_id == "fallback-session"
-            else WORKSPACE_IMAGE_INSTRUCTION
-        )
+        preamble = read_agent_instructions_preamble(bridge.bridge_dir_for_session_id(session_id))
+        framework = f"{EMBEDDED_BROWSER_PRIORITY_INSTRUCTION}\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+        expected = f"{authored}\n\n{framework}" if session_id == "fallback-session" else framework
         if session_instructions:
             expected += f"\n\n{session_instructions}"
         assert preamble == expected
@@ -1813,6 +1809,7 @@ async def test_devin_image_guidance_leaves_the_rule_for_authored_sessions(
             text = rule.read_text()
             assert "omnigent_session: authored-session" in text
             assert "Follow the authored role." in text
+            assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in text
             assert WORKSPACE_IMAGE_INSTRUCTION not in text
             assert "Follow the other role." not in text
 
@@ -3132,7 +3129,7 @@ async def test_auto_create_claude_terminal_offers_its_own_notes_on_the_first_lau
             agent_spec=agent_spec,
         )
         args = captured["spec"].args
-        prompts.append(args[args.index("--append-system-prompt") + 1])
+        prompts.append(_claude_startup_text(args))
 
     offers = [("Claude Code's own memory" in prompt) for prompt in prompts]
     assert offers == ([True, False] if offered else [False, False])
@@ -3208,7 +3205,7 @@ async def test_auto_create_claude_terminal_keeps_the_offer_for_a_retry_after_a_f
     prompts = []
     for _ in range(2):
         args = (await _launch())["spec"].args
-        prompts.append(args[args.index("--append-system-prompt") + 1])
+        prompts.append(_claude_startup_text(args))
     assert [("Claude Code's own memory" in prompt) for prompt in prompts] == [True, False]
 
 
@@ -3279,7 +3276,7 @@ async def test_auto_create_claude_terminal_offers_the_notes_of_the_launched_clau
     )
 
     args = captured["spec"].args
-    prompt = args[args.index("--append-system-prompt") + 1]
+    prompt = _claude_startup_text(args)
     assert str(tmp_path / "runner-config") not in prompt
     offers = tmp_path / "omnigent-data" / "memory-import-offers"
     if case == "wrapper-config-dir":
@@ -5521,9 +5518,12 @@ async def test_auto_create_claude_terminal_does_not_promote_foreign_bridge_sid(
         workspace: Path,
         bridge_dir: Path,
         resume_copy: bool,
+        resume_cost_usd: float | None = None,
+        reference_boundary: str | None = None,
     ) -> Any:
         assert not resume_copy
-        del client, session_id, workspace, bridge_dir
+        assert reference_boundary is None
+        del client, session_id, workspace, bridge_dir, resume_cost_usd
         synth_calls.append(external_session_id)
         from omnigent.harnesses.claude_native.main import ClaudeResumeTranscriptResolution
 
@@ -6286,8 +6286,10 @@ async def test_a_cancelled_claude_launch_leaves_no_claim_on_a_successors_bridge(
         workspace: Path,
         bridge_dir: Path,
         resume_copy: bool,
+        resume_cost_usd: float | None = None,
+        reference_boundary: str | None = None,
     ) -> Any:
-        del client, session_id, workspace, resume_copy
+        del client, session_id, workspace, resume_copy, resume_cost_usd, reference_boundary
         resumed.append((external_session_id, bridge_dir))
         from omnigent.harnesses.claude_native.main import ClaudeResumeTranscriptResolution
 
@@ -8197,6 +8199,8 @@ def _recorded_codex_launch_inputs(
         codex_path="/opt/codex/bin/codex",
         codex_home=tmp_path / "codex-home",
         env={},
+        agent_pid=None,
+        session_id=None,
     )
     launch_config = _CodexNativeLaunchConfig(
         workspace=workspace,
@@ -8227,11 +8231,6 @@ async def _launch_recorded_codex_tui(
         tmp_path,
         workspace=workspace,
         codex_cli_version=codex_cli_version,
-        codex_path="/opt/codex/bin/codex",
-        codex_home=tmp_path / "codex-home",
-        env={},
-        agent_pid=None,
-        session_id="conv_recorded_codex_tui",
         terminal_launch_args=terminal_launch_args,
     )
     await _launch_codex_native_tui(
@@ -8993,8 +8992,8 @@ async def test_auto_create_claude_terminal_launch_gate_folds_a_canonical_overrid
         },
     ]
 
-    async def _catalog(config: object) -> list[dict[str, object]]:
-        del config
+    async def _catalog(config: object, *, include_efforts: bool = True) -> list[dict[str, object]]:
+        del config, include_efforts
         return catalog
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.main.claude_launch_catalog", _catalog)
@@ -9096,8 +9095,8 @@ async def test_auto_create_claude_terminal_unserved_pick_resets_to_the_catalog_d
         },
     ]
 
-    async def _catalog(config: object) -> list[dict[str, object]]:
-        del config
+    async def _catalog(config: object, *, include_efforts: bool = True) -> list[dict[str, object]]:
+        del config, include_efforts
         return catalog
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.main.claude_launch_catalog", _catalog)
@@ -9166,8 +9165,8 @@ async def test_auto_create_claude_terminal_keeps_the_pick_when_the_terminal_fail
         {"id": "opus", "model": "claude-opus-5", "displayName": "Opus 5", "isDefault": True}
     ]
 
-    async def _catalog(config: object) -> list[dict[str, object]]:
-        del config
+    async def _catalog(config: object, *, include_efforts: bool = True) -> list[dict[str, object]]:
+        del config, include_efforts
         return catalog
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.main.claude_launch_catalog", _catalog)
@@ -9392,8 +9391,8 @@ async def test_auto_create_claude_terminal_launch_gate_folds_a_gateway_namespace
         {"id": "sonnet", "model": "claude-sonnet-5", "displayName": "Sonnet 5", "isDefault": True},
     ]
 
-    async def _catalog(config: object) -> list[dict[str, object]]:
-        del config
+    async def _catalog(config: object, *, include_efforts: bool = True) -> list[dict[str, object]]:
+        del config, include_efforts
         return catalog
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.main.claude_launch_catalog", _catalog)
@@ -9476,8 +9475,9 @@ async def test_auto_create_claude_terminal_validates_managed_gateway_pick(
         {"id": "sonnet", "model": "system.ai.claude-sonnet-5-5[1m]"},
     ]
 
-    async def _catalog(config: object) -> list[dict[str, object]]:
+    async def _catalog(config: object, *, include_efforts: bool = True) -> list[dict[str, object]]:
         assert config is None
+        del include_efforts
         return catalog
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.main.claude_launch_catalog", _catalog)
@@ -9663,7 +9663,9 @@ async def _run_opencode_launch(
     monkeypatch.setattr(opencode_provider, "resolve_databricks_gateway", lambda *a, **k: None)
     monkeypatch.setattr(opencode_provider, "managed_connect_opencode_config", lambda *a, **k: None)
     monkeypatch.setattr(
-        opencode_provider, "maybe_merge_user_provider_config", lambda config: config
+        opencode_provider,
+        "maybe_merge_user_provider_config",
+        lambda config, *, include_user_mcp_servers=True: config,
     )
     monkeypatch.delenv("RUNNER_SERVER_URL", raising=False)
 

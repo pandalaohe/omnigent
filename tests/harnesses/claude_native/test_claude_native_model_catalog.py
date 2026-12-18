@@ -599,8 +599,24 @@ async def test_launch_catalog_resolves_effort_from_current_host_settings(
         encoding="utf-8",
     )
 
+    import threading
+
+    from omnigent.onboarding import ambient as ambient_mod
+
+    loop_thread = threading.get_ident()
+    lookup_threads: list[int] = []
+    real_settings_path = ambient_mod.claude_user_settings_path
+
+    def _track_settings_thread(
+        *, cwd: Path | None = None, env: dict[str, str] | None = None
+    ) -> Path:
+        lookup_threads.append(threading.get_ident())
+        return real_settings_path(cwd=cwd, env=env)
+
+    monkeypatch.setattr(ambient_mod, "claude_user_settings_path", _track_settings_thread)
     rows = await claude_native.claude_launch_catalog(None)
     assert rows is not None
+    assert lookup_threads and all(tid != loop_thread for tid in lookup_threads)
     assert {row["id"]: row.get("defaultReasoningEffort") for row in rows} == {
         "fable": "xhigh",
         "opus[1m]": "low",
@@ -608,10 +624,69 @@ async def test_launch_catalog_resolves_effort_from_current_host_settings(
     }
 
     settings.write_text('{"effortLevel": "invalid"}', encoding="utf-8")
+    lookup_threads.clear()
     rows = await claude_native.claude_launch_catalog(None)
     assert rows is not None
+    assert lookup_threads and all(tid != loop_thread for tid in lookup_threads)
     assert {row["id"]: row.get("defaultReasoningEffort") for row in rows} == {
         "fable": "medium",
         "opus[1m]": "xhigh",
         "future": None,
     }
+
+
+async def test_launch_catalog_probes_before_settings_and_skips_efforts_when_empty(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Slow settings I/O must not delay probing, and cached empty rows skip settings."""
+    import threading
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(
+        "omnigent.host.agent_settings.agent_settings_launch_env",
+        lambda _: {"CLAUDE_CONFIG_DIR": str(tmp_path)},
+    )
+    probes: list[int] = []
+    cached = [{"id": "sonnet", "model": "claude-sonnet-5", "isDefault": True}]
+
+    async def _probe(config: object) -> list[dict[str, object]]:
+        del config
+        probes.append(1)
+        return list(cached)
+
+    monkeypatch.setattr(claude_native, "claude_model_catalog", _probe)
+
+    loop = asyncio.get_running_loop()
+    settings_entered = asyncio.Event()
+    release_settings = threading.Event()
+
+    def _blocked_settings(config: object) -> dict[str, Any]:
+        del config
+        loop.call_soon_threadsafe(settings_entered.set)
+        release_settings.wait(timeout=5.0)
+        return {}
+
+    monkeypatch.setattr(claude_native, "_read_claude_effort_settings", _blocked_settings)
+
+    fingerprint = claude_native.claude_catalog_fingerprint(None)
+    task = asyncio.create_task(claude_native.claude_launch_catalog(None))
+    try:
+        await settings_entered.wait()
+        assert probes == [1]
+        assert model_catalog_store.read_catalog("claude-native", fingerprint) == cached
+    finally:
+        release_settings.set()
+        await task
+
+    model_catalog_store.write_catalog("claude-native", fingerprint, [])
+    settings_calls = 0
+
+    def _fail_if_called(config: object) -> dict[str, Any]:
+        del config
+        nonlocal settings_calls
+        settings_calls += 1
+        raise AssertionError("empty catalog must bypass effort settings read")
+
+    monkeypatch.setattr(claude_native, "_read_claude_effort_settings", _fail_if_called)
+    assert await claude_native.claude_launch_catalog(None) == []
+    assert settings_calls == 0

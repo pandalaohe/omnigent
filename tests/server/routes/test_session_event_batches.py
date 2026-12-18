@@ -170,7 +170,9 @@ class _SideEffectRecorder:
         *,
         message_id: str | None = None,
         cleared_pending_id: str | None = None,
+        delivery_confirmed: bool = True,
     ) -> None:
+        del session_id, message_id, cleared_pending_id, delivery_confirmed
         self.published.append(item.id)
 
     def drive(self, session_id: str, persisted: ConversationItem) -> None:
