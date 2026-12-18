@@ -935,43 +935,61 @@ async def test_codex_helper_close_cancels_owned_tool_task(codex_helper_stream):
     assert "error" in json.loads(proc.stdin.writes[-1])
 
 
-async def test_prepared_session_keeps_context_owner_without_resnapshot(
-    sdk_inventory_stream, monkeypatch
-):
-    app, proc, _reader = sdk_inventory_stream
-    constructor_args = []
-
-    def factory(**kwargs):
-        constructor_args.append(kwargs)
-        return app
-
-    executor = CodexExecutor(codex_path="/opt/work/bin/codex", app_session_factory=factory)
-    state = _CodexSessionState(codex_path="/opt/work/pinned/codex", launch_env={"PINNED": "yes"})
-    executor._session_states["sdk-key"] = state
-    await executor._ensure_app_session(
-        "sdk-key",
-        state,
-        signature=(None, "cwd", "model", "sandbox"),
-        effective_cwd="/opt/work/project",
+async def test_prepared_session_keeps_context_owner_without_resnapshot(monkeypatch):
+    app = _CodexAppServerSession(
+        codex_path="/opt/work/bin/codex", cwd="/opt/work/project", env={}, tool_executor=None
     )
+    proc = _FakeProcess()
+    proc.stdout = _QueuedStdoutPipe()
+    app._proc = proc
+    app._loop = asyncio.get_running_loop()
+    app._started, app._cleaned = True, False
+    reader = asyncio.create_task(app._reader_loop())
+    app._reader_task = reader
+    await asyncio.sleep(0)
+    try:
+        constructor_args = []
 
-    async def respond():
-        message = json.loads(proc.stdin.writes[-1])
-        proc.stdout.feed({"id": message["id"], "result": {"thread": {"id": "primary"}}})
+        def factory(**kwargs):
+            constructor_args.append(kwargs)
+            return app
 
-    proc.stdin.drain = respond
-    await app._request("thread/start", {})
-    assert constructor_args[0]["codex_path"] == "/opt/work/pinned/codex"
-    assert constructor_args[0]["env"] == {"PINNED": "yes"}
-    snapshot = Mock(side_effect=AssertionError("prepared binary must not be snapshotted twice"))
-    monkeypatch.setattr("omnigent.inner.codex_executor.snapshot_codex_binary", snapshot)
-    app._started = False
-    app._signer_factory = lambda: SimpleNamespace(
-        start=AsyncMock(side_effect=RuntimeError("stop before worker spawn")), close=AsyncMock()
-    )
-    with pytest.raises(RuntimeError, match="stop before worker spawn"):
-        await app._start_unchecked()
-    snapshot.assert_not_called()
+        executor = CodexExecutor(codex_path="/opt/work/bin/codex", app_session_factory=factory)
+        state = _CodexSessionState(
+            codex_path="/opt/work/pinned/codex", launch_env={"PINNED": "yes"}
+        )
+        executor._session_states["sdk-key"] = state
+        await executor._ensure_app_session(
+            "sdk-key",
+            state,
+            signature=(None, "cwd", "model", "sandbox"),
+            effective_cwd="/opt/work/project",
+        )
+
+        async def respond():
+            message = json.loads(proc.stdin.writes[-1])
+            proc.stdout.feed({"id": message["id"], "result": {"thread": {"id": "primary"}}})
+
+        proc.stdin.drain = respond
+        await app._request("thread/start", {})
+        assert constructor_args[0]["codex_path"] == "/opt/work/pinned/codex"
+        assert constructor_args[0]["env"] == {"PINNED": "yes"}
+        snapshot = Mock(
+            side_effect=AssertionError("prepared binary must not be snapshotted twice")
+        )
+        monkeypatch.setattr("omnigent.inner.codex_executor.snapshot_codex_binary", snapshot)
+        app._started = False
+        app._signer_factory = lambda: SimpleNamespace(
+            start=AsyncMock(side_effect=RuntimeError("stop before worker spawn")),
+            close=AsyncMock(),
+        )
+        with pytest.raises(RuntimeError, match="stop before worker spawn"):
+            await app._start_unchecked()
+        snapshot.assert_not_called()
+    finally:
+        app._closing = True
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
 
 
 class TestCodexExecutor(unittest.TestCase):

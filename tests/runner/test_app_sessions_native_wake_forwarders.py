@@ -1480,11 +1480,9 @@ async def test_forwarder_task_exit_paths_are_logged(
             runner_app_mod._AUTO_FORWARDER_TASKS.pop(sid, None)
 
 
-@pytest.mark.parametrize("overwrite", [False, True])
 async def test_auto_create_codex_terminal_refused_resume_closes_app_server(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    overwrite: bool,
 ) -> None:
     """
     A refused ``thread/resume`` must not leak the app-server it started.
