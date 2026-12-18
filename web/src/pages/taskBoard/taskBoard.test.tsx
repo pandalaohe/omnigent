@@ -1582,7 +1582,7 @@ it("offers new continuation unless a linked reply session is confirmed live", as
       "href",
       "/c/reply",
     );
-    expect(await waiting.findByRole("link", { name: "Resume in a new session" })).toBeVisible();
+    expect(await waiting.findByRole("button", { name: "Resume in a new session" })).toBeVisible();
     const emit = (type: string, items: BoardSession[]) =>
       act(() =>
         sockets.at(-1)?.onmessage?.({
@@ -1593,16 +1593,13 @@ it("offers new continuation unless a linked reply session is confirmed live", as
       "snapshot",
       [reply, backup].map((session) => ({ ...session, runner_online: false })),
     );
-    const resume = await waiting.findByRole("link", { name: "Resume in a new session" });
-    expect(
-      new URL(resume.getAttribute("href")!, "https://example.test").searchParams.get("prompt"),
-    ).toBe("Resume using the last result");
+    expect(await waiting.findByRole("button", { name: "Resume in a new session" })).toBeVisible();
     expect(waiting.queryByRole("link", { name: /Go to request/ })).toBeNull();
     emit("changed", [{ ...backup, runner_online: true }]);
     expect(
       await waiting.findByRole("link", { name: "Open session: Backup session" }),
     ).toHaveAttribute("href", "/c/backup");
-    expect(waiting.queryByRole("link", { name: "Resume in a new session" })).toBeNull();
+    expect(waiting.queryByRole("button", { name: "Resume in a new session" })).toBeNull();
   } finally {
     window.history.replaceState({}, "", oldPath);
   }
