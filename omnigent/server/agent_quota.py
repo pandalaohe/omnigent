@@ -86,6 +86,7 @@ from omnigent.usage.contract import (
     AnalysisAccountTotal,
     AnalysisParentTotal,
     AnalysisSpan,
+    AnalysisUnmapped,
     PoolScope,
     PoolTotalView,
     QuotaResolution,
@@ -109,6 +110,7 @@ from omnigent.usage.contract import (
 )
 from omnigent.usage.otlp import UsageDelta
 from omnigent.usage.ranges import RangeKey, Span, range_spans
+from omnigent.usage.read_cache import UsageReadCache
 from omnigent.usage.source_events import report_log_event
 
 _logger = logging.getLogger(__name__)
@@ -1189,6 +1191,21 @@ class AgentQuotaService:
         self._lock = threading.Lock()
         self._hydration_lock = threading.Lock()
         self._account_write_lock = threading.Lock()
+        self.read_cache = UsageReadCache()
+
+    def invalidate_read_cache(self, owner: str | None = None) -> None:
+        if owner is None:
+            self.read_cache.bump_all()
+        else:
+            self.read_cache.bump(owner)
+
+    def _record_quota_tiers_best_effort(self, owner: str, now: float) -> None:
+        if self.event_store is None:
+            return
+        try:
+            self.overview(owner, now=now, include_marks=False, record_evidence=True)
+        except Exception:
+            _logger.exception("Recording quota tier changes failed for owner %s", owner)
 
     def context(self, conversation: Conversation, owner_hint: str | None = None) -> QuotaContext:
         from omnigent.server.routes.sessions.routes_peer import effective_owner_id
@@ -1342,6 +1359,8 @@ class AgentQuotaService:
                     observed_at=int(snapshot["captured_at"]),
                     source="native",
                 )
+            self.invalidate_read_cache(owner)
+            self._record_quota_tiers_best_effort(owner, now)
         return accepted
 
     def _store_snapshot(
@@ -1377,6 +1396,7 @@ class AgentQuotaService:
                 self._snapshots.pop(
                     (current_workspace_id(), context.owner_id, context.host_id, "pi"), None
                 )
+            self.invalidate_read_cache(context.owner_id)
             return
         self.report(context.owner_id, context.host_id, "pi", snapshot)
 
@@ -1433,12 +1453,13 @@ class AgentQuotaService:
     ) -> None:
         """Store each official bucket in its own display slot for this authenticated host."""
         now = time.time()
+        changed = False
         with self._lock:
             for bucket, label, windows in (
                 ("gemini", "Gemini", buckets.gemini),
                 ("claude-gpt", "Claude/GPT", buckets.claude_gpt),
             ):
-                self._note_display_locked(
+                if self._note_display_locked(
                     owner,
                     host_id,
                     f"antigravity:{bucket}",
@@ -1460,7 +1481,10 @@ class AgentQuotaService:
                     now=now,
                     project=False,
                     replace_empty=True,
-                )
+                ):
+                    changed = True
+        if changed:
+            self.invalidate_read_cache(owner)
 
     def _note_display(
         self,
@@ -1473,7 +1497,7 @@ class AgentQuotaService:
         project: bool,
     ) -> None:
         with self._lock:
-            self._note_display_locked(
+            changed = self._note_display_locked(
                 owner,
                 host_id,
                 product,
@@ -1481,6 +1505,8 @@ class AgentQuotaService:
                 now=now,
                 project=project,
             )
+        if changed:
+            self.invalidate_read_cache(owner)
 
     def _note_display_locked(
         self,
@@ -1492,12 +1518,12 @@ class AgentQuotaService:
         now: float,
         project: bool,
         replace_empty: bool = False,
-    ) -> None:
+    ) -> bool:
         key = (current_workspace_id(), owner, host_id, product)
         captured = float(snapshot["captured_at"])
         previous = self._display.get(key)
         if previous is not None and captured < float(previous.get("last_attempt_at") or 0):
-            return
+            return False
         windows = _native_windows(snapshot, product)
         if windows or replace_empty:
             marks = dict((previous or {}).get("reset_marks") or {})
@@ -1560,6 +1586,7 @@ class AgentQuotaService:
             record["routing_snapshot"] = deepcopy((previous or {}).get("routing_snapshot"))
             record["project_snapshot"] = record["routing_snapshot"] is not None
         self._dirty[(key[0], owner, self._agent_key(product, host_id))] = record
+        return True
 
     @staticmethod
     def _agent_key(product: str, host_id: str | None) -> str:
@@ -1715,6 +1742,8 @@ class AgentQuotaService:
                 with self._lock:
                     record = deepcopy(self._accounts[key])
                 self.snapshot_store.write(owner, self._account_key(account_id), record)
+        self.invalidate_read_cache(owner)
+        self._record_quota_tiers_best_effort(owner, time.time() if now is None else now)
         return outcome
 
     def managed_external_sessions(self, owner: str, session_ids: set[str]) -> set[str]:
@@ -2648,6 +2677,7 @@ class AgentQuotaService:
     ) -> None:
         with self._account_write_lock:
             self._note_rejected(owner, account_id, now=now, format=format)
+        self.invalidate_read_cache(owner)
 
     def _note_rejected(
         self,
@@ -2717,11 +2747,15 @@ class AgentQuotaService:
             with self._lock:
                 self._accounts[key] = record
                 self._dirty[(key[0], owner, self._account_key(account_id))] = record
+            self.invalidate_read_cache(owner)
             return True
 
     def delete_account(self, owner: str, account_id: str) -> bool:
         with self._account_write_lock:
-            return self._delete_account(owner, account_id)
+            deleted = self._delete_account(owner, account_id)
+        if deleted:
+            self.invalidate_read_cache(owner)
+        return deleted
 
     def _delete_account(self, owner: str, account_id: str) -> bool:
         self._hydrate(owner)
@@ -5071,6 +5105,7 @@ class AgentQuotaService:
         include_archived: bool = False,
     ) -> UsageOverview:
         now = time.time() if now is None else now
+        explicit_settings = settings is not None
         tiers, quotas = self._quotas(
             QuotaContext(owner, host_id), now=now, all_hosts=host_id is None
         )
@@ -5293,14 +5328,33 @@ class AgentQuotaService:
         if include_marks and self.usage_enabled and self.hours_store is not None:
             # The marks fold reads the display view; reuse this one when it is that view.
             try:
-                projected = self.activity(
-                    owner,
-                    range_key="h24",
-                    now=now,
-                    record_evidence=record_evidence,
-                    overview=result if display_source_rejections else None,
-                )
-                marks = {item["account"]: item["error_mark"] for item in projected["accounts"]}
+
+                def compute_marks() -> dict[str, Any]:
+                    projected = self.activity(
+                        owner,
+                        range_key="h24",
+                        now=now,
+                        record_evidence=record_evidence,
+                        overview=result if display_source_rejections else None,
+                    )
+                    return {item["account"]: item["error_mark"] for item in projected["accounts"]}
+
+                if record_evidence or explicit_settings:
+                    marks = compute_marks()
+                else:
+                    marks = self.read_cache.get_or_compute(
+                        (
+                            "marks_h24",
+                            workspace,
+                            owner,
+                            host_id,
+                            display_source_rejections,
+                            bool(include_archived),
+                        ),
+                        version_token=(self.read_cache.version(owner), int(now // 300)),
+                        ttl_s=360.0,
+                        compute=compute_marks,
+                    )
                 for account in accounts:
                     account.mark = marks.get(account.id)
             except Exception:
@@ -5355,6 +5409,8 @@ class AgentQuotaService:
         include_models: bool = False,
         include_chart: bool = False,
         board_accounts: set[str] | None = None,
+        board_details: bool = True,
+        include_previous: bool = True,
         now: float | None = None,
         record_evidence: bool = True,
         overview: UsageOverview | None = None,
@@ -5429,12 +5485,20 @@ class AgentQuotaService:
             if (account is None or key == account)
             and (board_accounts is None or key in board_accounts)
         }
-        details = account is not None or include_models or board_accounts is not None
+        details = (
+            account is not None or include_models or (board_accounts is not None and board_details)
+        )
         chart_unit = ("hour" if range_key == "today" else "day") if include_chart else None
         folds = {
-            key: tuple(
-                ActivityFold(span, zone, chart_unit, metered_chart=board_accounts is not None)
-                for span in spans[key]
+            key: (
+                ActivityFold(
+                    spans[key][0], zone, chart_unit, metered_chart=board_accounts is not None
+                ),
+                ActivityFold(
+                    spans[key][1], zone, chart_unit, metered_chart=board_accounts is not None
+                )
+                if include_previous
+                else None,
             )
             for key in selected_views
         }
@@ -5446,9 +5510,14 @@ class AgentQuotaService:
         meters = self._activity_meters(owner)
         hostless = self.hours_store.hostless_accounts(owner) if self.hours_store else set()
         intervals: list[tuple[int, float]] = [(int((now - 86400) // 3600) * 3600, int(now) + 1)]
-        intervals.extend(
-            (span.counted_from, span.until) for key in selected_views for span in spans[key]
-        )
+        if include_previous:
+            intervals.extend(
+                (span.counted_from, span.until) for key in selected_views for span in spans[key]
+            )
+        else:
+            intervals.extend(
+                (spans[key][0].counted_from, spans[key][0].until) for key in selected_views
+            )
         merged = []
         for start, until in sorted(intervals):
             if merged and start <= merged[-1][1]:
@@ -5503,7 +5572,8 @@ class AgentQuotaService:
                     seen.add(target_key)
                     current, previous = folds[target_key]
                     current.add(own)
-                    previous.add(own)
+                    if previous is not None:
+                        previous.add(own)
                     active = [
                         row
                         for row in own
@@ -5533,7 +5603,9 @@ class AgentQuotaService:
             if key not in overview_ids and key not in seen:
                 continue
             current, previous = folds[key]
-            before = previous.result()
+            before: dict[str, Any] = (
+                previous.result() if previous is not None else {"series": [], "mark": None}
+            )
             counts = recent[key].result()
             rate = counts["failure_pct"]
             mark = None
@@ -5575,7 +5647,7 @@ class AgentQuotaService:
                 if include_chart:
                     elapsed = current.span.until - current.span.requested_from
                     item["chart_fee"] = monthly_fee * elapsed / (30 * 86400)
-            if current.chart is not None and board_accounts is None:
+            if current.chart is not None and board_accounts is None and previous is not None:
                 item["chart"] = usage_chart(
                     current.chart,
                     previous.chart,
@@ -5592,7 +5664,7 @@ class AgentQuotaService:
             "tz": tz,
             "accounts": result,
         }
-        if board_accounts is not None:
+        if board_accounts is not None and board_details:
             keys = [item["account"] for item in result]
             payload["board"] = board_activity(
                 [folds[key] for key in keys],
@@ -5703,7 +5775,7 @@ class AgentQuotaService:
         )
         now = time.time() if now is None else now
         zone = ZoneInfo(tz)
-        overview = self.overview(owner, now=now, include_marks=False)
+        overview = self.overview(owner, now=now, include_marks=False, record_evidence=False)
         views = {item.id: item for item in overview.accounts}
         workspace = current_workspace_id()
         with self._lock:
@@ -5797,6 +5869,7 @@ class AgentQuotaService:
             selected_spans=selected_spans,
             since=since,
             clamped=clamped,
+            lightweight: bool = False,
         ):
             projected = attributed_rows(
                 [row for row in rows if row.account_id not in non_usage],
@@ -5839,18 +5912,24 @@ class AgentQuotaService:
                     if item.account_id in requested or item.parent_account_id in requested
                 ]
                 projection = PoolProjection(rows=visible, partial=projection.partial)
-            catalog = pool_catalog(list(relations.values()), views)
-            if requested is not None:
-                catalog = [item for item in catalog if item.parent_account_id in requested]
-            parents = sorted({item.parent_account_id for item in projection.rows})
-            projected_account_ids = sorted({item.account_id for item in projection.rows})
-            pool_keys = sorted(
-                {
-                    (item.parent_account_id, item.pool_id, item.account_id, item.channel)
-                    for item in projection.rows
-                    if item.pool_id is not None and (item.pool_money or item.pool_usage)
-                }
-            )
+            if lightweight:
+                catalog = []
+                parents = []
+                projected_account_ids = []
+                pool_keys = []
+            else:
+                catalog = pool_catalog(list(relations.values()), views)
+                if requested is not None:
+                    catalog = [item for item in catalog if item.parent_account_id in requested]
+                parents = sorted({item.parent_account_id for item in projection.rows})
+                projected_account_ids = sorted({item.account_id for item in projection.rows})
+                pool_keys = sorted(
+                    {
+                        (item.parent_account_id, item.pool_id, item.account_id, item.channel)
+                        for item in projection.rows
+                        if item.pool_id is not None and (item.pool_money or item.pool_usage)
+                    }
+                )
             result = UsageAnalysisView(
                 generated_at=now,
                 account_cost_classes=cost_classes,
@@ -5917,7 +5996,7 @@ class AgentQuotaService:
                     )
                     for parent, pool, account_id, channel in pool_keys
                 ],
-                unmapped=projection.unmapped(),
+                unmapped=AnalysisUnmapped() if lightweight else projection.unmapped(),
                 truncated=truncated,
                 partial=projection.partial or clamped or truncated,
                 row_limit=MAX_ANALYSIS_ROWS,
@@ -5936,7 +6015,7 @@ class AgentQuotaService:
                     read_span.requested_from, read_span.until
                 )
 
-                def render(rows):
+                def render(rows, *, lightweight: bool = False):
                     return project(
                         rows,
                         span=read_span,
@@ -5944,6 +6023,7 @@ class AgentQuotaService:
                         selected_spans=dict.fromkeys(selected_spans, read_span),
                         since=first,
                         clamped=read_clamped,
+                        lightweight=lightweight,
                     )
 
                 def chunks(*, include_agents=True):
@@ -5958,9 +6038,9 @@ class AgentQuotaService:
                             chunk_size=chunk_size,
                             include_agents=include_agents,
                         ):
-                            yield render(rows), rows
+                            yield render(rows, lightweight=True), rows
 
-                return AnalysisReader(render([]), chunks, make_reader)
+                return AnalysisReader(render([], lightweight=False), chunks, make_reader)
 
             return make_reader(span)
         if self.hours_store is not None:

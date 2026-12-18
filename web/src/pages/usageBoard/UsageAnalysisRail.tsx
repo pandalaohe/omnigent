@@ -58,6 +58,9 @@ export function UsageAnalysisRail({
   label,
   onChange,
   showSections,
+  rangePreviews,
+  sort,
+  onSortChange,
 }: {
   filter: PageFilter;
   facets?: UsageAnalysisV2["facets"];
@@ -65,6 +68,9 @@ export function UsageAnalysisRail({
   label: (dimension: FilterDimension, key: string) => string;
   onChange: (filter: PageFilter) => void;
   showSections: boolean;
+  rangePreviews?: Partial<Record<AnalysisRange, string>>;
+  sort: { key: number; direction: 1 | -1 };
+  onSortChange: (next: { key: number; direction: 1 | -1 }) => void;
 }) {
   const withDay = (day: string | null): PageFilter => ({
     ...filter,
@@ -99,7 +105,10 @@ export function UsageAnalysisRail({
               aria-pressed={filter.range === range && !filter.day}
               onClick={() => onChange({ ...filter, range, day: null, from: null, to: null })}
             >
-              {rangeLabels[range]}
+              <span>{rangeLabels[range]}</span>
+              {rangePreviews?.[range] ? (
+                <span className="ua-range-fg tabular-nums">{rangePreviews[range]}</span>
+              ) : null}
             </button>
           ))}
           {filter.range === "custom" && filter.from ? (
@@ -117,6 +126,30 @@ export function UsageAnalysisRail({
               onClick={() => onChange({ ...filter, group })}
             >
               {dimensionLabels[group]}
+            </button>
+          ))}
+        </div>
+        <div className="ua-segment" role="group" aria-label={t("analysisSortLabel")}>
+          {(
+            [
+              [0, t("atApiPrice")],
+              [1, t("paidLabel")],
+              [2, t("overviewTokens")],
+              [3, t("requestsLabel")],
+            ] as const
+          ).map(([key, caption]) => (
+            <button
+              key={key}
+              type="button"
+              aria-pressed={sort.key === key}
+              onClick={() =>
+                onSortChange({
+                  key,
+                  direction: sort.key === key && sort.direction === -1 ? 1 : -1,
+                })
+              }
+            >
+              {caption}
             </button>
           ))}
         </div>

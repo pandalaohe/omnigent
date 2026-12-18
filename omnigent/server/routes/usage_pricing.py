@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from fractions import Fraction
 from typing import Annotated
 
@@ -10,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 
+from omnigent.db.db_models import current_workspace_id
 from omnigent.server.agent_quota import AgentQuotaService
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
@@ -36,7 +38,7 @@ def create_usage_pricing_router(
             raise HTTPException(503, "Pricing storage unavailable")
         return service.pricing_store
 
-    def response(saved: PricingBaseline, view: UsageAnalysisView, owner: str) -> JSONResponse:
+    def response_payload(saved: PricingBaseline, view: UsageAnalysisView, owner: str) -> dict:
         if evidence_service is not None:
             evidence_service.attach_prices(owner, view)
         models = {row.model for row in view.rows}
@@ -77,29 +79,43 @@ def create_usage_pricing_router(
                     "total": total,
                 }
             )
+        return jsonable_encoder(
+            dict(
+                saved.model_dump(mode="json"),
+                account_class_defaults=view.account_cost_classes,
+                renewals={
+                    card.id: saved.next_renewal(card, view.generated_at) for card in saved.cards
+                },
+                preview=value_usage(view, saved),
+                history=history,
+                current_prices=current_model_prices(models),
+            )
+        )
+
+    def response(saved: PricingBaseline, view: UsageAnalysisView, owner: str) -> JSONResponse:
         return JSONResponse(
-            jsonable_encoder(
-                dict(
-                    saved.model_dump(mode="json"),
-                    account_class_defaults=view.account_cost_classes,
-                    renewals={
-                        card.id: saved.next_renewal(card, view.generated_at)
-                        for card in saved.cards
-                    },
-                    preview=value_usage(view, saved),
-                    history=history,
-                    current_prices=current_model_prices(models),
-                )
-            ),
+            response_payload(saved, view, owner),
             headers={"Cache-Control": "private, no-store"},
         )
 
     @router.get("/me/usage/pricing-baseline")
     async def read_baseline(request: Request) -> JSONResponse:
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
-        saved = await asyncio.to_thread(store().read, owner)
-        view = await asyncio.to_thread(service.analysis, owner)
-        return await asyncio.to_thread(response, saved, view, owner)
+
+        def read_cached() -> dict:
+            saved = store().read(owner)
+            now = time.time()
+            key = ("pricing_baseline", current_workspace_id(), owner)
+            token = (service.read_cache.version(owner), saved.revision, int(now // 1800))
+            return service.read_cache.get_or_compute(
+                key,
+                version_token=token,
+                ttl_s=360.0,
+                compute=lambda: response_payload(saved, service.analysis(owner, now=now), owner),
+            )
+
+        payload = await asyncio.to_thread(read_cached)
+        return JSONResponse(payload, headers={"Cache-Control": "private, no-store"})
 
     @router.get("/me/usage/pricing-baseline/model-price")
     async def read_model_price(
@@ -135,6 +151,7 @@ def create_usage_pricing_router(
             raise HTTPException(409, str(error)) from None
         except ValueError as error:
             raise HTTPException(422, str(error)) from None
+        service.invalidate_read_cache(owner)
         return await asyncio.to_thread(response, saved, view, owner)
 
     @router.post("/me/usage/pricing-baseline/preview")

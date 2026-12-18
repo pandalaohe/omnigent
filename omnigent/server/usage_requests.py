@@ -703,8 +703,10 @@ async def fetch_usage_requests(
                         timeout_s=timeout_s,
                     )
                 except UsageRequestsError as exc:
-                    if local.sections and exc.status_code in {502, 503, 504}:
-                        return local.model_copy(update={"state": "partial"})
+                    if exc.status_code in {502, 503, 504}:
+                        if local.sections:
+                            return local.model_copy(update={"state": "partial"})
+                        return local
                     raise
                 if local.sections:
                     sections = {**(page.sections or {}), **local.sections}

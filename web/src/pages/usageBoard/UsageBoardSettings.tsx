@@ -5,7 +5,7 @@ import { SettingRow } from "@/components/SettingsFields";
 import { Switch } from "@/components/ui/switch";
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { usageBoardAvailable } from "@/lib/capabilities";
+import { isFeatureEnabled, usageBoardAvailable } from "@/lib/capabilities";
 import { Link } from "@/lib/routing";
 import { patchUsageBoardPreferences } from "@/lib/usageContextPreferences";
 import { t } from "./usageText";
@@ -20,6 +20,7 @@ export function UsageBoardSettings() {
       </p>
     );
   }
+  const hasSessionUsage = isFeatureEnabled(info, "usage_page");
   return (
     <div className="flex flex-col gap-3">
       <SettingRow label={t("settingsSidebarShow")} hint={t("settingsSidebarHint")}>
@@ -29,6 +30,17 @@ export function UsageBoardSettings() {
           onCheckedChange={(enabled) => patchUsageBoardPreferences({ enabled })}
         />
       </SettingRow>
+      {hasSessionUsage ? (
+        <SettingRow label={t("settingsShowSessionUsage")} hint={t("settingsShowSessionUsageHint")}>
+          <Switch
+            aria-label={t("settingsShowSessionUsage")}
+            checked={board.showSessionUsagePage === true}
+            onCheckedChange={(showSessionUsagePage) =>
+              patchUsageBoardPreferences({ showSessionUsagePage })
+            }
+          />
+        </SettingRow>
+      ) : null}
       <div>
         <Link
           to="/usage/board?settings=1"

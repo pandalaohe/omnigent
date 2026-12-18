@@ -3,7 +3,10 @@ import { useLocation, useNavigate, useSearchParams } from "@/lib/routing";
 import { ArrowLeftIcon, SettingsIcon } from "lucide-react";
 import { toast } from "sonner";
 import { clearUsagePool, usageBoardTheme } from "@/lib/boardFrame";
-import { editUsageBoardArrangement } from "@/lib/usageContextPreferences";
+import {
+  editUsageBoardArrangement,
+  patchUsageBoardPreferences,
+} from "@/lib/usageContextPreferences";
 
 import { Button } from "@/components/ui/button";
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
@@ -17,8 +20,13 @@ import { type UsageAccountView, useUsageOverview } from "./usageBoardData";
 import { useUsageActivity } from "./usageActivityData";
 import { UsagePoolGroups } from "./UsagePoolGroups";
 import { UsagePoolSignals } from "./UsagePoolSignals";
-import { UsagePoolSpend } from "./UsagePoolSpend";
-import { includeBoardSource, onBoardAccounts, splitBoardAccounts } from "./usageBoardLayout";
+import { isBoardMoneyRange, UsagePoolSpend, useUsageBoardSpend } from "./UsagePoolSpend";
+import {
+  includeBoardSource,
+  isStoppedOrArchived,
+  onBoardAccounts,
+  splitBoardAccounts,
+} from "./usageBoardLayout";
 import { t } from "./usageText";
 
 export function UsageBoardPage() {
@@ -36,21 +44,41 @@ export function UsageBoardPage() {
   const view = search.get("poolView");
   const poolView = view === "settings" || view === "models" || view === "issues" ? view : null;
   const selectedAccount = rawAccounts.find((item) => item.id === pool);
-  const period = useUsageActivity(undefined, hasPools, { key: "period" });
-  const amounts = new Map(period.data?.accounts.map((amount) => [amount.account, amount]));
-  const { main, quiet } = splitBoardAccounts(
-    board,
-    visibleAccounts,
-    amounts,
-    overview.data?.generated_at ?? 0,
-    period.isPending || !!period.error,
-  );
   const visibleIds = new Set(visibleAccounts.map(({ id }) => id));
   const attention = new Map(
     overview.data?.attention
       ?.filter((item) => visibleIds.has(item.account_id))
       .map((item) => [item.account_id, item]),
   );
+  const boardRange = board.range ?? { key: "d7" as const };
+  const boardSpend = useUsageBoardSpend([...visibleIds], boardRange, hasPools);
+  const boardBundle = boardSpend.data?.board;
+  const boardSummaryPending = hasPools && boardSpend.isPending;
+  const boardSummaryReady = boardBundle !== undefined;
+  const boardMoneyReady =
+    boardSummaryReady && isBoardMoneyRange(boardRange) && boardBundle?.account_money !== undefined;
+  const needLegacyPeriod = hasPools && !boardSpend.isPending && !boardBundle?.period_accounts;
+  const period = useUsageActivity(undefined, needLegacyPeriod, { key: "period" });
+  const amounts = new Map(
+    (boardBundle?.period_accounts ?? period.data?.accounts ?? []).map((amount) => [
+      amount.account,
+      amount,
+    ]),
+  );
+  const { main, quiet } = splitBoardAccounts(
+    board,
+    visibleAccounts,
+    amounts,
+    overview.data?.generated_at ?? 0,
+    boardSummaryPending || period.isPending || !!period.error,
+  );
+  const unpricedCount = boardBundle?.account_money
+    ? visibleAccounts.filter((account) => {
+        if (isStoppedOrArchived(account)) return false;
+        const entry = boardBundle.account_money?.[account.id];
+        return entry !== undefined && entry.show_money !== false && entry.cost_class === null;
+      }).length
+    : 0;
 
   function poolSearch(accountId?: string, group?: string) {
     const next = clearUsagePool(search);
@@ -113,12 +141,38 @@ export function UsageBoardPage() {
       generatedAt={overview.data?.generated_at}
       loading={overview.isPending}
       error={overview.error}
+      actions={
+        <div className="usage-density-seg" role="group" aria-label={t("densityLabel")}>
+          {(
+            [
+              ["std", "densityCards"],
+              ["mini", "densityMini"],
+            ] as const
+          ).map(([value, key]) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={board.density === value}
+              onClick={() => patchUsageBoardPreferences({ density: value })}
+            >
+              {t(key)}
+            </button>
+          ))}
+        </div>
+      }
     >
       {hasPools ? (
         <div className="usage-pools flex min-w-0 flex-col gap-3">
           <UsagePoolSignals
             accounts={visibleAccounts}
-            spend={<UsagePoolSpend accountIds={[...visibleIds]} />}
+            spend={
+              <UsagePoolSpend
+                accountIds={[...visibleIds]}
+                summary={boardSpend}
+                unpricedCount={unpricedCount}
+                onOpenPricing={openSettings}
+              />
+            }
             attention={attention}
             onAttention={(item) =>
               openPool(item.account_id, undefined, { windowId: item.window_id ?? undefined })
@@ -131,6 +185,12 @@ export function UsageBoardPage() {
             amounts={amounts}
             attention={attention}
             selected={pool}
+            density={board.density}
+            boardAccountClasses={boardBundle?.account_classes}
+            boardAccountMoney={boardBundle?.account_money}
+            boardSummaryPending={boardSummaryPending}
+            boardSummaryReady={boardSummaryReady}
+            boardMoneyReady={boardMoneyReady}
             onOpen={openPool}
           />
           {quiet.length > 0 ? (

@@ -2853,6 +2853,8 @@ def create_app(
         agent_store=agent_store,
         agent_cache=agent_cache,
     )
+    usage_evidence_service.on_prices_changed = agent_quota_service.invalidate_read_cache
+    usage_price_source.on_prices_changed = lambda: agent_quota_service.invalidate_read_cache(None)
 
     def _host_login_kind(host_id: str, agent_key: str | None) -> str | None:
         """The login kind a live host reported for one agent, if any."""
@@ -3176,6 +3178,11 @@ def create_app(
         )
         usage_price_task: asyncio.Task[None] | None = None
         usage_evidence_task: asyncio.Task[None] | None = None
+        usage_prewarm_task: asyncio.Task[None] | None = None
+        usage_periodic_prewarm_task: asyncio.Task[None] | None = None
+        usage_rewarm_tasks: dict[tuple[int, str], asyncio.Task[None]] = {}
+        usage_rewarm_dirty: set[tuple[int, str]] = set()
+        usage_prewarm_lock = asyncio.Lock()
         if agent_quota_service.usage_enabled:
             await asyncio.to_thread(usage_evidence_service.import_report_logs)
             usage_evidence_task = asyncio.create_task(
@@ -3184,6 +3191,178 @@ def create_app(
             await asyncio.to_thread(usage_price_source.load)
             usage_price_task = asyncio.create_task(
                 usage_price_source.run(), name="usage-price-source"
+            )
+            running_loop = asyncio.get_running_loop()
+
+            async def _run_prewarm_pass() -> None:
+                from omnigent.usage.analysis_v2 import (
+                    discover_prewarm_scopes,
+                    prewarm_owner_usage_caches,
+                )
+
+                scopes = await asyncio.to_thread(
+                    discover_prewarm_scopes, agent_quota_service, usage_evidence_service
+                )
+                for ws_id, scope_owner in scopes:
+                    try:
+                        await asyncio.to_thread(
+                            prewarm_owner_usage_caches,
+                            agent_quota_service,
+                            scope_owner,
+                            evidence=usage_evidence_service,
+                            scheduled_task_store=scheduled_task_store,
+                            preferences_store=user_preferences_store,
+                            workspace_id=ws_id,
+                            include_board=True,
+                            include_analysis=False,
+                            yield_interval_s=0.01,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        _logger.warning(
+                            "Usage board cache prewarm failed for %s",
+                            scope_owner,
+                            exc_info=True,
+                        )
+                _logger.info("Usage board cache prewarmed (%d scope(s))", len(scopes))
+                await asyncio.sleep(0.5)
+                for ws_id, scope_owner in scopes:
+                    try:
+                        await asyncio.to_thread(
+                            prewarm_owner_usage_caches,
+                            agent_quota_service,
+                            scope_owner,
+                            evidence=usage_evidence_service,
+                            scheduled_task_store=scheduled_task_store,
+                            preferences_store=user_preferences_store,
+                            workspace_id=ws_id,
+                            include_board=False,
+                            include_analysis=True,
+                            yield_interval_s=0.01,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        _logger.warning(
+                            "Usage analysis cache prewarm failed for %s",
+                            scope_owner,
+                            exc_info=True,
+                        )
+                _logger.info("Usage analysis cache prewarmed (%d scope(s))", len(scopes))
+
+            async def _startup_prewarm() -> None:
+                try:
+                    async with usage_prewarm_lock:
+                        await _run_prewarm_pass()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    _logger.warning("Usage cache prewarm failed", exc_info=True)
+
+            async def _periodic_prewarm_loop() -> None:
+                while True:
+                    await asyncio.sleep(240.0)
+                    if usage_prewarm_lock.locked():
+                        continue
+                    try:
+                        async with usage_prewarm_lock:
+                            await _run_prewarm_pass()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        _logger.debug("Periodic usage cache prewarm failed", exc_info=True)
+
+            async def _debounced_rewarm(ws_id: int, scope_owner: str) -> None:
+                from omnigent.usage.analysis_v2 import prewarm_owner_usage_caches
+
+                key = (ws_id, scope_owner)
+                try:
+                    while True:
+                        usage_rewarm_dirty.discard(key)
+                        await asyncio.sleep(2.0)
+                        if key in usage_rewarm_dirty:
+                            continue
+                        try:
+                            async with usage_prewarm_lock:
+                                await asyncio.to_thread(
+                                    prewarm_owner_usage_caches,
+                                    agent_quota_service,
+                                    scope_owner,
+                                    evidence=usage_evidence_service,
+                                    scheduled_task_store=scheduled_task_store,
+                                    preferences_store=user_preferences_store,
+                                    workspace_id=ws_id,
+                                    include_board=True,
+                                    include_analysis=False,
+                                    yield_interval_s=0.01,
+                                )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            _logger.debug(
+                                "Usage board rewarm skipped for %s", scope_owner, exc_info=True
+                            )
+                        if key in usage_rewarm_dirty:
+                            continue
+                        await asyncio.sleep(0.5)
+                        if key in usage_rewarm_dirty:
+                            continue
+                        try:
+                            async with usage_prewarm_lock:
+                                await asyncio.to_thread(
+                                    prewarm_owner_usage_caches,
+                                    agent_quota_service,
+                                    scope_owner,
+                                    evidence=usage_evidence_service,
+                                    scheduled_task_store=scheduled_task_store,
+                                    preferences_store=user_preferences_store,
+                                    workspace_id=ws_id,
+                                    include_board=False,
+                                    include_analysis=True,
+                                    yield_interval_s=0.01,
+                                )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            _logger.debug(
+                                "Usage analysis rewarm skipped for %s",
+                                scope_owner,
+                                exc_info=True,
+                            )
+                        if key not in usage_rewarm_dirty:
+                            break
+                except asyncio.CancelledError:
+                    raise
+                finally:
+                    current = usage_rewarm_tasks.get(key)
+                    if current is asyncio.current_task():
+                        usage_rewarm_tasks.pop(key, None)
+                    usage_rewarm_dirty.discard(key)
+
+            def _schedule_rewarm(ws_id: int, scope_owner: str) -> None:
+                def start_task() -> None:
+                    if running_loop.is_closed():
+                        return
+                    key = (ws_id, scope_owner)
+                    usage_rewarm_dirty.add(key)
+                    existing = usage_rewarm_tasks.get(key)
+                    if existing is not None and not existing.done():
+                        return
+                    usage_rewarm_tasks[key] = running_loop.create_task(
+                        _debounced_rewarm(ws_id, scope_owner),
+                        name=f"usage-cache-rewarm-{scope_owner}",
+                    )
+
+                with suppress(RuntimeError):
+                    running_loop.call_soon_threadsafe(start_task)
+
+            agent_quota_service.read_cache.set_on_bump(_schedule_rewarm)
+            usage_prewarm_task = asyncio.create_task(
+                _startup_prewarm(), name="usage-cache-prewarm"
+            )
+            usage_periodic_prewarm_task = asyncio.create_task(
+                _periodic_prewarm_loop(), name="usage-cache-periodic-prewarm"
             )
 
         async def _usage_flush_loop() -> None:
@@ -3723,6 +3902,21 @@ def create_app(
                 await asyncio.to_thread(report_evaluator.shutdown)
             if auto_rotation_notices is not None:
                 await auto_rotation_notices.shutdown()
+            agent_quota_service.read_cache.set_on_bump(None)
+            if usage_prewarm_task is not None:
+                usage_prewarm_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await usage_prewarm_task
+            if usage_periodic_prewarm_task is not None:
+                usage_periodic_prewarm_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await usage_periodic_prewarm_task
+            for rewarm_task in list(usage_rewarm_tasks.values()):
+                rewarm_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await rewarm_task
+            usage_rewarm_tasks.clear()
+            usage_rewarm_dirty.clear()
             if usage_price_task is not None:
                 usage_price_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -6452,6 +6646,8 @@ def create_app(
 
         try:
             persisted = await asyncio.to_thread(write)
+            if namespace == "usage_context":
+                agent_quota_service.invalidate_read_cache(owner)
         except UsageStorageUnavailableError as exc:
             raise StarletteHTTPException(status_code=503, detail=str(exc)) from exc
         except UserPreferencesUserNotFoundError as exc:

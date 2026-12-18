@@ -95,6 +95,8 @@ export interface UsageBoardPreferences {
   fees?: Record<string, number>;
   /** The user's switch. The deployment gate sits on top of it. */
   enabled: boolean;
+  /** Default-off opt-in to restore the upstream /usage link in the sidebar. */
+  showSessionUsagePage?: boolean;
   density: "std" | "mini";
   /** Grouping and order; empty means one group in the server's order. */
   bands: UsageBoardBand[];
@@ -328,6 +330,7 @@ export function normalizeUsageBoardPreferences(value: unknown): UsageBoardPrefer
   if (!value || typeof value !== "object") return { ...DEFAULT_USAGE_BOARD_PREFERENCES };
   const raw = value as {
     enabled?: unknown;
+    showSessionUsagePage?: unknown;
     density?: unknown;
     bands?: unknown;
     windows?: unknown;
@@ -363,6 +366,7 @@ export function normalizeUsageBoardPreferences(value: unknown): UsageBoardPrefer
   }
   return {
     enabled: raw.enabled !== false,
+    ...(raw.showSessionUsagePage === true ? { showSessionUsagePage: true } : {}),
     density: raw.density === "mini" ? "mini" : "std",
     bands,
     windows: idMap(raw.windows),
@@ -404,6 +408,7 @@ export function normalizeUsageBoardPreferences(value: unknown): UsageBoardPrefer
 export function isDefaultUsageBoardPreferences(board: UsageBoardPreferences): boolean {
   return (
     board.enabled === DEFAULT_USAGE_BOARD_PREFERENCES.enabled &&
+    board.showSessionUsagePage !== true &&
     board.density === "std" &&
     board.bands.length === 0 &&
     Object.keys(board.windows).length === 0 &&

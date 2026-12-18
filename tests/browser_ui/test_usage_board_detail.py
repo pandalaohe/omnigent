@@ -439,9 +439,7 @@ def test_account_detail_keyboard_ranges_and_return(
                     const available = amount.parentElement.clientWidth;
                     return cap.trim() && range.getBoundingClientRect().width <= available + 1;
                   })""")
-            expect(
-                drawer.locator("[data-usage-percent]").filter(has_text="100.00%")
-            ).to_be_visible()
+            expect(drawer.locator("[data-usage-percent]").filter(has_text="100%")).to_be_visible()
             expect(
                 drawer.locator("[data-usage-amount]").filter(has_text="$1,234,567,890,123.45")
             ).to_have_count(balances)

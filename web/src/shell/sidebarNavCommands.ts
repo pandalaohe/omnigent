@@ -4,7 +4,8 @@
 import { useMemo } from "react";
 import { LayoutDashboardIcon, WalletIcon } from "lucide-react";
 
-import { isFeatureEnabled } from "@/lib/capabilities";
+import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
+import { isFeatureEnabled, usageBoardAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { MAIN_CANVAS_ID } from "@/canvas/canvasLayout";
 import { CANVAS_QUERY_PARAM, canvasLocation } from "@/canvas/canvasNavigation";
@@ -20,17 +21,24 @@ export interface SidebarNavDestinations {
 
 export function useSidebarNavDestinations(): SidebarNavDestinations {
   const serverInfo = useServerInfo();
+  const board = useUsageContextPreferences().board;
   const [searchParams] = useSearchParams();
   const canvasId = searchParams.get(CANVAS_QUERY_PARAM) ?? MAIN_CANVAS_ID;
   const canvasEnabled = isFeatureEnabled(serverInfo, "canvas");
-  const usageEnabled = isFeatureEnabled(serverInfo, "usage_page");
+  const boardAvailable = usageBoardAvailable(serverInfo);
+  const boardOn = boardAvailable && board.enabled;
+  const sessionUsageOn =
+    isFeatureEnabled(serverInfo, "usage_page") &&
+    (!boardAvailable || board.showSessionUsagePage === true);
+  const usageEnabled = sessionUsageOn || boardOn;
+  const usageTo = sessionUsageOn ? "/usage" : boardOn ? "/usage/board" : "/usage";
   return useMemo(() => {
     const canvas = canvasLocation(canvasId);
     return {
       canvas: { enabled: canvasEnabled, to: canvas.pathname + canvas.search },
-      usage: { enabled: usageEnabled, to: "/usage" },
+      usage: { enabled: usageEnabled, to: usageTo },
     };
-  }, [canvasId, canvasEnabled, usageEnabled]);
+  }, [canvasId, canvasEnabled, usageEnabled, usageTo]);
 }
 
 /** "Go to Canvas" and "Go to Usage", while the sidebar offers them. */

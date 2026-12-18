@@ -66,12 +66,14 @@ class UsageEvidenceService:
         hours_store: UsageHoursStore | None = None,
         requests_store: UsageRequestsStore | None = None,
         requests_retention_days: int = 90,
+        on_prices_changed: Callable[[str], None] | None = None,
     ) -> None:
         self.store = store
         self.retention_days = retention_days
         self.hours_store = hours_store
         self.requests_store = requests_store
         self.requests_retention_days = requests_retention_days
+        self.on_prices_changed = on_prices_changed
 
     def host_connection(self, conn: HostConnection, connected: bool) -> None:
         with workspace_scope(conn.workspace_id):
@@ -107,29 +109,62 @@ class UsageEvidenceService:
                             ],
                         )
 
-    def attach_prices(self, owner: str, view: UsageAnalysisView, *, bounded: bool = False) -> None:
+    def load_price_index(
+        self, owner: str, start: int, until: float
+    ) -> dict[tuple[str, int, str], PriceEstimate]:
+        """Load one owner window's stored price evidence in a single query."""
+        rows, _ = self.store.read_prices(owner, start, until, keys=None, include_aliases=False)
+        index: dict[tuple[str, int, str], PriceEstimate] = {}
+        for row in rows:
+            if row["state"] is None:
+                continue
+            index[(row["account_id"], row["hour_utc"], row["model"])] = (
+                PriceEstimate.model_validate({key: row[key] for key in PriceEstimate.model_fields})
+            )
+        return index
+
+    def attach_prices(
+        self,
+        owner: str,
+        view: UsageAnalysisView,
+        *,
+        bounded: bool = False,
+        price_index: dict[tuple[str, int, str], PriceEstimate] | None = None,
+    ) -> None:
         """Join exact account/hour/model evidence without relabelling native history."""
         if bounded and not view.rows:
             return
-        start = min(row.hour for row in view.rows) if bounded else int(view.span.counted_from)
-        until = max(row.hour for row in view.rows) + 3600 if bounded else view.span.until
-        rows, _ = self.store.read_prices(
-            owner,
-            start,
-            until,
-            keys={(row.account_id, row.hour, row.model) for row in view.rows} if bounded else None,
-            include_aliases=not bounded,
-        )
-        prices = {(row["account_id"], row["hour_utc"], row["model"]): row for row in rows}
+        if price_index is None:
+            start = min(row.hour for row in view.rows) if bounded else int(view.span.counted_from)
+            until = max(row.hour for row in view.rows) + 3600 if bounded else view.span.until
+            keys = (
+                {(row.account_id, row.hour, row.model) for row in view.rows} if bounded else None
+            )
+            # Large windows exceed a single tuple IN batch anyway; fetch the span in one query.
+            if keys is not None and len(keys) > 250:
+                keys = None
+            rows, _ = self.store.read_prices(
+                owner,
+                start,
+                until,
+                keys=keys,
+                include_aliases=not bounded,
+            )
+            prices = {
+                (row["account_id"], row["hour_utc"], row["model"]): PriceEstimate.model_validate(
+                    {key: row[key] for key in PriceEstimate.model_fields}
+                )
+                for row in rows
+                if row["state"] is not None
+            }
+        else:
+            prices = price_index
         cohorts = Counter(
             (row.account_id, row.hour, row.model) for row in view.rows if row.contributes_usage
         )
         for row in view.rows:
-            evidence = prices.get((row.account_id, row.hour, row.model))
-            if evidence is not None and evidence["state"] is not None:
-                estimate = PriceEstimate.model_validate(
-                    {key: evidence[key] for key in PriceEstimate.model_fields}
-                )
+            estimate = prices.get((row.account_id, row.hour, row.model))
+            if estimate is not None:
                 if cohorts[(row.account_id, row.hour, row.model)] > 1:
                     # Hour-wide evidence cannot be split across host/basis buckets.
                     estimate = estimate.model_copy(
@@ -173,6 +208,8 @@ class UsageEvidenceService:
                 target.append(row)
         if prices or aliases:
             self.store.upsert_prices(owner, prices, aliases)
+            if self.on_prices_changed is not None:
+                self.on_prices_changed(owner)
         applied = self.store.upsert_status(owner, rows) if rows else 0
         return {
             "applied": {"prices": len(prices), "price_aliases": len(aliases), "sources": applied},

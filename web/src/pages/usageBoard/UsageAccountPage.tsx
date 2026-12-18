@@ -1,4 +1,4 @@
-import { usageAccountSubpagePath, useBoardPath } from "@/lib/boardFrame";
+import { usageAccountDetailPath, usageAccountSubpagePath, useBoardPath } from "@/lib/boardFrame";
 // One account in detail: every window the last read returned, in its group,
 // with the countdown and the reset written out, and the hosts that reported.
 
@@ -30,7 +30,15 @@ import {
   stateTone,
   windowName,
 } from "./usageBoardFormat";
-import { groupWindows, isStale, neverRead, pickWindow, renewalOf } from "./usageBoardSelect";
+import {
+  findMergedDisplayItem,
+  groupWindows,
+  isStale,
+  neverRead,
+  pickWindow,
+  renewalOf,
+  stitchedCardPoolSummary,
+} from "./usageBoardSelect";
 import { readingTip, windowTip } from "./usageBoardTips";
 import { useUsageAccountActivity } from "./usageActivityData";
 
@@ -57,7 +65,8 @@ export function UsageAccountPage({ accountId }: { accountId: string }) {
   const { state } = useLocation();
   const [eventsOpen, setEventsOpen] = useState(false);
   const activity = useUsageAccountActivity(accountId, focus, enabled);
-  const account = overview.data?.accounts.find((item) => item.id === accountId);
+  const allAccountsById = new Map((overview.data?.accounts ?? []).map((item) => [item.id, item]));
+  const account = allAccountsById.get(accountId);
   const error = overview.error ?? activity.error;
   if (!account) {
     return (
@@ -101,7 +110,7 @@ export function UsageAccountPage({ accountId }: { accountId: string }) {
           </span>
         </UsageTip>
         {account.band ? <UsageName>{account.band}</UsageName> : null}
-        {stale && account.age_s !== null ? (
+        {stale && account.age_s != null ? (
           <span className="inline-flex items-center gap-1">
             <TriangleAlertIcon className="size-3.5" aria-hidden="true" />
             {t("readAgo", { age: formatAge(account.age_s) })}
@@ -121,7 +130,11 @@ export function UsageAccountPage({ accountId }: { accountId: string }) {
 
       <div className="usage-account-detail min-w-0">
         <div className="usage-detail-grid">
-          <UsageAccountQuota account={account} focus={quotaFocus} />
+          <UsageAccountQuota
+            account={account}
+            focus={quotaFocus}
+            allAccountsById={allAccountsById}
+          />
 
           <div className="grid grid-cols-1 gap-2">
             <UsagePoolCost account={account} />
@@ -187,6 +200,7 @@ export function UsageAccountPage({ accountId }: { accountId: string }) {
                   const usage = activity.data?.accounts[0]?.hosts?.find(
                     (item) => item.host_id === host.host_id,
                   );
+                  const hostWindowCount = host.windows?.length ?? 0;
                   return (
                     <li
                       key={host.host_id || host.name}
@@ -236,13 +250,13 @@ export function UsageAccountPage({ accountId }: { accountId: string }) {
                         </span>
                       ) : null}
                       <span className="shrink-0 text-muted-foreground">
-                        {host.read_at === null
+                        {host.read_at == null
                           ? t("noReading")
-                          : host.windows.length === 0
+                          : hostWindowCount === 0
                             ? t("noWindow")
-                            : host.windows.length === 1
+                            : hostWindowCount === 1
                               ? t("windowCountOne")
-                              : t("windowCountMany", { count: host.windows.length })}
+                              : t("windowCountMany", { count: hostWindowCount })}
                       </span>
                     </li>
                   );
@@ -259,13 +273,21 @@ export function UsageAccountPage({ accountId }: { accountId: string }) {
 export function UsageAccountQuota({
   account,
   focus = null,
+  allAccountsById,
 }: {
   account: UsageAccountView;
   focus?: string | null;
+  allAccountsById?: Map<string, UsageAccountView>;
 }) {
+  const boardPath = useBoardPath();
+  const { state } = useLocation();
   const pinnedId = useUsageContextPreferences().board.windows[account.id];
   const stale = isStale(account);
   const empty = neverRead(account);
+  const merged = allAccountsById
+    ? findMergedDisplayItem(account, [...allAccountsById.values()])
+    : null;
+  const stitched = stitchedCardPoolSummary(account, allAccountsById);
   const groups = groupWindows(account.windows);
   const focusKey = groups.find(
     (group) => group.key === focus || group.windows.some((window) => window.id === focus),
@@ -279,10 +301,37 @@ export function UsageAccountQuota({
     <section className="usage-card">
       <div className="usage-card-head">
         <h2 className="usage-card-title">{t("overviewQuota")}</h2>
-        {stale && account.age_s !== null ? (
+        {stale && account.age_s != null ? (
           <span className="usage-caption">{t("readAgo", { age: formatAge(account.age_s) })}</span>
         ) : null}
       </div>
+      {merged?.mergedPools && merged.mergedPools.length > 1 ? (
+        <div
+          className="mb-3 flex flex-wrap items-center gap-1.5"
+          data-testid="merged-pool-switcher"
+        >
+          {merged.mergedPools.map((poolEntry) => {
+            const activePool = poolEntry.account.id === account.id;
+            return (
+              <Link
+                key={poolEntry.account.id}
+                to={boardPath(usageAccountDetailPath(poolEntry.account.id))}
+                replace
+                state={state}
+                aria-current={activePool ? "page" : undefined}
+                className={cn(
+                  "rounded-md border px-2.5 py-1 text-xs transition-colors",
+                  activePool
+                    ? "border-border bg-muted font-medium text-foreground"
+                    : "border-border/60 text-muted-foreground hover:bg-muted/50 hover:text-foreground",
+                )}
+              >
+                {poolEntry.tag}
+              </Link>
+            );
+          })}
+        </div>
+      ) : null}
       {groups.length === 0 ? (
         <div className="flex flex-col items-center gap-2 py-6">
           <UsageRing window={null} stale size={100} />
@@ -377,6 +426,69 @@ export function UsageAccountQuota({
           );
         })
       )}
+      {stitched ? (
+        <div className="usage-card-section" data-testid="stitched-card-breakdown">
+          <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+            <h3 className="text-xs font-semibold text-muted-foreground">
+              {t("stitchedCardBreakdownTitle", {
+                usable: stitched.usableCount,
+                total: stitched.cards.length,
+              })}
+            </h3>
+            <span className="text-xs font-semibold tabular-nums">
+              {t("stitchedCardTotalLeft", {
+                remaining: formatUsageValue(stitched.totalRemaining, stitched.unit),
+                limit: formatUsageValue(stitched.totalLimit, stitched.unit),
+              })}
+            </span>
+          </div>
+          <ul className="divide-y divide-border/70 rounded-lg border border-border">
+            {stitched.cards.map((card) => (
+              <li key={card.id} className="flex flex-wrap items-center gap-3 px-3 py-2 text-xs">
+                <UsageRing
+                  window={card.cycleWindow}
+                  stale={stale || empty}
+                  size={44}
+                  showName={false}
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-1.5 font-medium text-foreground">
+                    <UsageName>{card.label}</UsageName>
+                    <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                      {card.exhausted
+                        ? t("stitchedCardExhausted")
+                        : card.isLead
+                          ? t("stitchedCardActive")
+                          : t("stitchedCardQueued")}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5 text-muted-foreground tabular-nums">
+                    <span>
+                      {t("stitchedCardCycleLeft", {
+                        amount: formatUsageValue(card.remaining, card.unit),
+                      })}
+                    </span>
+                    <span>
+                      {formatUsageValue(card.used, card.unit)} /{" "}
+                      {formatUsageValue(card.limit, card.unit)}
+                    </span>
+                    {card.resetsAt != null ? (
+                      <span>{t("resetsAt", { date: formatFullDate(card.resetsAt) })}</span>
+                    ) : null}
+                    {card.termRemaining != null ? (
+                      <span>
+                        {t("stitchedCardTermLeft", {
+                          amount: formatUsageValue(card.termRemaining, card.unit),
+                        })}
+                      </span>
+                    ) : null}
+                  </div>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
       {account.balances?.length ? (
         <div className="usage-card-section">
           <UsageBalances account={account} />
