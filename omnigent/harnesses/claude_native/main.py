@@ -1737,7 +1737,9 @@ async def claude_launch_catalog(
     rows = await model_catalog_store.ensure_catalog(
         "claude-native", fingerprint, lambda: claude_model_catalog(claude_config)
     )
-    return await asyncio.to_thread(_claude_catalog_efforts, rows, claude_config) if rows else rows
+    # Apply local effort metadata inline without yielding so an immediate
+    # reprobe_catalog call still joins the background probe scheduled above.
+    return _claude_catalog_efforts(rows, claude_config) if rows else rows
 
 
 async def claude_reprobed_launch_catalog(
