@@ -2858,6 +2858,7 @@ function FileViewerBody({
                   position={filePosition}
                   conversationId={conversationId}
                   path={path}
+                  canEdit={canEdit}
                   fileQuery={fileQuery}
                   binaryQuery={isRawBinaryPreview ? binaryQuery : undefined}
                   largeText={
@@ -2900,7 +2901,9 @@ function FileViewerBody({
                   wrapLines={wrapLines}
                   tocOpen={tocOpen}
                   onTocToggle={() => setTocOpen((prev) => !prev)}
-                  onRequestEditMode={lang === "markdown" ? handleRequestEditMode : undefined}
+                  onRequestEditMode={
+                    canEdit && lang === "markdown" ? handleRequestEditMode : undefined
+                  }
                   onFrameChange={setFrame}
                   onAnnotationOrphansChange={setOrphanIds}
                   onAnnotateControlChange={setAnnotateControl}

@@ -140,7 +140,16 @@ export function resolveHostBadge(
   colorPreferences: HostColorPreferences,
   badgePreferences: HostBadgePreferences,
 ): ResolvedHostBadge {
-  const color = hostColor(hostId, hostName, colorPreferences);
+  const normalizedHostId = hostId ?? "";
+  const resolvedHostName =
+    hostName ??
+    (normalizedHostId
+      ? hostDisplayName(
+          normalizedHostId,
+          hosts.find((candidate) => candidate.host_id === normalizedHostId),
+        )
+      : undefined);
+  const color = hostColor(hostId, resolvedHostName, colorPreferences);
   const pickedColor = hostId ? colorPreferences[hostId] : undefined;
   const isAutoColor = !pickedColor || !BY_KEY.has(pickedColor);
   const entry = hostId ? badgePreferences[hostId] : undefined;
@@ -156,15 +165,15 @@ export function resolveHostBadge(
       isAutoPattern: false,
     };
   }
-  const normalizedHostId = hostId ?? "";
   const siblings = new Map<string, string | undefined>();
   for (const candidate of hosts) {
-    if (hostColor(candidate.host_id, candidate.name, colorPreferences).key === color.key) {
-      siblings.set(candidate.host_id, candidate.name);
+    const candidateName = hostDisplayName(candidate.host_id, candidate);
+    if (hostColor(candidate.host_id, candidateName, colorPreferences).key === color.key) {
+      siblings.set(candidate.host_id, candidateName);
     }
   }
   if (normalizedHostId && !siblings.has(normalizedHostId)) {
-    siblings.set(normalizedHostId, hostName ?? undefined);
+    siblings.set(normalizedHostId, resolvedHostName);
   }
   const claimedPatterns = new Set<HostBadgePattern>();
   const autoIds: string[] = [];

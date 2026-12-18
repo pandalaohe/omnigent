@@ -2655,4 +2655,36 @@ describe("FilesPanel tree split layout", () => {
     fireEvent.click(backBtn);
     expect(screen.getByTestId("browse-location-path")).toHaveTextContent("/opt/work/project");
   });
+
+  it("still exposes server shared folders in the classic dropdown when workspaceRoot is null", async () => {
+    vi.mocked(useServerFolders).mockReturnValue({
+      data: [
+        {
+          id: "sf_shared",
+          object: "server_folder",
+          alias: "Shared Docs",
+          abilities: { read: true, write: false, delete: false, manage: false },
+          host_access: "read",
+          other_hosts: "none",
+          revision: 1,
+        },
+      ],
+    } as never);
+
+    renderPanel({
+      conversationId: "conv_classic_null_root",
+      workingDir: null,
+      files: [],
+    });
+
+    fireEvent.click(screen.getByTestId("files-location-dropdown-trigger"));
+    const menu = await screen.findByTestId("files-location-dropdown-content");
+    fireEvent.click(menu.querySelector('[data-testid="server-folder-row-sf_shared"] button')!);
+
+    expect(useAllFilesMock).toHaveBeenLastCalledWith(
+      "conv_classic_null_root",
+      { enabled: true },
+      "server:sf_shared",
+    );
+  });
 });

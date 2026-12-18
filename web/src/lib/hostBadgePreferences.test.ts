@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Host } from "@/hooks/useHosts";
 import { patchHostColor, readHostColorPreferences } from "./hostColorPreferences";
-import { resolveHostBadge } from "./hostColors";
+import { hostDisplayName, resolveHostBadge } from "./hostColors";
 import {
   HOST_BADGES_STORAGE_KEY,
   isHostBadgeCustomized,
@@ -21,12 +21,13 @@ vi.mock("./userPreferencesSync", async (importOriginal) => {
   };
 });
 
-function makeHost(host_id: string, name: string): Host {
+function makeHost(host_id: string, name: string, sandbox_provider: string | null = null): Host {
   return {
     host_id,
     name,
     owner: "alice",
     status: "online",
+    sandbox_provider,
   };
 }
 
@@ -97,5 +98,31 @@ describe("hostBadgePreferences", () => {
     });
     expect(updatedB.pattern).toBe("solid");
     expect(updatedB.isAutoPattern).toBe(true);
+  });
+
+  it("rotates automatic patterns when sandbox hosts share a provider display label", () => {
+    const hosts = [
+      makeHost("sandbox-a", "worker-alpha", "modal"),
+      makeHost("sandbox-b", "worker-beta", "modal"),
+    ];
+
+    const badgeA = resolveHostBadge(
+      "sandbox-a",
+      hostDisplayName("sandbox-a", hosts[0]),
+      hosts,
+      {},
+      {},
+    );
+    const badgeB = resolveHostBadge(
+      "sandbox-b",
+      hostDisplayName("sandbox-b", hosts[1]),
+      hosts,
+      {},
+      {},
+    );
+
+    expect(badgeA.color.key).toBe(badgeB.color.key);
+    expect(badgeA.pattern).toBe("solid");
+    expect(badgeB.pattern).toBe("dashed");
   });
 });

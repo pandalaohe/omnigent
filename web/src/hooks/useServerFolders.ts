@@ -49,12 +49,9 @@ export interface UpdateServerFolderSettingsInput {
 }
 
 export class ServerFolderRevisionConflictError extends Error {
-  readonly currentRevision: number | null;
-
-  constructor(message: string, currentRevision: number | null = null) {
+  constructor(message: string) {
     super(message);
     this.name = "ServerFolderRevisionConflictError";
-    this.currentRevision = currentRevision;
   }
 }
 
@@ -121,22 +118,13 @@ export async function updateServerFolderSettings(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   });
-  if (res.status === 409) {
-    const body = (await res.json().catch(() => null)) as {
-      detail?: { message?: string; revision?: number; current_revision?: number } | string;
-    } | null;
-    const detail = body?.detail;
-    const message =
-      typeof detail === "string"
-        ? detail
-        : (detail?.message ?? "Shared folder settings changed concurrently.");
-    const revision =
-      typeof detail === "object" && detail !== null
-        ? (detail.current_revision ?? detail.revision ?? null)
-        : null;
-    throw new ServerFolderRevisionConflictError(message, revision);
+  if (!res.ok) {
+    const apiError = await apiErrorFromResponse(res);
+    if (res.status === 409) {
+      throw new ServerFolderRevisionConflictError(apiError.message);
+    }
+    throw apiError;
   }
-  if (!res.ok) throw await apiErrorFromResponse(res);
   return (await res.json()) as ServerFolderSettings;
 }
 

@@ -22,6 +22,7 @@ import type { Node } from "@tiptap/pm/model";
 import type { Comment } from "@/hooks/useComments";
 import type { ActiveSelection } from "./codeViewerHelpers";
 import { useCanEdit } from "@/hooks/usePermissions";
+import { isServerFolderPath } from "@/lib/serverFolderPaths";
 import { useSessionActive } from "@/hooks/useWorkspaceChangedFiles";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
 import { useFileViewer } from "./FileViewerContext";
@@ -72,6 +73,8 @@ interface MarkdownRichTextViewerProps {
   content: string;
   conversationId: string;
   path: string;
+  /** Callers may narrow editability (for example server-folder read-only views). */
+  canEdit?: boolean;
   isSettled: boolean;
   /**
    * Server returned only a prefix of a large file. Editing is disabled
@@ -98,6 +101,7 @@ export function MarkdownRichTextViewer({
   content,
   conversationId,
   path,
+  canEdit: canEditProp,
   isSettled,
   truncated = false,
   onDirtyChange,
@@ -110,8 +114,9 @@ export function MarkdownRichTextViewer({
   searchInputRef,
   onOrphansChange,
 }: MarkdownRichTextViewerProps) {
-  // A truncated buffer must never be editable, regardless of permission.
-  const canEdit = useCanEdit(conversationId) && !truncated;
+  // A truncated buffer or server shared folder must never be editable.
+  const hookCanEdit = useCanEdit(conversationId);
+  const canEdit = !isServerFolderPath(path) && !truncated && (canEditProp ?? hookCanEdit);
 
   // True while the owning session's agent turn is in flight — used to warn
   // before edits that would be overwritten by the agent's next write.

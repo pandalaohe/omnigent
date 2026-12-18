@@ -56,7 +56,7 @@ export function ServerFolderSettingsDialog({
   const [alias, setAlias] = useState("");
   const [hostAccess, setHostAccess] = useState<Record<string, ServerFolderAccess>>({});
   const [otherHosts, setOtherHosts] = useState<ServerFolderAccess>("none");
-  const [conflictRevision, setConflictRevision] = useState<number | null>(null);
+  const [conflictMessage, setConflictMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
@@ -65,14 +65,14 @@ export function ServerFolderSettingsDialog({
     setAlias(data.alias);
     setHostAccess(data.hosts);
     setOtherHosts(data.other_hosts);
-    setConflictRevision(null);
+    setConflictMessage(null);
     setErrorMessage(null);
   }, [settingsQuery.data, open]);
 
   const handleSave = async () => {
     const loaded = settingsQuery.data;
     if (!loaded) return;
-    setConflictRevision(null);
+    setConflictMessage(null);
     setErrorMessage(null);
     try {
       await updateMutation.mutateAsync({
@@ -84,7 +84,7 @@ export function ServerFolderSettingsDialog({
       onOpenChange(false);
     } catch (error) {
       if (error instanceof ServerFolderRevisionConflictError) {
-        setConflictRevision(error.currentRevision ?? loaded.revision + 1);
+        setConflictMessage(error.message);
       } else {
         setErrorMessage(error instanceof Error ? error.message : String(error));
       }
@@ -226,12 +226,15 @@ export function ServerFolderSettingsDialog({
               </div>
             </div>
 
-            {conflictRevision !== null && (
+            {conflictMessage !== null && (
               <div
                 role="alert"
                 className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/50 bg-warning/10 px-2.5 py-2 text-xs text-foreground"
               >
-                <span>{interfaceText("serverFolderConflict", { revision: conflictRevision })}</span>
+                <span>
+                  {interfaceText("serverFolderConflict")}
+                  {conflictMessage ? ` (${conflictMessage})` : ""}
+                </span>
                 <Button
                   type="button"
                   variant="outline"

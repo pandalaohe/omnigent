@@ -542,8 +542,8 @@ function sessionCollabSyncValue(value: unknown): unknown {
 
 function isShallowMergeNamespace(
   namespace: UserPreferenceNamespace,
-): namespace is "host_badges" | "file_browser" {
-  return namespace === "host_badges" || namespace === "file_browser";
+): namespace is "host_colors" | "host_badges" | "file_browser" {
+  return namespace === "host_colors" || namespace === "host_badges" || namespace === "file_browser";
 }
 
 function asPlainRecord(value: unknown): Record<string, unknown> {

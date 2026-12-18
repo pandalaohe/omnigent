@@ -390,9 +390,9 @@ export const FilesPanel = memo(function FilesPanel({
   const activeTreePath = activeFileTreePath(activeFilePath, locationParam, workspaceRoot);
 
   const navigateTo = useCallback(
-    (absolutePath: string) => {
+    (absolutePath: string | null) => {
       setBrowseError(null);
-      const next = absolutePath === workspaceRoot ? null : absolutePath;
+      const next = absolutePath === null || absolutePath === workspaceRoot ? null : absolutePath;
       if (conversationId) {
         if (next === null) browseLocationCache.delete(conversationId);
         else browseLocationCache.set(conversationId, next);
@@ -640,7 +640,7 @@ export const FilesPanel = memo(function FilesPanel({
       {/* Header — single row: [workingDir] [copy] [refresh] [close?] [open in] */}
       <div className="flex h-11 shrink-0 items-center gap-[2px] px-2">
         {flatView && <h2 className="shrink-0 pl-1 font-medium text-ui">Changes</h2>}
-        {!flatView && workingDir && workspaceRoot && (
+        {!flatView && (
           <>
             <FilesLocationDropdown
               variant="classic"
@@ -650,16 +650,18 @@ export const FilesPanel = memo(function FilesPanel({
               canBrowseOutside={canBrowseOutside}
               onSelectLocation={(next) => navigateTo(next ?? workspaceRoot)}
             />
-            <BrowseLocationBar
-              current={workingDir}
-              workspace={workspaceRoot}
-              hostId={session?.hostId ?? null}
-              canBrowseOutside={canBrowseOutside}
-              reach={envQuery.data?.reachable ?? null}
-              onNavigate={navigateTo}
-              onOpenPath={openTypedPath}
-              error={locationError}
-            />
+            {workingDir && workspaceRoot && (
+              <BrowseLocationBar
+                current={workingDir}
+                workspace={workspaceRoot}
+                hostId={session?.hostId ?? null}
+                canBrowseOutside={canBrowseOutside}
+                reach={envQuery.data?.reachable ?? null}
+                onNavigate={navigateTo}
+                onOpenPath={openTypedPath}
+                error={locationError}
+              />
+            )}
           </>
         )}
         {servedFromHost && (

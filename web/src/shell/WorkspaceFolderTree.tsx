@@ -13,6 +13,7 @@ import {
   useWorkspaceServeable,
   workspaceFolderListingQuery,
 } from "@/hooks/useWorkspaceChangedFiles";
+import { isServerFolderPath } from "@/lib/serverFolderPaths";
 import { folderTreePath, revealedFolders } from "./breadcrumbPaths";
 import { visibleTreeRow } from "./folderTreeSync";
 import { SingleSelection } from "./fileTree/treeSelection";
@@ -35,19 +36,20 @@ interface WorkspaceFolderTreeProps {
 /** Loads the folders down to the revealed entry, then shows the tree. */
 export function WorkspaceFolderTree(props: WorkspaceFolderTreeProps) {
   const { conversationId, folder, revealPath } = props;
+  const isServerFolder = isServerFolderPath(folder);
   const serveable = useWorkspaceServeable(conversationId);
   const folders = useMemo(() => revealedFolders(revealPath), [revealPath]);
   const listings = useQueries({
     queries: folders.map((subfolder) => ({
       ...workspaceFolderListingQuery(conversationId, subfolder, folder),
-      enabled: serveable !== false,
+      enabled: isServerFolder || serveable !== false,
     })),
   });
   // A failed refetch keeps its data, so only a listing never loaded fails the tree.
   const failed = listings.filter((listing) => listing.isError && listing.data === undefined);
   const showLoading = useDelayedFlag(listings.some((listing) => listing.isPending));
 
-  if (serveable === false) {
+  if (!isServerFolder && serveable === false) {
     return <TreeMessage>The workspace is offline. Files will show when it reconnects.</TreeMessage>;
   }
   if (failed.length > 0) {

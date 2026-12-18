@@ -8,7 +8,11 @@ import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover"
 import { useHostBadgePreferences } from "@/hooks/useHostBadgePreferences";
 import { useHostColorPreferences } from "@/hooks/useHostColorPreferences";
 import { useOptionalHosts } from "@/hooks/useHosts";
-import { useServerFolders, type ServerFolderAccess } from "@/hooks/useServerFolders";
+import {
+  useServerFolders,
+  type ServerFolderAccess,
+  type ServerFolderSummary,
+} from "@/hooks/useServerFolders";
 import {
   addFavorite,
   defaultAliasForPath,
@@ -31,6 +35,10 @@ import { breadcrumbSegments, workspaceFolderName } from "@/shell/breadcrumbPaths
 
 import { LocationTooltip } from "./LocationTooltip";
 import { ServerFolderSettingsDialog } from "./ServerFolderSettingsDialog";
+
+function effectiveServerAccess(folder: ServerFolderSummary): ServerFolderAccess | null {
+  return folder.host_access ?? folder.other_hosts;
+}
 
 function serverAccessLabel(access: ServerFolderAccess | null): string {
   switch (access) {
@@ -147,12 +155,12 @@ export function FilesLocationDropdown({
     : (browsed ?? workspaceRoot ?? triggerLabel);
 
   const tooltipHostLine = activeServerPath
-    ? interfaceText("locationServerSource")
+    ? `${interfaceText("locationServerSource")} · ${currentHostName}`
     : interfaceText("locationHostLine", { host: currentHostName });
 
   const tooltipAccessLine = activeServerFolder
     ? interfaceText("locationHostAccessLine", {
-        access: serverAccessLabel(activeServerFolder.host_access),
+        access: serverAccessLabel(effectiveServerAccess(activeServerFolder)),
       })
     : null;
 
@@ -286,9 +294,11 @@ export function FilesLocationDropdown({
           className="max-h-[70vh] w-72 max-w-[calc(100vw-24px)] overflow-y-auto p-1.5 text-sm"
         >
           {/* Group 1: Current session */}
-          <div className="px-2 py-1 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
-            {interfaceText("locationCurrentSession")}
-          </div>
+          {(workspaceRoot || browsedHostFolder) && (
+            <div className="px-2 py-1 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
+              {interfaceText("locationCurrentSession")}
+            </div>
+          )}
           {workspaceRoot ? (
             <div className="rounded-md px-1.5 py-1 hover:bg-muted/60">
               <div className="flex items-center gap-1.5">
@@ -403,7 +413,12 @@ export function FilesLocationDropdown({
           ) : null}
 
           {/* Group 2: Favorites grouped per host */}
-          <div className="mt-2 border-t border-border pt-1.5 px-2 py-1 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
+          <div
+            className={cn(
+              "px-2 py-1 text-[11px] font-medium tracking-wide text-muted-foreground uppercase",
+              (workspaceRoot || browsedHostFolder) && "mt-2 border-t border-border pt-1.5",
+            )}
+          >
             {interfaceText("locationFavorites")}
           </div>
           {favoriteGroups.length === 0 ? (
@@ -535,7 +550,8 @@ export function FilesLocationDropdown({
                 const targetPath = formatServerFolderPath(folder.id);
                 const selected =
                   activeServerPath?.folderId === folder.id && !activeServerPath.relativePath;
-                const accessText = serverAccessLabel(folder.host_access);
+                const rowAccess = effectiveServerAccess(folder);
+                const accessText = serverAccessLabel(rowAccess);
                 return (
                   <div
                     key={folder.id}
@@ -563,7 +579,7 @@ export function FilesLocationDropdown({
                       <span
                         className={cn(
                           "shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium",
-                          serverAccessClass(folder.host_access),
+                          serverAccessClass(rowAccess),
                         )}
                       >
                         {accessText}

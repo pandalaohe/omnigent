@@ -115,7 +115,12 @@ describe("ServerFolderSettingsDialog", () => {
       )
       .mockResolvedValueOnce(
         Response.json(
-          { detail: { message: "Revision mismatch", current_revision: 5 } },
+          {
+            error: {
+              code: "conflict",
+              message: "Settings revision mismatch for sf_shared: expected 1, current 5",
+            },
+          },
           { status: 409 },
         ),
       )
@@ -136,7 +141,7 @@ describe("ServerFolderSettingsDialog", () => {
     await screen.findByLabelText("Display alias");
     fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(/5/);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/current 5/);
     fireEvent.click(screen.getByRole("button", { name: "Reload" }));
 
     await waitFor(() => expect(screen.getByLabelText("Display alias")).toHaveValue("Newer Alias"));

@@ -2014,7 +2014,7 @@ describe("user preference synchronization", () => {
     );
   });
 
-  it("coalesces host colour picks into one full-map patch with an auto reset", async () => {
+  it("coalesces host colour picks into a per-host delta patch with an auto reset", async () => {
     vi.useFakeTimers();
     const fetcher = vi.fn().mockResolvedValue(new Response(null, { status: 200 }));
     await initializeUserPreferencesSync({ version: 1, settings: {} }, fetcher, "alice");
@@ -2035,26 +2035,27 @@ describe("user preference synchronization", () => {
       }),
     );
 
-    // A pick then a reset of the same host keeps every key in the map, with
-    // the reset as the "auto" tombstone (a shallow merge cannot delete).
+    // A pick then a reset of the same host sends only that host's delta
+    // ("auto" tombstone), leaving sibling keys in local storage untouched.
     patchHostColor("h3", "red");
     patchHostColor("h3", null);
     await vi.advanceTimersByTimeAsync(251);
 
     expect(fetcher.mock.calls.at(-1)?.[1]).toEqual(
       expect.objectContaining({
-        body: JSON.stringify({ value: { h1: "blue", h2: "green", h3: "auto" } }),
+        body: JSON.stringify({ value: { h3: "auto" } }),
       }),
     );
+    expect(readHostColorPreferences()).toEqual({ h1: "blue", h2: "green", h3: "auto" });
   });
 
-  it("never replays an acknowledged host colour after hydration or an account switch", async () => {
+  it("preserves concurrent different-host edits across devices and isolates accounts", async () => {
     vi.useFakeTimers();
     let server: Record<string, string> = {};
     const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
       if (init?.method === "PATCH") {
         server = { ...server, ...(JSON.parse(String(init.body)).value as Record<string, string>) };
-        return new Response(null, { status: 200 });
+        return Response.json({ version: 1, settings: { host_colors: { ...server } } });
       }
       return Response.json({
         user_id: "alice",
@@ -2072,21 +2073,21 @@ describe("user preference synchronization", () => {
       }),
     );
 
-    // Another client changes h1; the next refresh hydrates the new value.
+    // Another device edits h1 concurrently without this device refreshing first;
+    // editing h2 here sends only h2 and hydrates h1: "red" from the PATCH envelope.
     server = { ...server, h1: "red" };
-    await refreshUserPreferencesFromServer();
-    expect(readHostColorPreferences()).toEqual({ h1: "red", h2: "green" });
-
     patchHostColor("h2", "purple");
     await vi.advanceTimersByTimeAsync(251);
     expect(fetcher.mock.calls.at(-1)?.[1]).toEqual(
       expect.objectContaining({
-        body: JSON.stringify({ value: { h1: "red", h2: "purple" } }),
+        body: JSON.stringify({ value: { h2: "purple" } }),
       }),
     );
+    expect(readHostColorPreferences()).toEqual({ h1: "red", h2: "purple" });
 
     // A different account's scope has no colours; the previous account's
     // keys must not ride along with the next edit.
+    server = {};
     await initializeUserPreferencesSync({ version: 1, settings: {} }, fetcher, "bob");
     patchHostColor("h3", "orange");
     await vi.advanceTimersByTimeAsync(251);

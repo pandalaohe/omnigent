@@ -141,6 +141,7 @@ function setupHooks(
 
 function renderEditor(
   props: {
+    path?: string;
     truncated?: boolean;
     onSaveStatusChange?: (s: SaveStatus) => void;
   } = {},
@@ -290,6 +291,15 @@ describe("MonacoCodeEditor read-only / truncated gating", () => {
     // what tells the user editing is disabled to prevent data loss.
     if (banner) expect(screen.getByText(/too large to load fully/)).toBeDefined();
     else expect(screen.queryByText(/too large to load fully/)).toBeNull();
+  });
+
+  it("forces server shared-folder source read-only even with edit permission", async () => {
+    setupHooks({ canEdit: true });
+    renderEditor({ path: "server:sf_shared/docs/guide.md" });
+
+    await waitFor(() => expect(h.editorProps).not.toBeNull());
+    expect(h.editorProps?.options?.readOnly).toBe(true);
+    expect(screen.queryByText(/too large to load fully/)).toBeNull();
   });
 
   it("applies the stored code font weight when Monaco is created", async () => {

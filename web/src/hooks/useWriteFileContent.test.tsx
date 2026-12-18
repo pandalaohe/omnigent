@@ -181,4 +181,22 @@ describe("useWriteFileContent", () => {
     expect(thrown).not.toBeNull();
     expect(thrown!.message).toMatch("403");
   });
+
+  it("refuses to write server shared-folder paths without calling fetch", async () => {
+    const qc = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const { result } = renderHook(() => useWriteFileContent("sess_server"), {
+      wrapper: wrapper(qc),
+    });
+
+    await expect(
+      act(async () => {
+        await result.current.mutateAsync({
+          path: "server:sf_shared/docs/guide.md",
+          content: "blocked",
+        });
+      }),
+    ).rejects.toThrow(/read-only/i);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });

@@ -132,4 +132,31 @@ describe("FilesLocationDropdown", () => {
     ).toBe("Main App");
     expect(screen.getByTestId("browse-location-menu-trigger")).toHaveTextContent("Main App");
   });
+
+  it("falls back to other_hosts access when currentHostId is null and hides empty Current session when workspaceRoot is null", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce(
+      Response.json({
+        object: "list",
+        data: [
+          {
+            id: "sf_shared",
+            object: "server_folder",
+            alias: "Shared Data",
+            abilities: { read: true, write: false, delete: false, manage: false },
+            host_access: null,
+            other_hosts: "read",
+            revision: 1,
+          },
+        ],
+      }),
+    );
+
+    renderDropdown({ currentHostId: null, workspaceRoot: null });
+    fireEvent.click(screen.getByTestId("browse-location-menu-trigger"));
+
+    const menu = await screen.findByTestId("files-location-dropdown-content");
+    expect(within(menu).queryByText("Current session")).toBeNull();
+    const sharedRow = await within(menu).findByTestId("server-folder-row-sf_shared");
+    expect(within(sharedRow).getByText("Read-only")).toBeInTheDocument();
+  });
 });

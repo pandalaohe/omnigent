@@ -542,4 +542,13 @@ describe("MarkdownRichTextViewer truncated guard", () => {
     // Edit mode → no read-only Copy overlay (toolbar handles copy).
     expect(screen.queryByTitle("Copy")).toBeNull();
   });
+
+  it("forces server shared-folder markdown read-only even with edit permission", () => {
+    setupEditHooks();
+    vi.stubGlobal("navigator", { clipboard: { writeText: vi.fn() } });
+
+    renderViewer("# Shared guide", false, "server:sf_shared/docs/guide.md");
+
+    expect(screen.getByTitle("Copy")).toBeDefined();
+  });
 });
