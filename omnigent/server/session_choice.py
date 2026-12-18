@@ -39,6 +39,8 @@ from omnigent.quota_pace import AgentQuota, QuotaTiers, Window, agent_quota
 from omnigent.router_refusal import (
     RouterRefusalInfo,
     format_pool_recovery_message,
+    format_router_refusal_info,
+    parse_ag_third_party_quota,
     parse_router_refusal,
 )
 from omnigent.runtime.instruction_layers import agent_key_for_harness, quota_product_for_harness
@@ -100,10 +102,18 @@ def quota_reset_at(message: str, now: float, *, _check_router: bool = True) -> f
     if (
         _check_router
         and (refusal := parse_router_refusal(message, now=now)) is not None
+        and refusal.is_quota
         and refusal.clears_at is not None
         and 0 < refusal.clears_at - now <= 366 * 86400
     ):
         return refusal.clears_at
+    if (
+        not _check_router
+        and (ag_quota := parse_ag_third_party_quota(message, now=now)) is not None
+        and ag_quota.clears_at is not None
+        and 0 < ag_quota.clears_at - now <= 366 * 86400
+    ):
+        return ag_quota.clears_at
     if message.startswith("[antigravity: ") and message.endswith("]"):
         message = message[len("[antigravity: ") : -1]
     message = re.split(r"terminal output:", message, maxsplit=1, flags=re.IGNORECASE)[0]
@@ -2356,6 +2366,7 @@ def _quota_failure_from_lines(
                         display_pool=display_pool,
                         raw_pool=raw_pool,
                         lines=line_tuple,
+                        refusal=refusal,
                     )
                 return Skipped(
                     link, reason, line.clears_at, pool=pool, raw_pool=raw_pool, lines=line_tuple
@@ -2616,8 +2627,24 @@ def _pool_recovery_skip(
     display_pool: str | None = None,
     raw_pool: str | None = None,
     lines: tuple[tuple[TileLimits, TileLine], ...] = (),
+    refusal: RouterRefusalInfo | None = None,
 ) -> Skipped:
     shown_pool = display_pool or pool
+    if refusal is not None and not refusal.is_quota:
+        message = format_router_refusal_info(
+            replace(
+                refusal,
+                clears_at=clears_at,
+                earliest_candidate=earliest_candidate,
+            ),
+            pool=shown_pool,
+        )
+    else:
+        message = format_pool_recovery_message(
+            pool=shown_pool,
+            clears_at=clears_at,
+            earliest_candidate=earliest_candidate,
+        )
     return Skipped(
         link,
         why,
@@ -2626,11 +2653,7 @@ def _pool_recovery_skip(
         pool=pool,
         display_pool=shown_pool,
         recovery_account=earliest_candidate,
-        message=format_pool_recovery_message(
-            pool=shown_pool,
-            clears_at=clears_at,
-            earliest_candidate=earliest_candidate,
-        ),
+        message=message,
         raw_pool=raw_pool,
         lines=lines,
     )
@@ -3826,6 +3849,7 @@ def pool_block_skip(
             display_pool=(refusal.pool if refusal and refusal.pool else None) or matched_key,
             raw_pool=raw_pool,
             lines=lines,
+            refusal=refusal,
         )
     until = _pool_cooldown(pool, request, cooldowns)
     if until > now and (refusal := request.pool_refusals.get(pool)) is not None:
@@ -3840,6 +3864,7 @@ def pool_block_skip(
             display_pool=display_pool,
             raw_pool=raw_pool,
             lines=lines,
+            refusal=refusal,
         )
     return None
 
@@ -4491,6 +4516,7 @@ class ChoiceState:
             existing.info.earliest_candidate if existing is not None else None
         )
         merged_pool = info.pool or (existing.info.pool if existing is not None else None) or pool
+        use_prior_meta = existing is not None and info.reason is None
         merged = RouterRefusalInfo(
             pool=merged_pool,
             engine=info.engine or (existing.info.engine if existing is not None else None),
@@ -4502,6 +4528,23 @@ class ChoiceState:
             clears_at_local=info.clears_at_local
             or (existing.info.clears_at_local if existing is not None else None),
             earliest_candidate=merged_account,
+            relay_code=(
+                info.relay_code
+                or (existing.info.relay_code if use_prior_meta and existing is not None else None)
+            ),
+            blocker_reasons=(
+                info.blocker_reasons
+                or (
+                    existing.info.blocker_reasons
+                    if use_prior_meta and existing is not None
+                    else ()
+                )
+            ),
+            source=(
+                existing.info.source
+                if info.source == "router" and use_prior_meta and existing is not None
+                else info.source
+            ),
         )
         effective_until = source_until if source_until is not None else expires_at
         prior_until = existing.source_until if existing is not None else 0.0

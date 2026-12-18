@@ -1169,26 +1169,44 @@ async def record_quota_exhaustion(
 
     now = time.time()
     refusal = parse_router_refusal(message, now=now)
-    refusal_until_ts = (
+    resumable_until = (
         refusal.clears_at
         if refusal is not None
+        and (refusal.is_quota or refusal.auto_resumable)
         and refusal.clears_at is not None
         and 0 < refusal.clears_at - now <= 366 * 86400
         else None
     )
+    refusal_until_ts = resumable_until if (refusal is not None and refusal.is_quota) else None
     quota_until = quota_reset_at(message, now)
-    relay_until = relay_reset_at(message, now)
+    relay_until = (
+        None if (refusal is not None and not refusal.is_quota) else relay_reset_at(message, now)
+    )
     limit = provider_limit_error(message, now, context=failure_context)
-    until = refusal_until_ts or quota_until or relay_until or (limit.until if limit else None)
+    until = resumable_until or quota_until or relay_until or (limit.until if limit else None)
     record = choice_record(session)
     pool = record.get("pool") if record else None
     pool = pool if isinstance(pool, str) and pool else None
     reason = provider_billing_refusal(message)
+    if (
+        refusal is not None
+        and not refusal.is_quota
+        and not refusal.auto_resumable
+        and reason is None
+    ):
+        return
     capacity = (
         reason is None
         and until is None
         and session.parent_conversation_id is not None
-        and (refusal is not None or capacity_refusal(message, _check_router=False))
+        and (
+            (
+                refusal is not None
+                and refusal.source != "ag_third_party_quota"
+                and (refusal.is_quota or refusal.auto_resumable)
+            )
+            or (refusal is None and capacity_refusal(message, _check_router=False))
+        )
         and not (limit is not None and from_runner and response_id)
     )
     if not capacity and until is None and reason is None and limit is None:
@@ -1271,6 +1289,7 @@ async def record_quota_exhaustion(
         )
         if (
             refusal is not None
+            and refusal.is_quota
             and refusal.pool is not None
             and reason is None
             and until is not None
@@ -1294,12 +1313,43 @@ async def record_quota_exhaustion(
             else:
                 state.quota_rejections.add(identity)
             return
+        if (
+            refusal is not None
+            and not refusal.is_quota
+            and refusal.auto_resumable
+            and refusal.pool is not None
+            and reason is None
+            and until is not None
+            and pool is not None
+            and ((input_generation is None and attempt is None) or generation_matched_attempt)
+        ):
+            state.record_router_refusal(
+                owner,
+                pool,
+                refusal,
+                host=session.host_id,
+                source="cooldown",
+                source_until=until,
+                observed_at=now,
+                expires_at=until,
+            )
+            return
+        if refusal is not None and not refusal.is_quota and reason is None:
+            return
+        untracked_ag_quota = (
+            refusal is not None
+            and refusal.source == "ag_third_party_quota"
+            and quota_until is not None
+            and reason is None
+            and input_generation is None
+            and attempt is None
+        )
         legacy_quota_until = (
             refusal is None
             and quota_until is not None
             and reason is None
             and (not from_runner or not response_id)
-        )
+        ) or untracked_ag_quota
         if not legacy_quota_until and (not from_runner or not response_id):
             return
         if legacy_quota_until or (input_generation is None and attempt is None):

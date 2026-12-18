@@ -70,7 +70,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias
 from urllib.parse import quote, unquote, urlparse
 
 if TYPE_CHECKING:
@@ -134,6 +134,10 @@ from omnigent.onboarding.acp_auth import (
     classify_permission_options,
 )
 from omnigent.process_logging import current_process_log_path, display_log_path
+from omnigent.router_refusal import (
+    ROUTER_QUOTA_EXHAUSTED_CODE,
+    parse_ag_third_party_quota,
+)
 from omnigent.runner.identity import OMNIGENT_SESSION_ID_ENV_VAR
 from omnigent.runtime.content_resolver import MAX_ATTACHMENT_UPLOAD_BYTES
 from omnigent.runtime.tool_call_deadline import pause_tool_call_deadline
@@ -499,6 +503,14 @@ _AGY_NOTIFICATION_RESUME_GRACE_SECONDS = 10.0
 _AGY_BACKGROUND_SETTLE_GRACE_SECONDS = 3.0
 # agy emits this model transport failure as an assistant message followed by end_turn.
 _AGY_MODEL_NOT_FOUND = "NOT_FOUND (code 404): Requested entity was not found."
+
+
+def _is_agy_third_party_quota_notice(text: str) -> bool:
+    """Return whether an AG ACP warning chunk reports a third-party quota stop."""
+    stripped = text.strip()
+    return stripped.startswith("⚠") and parse_ag_third_party_quota(stripped) is not None
+
+
 # Upper bound for sending a best-effort abort reply to a cancelled agent request.
 _ABORT_REPLY_TIMEOUT_SECONDS = 1.0
 # Upper bound for confirming an Antigravity concurrent ``session/prompt`` steer.
@@ -8460,6 +8472,7 @@ class AcpExecutor(Executor):
             prompt_wait_declined = False
             stop_reason: object = None
             agy_error_notice: TextChunk | None = None
+            agy_error_notice_kind: Literal["model_not_found", "third_party_quota"] | None = None
 
             while True:
                 cancel_deadline = self._cancel_grace_deadline
@@ -8517,6 +8530,16 @@ class AcpExecutor(Executor):
                             if marker_triggered and not self._queue.empty():
                                 prompt_wait_declined = True
                                 continue
+                            if is_agy and parse_ag_third_party_quota(error_msg) is not None:
+                                self._last_session_id = None
+                                self._reset_session_state()
+                                yield ExecutorError(
+                                    message=error_msg,
+                                    retryable=False,
+                                    preserve_session=False,
+                                    code=ROUTER_QUOTA_EXHAUSTED_CODE,
+                                )
+                                return
                             if "Session not found" in error_msg:
                                 self._last_session_id = None
                                 self._reset_session_state()
@@ -8817,17 +8840,26 @@ class AcpExecutor(Executor):
                                     accumulated_text.append(agy_error_notice.text)
                                     yield agy_error_notice
                                     agy_error_notice = None
+                                    agy_error_notice_kind = None
                                 if (
                                     is_agy
                                     and not in_phase2
                                     and not prompt_wait_declined
                                     and notif_session_id == session_id
                                     and update_type == _UPDATE_AGENT_MESSAGE_CHUNK
-                                    and event.text == f"\n⚠ {_AGY_MODEL_NOT_FOUND}\n"
                                 ):
-                                    # Its own prompt response must confirm this warning.
-                                    agy_error_notice = event
-                                    continue
+                                    if event.text == f"\n⚠ {_AGY_MODEL_NOT_FOUND}\n":
+                                        # Its own prompt response must confirm this warning.
+                                        agy_error_notice = event
+                                        agy_error_notice_kind = "model_not_found"
+                                        continue
+                                    if (
+                                        not accumulated_text or event.text.startswith("\n")
+                                    ) and _is_agy_third_party_quota_notice(event.text):
+                                        # Its own prompt response must confirm this warning.
+                                        agy_error_notice = event
+                                        agy_error_notice_kind = "third_party_quota"
+                                        continue
                                 accumulated_text.append(event.text)
                             yield event
                         if prompt_result is not None:
@@ -8997,6 +9029,18 @@ class AcpExecutor(Executor):
                 self._turn_cancel_event = None
             if self._turn_wake_event is wake_event:
                 self._turn_wake_event = None
+
+        if agy_error_notice_kind == "third_party_quota" and agy_error_notice is not None:
+            self._last_session_id = None
+            self._reset_session_state()
+            yield ExecutorError(
+                message=agy_error_notice.text.strip(),
+                retryable=False,
+                usage=usage,
+                preserve_session=False,
+                code=ROUTER_QUOTA_EXHAUSTED_CODE,
+            )
+            return
 
         yield ExecutorError(
             message=_AGY_MODEL_NOT_FOUND,

@@ -3,7 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
 import { CatalogModelField } from "@/components/CatalogModelField";
 import type { Host } from "@/hooks/useHosts";
-import { formatPoolQuotaRecoveryText } from "@/lib/poolRecoveryText";
+import { formatBlockedPoolMessage } from "@/lib/poolRecoveryText";
 import { CHOICE_SELECT } from "./ChoiceLinkEditor";
 import {
   choiceRequest,
@@ -215,11 +215,13 @@ export function ChoiceCandidateCheck({
               (data.check.reason === "pool_unavailable" ||
                 data.check.clearsAt != null ||
                 data.check.message != null)
-                ? formatPoolQuotaRecoveryText({
+                ? (formatBlockedPoolMessage({
+                    reason: data.check.reason,
                     pool: data.check.pool,
                     clearsAt: data.check.clearsAt,
                     recoveryAccount: data.check.recoveryAccount,
-                  })
+                    message: data.check.message,
+                  }) ?? "Blocked")
                 : `${
                     data.check.state === "passes_checks"
                       ? "Passes current checks"

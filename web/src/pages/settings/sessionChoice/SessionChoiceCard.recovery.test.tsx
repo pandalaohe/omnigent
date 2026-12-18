@@ -55,4 +55,37 @@ describe("SessionChoiceCard skipped pool recovery", () => {
     expect(zhText).toContain("可用额度已用完");
     expect(zhText).toContain("恢复");
   });
+
+  it("keeps non-quota busy messages verbatim instead of replacing with quota wording", () => {
+    const clearsAt = Date.UTC(2026, 11, 18, 6, 9, 34) / 1000;
+    const labels = {
+      "omnigent.session_choice": JSON.stringify({
+        agent: "agent-1",
+        model: "gpt-5.4",
+        pool: "codex",
+        work_type: "work",
+        reason: "Selected alternate pool.",
+        skipped: [
+          {
+            link: { agent: "agent-0", model: "gpt-5.4" },
+            why: "pool_unavailable",
+            until: clearsAt,
+            clears_at: clearsAt,
+            pool: "codex",
+            recoveryAccount: "route-a",
+            message:
+              "Upstream codex busy; retry at 2026-12-18 14:09 (2026-12-18T06:09:34Z, route-a).",
+          },
+        ],
+      }),
+    };
+
+    mockState.language = "zh-CN";
+    render(<SessionChoiceCard labels={labels} agentName="Codex agent" />);
+    fireEvent.click(screen.getByRole("button"));
+    const zhText = document.body.textContent ?? "";
+    expect(zhText).toContain("Upstream codex busy; retry at");
+    expect(zhText).not.toContain("可用额度已用完");
+    expect(zhText.toLowerCase()).not.toContain("quota is used up");
+  });
 });

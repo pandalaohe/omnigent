@@ -7924,7 +7924,7 @@ def _last_task_error_from_labels(labels: Mapping[str, str]) -> dict[str, str] | 
     raw_error_message = labels.get(_LAST_TASK_ERROR_MESSAGE_LABEL_KEY)
     if raw_error_code and raw_error_message:
         from omnigent.router_refusal import (
-            ROUTER_QUOTA_EXHAUSTED_CODE,
+            ROUTER_REFUSAL_ERROR_CODES,
             sanitize_router_error_fields,
         )
         from omnigent.runner.launch_failure import turn_error_display_message
@@ -7932,7 +7932,7 @@ def _last_task_error_from_labels(labels: Mapping[str, str]) -> dict[str, str] | 
         classified = classify_native_turn_error(raw_error_code, raw_error_message)
         message = (
             turn_error_display_message(classified, raw_error_message)
-            if classified == ROUTER_QUOTA_EXHAUSTED_CODE
+            if classified in ROUTER_REFUSAL_ERROR_CODES
             else raw_error_message
         )
         error: dict[str, str] = {

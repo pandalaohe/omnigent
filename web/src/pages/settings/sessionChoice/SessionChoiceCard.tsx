@@ -1,5 +1,5 @@
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { formatPoolQuotaRecoveryText, sanitizeRouterRefusalMessage } from "@/lib/poolRecoveryText";
+import { formatBlockedPoolMessage, sanitizeRouterRefusalMessage } from "@/lib/poolRecoveryText";
 
 interface ChoiceRecord {
   agent: string;
@@ -163,15 +163,17 @@ export function SessionChoiceCard({
           <div className="space-y-2 border-t border-border pt-2">
             <h4 className="text-xs font-medium">Skipped links</h4>
             {record.skipped.map((item, index) => {
-              const isQuotaSkip =
+              const isBlockedSummary =
                 item.why === "pool_unavailable" ||
                 item.clears_at != null ||
                 (item.message != null && (item.why === "exhausted" || item.why === "cooldown"));
-              const recoverySummary = isQuotaSkip
-                ? formatPoolQuotaRecoveryText({
+              const recoverySummary = isBlockedSummary
+                ? formatBlockedPoolMessage({
+                    reason: item.why,
                     pool: item.pool,
                     clearsAt: item.clears_at,
                     recoveryAccount: item.recoveryAccount,
+                    message: item.message,
                   })
                 : null;
               return (

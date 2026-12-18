@@ -109,6 +109,7 @@ from omnigent.native.native_coding_agents import (
 )
 from omnigent.router_refusal import (
     format_router_refusal_message,
+    parse_router_refusal,
     sanitize_router_error_fields,
 )
 from omnigent.runner import native as _native
@@ -7161,6 +7162,14 @@ def create_runner_app(
         event: _JsonObject = {"type": "session.status", "status": status}
         if error is not None:
             event["error"] = error
+        if (
+            status == "failed"
+            and source_error is not None
+            and isinstance(raw_msg := source_error.get("message"), str)
+            and raw_msg != (error or {}).get("message")
+            and parse_router_refusal(raw_msg) is not None
+        ):
+            event["failure_detail"] = raw_msg
         if response_id is not None:
             # Name the turn this edge closes. The web UI already rendered the
             # response's own terminal error; the id lets it recognise this edge

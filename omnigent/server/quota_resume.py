@@ -17,7 +17,11 @@ from uuid import NAMESPACE_URL, uuid5
 from starlette.datastructures import Headers
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
-from omnigent.router_refusal import parse_router_refusal
+from omnigent.router_refusal import (
+    ROUTER_QUOTA_EXHAUSTED_CODE,
+    ROUTER_UPSTREAM_BUSY_CODE,
+    parse_router_refusal,
+)
 from omnigent.server.schemas import ErrorDetail, SessionEventInput
 from omnigent.server.session_choice import quota_reset_at
 from omnigent.stores.conversation_store import ConversationLabelConditionFailed, LabelGroupChange
@@ -38,13 +42,28 @@ CONTINUE = (
     "in this conversation. Check the current worktree and any recorded tool results before "
     "acting. Preserve completed work and existing approval requirements."
 )
+CONTINUE_BUSY = (
+    "[System: upstream retry window open] Continue the interrupted task from the last confirmed "
+    "step in this conversation. Check the current worktree and any recorded tool results before "
+    "acting. Preserve completed work and existing approval requirements."
+)
 _log = logging.getLogger(__name__)
 _PLAN_LIMIT = re.compile(
     r"\b(?:hit (?:your|the) (?:usage )?limit|usage limit (?:reached|exceeded))\b", re.I
 )
-_AG_HARNESSES = frozenset({"antigravity-native", "antigravity-acp"})
-_ROUTER_ENGINE = {"codex-native": "codex", **dict.fromkeys(_AG_HARNESSES, "ag")}
-_LIMIT_CODES = frozenset({"budget_exhausted", "rate_limit_exceeded", "router_quota_exhausted"})
+_AG_HARNESSES = frozenset({"antigravity-native", "antigravity-acp", "ag-acp"})
+_ROUTER_ENGINES = {
+    "codex-native": frozenset({"codex", "cx"}),
+    **dict.fromkeys(_AG_HARNESSES, frozenset({"ag"})),
+}
+_LIMIT_CODES = frozenset(
+    {
+        "budget_exhausted",
+        "rate_limit_exceeded",
+        ROUTER_QUOTA_EXHAUSTED_CODE,
+        ROUTER_UPSTREAM_BUSY_CODE,
+    }
+)
 _PROOF_MAX_AGE_S = 300
 _RECOVERY_SWEEP_S = 120
 
@@ -52,6 +71,19 @@ _RECOVERY_SWEEP_S = 120
 @dataclass(frozen=True)
 class Limit:
     reset_at: int | None
+    reason: Literal["quota", "busy"] = "quota"
+
+
+def _normalized_pool_leaf(pool: str | None, engines: frozenset[str]) -> str | None:
+    if not pool:
+        return None
+    lowered = pool.casefold()
+    for engine in engines:
+        prefix = f"{engine}:"
+        if lowered.startswith(prefix):
+            lowered = lowered.removeprefix(prefix)
+            break
+    return lowered.split("/")[-1]
 
 
 def classify_limit(
@@ -60,22 +92,36 @@ def classify_limit(
     """Take timing from the same refusal. A generic rate limit cannot time a wake."""
     router = parse_router_refusal(text, now=now)
     if router is not None:
-        route_match = router.engine == _ROUTER_ENGINE.get(harness or "") and (
-            router.engine is not None
+        if router.source == "ag_third_party_quota":
+            if (harness or "") not in _AG_HARNESSES:
+                return None
+            reset = router.clears_at
+            if reset is not None and now < reset:
+                return Limit(math.ceil(reset), reason="quota")
+            return Limit(None, reason="quota")
+        if not router.is_quota and not router.auto_resumable:
+            return None
+        reason: Literal["quota", "busy"] = "quota" if router.is_quota else "busy"
+        expected_engines = _ROUTER_ENGINES.get(harness or "", frozenset())
+        engine_match = router.engine is not None and router.engine in expected_engines
+        route_match = (
+            engine_match
             and router.pool is not None
-            and pool is not None
-            and pool.casefold().removeprefix(f"{router.engine}:").split("/")[-1]
-            == router.pool.casefold()
+            and _normalized_pool_leaf(pool, expected_engines) == router.pool.casefold()
         )
         reset = router.clears_at
-        if route_match and router.quota_windows and reset is not None and now < reset:
-            return Limit(math.ceil(reset))
-        return Limit(None)
+        has_window_or_busy = bool(router.quota_windows) if router.is_quota else True
+        if route_match and has_window_or_busy and reset is not None and now < reset:
+            return Limit(math.ceil(reset), reason=reason)
+        return Limit(None, reason=reason)
     reset = quota_reset_at(text, now, _check_router=False)
     if reset is not None and harness in _AG_HARNESSES | {"claude-native"}:
-        return Limit(math.ceil(reset))
+        return Limit(math.ceil(reset), reason="quota")
     if code in _LIMIT_CODES or _PLAN_LIMIT.search(text):
-        return Limit(None)
+        return Limit(
+            None,
+            reason="busy" if code == ROUTER_UPSTREAM_BUSY_CODE else "quota",
+        )
     return None
 
 
@@ -89,28 +135,32 @@ class QuotaCut:
     position: int | None
     owner: str
     observed_ms: int
+    reason: Literal["quota", "busy"] = "quota"
 
     def encode(self) -> str:
-        return json.dumps(
-            [
-                self.id,
-                self.binding,
-                self.phase,
-                self.reset_at,
-                self.expires_at,
-                self.position,
-                self.owner,
-                self.observed_ms,
-            ],
-            separators=(",", ":"),
-        )
+        items: list[Any] = [
+            self.id,
+            self.binding,
+            self.phase,
+            self.reset_at,
+            self.expires_at,
+            self.position,
+            self.owner,
+            self.observed_ms,
+        ]
+        if self.reason != "quota":
+            items.append(self.reason)
+        return json.dumps(items, separators=(",", ":"))
 
     @staticmethod
     def read(raw: str | None) -> QuotaCut | None:
         if not raw:
             return None
         try:
-            cut = QuotaCut(*json.loads(raw))
+            payload = json.loads(raw)
+            if not isinstance(payload, list) or len(payload) not in {8, 9}:
+                return None
+            cut = QuotaCut(*payload)
             if (
                 re.fullmatch(r"[0-9a-f]{32}", cut.id)
                 and isinstance(cut.binding, str)
@@ -120,6 +170,7 @@ class QuotaCut:
                 and (cut.position is None or type(cut.position) is int)
                 and isinstance(cut.owner, str)
                 and type(cut.observed_ms) is int
+                and cut.reason in {"quota", "busy"}
             ):
                 return cut
         except (TypeError, ValueError):
@@ -133,11 +184,23 @@ class QuotaCut:
             else None
         )
         if self.phase == "waiting":
+            if self.reason == "busy":
+                return (
+                    WAITING_CODE,
+                    f"Waiting for the upstream route to clear at {when}. "
+                    "This session will continue once.",
+                )
             return (
                 WAITING_CODE,
                 f"Waiting for quota to reset at {when}. This session will continue once.",
             )
         if self.phase == "parent":
+            if self.reason == "busy":
+                return HANDOFF_CODE, (
+                    f"Upstream busy stop handed to the parent. Expected retry: {when}."
+                    if when
+                    else "Upstream busy stop handed to the parent. The retry time is unknown."
+                )
             return HANDOFF_CODE, (
                 f"Quota stop handed to the parent. Expected reset: {when}."
                 if when
@@ -147,6 +210,12 @@ class QuotaCut:
             return ATTENTION_CODE, "Automatic continuation cancelled."
         if self.phase == "claimed":
             return ATTENTION_CODE, "The continuation input has been claimed for delivery."
+        if self.reason == "busy":
+            return ATTENTION_CODE, (
+                f"Upstream busy stop needs attention. Expected retry: {when}."
+                if when
+                else "Upstream busy stop needs attention. The retry time is unknown."
+            )
         return ATTENTION_CODE, (
             f"Quota stop needs attention. Expected reset: {when}."
             if when
@@ -295,8 +364,10 @@ class QuotaResumes:
         self.store = store
         self.timers: dict[tuple[int, str], asyncio.Task[None]] = {}
         self.backstop: asyncio.Task[None] | None = None
+        self._app: Any = None
 
     async def start(self, app: Any) -> None:
+        self._app = app
         await self.recover_waits(app)
         self.backstop = asyncio.create_task(self._sweep(app), name="quota-wait-recovery")
 
@@ -354,7 +425,7 @@ class QuotaResumes:
         if limit is None or not _restorable(conv):
             return None
         if not allow_reset:
-            limit = Limit(None)
+            limit = replace(limit, reset_at=None)
         cut_id = uuid5(NAMESPACE_URL, f"quota-reset:{conv.id}:{turn_id}").hex
         raw = conv.labels.get(LABEL)
         previous = QuotaCut.read(raw)
@@ -406,6 +477,7 @@ class QuotaResumes:
             conv.next_position,
             _owner_fingerprint(owner),
             int(observed_at * 1000),
+            limit.reason,
         )
         current = await asyncio.to_thread(self.store.get_conversation, conv.id)
         if (
@@ -487,6 +559,7 @@ class QuotaResumes:
             await self._expire(sid, cut)
             return False
         if existing is None and cut.phase == "waiting":
+            continue_text = CONTINUE_BUSY if cut.reason == "busy" else CONTINUE
             try:
                 await inputs.enqueue(
                     sid,
@@ -494,7 +567,7 @@ class QuotaResumes:
                         type="message",
                         data={
                             "role": "user",
-                            "content": [{"type": "input_text", "text": CONTINUE}],
+                            "content": [{"type": "input_text", "text": continue_text}],
                             "stable_id": cut.id,
                         },
                     ),
@@ -547,7 +620,10 @@ class QuotaResumes:
                     ErrorDetail(
                         code=ATTENTION_CODE,
                         message=(
-                            "Quota continuation could not be delivered. Check this session "
+                            "Upstream retry continuation could not be delivered. "
+                            "Check this session to continue."
+                            if current.reason == "busy"
+                            else "Quota continuation could not be delivered. Check this session "
                             "to continue."
                         ),
                     ),

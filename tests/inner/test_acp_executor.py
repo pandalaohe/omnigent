@@ -7617,6 +7617,149 @@ async def test_agy_model_not_found_warning_classifies_turn_failure(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chunk_sequence", "should_fail"),
+    [
+        (("⚠ Third-party quota reached. Please try again later. Resets in 2h15m",), True),
+        (("\n⚠ Third-party quota reached. Please try again later. Resets in 2h15m\n",), True),
+        (
+            (
+                "Working on it.\n",
+                "\n⚠ Third-party quota reached. Please try again later. Resets in 2h15m\n",
+            ),
+            True,
+        ),
+        (
+            (
+                "\n⚠ Third-party quota reached. Please try again later. Resets in 2h15m\n",
+                "Generation continued.",
+            ),
+            False,
+        ),
+        (
+            (
+                "The error was: ",
+                "⚠ Third-party quota reached. Please try again later. Resets in 2h15m",
+            ),
+            False,
+        ),
+    ],
+)
+async def test_agy_third_party_quota_banner_forces_repick_without_retry(
+    chunk_sequence: tuple[str, ...],
+    should_fail: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(acp_executor_module, "_AGY_BACKGROUND_SETTLE_GRACE_SECONDS", 0.0)
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio", omnigent_mcp=False))
+    stdout = asyncio.StreamReader()
+    ex._proc = Mock(returncode=None, stdout=stdout)
+    ex._stdout_eof_event = asyncio.Event()
+    ex._initialized = True
+    ex._session_id = "s1"
+    ex._last_session_id = "s1"
+    ex._reader_task = asyncio.create_task(ex._read_stdout())
+
+    def feed(frame: dict[str, object]) -> None:
+        stdout.feed_data((json.dumps(frame) + "\n").encode())
+
+    async def send(message: dict[str, object]) -> None:
+        if message.get("method") != "session/prompt":
+            return
+        for chunk in chunk_sequence:
+            feed(
+                _acp_update_frame(
+                    "s1",
+                    {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": chunk},
+                    },
+                )
+            )
+        feed(
+            {
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {"stopReason": "end_turn", "usage": {"inputTokens": 5}},
+            }
+        )
+
+    ex._send = send  # type: ignore[assignment]
+    events: list[ExecutorEvent] = []
+    try:
+        async for event in ex.run_turn([{"role": "user", "content": "Continue"}], [], ""):
+            events.append(event)
+    finally:
+        stdout.feed_eof()
+        await ex._reader_task
+
+    terminal = events[-1]
+    if should_fail:
+        assert isinstance(terminal, ExecutorError)
+        assert terminal.code == "router_quota_exhausted"
+        assert terminal.retryable is False
+        assert terminal.preserve_session is False
+        assert "Third-party quota reached" in terminal.message
+        assert ex._session_id is None
+        assert ex._last_session_id is None
+    else:
+        assert isinstance(terminal, TurnComplete)
+        assert ex._session_id == "s1"
+
+
+@pytest.mark.asyncio
+async def test_agy_third_party_quota_jsonrpc_error_resets_session_without_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(acp_executor_module, "_AGY_BACKGROUND_SETTLE_GRACE_SECONDS", 0.0)
+    ex = AcpExecutor(AcpAgentConfig(command="agy acp --stdio", omnigent_mcp=False))
+    stdout = asyncio.StreamReader()
+    ex._proc = Mock(returncode=None, stdout=stdout)
+    ex._stdout_eof_event = asyncio.Event()
+    ex._initialized = True
+    ex._session_id = "s1"
+    ex._last_session_id = "s1"
+    ex._reader_task = asyncio.create_task(ex._read_stdout())
+
+    async def send(message: dict[str, object]) -> None:
+        if message.get("method") != "session/prompt":
+            return
+        stdout.feed_data(
+            (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": message["id"],
+                        "error": {
+                            "code": -32000,
+                            "message": "⚠ Third-party quota reached. Resets in 45m",
+                        },
+                    }
+                )
+                + "\n"
+            ).encode()
+        )
+
+    ex._send = send  # type: ignore[assignment]
+    events: list[ExecutorEvent] = []
+    try:
+        async for event in ex.run_turn([{"role": "user", "content": "Continue"}], [], ""):
+            events.append(event)
+    finally:
+        stdout.feed_eof()
+        await ex._reader_task
+
+    terminal = events[-1]
+    assert isinstance(terminal, ExecutorError)
+    assert terminal.code == "router_quota_exhausted"
+    assert terminal.retryable is False
+    assert terminal.preserve_session is False
+    assert "Resets in 45m" in terminal.message
+    assert ex._session_id is None
+    assert ex._last_session_id is None
+
+
+@pytest.mark.asyncio
 async def test_agy_post_prompt_background_work_reports_before_turn_settles() -> None:
     """After agy's prompt returns, active background work reports before TurnComplete."""
     clock = _FakeAcpClock()
