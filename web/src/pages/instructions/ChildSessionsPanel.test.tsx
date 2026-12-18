@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as RegistryModule from "@/hooks/useAgentRegistry";
 import type * as AgentLabelsModule from "@/lib/agentLabels";
@@ -139,14 +140,22 @@ afterEach(() => {
 });
 
 function renderChildPanel() {
-  const view = render(<ChildSessionsPanel />);
+  const view = render(
+    <MemoryRouter>
+      <ChildSessionsPanel />
+    </MemoryRouter>,
+  );
   fireEvent.click(screen.getByText("Check-in instructions", { selector: "summary" }));
   return view;
 }
 
 describe("ChildSessionsPanel", () => {
   it("saves quota preferences independently of idle reminders", async () => {
-    render(<ChildSessionsPanel />);
+    render(
+      <MemoryRouter>
+        <ChildSessionsPanel />
+      </MemoryRouter>,
+    );
     const recovery = screen.getByRole("region", { name: "Quota recovery" });
     const report = within(recovery).getByRole("switch", {
       name: "Report quota stops to the parent",
@@ -169,7 +178,11 @@ describe("ChildSessionsPanel", () => {
 
   it("shows a rejected quota save beside the quota controls", async () => {
     acknowledgedPatchMock.mockRejectedValueOnce(new Error("Quota settings were rejected."));
-    render(<ChildSessionsPanel />);
+    render(
+      <MemoryRouter>
+        <ChildSessionsPanel />
+      </MemoryRouter>,
+    );
     const recovery = screen.getByRole("region", { name: "Quota recovery" });
     const hours = within(recovery).getByRole("textbox", { name: "Maximum automatic wait" });
     fireEvent.change(hours, { target: { value: "8" } });

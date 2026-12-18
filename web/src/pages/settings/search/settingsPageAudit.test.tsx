@@ -1261,22 +1261,23 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ],
     ready: ["Tracker", "Bitwarden Secrets Manager"],
     states: { "mcp-services": ["admin"] },
-    inlineActions: [
-      {
-        name: "Bitwarden source configuration form",
-        open: () => userEvent.click(screen.getByRole("button", { name: "Replace" })),
-        witness: { label: "Continue to credential" },
-        close: () => userEvent.click(screen.getByRole("button", { name: "Cancel" })),
-      },
-    ],
     actions: [
       {
         name: "save source credential dialog",
-        open: async () => {
-          await userEvent.click(screen.getByRole("button", { name: "Replace" }));
-          await userEvent.click(screen.getByRole("button", { name: "Continue to credential" }));
-        },
+        prepare: () => userEvent.click(screen.getByRole("button", { name: "Replace" })),
+        open: () => userEvent.click(screen.getByRole("button", { name: "Continue to credential" })),
         witness: "Save source credential",
+      },
+    ],
+    inlineActions: [
+      {
+        name: "Bitwarden source configuration form",
+        open: async () => {
+          const replace = screen.queryByRole("button", { name: "Replace" });
+          if (replace) await userEvent.click(replace);
+        },
+        witness: "Continue to credential",
+        close: () => userEvent.click(screen.getByRole("button", { name: "Cancel" })),
       },
     ],
   },
