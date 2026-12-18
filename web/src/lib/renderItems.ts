@@ -1,5 +1,6 @@
 import type { SentViewingSource } from "./activeViewingTarget";
 import type { McpAppResource } from "./mcpAppResource";
+import type { Summary } from "@/discussion/api";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 import type { PermissionReviewRecord } from "./permissionReview";
 import type { TerminalAccessRequest } from "./terminalAccess";
@@ -139,6 +140,11 @@ export type RenderItem =
       turnElapsedS?: number;
     }
   | { kind: "mcp_app"; itemId: string | null; app: McpAppResource }
+  | {
+      kind: "discussion_summary";
+      itemId: string | null;
+      summary: Summary;
+    }
   | {
       kind: "slash_command";
       itemId: string | null;
@@ -2049,6 +2055,11 @@ function buildAssistantItems(
       continue;
     }
 
+    if (b.type === "discussion_summary") {
+      items.push({ kind: "discussion_summary", itemId: b.ctx.itemId, summary: b.summary });
+      i += 1;
+      continue;
+    }
     if (b.type === "mcp_app") {
       items.push({ kind: "mcp_app", itemId: b.ctx.itemId, app: b.app });
       i += 1;

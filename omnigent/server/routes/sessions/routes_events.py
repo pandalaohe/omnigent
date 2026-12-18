@@ -8202,6 +8202,11 @@ def register_events_routes(
                 "Worktree removal is unresolved; retry deletion after host confirmation",
                 code=ErrorCode.CONFLICT,
             )
+        if (disc_coord := getattr(state, "discussion_coordinator", None)) is not None:
+            owners_for_disc = await _collect_descendant_conversation_ids_paged(
+                conversation_store, session_id
+            )
+            await disc_coord.prepare_starter_delete([session_id, *owners_for_disc])
         await delete_lease.run(_best_effort_stop(session_id, conversation_store, runner_router))
         # Runner-side resource cleanup is best-effort: if the bound
         # runner is offline or unbound, the session must still be

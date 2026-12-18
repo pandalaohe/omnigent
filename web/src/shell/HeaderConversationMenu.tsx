@@ -19,6 +19,7 @@ import {
   MailIcon,
   MailOpenIcon,
   MessageCircleIcon,
+  MessagesSquareIcon,
   PanelsTopLeftIcon,
   PencilIcon,
   PinIcon,
@@ -55,6 +56,8 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { useIsMutating, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import { DiscussionSetupDialog } from "@/discussion/DiscussionSetupDialog";
 import { isIndentedSibling, isSessionPinned } from "@/lib/sessionFamilies";
 import { PIN_WRITE_MUTATION_KEY } from "@/lib/sessionListCache";
 import { canFlagUnread } from "@/lib/sessionMute";
@@ -237,6 +240,12 @@ export function HeaderConversationMenu({
   const currentConversationIdRef = useRef(conversation.id);
   const currentLocationRef = useRef(location);
   const [automationOpen, setAutomationOpen] = useState(false);
+  const [discussionOpen, setDiscussionOpen] = useState(false);
+  const canDiscuss =
+    isFeatureEnabled(info, "discussions") &&
+    !conversation.archived &&
+    !isTempConvId(conversation.id) &&
+    (conversation.permission_level ?? 2) >= 2;
   const automationsEnabled = useAutomationsEnabled();
   // This menu is only offered to the session's owner (see ChatHeader).
   const canCreateAutomation = canCreateAutomationFromSession({
@@ -320,6 +329,7 @@ export function HeaderConversationMenu({
     setWorktreeDetailsOpen(false);
     setDeleteBranch(false);
     setAutomationOpen(false);
+    setDiscussionOpen(false);
   }, [conversation.id]);
 
   useAddSiblingSessionHotkey(() => navigate(addAgentPath), !!canAddAgent);
@@ -969,6 +979,12 @@ export function HeaderConversationMenu({
         </>
       )}
       {renderUnpinned(sessionRows.filter((row) => row.id === "add-nested-agent"))}
+      {canDiscuss && (
+        <DropdownMenuItem className={itemClass} onSelect={() => setDiscussionOpen(true)}>
+          <MessagesSquareIcon className="size-3.5" />
+          发起讨论…
+        </DropdownMenuItem>
+      )}
       {openSessionWindow && !isOwnSessionWindow(conversation.id, conversation.id) && (
         <DropdownMenuItem
           data-testid="header-open-session-window"
@@ -1072,6 +1088,13 @@ export function HeaderConversationMenu({
       </DropdownMenu>
 
       {archivePrompt.dialog}
+      {canDiscuss && discussionOpen && (
+        <DiscussionSetupDialog
+          key={conversation.id}
+          starter={conversation}
+          close={() => setDiscussionOpen(false)}
+        />
+      )}
       {worktreeDetailsOpen && (
         <WorktreeDetailsDialog
           sessionId={conversation.id}

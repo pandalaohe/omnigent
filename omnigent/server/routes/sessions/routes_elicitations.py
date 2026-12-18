@@ -60,6 +60,7 @@ from omnigent.server.routes._sessions.helpers import (
     _write_touched_label,
 )
 from omnigent.server.routes._sessions.orchestration import (
+    _elicitation_resolve_scope,
     _resolve_elicitation,
     _resolve_harness,
 )
@@ -228,9 +229,14 @@ def register_elicitations_routes(
             auth_provider=auth_provider,
             store=conversation_store,
         )
-        await _resolve_elicitation(
-            session_id, _resolve_data, runner_router, conversation_store, file_store
-        )
+        with _elicitation_resolve_scope(app_state=request.app.state, actor_user_id=user_id):
+            await _resolve_elicitation(
+                session_id,
+                _resolve_data,
+                runner_router,
+                conversation_store,
+                file_store,
+            )
         # A human answer counts as the caller's last interaction; a runner's
         # own resolve does not.
         if not _has_runner_tunnel_authority(request, conv, runner_tunnel_tokens):

@@ -46,7 +46,8 @@ import {
 import { QueryClientContext, type QueryClient } from "@tanstack/react-query";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { isSingleUserWithoutBrowserApproval } from "@/lib/capabilities";
+import { isFeatureEnabled, isSingleUserWithoutBrowserApproval } from "@/lib/capabilities";
+import { DiscussionAsk, schemaOptions } from "@/discussion/DiscussionAsk";
 import { interfaceText } from "@/lib/interfaceText";
 import {
   isHostRestartPolicyName,
@@ -449,6 +450,7 @@ function SubagentRequesterLine({ sessionId, ancestorSessionId }: SubagentRequest
 }
 
 interface ApprovalCardProps {
+  discussionSeat?: { letter: string; title: string };
   triage?: ApprovalTriage;
   reviewerReason?: string | null;
   approvalClass?: ApprovalClassStamp | null;
@@ -646,6 +648,7 @@ function TerminalAccessActions({
 }
 
 export function ApprovalCard({
+  discussionSeat,
   triage,
   reviewerReason,
   approvalClass,
@@ -687,6 +690,7 @@ export function ApprovalCard({
   className,
 }: ApprovalCardProps) {
   const serverInfo = useServerInfo();
+  const discussionAsk = phase === "discussion_ask" && isFeatureEnabled(serverInfo, "discussions");
   const isTerminalAccess = Boolean(terminalAccess) || isTerminalAccessPolicyName(policyName);
   const isHostRestart = isHostRestartPolicyName(policyName);
   const browserApprovalBlocked =
@@ -710,7 +714,7 @@ export function ApprovalCard({
   const scopedConversationId = useContext(ConversationScopeContext);
   // Mirrored child cards carry a source stamp; show it only when the card
   // is actually a mirror (targetSessionId set), never on a top-level card.
-  const showSource = Boolean(targetSessionId && source);
+  const showSource = Boolean(!discussionSeat && targetSessionId && source);
   // The mirrored card is read in the session whose view carries it: that
   // session's cached children are the only rows that may corroborate its host.
   const sourceAncestorId = requester?.ancestorSessionId ?? scopedConversationId ?? null;
@@ -866,7 +870,7 @@ export function ApprovalCard({
   // Native prompts also stamp a constant, internal-sounding phase
   // ("pre_tool_use", "codex_command_approval", ...). It carries no
   // information the card doesn't already show, so hide it for them.
-  const showPhase = phase !== "" && !isNativePolicy;
+  const showPhase = phase !== "" && !isNativePolicy && !discussionAsk;
   const structuredQuestionAgentName =
     nativeCodingAgentForPolicyName(policyName)?.displayName ??
     sdkAgentNameForPolicyName(policyName) ??
@@ -983,7 +987,9 @@ export function ApprovalCard({
           componentId="approval.approve_session"
         >
           <CheckIcon className="mr-1 size-3.5" />
-          Approve for this session
+          {discussionSeat
+            ? `Approve for Seat ${discussionSeat.letter}’s session`
+            : "Approve for this session"}
         </Button>
       )}
       {codexPersistModes.includes("always") && (
@@ -1020,7 +1026,9 @@ export function ApprovalCard({
           componentId="approval.approve_auto_mode"
         >
           <CheckIcon className="mr-1 size-3.5" />
-          Approve &amp; switch to auto mode
+          {discussionSeat
+            ? `Approve & switch Seat ${discussionSeat.letter} to auto mode`
+            : "Approve & switch to auto mode"}
         </Button>
       )}
       {!hasPermissionDirectories && allowAllEdits && (
@@ -1227,6 +1235,9 @@ export function ApprovalCard({
         </Tooltip>
       );
       label = nativeDelivery ? "Resolved in Kiro" : "Resolved elsewhere";
+    } else if (discussionAsk && !accepted) {
+      icon = <ClockIcon className="size-4 text-muted-foreground" />;
+      label = "稍后决定 · 可在讨论中回答";
     } else if (response.action === "cancel") {
       icon = <InfoIcon className="size-4 text-muted-foreground" />;
       label = response["_meta"]?.interrupt === true ? "Interrupted" : "Cancelled";
@@ -1451,6 +1462,16 @@ export function ApprovalCard({
       data-async-kind={asyncKind ?? undefined}
       className={cn("flex flex-col gap-2 py-3 px-4", className)}
     >
+      {discussionSeat && (
+        <div className="space-y-1 text-xs [overflow-wrap:anywhere]">
+          <strong className="text-amber-700 dark:text-amber-300">
+            Seat {discussionSeat.letter} · {discussionSeat.title}
+          </strong>
+          <p className="text-muted-foreground">
+            等待批准也计时。会话级授权将更改席位 {discussionSeat.letter} 的会话权限。
+          </p>
+        </div>
+      )}
       {(approvalClass || approvalExpiry) && (
         <div
           className="flex flex-wrap items-center gap-1.5"
@@ -1743,6 +1764,13 @@ export function ApprovalCard({
                   </a>
                 </Button>
               </div>
+            ) : discussionAsk && isSchemaForm ? (
+              <DiscussionAsk
+                key={elicitationId}
+                options={schemaOptions(requestedSchema)}
+                onAnswer={(answer) => submitSchemaAnswers({ ...answer })}
+                onDismiss={() => submitBinary("decline")}
+              />
             ) : isSchemaForm ? (
               <ElicitationSchemaForm
                 fields={schemaFormFields}

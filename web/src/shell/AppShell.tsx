@@ -41,6 +41,8 @@ import { toast } from "sonner";
 import { ShellCommandContext, ShellCommandDraftContext } from "./ShellCommandContext";
 import { useSplitOnScreen } from "./chatPaneToolbarHost";
 import { ChatPaneStrip } from "./ChatPaneStrip";
+import { HeldMessageBanner } from "@/discussion/DiscussionLinks";
+import { DiscussionView } from "@/discussion/DiscussionView";
 import { usePanesView } from "./panesViewGate";
 import { useFloatingPanes, useFloatingPanesShown } from "./useFloatingPanes";
 import {
@@ -741,6 +743,8 @@ function AppShellImpl() {
     }
   }, []);
   const [searchParams, setSearchParams] = useSearchParams();
+  const discussionsOn = !!serverConversationId && isFeatureEnabled(serverInfo, "discussions");
+  const discussionId = discussionsOn ? searchParams.get("discussion") : null;
   const agentsPanelRequested = searchParams.get("panel") === "agents";
   const [sidebarOpenPreference, setSidebarOpen] = useCanvasSidebar(canvasMode, initialSidebarOpen);
   // Extension pages own their top chrome. The shell header only carries the
@@ -1120,6 +1124,9 @@ function AppShellImpl() {
   // is the only path through which the UI learns the user's permission
   // level. ``derivePermissionLevel`` prefers this over ``activeConv``.
   const { session: activeSession, isLoading: sessionLoading } = useSession(serverConversationId);
+  const focusLabel = discussionsOn
+    ? (activeSession ?? activeConv)?.labels?.["omnigent.discussion_focus"]
+    : null;
   const { session: sharedSession } = useSession(sharedConversationId);
   const sharedConv = useLoadedConversation(sharedConversationId);
   const { session: scopedForkSourceSession, error: scopedForkSourceError } =
@@ -4713,7 +4720,21 @@ function AppShellImpl() {
                       <ShellCommandContext.Provider value={shellCommandAction}>
                         {/* A lazy page loading its chunk must not suspend the whole shell. */}
                         <Suspense fallback={<PaneLoading />}>
-                          <Outlet />
+                          {discussionId && serverConversationId ? (
+                            <div className="flex min-h-0 flex-1 flex-col pt-[calc(var(--omnigent-header-height)+var(--omnigent-inset-top))] pb-[var(--omnigent-inset-bottom)]">
+                              <DiscussionView
+                                key={discussionId}
+                                id={discussionId}
+                                session={serverConversationId}
+                                canEdit={permissionLevel == null || permissionLevel >= 2}
+                              />
+                            </div>
+                          ) : (
+                            <>
+                              {focusLabel && <HeldMessageBanner label={focusLabel} />}
+                              <Outlet />
+                            </>
+                          )}
                         </Suspense>
                       </ShellCommandContext.Provider>
                     </RenderErrorBoundary>
