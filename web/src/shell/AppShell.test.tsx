@@ -349,13 +349,19 @@ vi.mock("./SubagentsPanel", () => ({
 // low-level view to a marker echoing the attached terminal id.
 vi.mock("@/components/blocks/TerminalView", () => ({
   TerminalView: ({
+    sessionId,
     terminalId,
     focusOnConnect,
   }: {
+    sessionId?: string;
     terminalId: string;
     focusOnConnect?: boolean;
   }) => (
-    <div data-testid="terminal-view-stub" data-focus-on-connect={String(focusOnConnect)}>
+    <div
+      data-testid="terminal-view-stub"
+      data-session-id={sessionId}
+      data-focus-on-connect={String(focusOnConnect)}
+    >
       {terminalId}
     </div>
   ),
@@ -413,16 +419,19 @@ vi.mock("@/lib/identity", async (importOriginal) => {
 });
 vi.mock("./TerminalsPanel", () => ({
   TerminalsPanel: ({
+    conversationId,
     open,
     initialTerminalKey,
     fluid,
   }: {
+    conversationId?: string;
     open: boolean;
     initialTerminalKey: string | null;
     fluid?: boolean;
   }) => (
     <div
       data-testid="terminals-panel"
+      data-conversation-id={conversationId ?? ""}
       data-state={open ? "open" : "closed"}
       data-initial-key={initialTerminalKey ?? ""}
       data-fluid={fluid ? "true" : "false"}
@@ -8700,6 +8709,268 @@ describe("shell command drafts", () => {
       expect(createShell).toHaveBeenCalledTimes(2);
     },
   );
+});
+
+describe("shell command drafts across continuous-chat rotation", () => {
+  const command = "echo from-successor\npwd";
+
+  function RotatedCommandProbe({ language }: { language: string }) {
+    const action = useContext(ShellCommandContext);
+    const drafts = useContext(ShellCommandDraftContext);
+    return (
+      <>
+        {action && (
+          <button
+            type="button"
+            disabled={action.disabled}
+            onClick={() => action.open(command, language)}
+          >
+            Open rotated command
+          </button>
+        )}
+        <output data-testid="rotated-command-drafts">{JSON.stringify(drafts?.drafts)}</output>
+      </>
+    );
+  }
+
+  it("routes shell creation, drafts, and TerminalView to the live successor on desktop", async () => {
+    onTestFinished(() => useChatStore.setState({ continuousRoute: null }));
+    const matchMedia = window.matchMedia;
+    const viewport = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...matchMedia(query),
+      matches: query === "(min-width: 1181px)" ? true : matchMedia(query).matches,
+    }));
+    onTestFinished(() => viewport.mockRestore());
+
+    const predCreate = vi.fn();
+    const succTerminals: TerminalInfo[] = [];
+    const succCreate = vi.fn(async (shell: string) => {
+      const info: TerminalInfo = {
+        id: `terminal_${shell}_u-0`,
+        name: shell,
+        session: "u-0",
+        running: true,
+      };
+      succTerminals.push(info);
+      return info;
+    });
+    vi.mocked(useCreateTerminal).mockImplementation(
+      (sessionId) =>
+        ({
+          mutateAsync: sessionId === "conv_succ" ? succCreate : predCreate,
+          isPending: false,
+        }) as unknown as ReturnType<typeof useCreateTerminal>,
+    );
+    useTerminalsMock.mockImplementation((sessionId) => ({
+      terminals: sessionId === "conv_succ" ? [...succTerminals] : [],
+      isLoading: false,
+      error: null,
+    }));
+    useSessionAgentMock.mockImplementation(
+      (sessionId) =>
+        ({
+          data:
+            sessionId === "conv_pred"
+              ? { id: "ag_pred", name: "pred", terminals: ["fish"] }
+              : sessionId === "conv_succ"
+                ? { id: "ag_succ", name: "succ", terminals: ["zsh"] }
+                : undefined,
+        }) as ReturnType<typeof useSessionAgent>,
+    );
+    mockConversations([{ id: "conv_pred", permission_level: 2 }]);
+    useSessionMock.mockImplementation((sessionId) => ({
+      session:
+        sessionId === "conv_succ"
+          ? sessionSnapshot({ id: "conv_succ", permissionLevel: 4 })
+          : sessionId === "conv_pred"
+            ? sessionSnapshot({ id: "conv_pred", permissionLevel: 2 })
+            : null,
+      isLoading: false,
+      error: null,
+    }));
+    useChatStore.setState({
+      continuousRoute: { openedId: "conv_pred", activeId: "conv_succ" },
+    });
+
+    render(
+      sessionShellTree(new QueryClient(), "/c/conv_pred", <RotatedCommandProbe language="zsh" />),
+    );
+    const button = screen.getByRole("button", { name: "Open rotated command" });
+    fireEvent.click(button);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("rotated-command-drafts")).toHaveTextContent("terminal_zsh_u-0"),
+    );
+    expect(predCreate).not.toHaveBeenCalled();
+    expect(succCreate).toHaveBeenCalledExactlyOnceWith("zsh");
+    expect(JSON.parse(screen.getByTestId("rotated-command-drafts").textContent!)).toEqual({
+      "conv_succ:terminal_zsh_u-0": command,
+    });
+    await waitFor(() => {
+      const view = screen.getByTestId("terminal-view-stub");
+      expect(view).toHaveTextContent("terminal_zsh_u-0");
+      expect(view).toHaveAttribute("data-session-id", "conv_succ");
+    });
+  });
+
+  it("drops ShellCommandContext when the rotated successor is non-owner", () => {
+    onTestFinished(() => useChatStore.setState({ continuousRoute: null }));
+    const predCreate = vi.fn();
+    const succCreate = vi.fn();
+    vi.mocked(useCreateTerminal).mockImplementation(
+      (sessionId) =>
+        ({
+          mutateAsync: sessionId === "conv_succ" ? succCreate : predCreate,
+          isPending: false,
+        }) as unknown as ReturnType<typeof useCreateTerminal>,
+    );
+    useSessionAgentMock.mockImplementation(
+      (sessionId) =>
+        ({
+          data:
+            sessionId === "conv_pred" || sessionId === "conv_succ"
+              ? { id: "ag", name: "test", terminals: ["bash"] }
+              : undefined,
+        }) as ReturnType<typeof useSessionAgent>,
+    );
+    mockConversations([
+      { id: "conv_pred", permission_level: 4 },
+      { id: "conv_succ", permission_level: 2 },
+    ]);
+    useChatStore.setState({
+      continuousRoute: { openedId: "conv_pred", activeId: "conv_succ" },
+    });
+
+    render(
+      sessionShellTree(new QueryClient(), "/c/conv_pred", <RotatedCommandProbe language="bash" />),
+    );
+    expect(screen.queryByRole("button", { name: "Open rotated command" })).toBeNull();
+    expect(predCreate).not.toHaveBeenCalled();
+    expect(succCreate).not.toHaveBeenCalled();
+  });
+
+  it("opens the mobile TerminalsPanel for the live successor after rotation", async () => {
+    onTestFinished(() => useChatStore.setState({ continuousRoute: null }));
+    const matchMedia = window.matchMedia;
+    const viewport = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...matchMedia(query),
+      matches: query === "(min-width: 1181px)" ? false : matchMedia(query).matches,
+    }));
+    onTestFinished(() => viewport.mockRestore());
+
+    const succCreate = vi.fn(async () => ({
+      id: "terminal_bash_u-0",
+      name: "bash",
+      session: "u-0",
+      running: true,
+    }));
+    vi.mocked(useCreateTerminal).mockImplementation(
+      (sessionId) =>
+        ({
+          mutateAsync: sessionId === "conv_succ" ? succCreate : vi.fn(),
+          isPending: false,
+        }) as unknown as ReturnType<typeof useCreateTerminal>,
+    );
+    useSessionAgentMock.mockImplementation(
+      (sessionId) =>
+        ({
+          data:
+            sessionId === "conv_pred"
+              ? { id: "ag_pred", name: "pred", terminals: [] }
+              : sessionId === "conv_succ"
+                ? { id: "ag_succ", name: "succ", terminals: ["bash"] }
+                : undefined,
+        }) as ReturnType<typeof useSessionAgent>,
+    );
+    mockConversations([
+      { id: "conv_pred", permission_level: 4 },
+      { id: "conv_succ", permission_level: 4 },
+    ]);
+    useChatStore.setState({
+      continuousRoute: { openedId: "conv_pred", activeId: "conv_succ" },
+    });
+
+    render(
+      sessionShellTree(new QueryClient(), "/c/conv_pred", <RotatedCommandProbe language="bash" />),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open rotated command" }));
+
+    await waitFor(() =>
+      expect(screen.getByTestId("rotated-command-drafts")).toHaveTextContent("terminal_bash_u-0"),
+    );
+    expect(succCreate).toHaveBeenCalledExactlyOnceWith("bash");
+    expect(JSON.parse(screen.getByTestId("rotated-command-drafts").textContent!)).toEqual({
+      "conv_succ:terminal_bash_u-0": command,
+    });
+    const panel = screen.getByTestId("terminals-panel");
+    expect(panel).toHaveAttribute("data-state", "open");
+    expect(panel).toHaveAttribute("data-conversation-id", "conv_succ");
+  });
+
+  it("keeps the draft on the creating successor and skips revealing if another rotation lands mid-flight", async () => {
+    onTestFinished(() => useChatStore.setState({ continuousRoute: null }));
+    const matchMedia = window.matchMedia;
+    const viewport = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...matchMedia(query),
+      matches: query === "(min-width: 1181px)" ? true : matchMedia(query).matches,
+    }));
+    onTestFinished(() => viewport.mockRestore());
+
+    const pendingCreate = deferredRequest<TerminalInfo>();
+    const succCreate = vi.fn(() => pendingCreate.promise);
+    vi.mocked(useCreateTerminal).mockImplementation(
+      (sessionId) =>
+        ({
+          mutateAsync: sessionId === "conv_succ" ? succCreate : vi.fn(),
+          isPending: false,
+        }) as unknown as ReturnType<typeof useCreateTerminal>,
+    );
+    useTerminalsMock.mockReturnValue({ terminals: [], isLoading: false, error: null });
+    useSessionAgentMock.mockImplementation(
+      (sessionId) =>
+        ({
+          data: sessionId
+            ? { id: `ag_${sessionId}`, name: sessionId, terminals: ["zsh"] }
+            : undefined,
+        }) as ReturnType<typeof useSessionAgent>,
+    );
+    mockConversations([
+      { id: "conv_pred", permission_level: 4 },
+      { id: "conv_succ", permission_level: 4 },
+      { id: "conv_succ_2", permission_level: 4 },
+    ]);
+    useChatStore.setState({
+      continuousRoute: { openedId: "conv_pred", activeId: "conv_succ" },
+    });
+
+    render(
+      sessionShellTree(new QueryClient(), "/c/conv_pred", <RotatedCommandProbe language="zsh" />),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open rotated command" }));
+    expect(succCreate).toHaveBeenCalledExactlyOnceWith("zsh");
+
+    act(() => {
+      useChatStore.setState({
+        continuousRoute: { openedId: "conv_pred", activeId: "conv_succ_2" },
+      });
+    });
+    await act(async () => {
+      pendingCreate.resolve({
+        id: "terminal_zsh_u-0",
+        name: "zsh",
+        session: "u-0",
+        running: true,
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() =>
+      expect(JSON.parse(screen.getByTestId("rotated-command-drafts").textContent!)).toEqual({
+        "conv_succ:terminal_zsh_u-0": command,
+      }),
+    );
+    expect(screen.queryByTestId("terminal-view-stub")).toBeNull();
+  });
 });
 
 describe("new-session browser shortcut", () => {

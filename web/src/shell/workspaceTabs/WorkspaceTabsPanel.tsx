@@ -201,6 +201,10 @@ import { WORKSPACE_PANEL_TABS } from "../workspacePanelTabs";
 export interface WorkspaceTabsPanelProps {
   browserActive?: boolean;
   conversationId: string;
+  /** Session id that owns terminal creation/inventory when rotated in continuous chat. */
+  terminalSessionId?: string;
+  terminalPermissionLevel?: number | null;
+  terminalLiveness?: SessionLiveness;
   /** Keep the panel inside an independently scoped grid workspace. */
   contained?: boolean;
   /**
@@ -368,6 +372,9 @@ function useWorkspaceTabs(conversationId: string): {
 
 function WorkspaceTabsPanelImpl({
   conversationId,
+  terminalSessionId,
+  terminalPermissionLevel,
+  terminalLiveness,
   browserActive = true,
   contained = false,
   placement = "rail",
@@ -418,6 +425,10 @@ function WorkspaceTabsPanelImpl({
   historyCommands = NO_HISTORY_COMMANDS,
   onHistoryGo,
 }: WorkspaceTabsPanelProps) {
+  const terminalConvId = terminalSessionId ?? conversationId;
+  const terminalPermLevel =
+    terminalPermissionLevel === undefined ? permissionLevel : terminalPermissionLevel;
+  const terminalLive = terminalLiveness ?? liveness;
   const { session, tabs, selectedTabId } = useWorkspaceTabs(conversationId);
   // The header keeps its toggle while this sidebar is too narrow to show its own Collapse.
   const reportControlsWidth = useCallback(
@@ -440,11 +451,11 @@ function WorkspaceTabsPanelImpl({
   // The Pull requests list's own count; a tab showing one pull request has none.
   const pullRequestCount = usePullRequestListCount(conversationId);
   // A sidebar split's shells show as one strip entry, at its first member's place.
-  const { groups: shellGroups, mainKeys: shellMainKeys } = useShownTerminalGroups(conversationId);
-  const shellSplitsAllowed = usePanesSplitsAllowed(!isOwnerLevel(permissionLevel));
+  const { groups: shellGroups, mainKeys: shellMainKeys } = useShownTerminalGroups(terminalConvId);
+  const shellSplitsAllowed = usePanesSplitsAllowed(!isOwnerLevel(terminalPermLevel));
   /** The sidebar's splits as they are now, which may be newer than this render's. */
   const liveShellGroups = () =>
-    normalizeTerminalGroups(readTerminalGroups(conversationId), {
+    normalizeTerminalGroups(readTerminalGroups(terminalConvId), {
       mainKeys: shellMainKeys,
       isGone: () => false,
     });
@@ -457,7 +468,7 @@ function WorkspaceTabsPanelImpl({
   // Tabs shown as panes beside the chat: they leave the strip, and render in their panes.
   const appPaneHosts = useAppPaneHosts(conversationId);
   // The session's main split, whose panes may be shells and tabs moved out of the sidebar.
-  const mainSplit = usePaneSplit(conversationId);
+  const mainSplit = usePaneSplit(terminalConvId);
   const splitKeys = mainSplit ? terminalLayoutKeys(mainSplit.layout) : [];
   // Where tabs can show as panes, a shell shown as a pane of the session's split keeps its tab,
   // out of the strip, as an app pane's does. Elsewhere its tab stays, pointing at the split.
@@ -555,15 +566,15 @@ function WorkspaceTabsPanelImpl({
     listCompleteAt,
     isFetching: terminalsFetching,
     error: terminalsError,
-  } = useTerminals(pending ? null : conversationId);
+  } = useTerminals(pending ? null : terminalConvId);
   const terminalsLoaded = (listCompleteAt ?? 0) > 0 && terminalsError === null;
   const shellOf = (tab: WorkspaceTab, key: string) => ({
     key,
     inventory: store.resourceState(tab.id),
   });
   // One resolved connection per shell tab, which its body and its strip icon share.
-  const tabConnections = useTerminalTabConnections(conversationId, store.shellWaits, {
-    liveness: liveness?.kind ?? "unknown",
+  const tabConnections = useTerminalTabConnections(terminalConvId, store.shellWaits, {
+    liveness: terminalLive?.kind ?? "unknown",
     // A failed list that's being asked for again connects until the answer comes.
     listFailed: terminalsError !== null && !terminalsFetching,
     shells: knownTabs.flatMap((tab) =>
@@ -669,7 +680,7 @@ function WorkspaceTabsPanelImpl({
       );
   };
   // A pane's shell moving here, or a sidebar split's survivor, opens through the shell tab opener.
-  useTerminalOpenRequests(contained ? null : conversationId, (request) =>
+  useTerminalOpenRequests(contained ? null : terminalConvId, (request) =>
     openTerminalTab(request.key, { focus: request.focus }),
   );
   useEffect(() => {
@@ -873,9 +884,9 @@ function WorkspaceTabsPanelImpl({
   // Hotkeys and ⌘K rows act only while this panel is the keyboard target.
   const commandsActive = !pending && keyboardTarget;
   useNewBrowserHotkey(() => addBrowser(), showBrowserTab && commandsActive);
-  const shellLauncher = useShellLauncher(conversationId, {
-    liveness,
-    canEdit: isEditorLevel(permissionLevel),
+  const shellLauncher = useShellLauncher(terminalConvId, {
+    liveness: terminalLive,
+    canEdit: isEditorLevel(terminalPermLevel),
     onOpened: openTerminalTab,
     onCreateStart: onShellCreateStart,
     onCreateError: onShellCreateFailed,
@@ -930,7 +941,7 @@ function WorkspaceTabsPanelImpl({
   const contentRef = useRef<HTMLDivElement>(null);
 
   // ── Closing ──────────────────────────────────────────────────────────────
-  const canCloseShells = isEditorLevel(permissionLevel);
+  const canCloseShells = isEditorLevel(terminalPermLevel);
   /** Why `tab` can't close: the only empty New tab stays, and a shell needs edit access. */
   const closeRefusalFor = (tab: WorkspaceTabRecord | undefined): string | undefined => {
     if (!tab) return undefined;
@@ -1001,7 +1012,7 @@ function WorkspaceTabsPanelImpl({
         confirm: async () => {
           if (!(await confirmCloseShells(keys))) return false;
           if (!sameShellGroup(liveShellGroups(), entry.group.id, keys)) return false;
-          release = beginClosingShells(conversationId, keys);
+          release = beginClosingShells(terminalConvId, keys);
           return release !== null;
         },
         teardownFor: endShell,
@@ -1047,7 +1058,7 @@ function WorkspaceTabsPanelImpl({
   const paneRefusalFor = (tabId: TabId): string | undefined => {
     const shellKey = shellKeyOfTab(tabId);
     if (shellKey !== null) {
-      return terminalToPaneRefusal(conversationId, shellKey, terminalMoveScope.current);
+      return terminalToPaneRefusal(terminalConvId, shellKey, terminalMoveScope.current);
     }
     return (
       appPaneRefusal(tabs.find((tab) => tab.id === tabId)) ??
@@ -1057,7 +1068,7 @@ function WorkspaceTabsPanelImpl({
   const openAsPane = (tabId: TabId) => {
     const shellKey = shellKeyOfTab(tabId);
     if (shellKey !== null) {
-      const refusal = openTerminalAsPane(conversationId, shellKey, terminalMoveScope.current);
+      const refusal = openTerminalAsPane(terminalConvId, shellKey, terminalMoveScope.current);
       if (refusal) showToast(refusal);
       return;
     }
@@ -1381,7 +1392,7 @@ function WorkspaceTabsPanelImpl({
     if (tabId === null) return null;
     const shellKey = shellKeyOfTab(tabId);
     if (shellKey !== null) {
-      return terminalPaneDropAt(conversationId, shellKey, point, terminalMoveScope.current);
+      return terminalPaneDropAt(terminalConvId, shellKey, point, terminalMoveScope.current);
     }
     return appPaneRefusal(tabs.find((tab) => tab.id === tabId)) === undefined
       ? appPaneDropAt(conversationId, point, paneAgentKey)
@@ -1406,7 +1417,7 @@ function WorkspaceTabsPanelImpl({
       if (tabId === null || drop === null) return false;
       const shellKey = shellKeyOfTab(tabId);
       return shellKey !== null
-        ? dropTerminalAsPane(conversationId, shellKey, drop, terminalMoveScope.current)
+        ? dropTerminalAsPane(terminalConvId, shellKey, drop, terminalMoveScope.current)
         : dropTabAsPane(conversationId, tabId, drop, paneAgentKey);
     },
   };
@@ -1608,12 +1619,12 @@ function WorkspaceTabsPanelImpl({
           <TerminalTabStatus
             connection={connection}
             sandboxNotice={tabConnections.sandboxNotice(connection)}
-            onResumeSession={isEditorLevel(permissionLevel) ? resumeSession : undefined}
+            onResumeSession={isEditorLevel(terminalPermLevel) ? resumeSession : undefined}
             resumingSession={tabConnections.resumingSession}
             onTryAgain={retryTerminals}
             // Only the owner can attach a runner, so only the owner gets the command.
             localReconnectCommand={
-              isOwnerLevel(permissionLevel) ? tabConnections.localReconnectCommand : undefined
+              isOwnerLevel(terminalPermLevel) ? tabConnections.localReconnectCommand : undefined
             }
           />
         );
@@ -1990,10 +2001,10 @@ function WorkspaceTabsPanelImpl({
                   )}
                 >
                   <SidebarTerminalPanes
-                    conversationId={conversationId}
+                    conversationId={terminalConvId}
                     shownKey={selectedShellKey}
                     mountedKeys={mountedShellKeys}
-                    readOnly={!isOwnerLevel(permissionLevel)}
+                    readOnly={!isOwnerLevel(terminalPermLevel)}
                     visible={selectedShellKey !== null && open && !inert}
                     autoFocusKey={autoFocusTerminalKey}
                     onFocusShell={selectFocusedShell}

@@ -50,7 +50,8 @@ export function WorkspaceTabsHost({
   bindsHistory = true,
   ...panelProps
 }: WorkspaceTabsHostProps) {
-  const { conversationId, onReveal } = panelProps;
+  const { conversationId, terminalSessionId, onReveal } = panelProps;
+  const terminalConvId = terminalSessionId ?? conversationId;
   // Diffs finds the highlighting workers already started, rather than waiting for its own.
   useWarmSharedDiffWorkers();
   // Only the sidebar that binds history follows the chat on screen through its agent tree,
@@ -64,10 +65,10 @@ export function WorkspaceTabsHost({
   const inertNow = panelProps.inert ?? false;
   const inertLater = useValueAfterDeferredRender(inertNow);
   // The sidebar names the shells a close couldn't end in one message of its own.
-  const deleteTerminal = useDeleteTerminal(conversationId, { reportsFailure: false });
+  const deleteTerminal = useDeleteTerminal(terminalConvId, { reportsFailure: false });
   const { mutateAsync: deleteTerminalAsync } = deleteTerminal;
   const shellClose = useTabsShellClose({
-    sessionId: conversationId,
+    sessionId: terminalConvId,
     terminals,
     deleteTerminal: deleteTerminalAsync,
   });

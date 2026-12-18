@@ -977,6 +977,10 @@ interface WorkspacePanelProps {
 
   /** Active session id — panels read the workspace against it. */
   conversationId: string;
+  /** Session id that owns terminal creation/inventory when rotated in continuous chat. */
+  terminalSessionId?: string;
+  terminalPermissionLevel?: number | null;
+  terminalLiveness?: SessionLiveness;
   /** Project and Host from the active session seed the Archive Library filters. */
   archiveInitialProject?: string | null;
   archiveInitialHostId?: string | null;
@@ -1241,6 +1245,9 @@ function DeferredWorkspaceContent({
  */
 function WorkspacePanelImpl({
   conversationId,
+  terminalSessionId,
+  terminalPermissionLevel,
+  terminalLiveness,
   archiveInitialProject,
   archiveInitialHostId,
   browserActive = true,
@@ -1311,6 +1318,10 @@ function WorkspacePanelImpl({
   onHasSideChatTabsChange,
   subagentPanelOpener,
 }: WorkspacePanelProps) {
+  const terminalConvId = terminalSessionId ?? conversationId;
+  const terminalPermLevel =
+    terminalPermissionLevel === undefined ? permissionLevel : terminalPermissionLevel;
+  const terminalLive = terminalLiveness ?? liveness;
   const contentSearchInputRef = useRef<HTMLInputElement>(null);
   const contentSearchShortcut = useShortcutHint("searchWorkspaceContents");
   const [contentSearchFocusSession, setContentSearchFocusSession] = useState<string | null>(null);
@@ -1950,7 +1961,7 @@ function WorkspacePanelImpl({
   };
   // Resolve shell tab keys to display labels. The terminals list is already
   // fetched elsewhere for the session, so this shares the same query cache.
-  const { terminals } = useTerminals(conversationId);
+  const { terminals } = useTerminals(terminalConvId);
   const terminalLabelFor = useCallback(
     (key: string) => {
       const t = terminals.find((term) => terminalTabKey(term) === key);
@@ -2034,7 +2045,7 @@ function WorkspacePanelImpl({
       (showBrowserTab && browsers.tabs.length > 0));
   const newTabMenu = (menuAlign: "start" | "end") => (
     <NewTabMenu
-      conversationId={conversationId}
+      conversationId={terminalConvId}
       panels={unpinnedTabs}
       onOpenPanel={selectPermanentTab}
       onOpenBrowser={showBrowserTab ? addBrowserFromMenu : undefined}
@@ -2044,7 +2055,7 @@ function WorkspacePanelImpl({
       onOpenTerminal={openTerminalTab}
       onCreateStart={onShellCreateStart}
       onCreateError={onShellCreateFailed}
-      liveness={liveness}
+      liveness={terminalLive}
       menuAlign={menuAlign}
     />
   );
@@ -2487,7 +2498,7 @@ function WorkspacePanelImpl({
   };
   // Tabs that "Close other tabs" and "Close all tabs" close, in strip order. Shells
   // kill their processes, so they close together after one confirmation.
-  const canCloseShells = isEditorLevel(permissionLevel);
+  const canCloseShells = isEditorLevel(terminalPermLevel);
   const bulkClosableTabs: {
     key: string;
     closeNow: () => void;
@@ -2836,7 +2847,7 @@ function WorkspacePanelImpl({
                   openTerminals={openTerminals}
                   activeTerminalKey={selectedTerminalKey}
                   closingKeys={closingTerminalKeys}
-                  canClose={isEditorLevel(permissionLevel)}
+                  canClose={canCloseShells}
                   collapsedMode={collapsedMode}
                   showMoreAction={showMoreAction}
                   isHiddenIndex={isHiddenStripIndex}
@@ -3175,9 +3186,9 @@ function WorkspacePanelImpl({
                 // list), so during a transient terminals-list churn this falls back to
                 // the default view and the xterm reappears when the terminal returns.
                 <RailTerminalView
-                  conversationId={conversationId}
+                  conversationId={terminalConvId}
                   terminalKey={frontTerminalKey}
-                  readOnly={!isOwnerLevel(permissionLevel)}
+                  readOnly={!isOwnerLevel(terminalPermLevel)}
                   autoFocus={autoFocusSelectedTerminal}
                 />
               ) : frontFilePath !== null ? (
