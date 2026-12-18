@@ -2514,6 +2514,7 @@ class CreateChoice:
     choice_source: Literal["session_choice", "explicit_agent"] = "session_choice"
     pool_label: str | None = None
     pool_state: list[dict[str, Any]] = field(default_factory=list)
+    discussion_seat: bool = False
 
     async def default_effort(
         self, app: Any, project_config: dict | None, harness: str | None, model: str | None
@@ -2585,16 +2586,15 @@ class CreateChoice:
             if agent_key_for_harness(canonicalize_harness(harness) or harness) == "codex"
             else None
         )
-        return {
-            **choice_labels(
-                self.choice,
-                self.pool_route,
-                label,
-                choice_revision=self.choice.saved_revision
-                or getattr(self.snapshot, "revision", None),
-            ),
-            SLOT_LABEL: marker,
-        }
+        labels = choice_labels(
+            self.choice,
+            self.pool_route,
+            label,
+            choice_revision=self.choice.saved_revision or getattr(self.snapshot, "revision", None),
+        )
+        if not self.discussion_seat:
+            labels[SLOT_LABEL] = marker
+        return labels
 
 
 def _first_named_chain_link(
@@ -3002,6 +3002,7 @@ async def admit_create(
     *,
     project: Any = _UNSET,
     calling_project: Any = _UNSET,
+    discussion_seat: bool = False,
 ) -> AsyncIterator[CreateChoice | _AdmitBodyOverride | None]:
     from omnigent.calling_defaults import default_agent_for_host_or_legacy
     from omnigent.runner.routing import routing_host_id
@@ -3294,6 +3295,8 @@ async def admit_create(
             request = replace(request, preview=True)
         elif body.model_override is not None:
             request = replace(request, required_model=body.model_override)
+        if discussion_seat:
+            request = replace(request, check_running=False, discussion_seat=True)
         request = await asyncio.to_thread(
             with_resolved_quotas,
             app,
@@ -3515,6 +3518,7 @@ async def admit_create(
                     user_named=body.user_named,
                     cooldowns=named_cooldowns,
                     include_admission_and_cooldown=not body.user_named,
+                    check_running=not discussion_seat,
                     pool_caps=named_pool_caps,
                 )
             if failure is None and not body.user_named and pool is not None:
@@ -3803,6 +3807,7 @@ async def admit_create(
                 else None
             ),
             pool_state=_pool_state_payload(),
+            discussion_seat=discussion_seat,
         )
 
 

@@ -1383,6 +1383,8 @@ async def apply_session_archive_transition(
     archive_stop_when_idle = False
     interrupt_archive_turn = False
     if body.archived is True and not conv.archived:
+        if (disc_coord := getattr(request.app.state, "discussion_coordinator", None)) is not None:
+            await disc_coord.adjourn_for_starter_archive(session_id)
         # Resolve the Host policy before the row mutation so the archive
         # transition and its close request commit atomically below.
         close_on_archive = True
@@ -3945,6 +3947,7 @@ def register_core_routes(
         sub_agent_name: str | None,
         host_id: str | None = None,
         orchestration_source: str | None = None,
+        discussion_seat: bool = False,
     ) -> AsyncIterator[HostLoadHold | None]:
         """Hold an agent child's cap check and rate admission through insertion.
 
@@ -3994,7 +3997,13 @@ def register_core_routes(
                 raise HTTPException(status_code=429, detail=refusal_text)
             yield None
             return
-        hold = await decide_hold(request, parent_session_id, host_id, conversation_store)
+        hold = await decide_hold(
+            request,
+            parent_session_id,
+            host_id,
+            conversation_store,
+            discussion_seat=discussion_seat,
+        )
         if parent_session_id is None or sub_agent_name is not None:
             yield hold
             return
@@ -4050,7 +4059,7 @@ def register_core_routes(
                 getattr(request.app.state, "user_preferences_store", None),
                 project_store,
             )
-            if cap is not None:
+            if cap is not None and not discussion_seat:
                 count = await asyncio.to_thread(
                     conversation_store.count_counted_children, parent_session_id
                 )
@@ -4442,6 +4451,7 @@ def register_core_routes(
         launching_task: ScheduledTask | None,
         identity_source: str | None = None,
         propagate_identity_race: bool = False,
+        discussion_seat_id: str | None = None,
     ) -> SessionResponse | JSONResponse:
         """Store, grant, and launch a session from a validated JSON create *body*.
 
@@ -4464,6 +4474,7 @@ def register_core_routes(
                     sub_agent_name=body.sub_agent_name,
                     host_id=body.host_id,
                     orchestration_source=orchestration_source,
+                    discussion_seat=discussion_seat_id is not None,
                 ) as hold,
                 _create_undone_on_failure(
                     undo_cancelled=body.parent_session_id is not None
@@ -4500,6 +4511,7 @@ def register_core_routes(
                     ),
                     on_persisted=unreturned.persisted,
                     identity_source_session_id=identity_source,
+                    discussion_seat_id=discussion_seat_id,
                 )
                 from omnigent.server.session_choice import SLOT_LABEL
 
@@ -4760,33 +4772,36 @@ def register_core_routes(
         body: SessionCreateInput,
         *,
         identity_source: str | None = None,
+        discussion_seat_id: str | None = None,
     ) -> SessionResponse:
         """Create a top-level session from *body* for *user_id*'s own request.
 
         It takes no creator's placement or mode. A runner's request is refused unless
         the caller verified its source session and passes it as *identity_source*,
-        to start a project identity's session with only that identity's settings.
+        to start a project identity's session with only that identity's settings,
+        or *discussion_seat_id* when creating a discussion seat child.
         """
-        if request_from_agent(request) and identity_source is None:
+        if request_from_agent(request) and identity_source is None and discussion_seat_id is None:
             raise OmnigentError(
                 "Only a person's request can start this session", code=ErrorCode.FORBIDDEN
             )
         reject_proactive_agent_id(body.agent_id)
+        create = _create_validated_session(
+            request,
+            user_id,
+            body,
+            source=None,
+            orchestration_source=None,
+            launching_task=None,
+            identity_source=identity_source,
+            propagate_identity_race=True,
+            discussion_seat_id=discussion_seat_id,
+        )
+        if body.parent_session_id is not None:
+            return cast(SessionResponse, await create)
         return cast(
             SessionResponse,
-            await _finish_despite_cancellation(
-                _create_validated_session(
-                    request,
-                    user_id,
-                    body,
-                    source=None,
-                    orchestration_source=None,
-                    launching_task=None,
-                    identity_source=identity_source,
-                    propagate_identity_race=True,
-                ),
-                name="create-session",
-            ),
+            await _finish_despite_cancellation(create, name="create-session"),
         )
 
     if register_session_create is not None:

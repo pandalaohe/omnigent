@@ -15197,6 +15197,8 @@ def _reject_server_reserved_label_seed(
     from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
     from omnigent.stores.conversation_store import (
         CREATED_BY_SESSION_LABEL_KEY,
+        DISCUSSION_FOCUS_LABEL_KEY,
+        DISCUSSION_SEAT_LABEL_KEY,
         FAMILY_PIN_LABEL_PREFIX,
         FORK_SOURCE_LABEL_KEY,
         LOOP_TIMER_LABEL_PREFIX,
@@ -15261,6 +15263,17 @@ def _reject_server_reserved_label_seed(
         if key in labels:
             raise OmnigentError(
                 f"label {key!r} is server-internal and cannot be set by clients",
+                code=ErrorCode.INVALID_INPUT,
+            )
+
+    for reserved_disc_key in (DISCUSSION_SEAT_LABEL_KEY, DISCUSSION_FOCUS_LABEL_KEY):
+        if any(
+            _may_collate_to(key, reserved_disc_key, prefix=False)
+            or _may_collate_to(key, reserved_disc_key + ".", prefix=True)
+            for key in labels
+        ):
+            raise OmnigentError(
+                f"label {reserved_disc_key!r} is server-internal and cannot be set by clients",
                 code=ErrorCode.INVALID_INPUT,
             )
 

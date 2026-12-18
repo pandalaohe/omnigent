@@ -19130,6 +19130,7 @@ async def _create_session_from_existing_agent(
         return await _create_session_from_existing_agent_impl(
             conversation_store, agent_store, runner_router, body, request, **kwargs
         )
+    discussion_seat_id: str | None = kwargs.get("discussion_seat_id")
     if not getattr(body, "require_work_type", False):
         user_id = kwargs.get("user_id")
         project_ctx = await _resolve_create_project_context(
@@ -19151,6 +19152,7 @@ async def _create_session_from_existing_agent(
             caller,
             user_id,
             calling_project=project_ctx.effective_project,
+            discussion_seat=discussion_seat_id is not None,
         ) as selection:
             return await _create_session_from_existing_agent_impl(
                 conversation_store,
@@ -19200,6 +19202,7 @@ async def _create_session_from_existing_agent(
         caller,
         user_id,
         project=project_ctx.effective_project,
+        discussion_seat=discussion_seat_id is not None,
     ) as selection:
         return await _create_session_from_existing_agent_impl(
             conversation_store,
@@ -19271,6 +19274,7 @@ async def _create_session_from_existing_agent_impl(
         Callable[[str, Conversation | None, Callable[[], Awaitable[None]] | None], None] | None
     ) = None,
     identity_source_session_id: str | None = None,
+    discussion_seat_id: str | None = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
     """
     Create a session bound to an already-registered agent.
@@ -20866,6 +20870,10 @@ async def _create_session_from_existing_agent_impl(
     initial_labels = dict(body.labels) if body.labels else {}
     if host_load_hold:
         initial_labels["omnigent.startup.host_load"] = f"queued@{host_load_hold.host_id}"
+    if discussion_seat_id is not None:
+        from omnigent.stores.conversation_store import DISCUSSION_SEAT_LABEL_KEY
+
+        initial_labels[DISCUSSION_SEAT_LABEL_KEY] = discussion_seat_id
     client_surface = resolve_session_surface(
         request.headers,
         parent_labels=_parent_for_routing.labels if _parent_for_routing is not None else None,

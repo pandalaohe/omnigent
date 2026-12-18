@@ -10,6 +10,8 @@ import threading
 import time
 import uuid
 from collections.abc import Sequence
+from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
@@ -28,6 +30,7 @@ from omnigent.server.discussions.types import (
     DiscussionSettings,
     DiscussionStatus,
     DiscussionSummary,
+    SeatOrigin,
     SeatRole,
     SeatState,
     Stance,
@@ -233,6 +236,7 @@ class DiscussionCoordinator:
         permission_store: PermissionStore | None = None,
         worker_id: str | None = None,
         clock_ms: Any | None = None,
+        app: Any | None = None,
     ) -> None:
         self._store = store
         self._conversations = conversation_store
@@ -240,6 +244,7 @@ class DiscussionCoordinator:
         self._permissions = permission_store
         self._worker_id = worker_id or f"coord_{uuid.uuid4().hex[:12]}"
         self._clock_ms = clock_ms or _now_ms
+        self._app = app or getattr(dispatcher, "_app", None)
         # Per-discussion queued user interjections (also persisted via API response).
         self._pending_interjections: dict[tuple[int, str, str], list[str]] = {}
         self._wakeup_event: asyncio.Event | None = None
@@ -914,6 +919,7 @@ class DiscussionCoordinator:
             )
             if adj is None:
                 raise OmnigentError("Closing transition conflicted", code=ErrorCode.CONFLICT)
+            await self._archive_created_seats(seats)
             return adj
 
         member_letters = {s.letter for s in seats if s.role == SeatRole.MEMBER}
@@ -1221,6 +1227,7 @@ class DiscussionCoordinator:
                     )
                     if res is not None:
                         count += 1
+                        await self._archive_created_seats(seats)
             if not page.has_more:
                 break
             cursor = page.next_cursor
@@ -1235,6 +1242,156 @@ class DiscussionCoordinator:
         """Sweep all workspaces and adjourn active discussions when Feature.DISCUSSIONS is off."""
         count, _remaining = await self.adjourn_on_feature_disabled_pass(batch_limit=batch_limit)
         return count
+
+    async def adjourn_for_starter_archive(
+        self, starting_session_id: str
+    ) -> DiscussionRecord | None:
+        """End any active discussion owned by *starting_session_id* on starter archive."""
+        return await self._adjourn_for_starter_lifecycle(
+            starting_session_id, reason="starter_archived"
+        )
+
+    async def prepare_starter_delete(self, session_ids: Sequence[str]) -> None:
+        """Adjourn active discussions, set delete fences, and open empty release obligations."""
+        now = self._clock_ms()
+        owned_dids: list[str] = []
+        for sid in session_ids:
+            await self._adjourn_for_starter_lifecycle(sid, reason="starter_deleted")
+            fenced = await asyncio.to_thread(
+                self._store.fence_discussions_for_starter, sid, now_ms=now
+            )
+            owned_dids.extend(fenced)
+        unique_dids = list(dict.fromkeys(owned_dids))
+        if not unique_dids:
+            return
+        focus_drainer = (
+            getattr(self._app.state, "discussion_focus_drainer", None)
+            if self._app is not None
+            else None
+        )
+        if focus_drainer is not None:
+            await focus_drainer(unique_dids)
+        unresolved = await asyncio.to_thread(
+            self._store.list_unresolved_obligations_for_discussions, unique_dids
+        )
+        for ob in unresolved:
+            draining = await asyncio.to_thread(
+                self._store.transition_obligation_draining,
+                ob.session_id,
+                discussion_id=ob.discussion_id,
+                now_ms=now,
+            )
+            if draining is not None:
+                await asyncio.to_thread(
+                    self._store.atomic_open_obligation_if_empty,
+                    ob.session_id,
+                    expected_fence_generation=draining.fence_generation,
+                    now_ms=now,
+                )
+
+    async def _adjourn_for_starter_lifecycle(
+        self, starting_session_id: str, *, reason: str
+    ) -> DiscussionRecord | None:
+        disc = await asyncio.to_thread(
+            self._store.get_active_discussion_by_starter, starting_session_id
+        )
+        if disc is None or disc.status == DiscussionStatus.ADJOURNED:
+            return None
+        now = self._clock_ms()
+        gen = await asyncio.to_thread(
+            self._store.claim_or_renew_lease,
+            disc.id,
+            owner=self._worker_id,
+            ttl_s=_LEASE_TTL_S,
+            now_ms=now,
+            force=True,
+        )
+        if gen is None:
+            return None
+        latest = await asyncio.to_thread(self._store.get_discussion, disc.id)
+        if latest is None or latest.status == DiscussionStatus.ADJOURNED:
+            return latest
+        seats = await asyncio.to_thread(self._store.list_seats, disc.id)
+        wakes = await asyncio.to_thread(self._store.list_wakes, disc.id, limit=200)
+        for w in wakes.items:
+            if w.state in (WakeState.INTENT, WakeState.LIVE):
+                await self._dispatcher.interrupt_wake(w, now_ms=now)
+        ev_page = await asyncio.to_thread(self._store.list_evidence, disc.id, limit=200)
+        ckpt_s, elapsed_ms, _ = _accumulate_clock(latest, now_ms=now)
+        summary = _assemble_summary(
+            latest, seats, [e.evidence_id for e in ev_page.items], auto_assembled=True
+        )
+        seat_updates = [
+            (s.letter, {"owes_round": False, "active_wake_id": None})
+            for s in seats
+            if s.owes_round or s.active_wake_id is not None
+        ]
+        return await asyncio.to_thread(
+            self._store.apply_coordinator_transition,
+            disc.id,
+            expected_lease_generation=gen,
+            now_ms=now,
+            discussion_updates={
+                "status": DiscussionStatus.ADJOURNED,
+                "stop_reason": reason,
+                "summary": summary,
+                "auto_assembled": True,
+                "clock_checkpoint_s": ckpt_s,
+                "clock_elapsed_ms": elapsed_ms,
+                "adjourned_at": now,
+                "last_clock_tick_ms": None,
+            },
+            seat_updates=seat_updates,
+            ensure_obligations=True,
+            release_active_guards=True,
+        )
+
+    async def _archive_created_seats(self, seats: Sequence[DiscussionSeatRecord]) -> None:
+        """Archive discussion-created child sessions at adjourn (D5)."""
+        created_ids = [
+            s.session_id
+            for s in seats
+            if s.origin == SeatOrigin.CREATED and s.session_id is not None
+        ]
+        if not created_ids:
+            return
+        app = self._app or getattr(self._dispatcher, "_app", None)
+        for sid in created_ids:
+            try:
+                conv = await asyncio.to_thread(self._conversations.get_conversation, sid)
+                if conv is None or conv.archived:
+                    continue
+                if app is not None:
+                    from omnigent.server.routes.sessions.routes_core import (
+                        apply_session_archive_transition,
+                    )
+                    from omnigent.server.schemas import UpdateSessionRequest
+
+                    await apply_session_archive_transition(
+                        SimpleNamespace(headers={}, app=app),  # type: ignore[arg-type]
+                        conv,
+                        UpdateSessionRequest(
+                            archived=True,
+                            stop_when_idle=True,
+                            keep_worktree=True,
+                        ),
+                        self._conversations,
+                        self._permissions,
+                        getattr(app.state, "runner_router", None),
+                    )
+                else:
+                    await asyncio.to_thread(
+                        self._conversations.update_conversation_with_changes,
+                        sid,
+                        archived=True,
+                        close_cli_on_archive=True,
+                    )
+            except Exception:
+                _logger.warning(
+                    "Failed to archive created discussion seat %s at adjourn",
+                    sid,
+                    exc_info=True,
+                )
 
     async def reconcile_turn_end_fallback(
         self, session_id: str, final_text: str, *, status: str = "completed"
@@ -1288,17 +1445,66 @@ class DiscussionCoordinator:
         gen: int,
         now_ms: int,
     ) -> DiscussionRecord:
+        from omnigent.server.host_load_queue import start_allowed
+
         deadline = disc.created_at + disc.settings.seat_ready_timeout_s * 1000
-        pending = [s for s in seats if s.state in (SeatState.HELD, SeatState.JOINING)]
+        held_updates: list[tuple[str, dict[str, Any]]] = []
+        resolved_states: dict[str, SeatState] = {s.letter: s.state for s in seats}
+        resolved_reasons: dict[str, str | None] = {s.letter: s.owes_reason for s in seats}
+        for s in seats:
+            if s.state != SeatState.HELD:
+                continue
+            conv = (
+                await asyncio.to_thread(self._conversations.get_conversation, s.session_id)
+                if s.session_id is not None
+                else None
+            )
+            if conv is None or conv.archived:
+                resolved_states[s.letter] = SeatState.GAP
+                resolved_reasons[s.letter] = "unavailable"
+                held_updates.append(
+                    (s.letter, {"state": SeatState.GAP, "owes_reason": "unavailable"})
+                )
+            elif start_allowed(conv):
+                resolved_states[s.letter] = SeatState.READY
+                held_updates.append((s.letter, {"state": SeatState.READY}))
+
+        pending = [
+            s for s in seats if resolved_states[s.letter] in (SeatState.HELD, SeatState.JOINING)
+        ]
         if pending and now_ms < deadline:
+            if held_updates:
+                res = await asyncio.to_thread(
+                    self._store.apply_coordinator_transition,
+                    disc.id,
+                    expected_lease_generation=gen,
+                    now_ms=now_ms,
+                    seat_updates=held_updates,
+                )
+                return res or disc
             return disc
 
         seat_updates: list[tuple[str, dict[str, Any]]] = []
         available: list[DiscussionSeatRecord] = []
+        effective_seats: list[DiscussionSeatRecord] = []
         for s in seats:
-            if s.state in (SeatState.HELD, SeatState.JOINING):
+            eff_state = resolved_states[s.letter]
+            if eff_state in (SeatState.HELD, SeatState.JOINING):
                 seat_updates.append((s.letter, {"state": SeatState.GAP, "owes_reason": "timeout"}))
-            elif s.state != SeatState.GAP:
+                effective_seats.append(replace(s, state=SeatState.GAP, owes_reason="timeout"))
+            elif eff_state == SeatState.GAP:
+                if s.state != SeatState.GAP:
+                    reason = resolved_reasons[s.letter] or "unavailable"
+                    seat_updates.append(
+                        (s.letter, {"state": SeatState.GAP, "owes_reason": reason})
+                    )
+                    effective_seats.append(replace(s, state=SeatState.GAP, owes_reason=reason))
+                else:
+                    effective_seats.append(s)
+            else:
+                if s.state != SeatState.READY:
+                    seat_updates.append((s.letter, {"state": SeatState.READY}))
+                effective_seats.append(replace(s, state=SeatState.READY))
                 available.append(s)
 
         mod_ok = any(s.role == SeatRole.MODERATOR for s in available)
@@ -1306,7 +1512,7 @@ class DiscussionCoordinator:
         if not mod_ok or len(member_ok) < 2:
             ev_page = await asyncio.to_thread(self._store.list_evidence, disc.id, limit=200)
             summary = _assemble_summary(
-                disc, seats, [e.evidence_id for e in ev_page.items], auto_assembled=True
+                disc, effective_seats, [e.evidence_id for e in ev_page.items], auto_assembled=True
             )
             res = await asyncio.to_thread(
                 self._store.apply_coordinator_transition,
@@ -1325,10 +1531,13 @@ class DiscussionCoordinator:
                 ensure_obligations=True,
                 release_active_guards=True,
             )
+            if res is not None:
+                await self._archive_created_seats(seats)
             return res or disc
 
+        final_seat_updates = dict(seat_updates)
         for m in member_ok:
-            seat_updates.append((m.letter, {"state": SeatState.READY, "owes_round": True}))
+            final_seat_updates[m.letter] = {"state": SeatState.READY, "owes_round": True}
         res = await asyncio.to_thread(
             self._store.apply_coordinator_transition,
             disc.id,
@@ -1339,7 +1548,7 @@ class DiscussionCoordinator:
                 "round": 1,
                 "last_clock_tick_ms": now_ms,
             },
-            seat_updates=seat_updates,
+            seat_updates=list(final_seat_updates.items()),
         )
         return res or disc
 
@@ -1898,6 +2107,8 @@ class DiscussionCoordinator:
             ensure_obligations=True,
             release_active_guards=True,
         )
+        if res is not None:
+            await self._archive_created_seats(seats)
         return res or disc
 
     async def _next_attempt_no(

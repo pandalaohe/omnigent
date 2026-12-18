@@ -547,6 +547,141 @@ class SqlAlchemyDiscussionStore:
             row = session.get(SqlDiscussion, (ws, guard.discussion_id))
             return None if row is None else _row_to_discussion(row)
 
+    def bind_setup_seats(
+        self,
+        discussion_id: str,
+        *,
+        seat_bindings: Sequence[tuple[str, str, SeatState]],
+        now_ms: int,
+    ) -> tuple[DiscussionRecord, tuple[DiscussionSeatRecord, ...]]:
+        """Bind created seat sessions and promote ``SETUP`` discussion to ``STARTING``."""
+        ws = current_workspace_id()
+        norm_did = _norm_uuid(discussion_id)
+
+        def write(session: Session) -> tuple[DiscussionRecord, tuple[DiscussionSeatRecord, ...]]:
+            disc = session.get(SqlDiscussion, (ws, norm_did))
+            if disc is None or disc.delete_fenced_at is not None:
+                raise OmnigentError("Discussion not found", code=ErrorCode.NOT_FOUND)
+            if int(disc.status) != int(DiscussionStatus.SETUP):
+                raise OmnigentError("Discussion is no longer in setup", code=ErrorCode.CONFLICT)
+            for letter, raw_sid, seat_state in seat_bindings:
+                norm_sid = _norm_uuid(raw_sid)
+                session.add(
+                    SqlDiscussionActiveSeat(
+                        workspace_id=ws,
+                        session_id=norm_sid,
+                        discussion_id=norm_did,
+                        created_at=now_ms,
+                    )
+                )
+                session.execute(
+                    update(SqlDiscussionSeat)
+                    .where(
+                        SqlDiscussionSeat.workspace_id == ws,
+                        SqlDiscussionSeat.discussion_id == norm_did,
+                        SqlDiscussionSeat.letter == letter,
+                    )
+                    .values(
+                        session_id=norm_sid,
+                        state=int(seat_state),
+                        updated_at=now_ms,
+                    )
+                )
+            disc.status = int(DiscussionStatus.STARTING)
+            disc.updated_at = now_ms
+            session.flush()
+            seats = session.scalars(
+                select(SqlDiscussionSeat)
+                .where(
+                    SqlDiscussionSeat.workspace_id == ws,
+                    SqlDiscussionSeat.discussion_id == norm_did,
+                )
+                .order_by(SqlDiscussionSeat.letter.asc())
+            ).all()
+            return _row_to_discussion(disc), tuple(_row_to_seat(s) for s in seats)
+
+        try:
+            return run_write_transaction(self._session, "bind_setup_seats", write)
+        except IntegrityError as exc:
+            raise OmnigentError(
+                "Seat session is already in an active discussion", code=ErrorCode.CONFLICT
+            ) from exc
+
+    def abort_setup_discussion(self, discussion_id: str) -> None:
+        """Roll back an uncommitted ``SETUP`` discussion if seat creation fails."""
+        ws = current_workspace_id()
+        norm_did = _norm_uuid(discussion_id)
+
+        def write(session: Session) -> None:
+            disc = session.get(SqlDiscussion, (ws, norm_did))
+            if disc is None or int(disc.status) != int(DiscussionStatus.SETUP):
+                return
+            session.execute(
+                update(SqlDiscussionReleaseObligation)
+                .where(
+                    SqlDiscussionReleaseObligation.workspace_id == ws,
+                    SqlDiscussionReleaseObligation.discussion_id == norm_did,
+                    SqlDiscussionReleaseObligation.focus_state == int(FocusState.ACTIVE),
+                )
+                .values(focus_state=int(FocusState.OPEN), lease_owner=None, lease_until=None)
+            )
+            session.execute(
+                delete(SqlDiscussionActiveSeat).where(
+                    SqlDiscussionActiveSeat.workspace_id == ws,
+                    SqlDiscussionActiveSeat.discussion_id == norm_did,
+                )
+            )
+            session.execute(
+                delete(SqlDiscussionActiveStarter).where(
+                    SqlDiscussionActiveStarter.workspace_id == ws,
+                    SqlDiscussionActiveStarter.discussion_id == norm_did,
+                )
+            )
+            session.execute(
+                delete(SqlDiscussionSeat).where(
+                    SqlDiscussionSeat.workspace_id == ws,
+                    SqlDiscussionSeat.discussion_id == norm_did,
+                )
+            )
+            session.execute(
+                delete(SqlDiscussion).where(
+                    SqlDiscussion.workspace_id == ws,
+                    SqlDiscussion.id == norm_did,
+                )
+            )
+
+        run_write_transaction(self._session, "abort_setup_discussion", write)
+
+    def fence_discussions_for_starter(self, starting_session_id: str, *, now_ms: int) -> list[str]:
+        """Set ``delete_fenced_at`` on all discussions owned by *starting_session_id*."""
+        ws = current_workspace_id()
+        norm_sid = _norm_uuid(starting_session_id)
+
+        def write(session: Session) -> list[str]:
+            dids = list(
+                session.scalars(
+                    select(SqlDiscussion.id).where(
+                        SqlDiscussion.workspace_id == ws,
+                        SqlDiscussion.starting_session_id == norm_sid,
+                    )
+                ).all()
+            )
+            if dids:
+                session.execute(
+                    update(SqlDiscussion)
+                    .where(
+                        SqlDiscussion.workspace_id == ws,
+                        SqlDiscussion.id.in_(dids),
+                    )
+                    .values(
+                        delete_fenced_at=func.coalesce(SqlDiscussion.delete_fenced_at, now_ms),
+                        updated_at=now_ms,
+                    )
+                )
+            return dids
+
+        return run_write_transaction(self._session, "fence_discussions_for_starter", write)
+
     def list_seats(self, discussion_id: str) -> tuple[DiscussionSeatRecord, ...]:
         ws = current_workspace_id()
         norm_did = _norm_uuid(discussion_id)
@@ -613,6 +748,7 @@ class SqlAlchemyDiscussionStore:
         owner: str,
         ttl_s: int,
         now_ms: int,
+        force: bool = False,
     ) -> int | None:
         ws = current_workspace_id()
         norm_did = _norm_uuid(discussion_id)
@@ -622,25 +758,31 @@ class SqlAlchemyDiscussionStore:
             row = session.get(SqlDiscussion, (ws, norm_did))
             if row is None or row.delete_fenced_at is not None:
                 return None
-            if row.lease_owner not in (None, owner) and (
-                row.lease_until is not None and row.lease_until > now_ms
+            if (
+                not force
+                and row.lease_owner not in (None, owner)
+                and (row.lease_until is not None and row.lease_until > now_ms)
             ):
                 return None
             next_gen = int(row.lease_generation) + 1
-            res = session.execute(
-                update(SqlDiscussion)
-                .where(
-                    SqlDiscussion.workspace_id == ws,
-                    SqlDiscussion.id == norm_did,
-                    SqlDiscussion.lease_generation == row.lease_generation,
-                    SqlDiscussion.delete_fenced_at.is_(None),
+            where_clauses = [
+                SqlDiscussion.workspace_id == ws,
+                SqlDiscussion.id == norm_did,
+                SqlDiscussion.lease_generation == row.lease_generation,
+                SqlDiscussion.delete_fenced_at.is_(None),
+            ]
+            if not force:
+                where_clauses.append(
                     or_(
                         SqlDiscussion.lease_owner.is_(None),
                         SqlDiscussion.lease_owner == owner,
                         SqlDiscussion.lease_until.is_(None),
                         SqlDiscussion.lease_until <= now_ms,
-                    ),
+                    )
                 )
+            res = session.execute(
+                update(SqlDiscussion)
+                .where(*where_clauses)
                 .values(
                     lease_owner=owner,
                     lease_generation=next_gen,
@@ -1715,6 +1857,23 @@ class SqlAlchemyDiscussionStore:
                 )
             )
             return found is not None
+
+    def list_unresolved_obligations_for_discussions(
+        self, discussion_ids: Sequence[str]
+    ) -> list[DiscussionReleaseObligationRecord]:
+        if not discussion_ids:
+            return []
+        ws = current_workspace_id()
+        norm_dids = [_norm_uuid(did) for did in discussion_ids]
+        with self._session("list_unresolved_obligations_for_discussions") as session:
+            rows = session.scalars(
+                select(SqlDiscussionReleaseObligation).where(
+                    SqlDiscussionReleaseObligation.workspace_id == ws,
+                    SqlDiscussionReleaseObligation.discussion_id.in_(norm_dids),
+                    SqlDiscussionReleaseObligation.focus_state != int(FocusState.OPEN),
+                )
+            ).all()
+            return [_row_to_obligation(r) for r in rows]
 
     def ensure_release_obligations_for_discussion(
         self, discussion_id: str, *, now_ms: int

@@ -6,7 +6,7 @@ import asyncio
 from typing import Any, Literal
 
 from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
@@ -14,6 +14,11 @@ from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, AuthProvider
 from omnigent.server.discussions.coordinator import DiscussionCoordinator
 from omnigent.server.discussions.evidence import can_read_evidence
 from omnigent.server.discussions.packets import render_discussion_record_for_viewer
+from omnigent.server.discussions.seats import (
+    SeatCreateSpec,
+    SeatRequestInput,
+    create_discussion_with_seats,
+)
 from omnigent.server.discussions.store import SqlAlchemyDiscussionStore
 from omnigent.server.discussions.types import DiscussionSettings, DiscussionStatus
 from omnigent.server.feature_flags import Feature, resolve_feature_flags
@@ -23,10 +28,37 @@ from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 
 
+class _SeatCreateInput(BaseModel):
+    agent_id: str | None = Field(default=None, min_length=1, max_length=128)
+    host_id: str | None = Field(default=None, min_length=1, max_length=128)
+    workspace: str | None = Field(default=None, min_length=1, max_length=4096)
+    work_type: str | None = Field(default=None, min_length=1, max_length=128)
+    title: str | None = Field(default=None, max_length=256)
+    model_override: str | None = Field(default=None, max_length=256)
+    reasoning_effort: str | None = Field(default=None, max_length=64)
+    permission_tier: str | None = Field(default=None, max_length=64)
+    project_id: str | None = Field(default=None, max_length=128)
+    harness_override: str | None = Field(default=None, max_length=64)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_aliases(cls, raw: Any) -> Any:
+        if not isinstance(raw, dict):
+            return raw
+        data = dict(raw)
+        if "agent_id" not in data and "agent" in data:
+            data["agent_id"] = data.pop("agent")
+        if "host_id" not in data and "host" in data:
+            data["host_id"] = data.pop("host")
+        return data
+
+
 class _SeatSpecInput(BaseModel):
-    letter: str = Field(..., min_length=1, max_length=8)
-    session_id: str = Field(..., min_length=1, max_length=128)
+    letter: str | None = Field(default=None, min_length=1, max_length=8)
+    session_id: str | None = Field(default=None, min_length=1, max_length=128)
+    create: _SeatCreateInput | None = None
     role: Literal["moderator", "member"] = "member"
+    auto_source: bool = False
 
 
 class _SettingsInput(BaseModel):
@@ -160,51 +192,30 @@ def create_discussions_router(
             else user_id
         )
 
-        # S1 accepts existing sessions only and requires same owner + LEVEL_EDIT on each seat.
-        seat_specs: list[dict[str, Any]] = []
-        for s in body.seats:
-            await asyncio.to_thread(
-                _require_session_perm,
-                user_id,
-                s.session_id,
-                LEVEL_EDIT,
-                permission_store,
-                conversation_store,
-            )
-            seat_conv = await asyncio.to_thread(conversation_store.get_conversation, s.session_id)
-            if seat_conv is None or seat_conv.archived:
-                raise OmnigentError(
-                    f"Seat session {s.session_id!r} not found", code=ErrorCode.NOT_FOUND
-                )
-            if permission_store is not None:
-                seat_owner = await asyncio.to_thread(
-                    effective_owner_id, seat_conv, conversation_store, permission_store
-                )
-                if starter_owner is None or seat_owner is None or seat_owner != starter_owner:
-                    raise OmnigentError(
-                        "All reused seats must share the starting session owner",
-                        code=ErrorCode.FORBIDDEN,
-                    )
-            seat_specs.append(
-                {
-                    "letter": s.letter,
-                    "session_id": s.session_id,
-                    "role": s.role,
-                    "origin": "reused",
-                    "state": "ready",
-                    "owes_round": False,
-                    "focus_required": True,
-                }
-            )
-
         settings = DiscussionSettings(**body.settings.model_dump())
-        disc, seats = await asyncio.to_thread(
-            coordinator.start_discussion,
+        seat_inputs = [
+            SeatRequestInput(
+                letter=s.letter,
+                session_id=s.session_id,
+                create=SeatCreateSpec(**s.create.model_dump()) if s.create is not None else None,
+                role=s.role,
+                auto_source=s.auto_source,
+            )
+            for s in body.seats
+        ]
+        disc, seats = await create_discussion_with_seats(
+            request=request,
             starting_session_id=body.starting_session_id,
-            owner_id=starter_owner or user_id,
+            starter_conv=starter_conv,
+            starter_owner=starter_owner,
+            user_id=user_id,
             question=body.question,
             settings=settings,
-            seat_specs=seat_specs,
+            seat_inputs=seat_inputs,
+            discussion_store=store,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+            now_ms=coordinator._clock_ms(),
         )
         coordinator.notify()
         return await asyncio.to_thread(

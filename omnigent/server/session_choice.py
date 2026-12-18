@@ -1350,6 +1350,8 @@ class ChoiceRequest:
     quota_resolutions: Mapping[tuple[str, str | None], QuotaResolution] = field(
         default_factory=dict
     )
+    check_running: bool = True
+    discussion_seat: bool = False
 
 
 @dataclass(frozen=True)
@@ -3705,6 +3707,7 @@ def evaluate_candidate_link(
         user_named=False,
         include_admission_and_cooldown=True,
         include_request_exclude=True,
+        check_running=request.check_running,
         candidates=candidates,
     )
 
@@ -4108,7 +4111,12 @@ def plan_choice(
         for item in skipped
         if item.why in {"busy", "reserve", "stop", "exhausted", "cooldown"}
     ]
-    if holdable and work.if_full == "queue" and not request.independent:
+    if (
+        holdable
+        and work.if_full == "queue"
+        and not request.independent
+        and not request.discussion_seat
+    ):
         first = min(holdable, key=lambda item: (item.why != "busy", item.until or now))
         pool = first.pool or pool_of(
             settings,
@@ -4804,6 +4812,10 @@ def peek_state_for(app: Any) -> ChoiceState | None:
 
 def holds_slot(session: Conversation, now: float) -> bool:
     if session.archived or session.parent_conversation_id is None:
+        return False
+    from omnigent.stores.conversation_store import DISCUSSION_SEAT_LABEL_KEY
+
+    if DISCUSSION_SEAT_LABEL_KEY in session.labels:
         return False
     marker = session.labels.get(SLOT_LABEL, "")
     if marker.startswith("queued@"):
