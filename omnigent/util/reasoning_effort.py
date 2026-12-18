@@ -7,7 +7,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal, get_args
 
 from omnigent.llms.errors import PermanentLLMError
 
@@ -546,6 +546,318 @@ def validate_effort_for_harness(
     validated = validate_effort(effort, canonical or harness or "unknown", supported)
     assert validated is not None
     return validated
+
+
+EFFORT_SOURCE_LABEL_KEY = "omnigent.effort_source"
+
+EffortSource = Literal[
+    "explicit",
+    "link",
+    "project_host",
+    "master",
+    "master_native",
+    "agent_spec",
+    "inherited",
+    "allowlist",
+    "none_supported",
+    "unknown",
+]
+
+EFFORT_SOURCE_VALUES: frozenset[str] = frozenset(get_args(EffortSource))
+
+
+def parse_effort_source(labels: Mapping[str, str] | None) -> EffortSource | None:
+    """Return a validated :data:`EffortSource` from session *labels*, or ``None``."""
+    if not isinstance(labels, Mapping):
+        return None
+    raw = labels.get(EFFORT_SOURCE_LABEL_KEY)
+    if not isinstance(raw, str):
+        return None
+    normalized = raw.strip()
+    if normalized in EFFORT_SOURCE_VALUES:
+        return normalized  # type: ignore[return-value]
+    return None
+
+
+@dataclass(frozen=True)
+class NoEffortModelEntry:
+    """Explicit allow-list entry for a model that rejects reasoning effort."""
+
+    harness: str | None
+    model: str
+    reason: str
+
+
+NO_EFFORT_MODELS: tuple[NoEffortModelEntry, ...] = (
+    NoEffortModelEntry(
+        harness="ag-acp",
+        model="gemini-pro-orchestrator-neon",
+        reason=(
+            "AG O mode does not advertise or accept reasoning effort over ACP; "
+            "passing an effort fails with HTTP 400."
+        ),
+    ),
+    NoEffortModelEntry(
+        harness="acp:ag-acp",
+        model="gemini-pro-orchestrator-neon",
+        reason=(
+            "AG O mode does not advertise or accept reasoning effort over ACP; "
+            "passing an effort fails with HTTP 400."
+        ),
+    ),
+    NoEffortModelEntry(
+        harness="antigravity-native",
+        model="gemini-pro-orchestrator-neon",
+        reason="AG O mode has no reasoning effort ladder.",
+    ),
+)
+
+# Harnesses whose effort ladder applies uniformly across all of their models
+# even before a host catalog is cached (prevents host ~/.codex or Claude defaults
+# from silently supplying effort). Multi-vendor / dynamic harnesses treat missing
+# catalog rows as unknown instead of fail-closing.
+UNIFORM_EFFORT_HARNESSES: frozenset[str] = frozenset(
+    {
+        "claude-native",
+        "claude-sdk",
+        "codex",
+        "codex-native",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ModelEffortSupport:
+    """Resolved reasoning-effort requirement and supported levels for a launch target."""
+
+    requires_effort: bool
+    supported_efforts: frozenset[str]
+    source_when_omitted: Literal["allowlist", "none_supported", "unknown"] | None
+    reason: str | None = None
+
+
+def _harness_match_forms(harness: str | None) -> set[str]:
+    """Return exact match keys for explicit allow-list harness matching."""
+    if not isinstance(harness, str):
+        return set()
+    raw = harness.strip().lower()
+    if not raw:
+        return set()
+    forms = {raw}
+    if raw.startswith("acp:"):
+        stripped = raw[4:].strip()
+        if stripped:
+            forms.add(stripped)
+    else:
+        from omnigent.harness_aliases import canonicalize_harness
+
+        canonical = canonicalize_harness(raw)
+        if canonical and canonical != "acp":
+            forms.add(canonical.lower())
+    return forms
+
+
+def no_effort_model_entry(harness: str | None, model: str | None) -> NoEffortModelEntry | None:
+    """Return matching allow-list entry when *harness* + *model* rejects effort."""
+    if not isinstance(model, str) or not model.strip():
+        return None
+    bare_target = _bare_model(model)
+    agy_target = _antigravity_model_identity(model)
+    harness_forms = _harness_match_forms(harness)
+    for entry in NO_EFFORT_MODELS:
+        entry_bare = _bare_model(entry.model)
+        entry_agy = _antigravity_model_identity(entry.model)
+        if bare_target != entry_bare and agy_target != entry_agy:
+            continue
+        if entry.harness is None:
+            return entry
+        if entry.harness.lower() in harness_forms:
+            return entry
+    return None
+
+
+def _select_catalog_model_row(
+    catalog_models: object, model: str | None
+) -> Mapping[str, Any] | None:
+    """Locate the catalog model row for *model* (or default row when unset)."""
+    models = (
+        catalog_models.get("models") if isinstance(catalog_models, Mapping) else catalog_models
+    )
+    if not isinstance(models, list) or not models:
+        return None
+    if model is None:
+        default_row = next(
+            (row for row in models if isinstance(row, Mapping) and row.get("isDefault") is True),
+            None,
+        )
+        if default_row is not None:
+            return default_row
+        if len(models) == 1 and isinstance(models[0], Mapping):
+            return models[0]
+        return None
+    from omnigent.models.codex_model_vocabulary import comparable_model_id
+
+    model_bare = _bare_model(model)
+    model_comp = comparable_model_id(model)
+    for row in models:
+        if not isinstance(row, Mapping):
+            continue
+        for candidate in (row.get("slug"), row.get("id"), row.get("model")):
+            if not isinstance(candidate, str) or not candidate:
+                continue
+            if (
+                candidate == model
+                or _bare_model(candidate) == model_bare
+                or comparable_model_id(candidate) == model_comp
+            ):
+                return row
+    return None
+
+
+def _extract_catalog_effort_set(raw: object) -> frozenset[str] | None:
+    """Parse an effort list/sequence from a catalog field, preserving explicit emptiness."""
+    if not isinstance(raw, list):
+        return None
+    levels: set[str] = set()
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            levels.add(item.strip().lower())
+        elif isinstance(item, Mapping):
+            value = item.get("reasoningEffort", item.get("effort"))
+            if isinstance(value, str) and value.strip():
+                levels.add(value.strip().lower())
+    return frozenset(levels)
+
+
+def resolve_model_effort_support(
+    harness: str | None,
+    model: str | None = None,
+    *,
+    catalog_models: object = None,
+    allow_codex_persistent: bool = False,
+) -> ModelEffortSupport:
+    """Determine whether *harness* + *model* requires reasoning effort and accepted levels."""
+    allow_entry = no_effort_model_entry(harness, model)
+    if allow_entry is not None:
+        return ModelEffortSupport(
+            requires_effort=False,
+            supported_efforts=frozenset(),
+            source_when_omitted="allowlist",
+            reason=allow_entry.reason,
+        )
+
+    from omnigent.harness_aliases import canonicalize_harness
+    from omnigent.harness_capabilities import EffortFamily
+    from omnigent.harness_plugins import harness_capabilities
+
+    canonical = canonicalize_harness(harness) if harness is not None else None
+    row = _select_catalog_model_row(catalog_models, model)
+    if row is not None:
+        if row.get("reasoning") is False:
+            return ModelEffortSupport(
+                requires_effort=False,
+                supported_efforts=frozenset(),
+                source_when_omitted="none_supported",
+                reason="Catalog advertises reasoning=false for this model.",
+            )
+        start_levels = _extract_catalog_effort_set(row.get("start_efforts"))
+        if start_levels:
+            supported = start_levels
+        else:
+            advertised: frozenset[str] | None = None
+            for field_name in (
+                "supportedReasoningEfforts",
+                "supported_reasoning_levels",
+                "efforts",
+            ):
+                if field_name in row and isinstance(row.get(field_name), list):
+                    advertised = _extract_catalog_effort_set(row.get(field_name))
+                    break
+            supported = advertised if advertised is not None else frozenset()
+            if advertised is not None and (not advertised or advertised <= {"none", "off"}):
+                return ModelEffortSupport(
+                    requires_effort=False,
+                    supported_efforts=frozenset(),
+                    source_when_omitted="none_supported",
+                    reason="Catalog advertises no reasoning effort levels for this model.",
+                )
+        if supported:
+            if supported <= {"none", "off"}:
+                return ModelEffortSupport(
+                    requires_effort=False,
+                    supported_efforts=frozenset(),
+                    source_when_omitted="none_supported",
+                    reason="Catalog only advertises off/none effort for this model.",
+                )
+            if allow_codex_persistent and canonical == "codex-native":
+                supported = supported | {CODEX_PERSISTENT_EFFORT}
+            return ModelEffortSupport(
+                requires_effort=True,
+                supported_efforts=supported,
+                source_when_omitted=None,
+            )
+
+    if harness is None or canonical == "auto":
+        return ModelEffortSupport(
+            requires_effort=False,
+            supported_efforts=frozenset(),
+            source_when_omitted="none_supported",
+        )
+    caps = harness_capabilities().get(canonical or harness)
+    if caps is None or caps.effort is EffortFamily.NONE:
+        return ModelEffortSupport(
+            requires_effort=False,
+            supported_efforts=frozenset(),
+            source_when_omitted="none_supported",
+        )
+    if (canonical or harness) not in UNIFORM_EFFORT_HARNESSES:
+        return ModelEffortSupport(
+            requires_effort=False,
+            supported_efforts=frozenset(),
+            source_when_omitted="unknown",
+            reason="No cached catalog row advertises reasoning effort support for this model.",
+        )
+    harness_levels = efforts_for_harness(harness)
+    if not harness_levels:
+        return ModelEffortSupport(
+            requires_effort=False,
+            supported_efforts=frozenset(),
+            source_when_omitted="none_supported",
+        )
+    supported_levels = frozenset(harness_levels)
+    if allow_codex_persistent and canonical == "codex-native":
+        supported_levels = supported_levels | {CODEX_PERSISTENT_EFFORT}
+    return ModelEffortSupport(
+        requires_effort=True,
+        supported_efforts=supported_levels,
+        source_when_omitted=None,
+    )
+
+
+def missing_effort_error_message(
+    *,
+    agent: str | None,
+    harness: str | None,
+    model: str | None,
+    supported_efforts: Iterable[str],
+) -> str:
+    """Format a clear refusal naming agent, model, and supported reasoning efforts."""
+    agent_label = (
+        agent.strip()
+        if isinstance(agent, str) and agent.strip()
+        else (harness.strip() if isinstance(harness, str) and harness.strip() else "unknown")
+    )
+    model_label = model.strip() if isinstance(model, str) and model.strip() else "default model"
+    levels = format_supported(supported_efforts)
+    if not levels:
+        extra = sorted({value for value in supported_efforts if value})
+        levels = ", ".join(extra)
+    if levels:
+        return (
+            f"Reasoning effort is required for agent {agent_label!r} (model {model_label!r}); "
+            f"supported reasoning_effort values: {levels}."
+        )
+    return f"Reasoning effort is required for agent {agent_label!r} (model {model_label!r})."
 
 
 def validate_effort_or_llm_error(

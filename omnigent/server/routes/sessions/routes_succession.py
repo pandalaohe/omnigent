@@ -73,6 +73,12 @@ from omnigent.server.routes._auth_helpers import (
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
+from omnigent.server.routes._session_create_validation import (
+    agent_default_model,
+    load_effort_catalog,
+    require_session_effort,
+    session_acp_harness,
+)
 from omnigent.server.routes._sessions.common import _LAST_CONTEXT_TOKENS_LABEL_KEY
 from omnigent.server.routes._sessions.helpers import (
     _native_coding_agent_for_session,
@@ -110,6 +116,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.peer_message_store import PeerMessageStore
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.reasoning_effort import EFFORT_SOURCE_LABEL_KEY, EffortSource
 
 _logger = logging.getLogger(__name__)
 
@@ -149,7 +156,11 @@ def _fresh_pi_launch_args(args: list[str] | None) -> list[str] | None:
 
 
 def _successor_labels(
-    source: Conversation, harness: str, tier: PermissionTier | None
+    source: Conversation,
+    harness: str,
+    tier: PermissionTier | None,
+    *,
+    effort_source: EffortSource | None = None,
 ) -> dict[str, str]:
     """Copy configuration labels only; mint fresh permission authority."""
     retained = {
@@ -175,6 +186,10 @@ def _successor_labels(
         retained = replacement_session_labels(source.labels)
         bridge_key = f"omnigent.{harness.replace('-', '_')}.bridge_id"
         retained[bridge_key] = source.labels.get(bridge_key, source.id)
+    if effort_source is not None:
+        retained[EFFORT_SOURCE_LABEL_KEY] = effort_source
+    elif EFFORT_SOURCE_LABEL_KEY in source.labels and EFFORT_SOURCE_LABEL_KEY not in retained:
+        retained[EFFORT_SOURCE_LABEL_KEY] = source.labels[EFFORT_SOURCE_LABEL_KEY]
     if LIBRARY_AGENT_TEMPLATE_LABEL_KEY in source.labels:
         retained[LIBRARY_AGENT_TEMPLATE_LABEL_KEY] = source.labels[
             LIBRARY_AGENT_TEMPLATE_LABEL_KEY
@@ -468,12 +483,44 @@ def register_succession_routes(
                 )
             tier = permission.tier
         await asyncio.to_thread(request.app.state.standing_approval_service.resolve, source)
+        succ_agent_cache = getattr(request.app.state, "agent_cache", None)
+        effort_harness = (
+            await asyncio.to_thread(session_acp_harness, source, agent_store, succ_agent_cache)
+            or harness
+        )
+        source_model = source.model_override
+        if source_model is None:
+            source_model = await asyncio.to_thread(
+                agent_default_model,
+                source.agent_id,
+                agent_store=agent_store,
+                agent_cache=succ_agent_cache,
+            )
+        effort_catalog = await load_effort_catalog(
+            catalog_store=getattr(request.app.state, "host_model_catalog_cache_store", None),
+            host_id=source.host_id,
+            harness=effort_harness,
+        )
+        # Rotation replays the source session's existing settings rather than
+        # choosing a new effort, so record effort_source without refusing.
+        _, effort_source = require_session_effort(
+            agent_label=source.agent_id,
+            harness=effort_harness,
+            model=source_model,
+            reasoning_effort=source.reasoning_effort,
+            effort_source="inherited" if source.reasoning_effort is not None else None,
+            catalog_models=effort_catalog,
+            enforce=False,
+            allow_codex_persistent=True,
+        )
         try:
             successor = await _retry_host_admission_lease(
                 conversation_store.create_session_successor,
                 source,
                 before_retry=require_edit,
-                initial_labels=_successor_labels(source, harness, tier),
+                initial_labels=_successor_labels(
+                    source, harness, tier, effort_source=effort_source
+                ),
                 terminal_launch_args=(
                     _fresh_pi_launch_args(source.terminal_launch_args)
                     if harness in {"pi", "pi-native"}

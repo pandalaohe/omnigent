@@ -333,7 +333,9 @@ async def test_notice_lines_floor_and_daily_window_metadata_share_exact_scope(pr
         {
             "id": "sample",
             "name": "Sample",
-            "links": [{"agent": env.agent, "model": "model-x", "meter": "shared"}],
+            "links": [
+                {"agent": env.agent, "model": "model-x", "meter": "shared", "effort": "high"}
+            ],
         }
     ]
     draft["limitRules"] = [
@@ -432,8 +434,8 @@ async def test_conversion_reports_unproved_shared_ownership_and_never_clears_leg
                 "id": "sample",
                 "name": "Sample",
                 "links": [
-                    {"agent": env.agent, "model": "model-x", "meter": "shared"},
-                    {"agent": env.agent, "model": "model-y", "meter": "shared"},
+                    {"agent": env.agent, "model": "model-x", "meter": "shared", "effort": "high"},
+                    {"agent": env.agent, "model": "model-y", "meter": "shared", "effort": "high"},
                 ],
             }
         ],
@@ -484,11 +486,28 @@ async def test_conversion_keeps_pool_when_selector_can_reach_another_meter(previ
     legacy = {
         "workTypes": [{"id": "work", "label": "Work"}],
         "presets": [
-            {"id": "exact", "name": "Exact", "links": [{"agent": env.agent, "model": "model-x"}]}
+            {
+                "id": "exact",
+                "name": "Exact",
+                "links": [{"agent": env.agent, "model": "model-x", "effort": "high"}],
+            }
         ],
         "hosts": {
             HOST: {
-                "work": [[{"links": [{"agent": env.agent, "model": model, "meter": "shared"}]}]]
+                "work": [
+                    [
+                        {
+                            "links": [
+                                {
+                                    "agent": env.agent,
+                                    "model": model,
+                                    "meter": "shared",
+                                    "effort": "high",
+                                }
+                            ]
+                        }
+                    ]
+                ]
             }
         },
         "limits": {pool: {"reserve": {"mode": "total", "window": "weekly", "stopPct": 5}}},
@@ -515,7 +534,7 @@ async def test_conversion_keeps_pool_when_selector_can_reach_another_meter(previ
 async def test_conversion_keeps_ignored_generated_pool_cap_at_selection_boundary(preview_env):
     env = preview_env
     pool = "codex:model-x"
-    link = {"agent": env.agent, "model": "model-x"}
+    link = {"agent": env.agent, "model": "model-x", "effort": "high"}
     legacy = {
         "enabled": True,
         "workTypes": [{"id": "work", "label": "Work"}],
@@ -557,7 +576,9 @@ async def test_conversion_keeps_ignored_generated_pool_cap_at_selection_boundary
 async def test_selection_preview_keeps_get_contract_and_adds_effective_source(preview_env):
     env = preview_env
     draft = deepcopy(env.body["settings"])
-    draft["hosts"] = {HOST: {"work": [[{"links": [{"agent": env.agent, "model": "model-x"}]}]]}}
+    draft["hosts"] = {
+        HOST: {"work": [[{"links": [{"agent": env.agent, "model": "model-x", "effort": "high"}]}]]}
+    }
     saved = await env.client.put(
         URL, json={"settings": draft, "expected_revision": env.saved["revision"]}
     )
@@ -623,7 +644,9 @@ async def test_summary_uses_side_chat_routing_host_and_reports_unknown(preview_e
     env = preview_env
     prefs = env.app.state.user_preferences_store
     draft = deepcopy(env.body["settings"])
-    draft["hosts"] = {HOST: {"work": [[{"links": [{"agent": env.agent, "model": "model-x"}]}]]}}
+    draft["hosts"] = {
+        HOST: {"work": [[{"links": [{"agent": env.agent, "model": "model-x", "effort": "high"}]}]]}
+    }
     draft["limitRules"] = [{"id": "host", "agent": env.agent, "host": HOST, "maxRunning": 2}]
     prefs.replace_session_choice(OWNER, draft, env.saved["revision"])
     store = env.app.state.conversation_store
@@ -674,8 +697,8 @@ async def test_conversion_proves_exact_pool_and_undo_preserves_later_rules(
                 "id": "exact",
                 "name": "Exact",
                 "links": [
-                    {"agent": env.agent, "model": model},
-                    {"agent": env.agent, "model": "model-y", "meter": "shared"},
+                    {"agent": env.agent, "model": model, "effort": "high"},
+                    {"agent": env.agent, "model": "model-y", "meter": "shared", "effort": "high"},
                 ],
             }
         ],
@@ -1021,10 +1044,10 @@ async def test_f2_scoped_read_matches_preview_and_includes_reserve_stop_exclude_
         int(now),
     )
     review_links = [
-        {"agent": env.agent, "model": "model-x", "meter": "pool-stop"},
-        {"agent": agent2.id, "model": "model-y", "meter": "pool-reserve"},
-        {"agent": agent3.id, "model": "model-x", "meter": "pool-paused"},
-        {"agent": agent4.id, "model": "model-y", "meter": "pool-cool"},
+        {"agent": env.agent, "model": "model-x", "meter": "pool-stop", "effort": "high"},
+        {"agent": agent2.id, "model": "model-y", "meter": "pool-reserve", "effort": "high"},
+        {"agent": agent3.id, "model": "model-x", "meter": "pool-paused", "effort": "high"},
+        {"agent": agent4.id, "model": "model-y", "meter": "pool-cool", "effort": "high"},
     ]
     ext_rule = {
         "host": HOST,
@@ -1202,8 +1225,12 @@ async def test_r1_f3_scoped_get_never_refreshes_catalog_or_prunes_exclusions(
                 "id": "p0",
                 "name": "P0",
                 "links": [
-                    {"agent": env.agent, "model": "model-persisted"},
-                    {"agent": agent2_id, "model": "model-missing-in-stale-cache"},
+                    {"agent": env.agent, "model": "model-persisted", "effort": "high"},
+                    {
+                        "agent": agent2_id,
+                        "model": "model-missing-in-stale-cache",
+                        "effort": "high",
+                    },
                 ],
             }
         ],
@@ -1214,8 +1241,12 @@ async def test_r1_f3_scoped_get_never_refreshes_catalog_or_prunes_exclusions(
                         {
                             "preset": "p0",
                             "links": [
-                                {"agent": env.agent, "model": "model-persisted"},
-                                {"agent": agent2_id, "model": "model-missing-in-stale-cache"},
+                                {"agent": env.agent, "model": "model-persisted", "effort": "high"},
+                                {
+                                    "agent": agent2_id,
+                                    "model": "model-missing-in-stale-cache",
+                                    "effort": "high",
+                                },
                             ],
                         }
                     ]
@@ -1289,12 +1320,26 @@ async def test_r1_f9_resolved_preset_carries_winning_row_identity_not_agent_mode
             {
                 "id": "preset-capped",
                 "name": "Capped",
-                "links": [{"agent": env.agent, "model": "model-x", "meter": "meter-busy"}],
+                "links": [
+                    {
+                        "agent": env.agent,
+                        "model": "model-x",
+                        "meter": "meter-busy",
+                        "effort": "high",
+                    }
+                ],
             },
             {
                 "id": "preset-winner",
                 "name": "Winner",
-                "links": [{"agent": env.agent, "model": "model-x", "meter": "meter-free"}],
+                "links": [
+                    {
+                        "agent": env.agent,
+                        "model": "model-x",
+                        "meter": "meter-free",
+                        "effort": "high",
+                    }
+                ],
             },
         ],
         "hosts": {
@@ -1304,13 +1349,23 @@ async def test_r1_f9_resolved_preset_carries_winning_row_identity_not_agent_mode
                         {
                             "preset": "preset-capped",
                             "links": [
-                                {"agent": env.agent, "model": "model-x", "meter": "meter-busy"}
+                                {
+                                    "agent": env.agent,
+                                    "model": "model-x",
+                                    "meter": "meter-busy",
+                                    "effort": "high",
+                                }
                             ],
                         },
                         {
                             "preset": "preset-winner",
                             "links": [
-                                {"agent": env.agent, "model": "model-x", "meter": "meter-free"}
+                                {
+                                    "agent": env.agent,
+                                    "model": "model-x",
+                                    "meter": "meter-free",
+                                    "effort": "high",
+                                }
                             ],
                         },
                     ]
@@ -1375,7 +1430,9 @@ async def test_r2_1_scoped_get_writes_no_quota_evidence_or_tier_snapshot(
             {
                 "id": "p0",
                 "name": "P0",
-                "links": [{"agent": env.agent, "model": "model-x", "meter": "pool-low"}],
+                "links": [
+                    {"agent": env.agent, "model": "model-x", "meter": "pool-low", "effort": "high"}
+                ],
             }
         ],
         "hosts": {
@@ -1385,7 +1442,12 @@ async def test_r2_1_scoped_get_writes_no_quota_evidence_or_tier_snapshot(
                         {
                             "preset": "p0",
                             "links": [
-                                {"agent": env.agent, "model": "model-x", "meter": "pool-low"}
+                                {
+                                    "agent": env.agent,
+                                    "model": "model-x",
+                                    "meter": "pool-low",
+                                    "effort": "high",
+                                }
                             ],
                         }
                     ]
@@ -1500,7 +1562,7 @@ async def test_cxrouter_live_route_diagnostics_and_candidate_preview_name_judged
             {
                 "id": "p-sol",
                 "name": "Sol",
-                "links": [{"agent": env.agent, "model": "cxrouter/gpt-6.2-sol"}],
+                "links": [{"agent": env.agent, "model": "cxrouter/gpt-6.2-sol", "effort": "high"}],
             }
         ],
         "hosts": {
@@ -1509,7 +1571,13 @@ async def test_cxrouter_live_route_diagnostics_and_candidate_preview_name_judged
                     [
                         {
                             "preset": "p-sol",
-                            "links": [{"agent": env.agent, "model": "cxrouter/gpt-6.2-sol"}],
+                            "links": [
+                                {
+                                    "agent": env.agent,
+                                    "model": "cxrouter/gpt-6.2-sol",
+                                    "effort": "high",
+                                }
+                            ],
                         }
                     ]
                 ]
@@ -1764,7 +1832,7 @@ async def test_cxrouter_v1_notice_respects_reserve_exempt_and_control_model_map(
             {
                 "id": "p-sol",
                 "name": "Sol",
-                "links": [{"agent": env.agent, "model": "cxrouter/gpt-6.2-sol"}],
+                "links": [{"agent": env.agent, "model": "cxrouter/gpt-6.2-sol", "effort": "high"}],
             }
         ],
         "hosts": {
@@ -1773,7 +1841,13 @@ async def test_cxrouter_v1_notice_respects_reserve_exempt_and_control_model_map(
                     [
                         {
                             "preset": "p-sol",
-                            "links": [{"agent": env.agent, "model": "cxrouter/gpt-6.2-sol"}],
+                            "links": [
+                                {
+                                    "agent": env.agent,
+                                    "model": "cxrouter/gpt-6.2-sol",
+                                    "effort": "high",
+                                }
+                            ],
                         }
                     ]
                 ]

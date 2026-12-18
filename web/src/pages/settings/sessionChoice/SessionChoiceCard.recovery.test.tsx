@@ -88,4 +88,42 @@ describe("SessionChoiceCard skipped pool recovery", () => {
     expect(zhText).not.toContain("可用额度已用完");
     expect(zhText.toLowerCase()).not.toContain("quota is used up");
   });
+
+  it("displays effort and effortSource, or Not used when omitted via allowlist", () => {
+    render(
+      <SessionChoiceCard
+        labels={{
+          "omnigent.session_choice": JSON.stringify({
+            agent: "agent-1",
+            model: "gpt-5.4",
+            effort: "high",
+            effortSource: "link",
+            work_type: "work",
+            reason: "Selected by link.",
+          }),
+        }}
+        agentName="Codex agent"
+      />,
+    );
+    fireEvent.click(screen.getByRole("button"));
+    expect(document.body.textContent ?? "").toContain("high (link)");
+    cleanup();
+
+    render(
+      <SessionChoiceCard
+        labels={{
+          "omnigent.session_choice": JSON.stringify({
+            agent: "agent-ag",
+            model: "gemini-pro-orchestrator-neon",
+            effortSource: "allowlist",
+            work_type: "work",
+            reason: "Selected without effort.",
+          }),
+        }}
+        agentName="AG O"
+      />,
+    );
+    fireEvent.click(screen.getByRole("button"));
+    expect(document.body.textContent ?? "").toContain("Not used (allowlist)");
+  });
 });

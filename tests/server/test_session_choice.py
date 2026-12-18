@@ -792,7 +792,9 @@ def test_conversion_replaces_only_the_proved_link_cap(db_uri, location):
 
 
 def document():
-    links = [{"agent": "codex-native", "model": "gpt-example", "meter": "account-a"}]
+    links = [
+        {"agent": "codex-native", "model": "gpt-example", "meter": "account-a", "effort": "high"}
+    ]
     return {
         "enabled": True,
         "workTypes": [{"id": "implementation", "label": "Implementation"}],
@@ -5081,3 +5083,217 @@ def test_resolved_provider_route_separates_host_endpoint_from_pool_override() ->
         settings, link, legacy_req, readings, {}, NOW, pool_override="codex-pro"
     )
     assert any(line.state == "stop" for _, line in legacy_lines)
+
+
+@pytest.mark.asyncio
+async def test_put_session_choice_rejects_missing_effort_and_allows_no_effort_models(
+    db_uri, tmp_path
+):
+    from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
+    from omnigent.stores.host_store import HostStore
+
+    host_id = "1" * 32
+    hosts = HostStore(db_uri)
+    hosts.upsert_on_connect(host_id, "host-alpha", OWNER)
+    app = _preferences_app(db_uri, tmp_path, host_store=hosts)
+    catalogs = HostModelCatalogCacheStore(db_uri)
+    catalogs.upsert(
+        host_id,
+        "acp:cursor",
+        [{"id": "cursor-no-effort", "efforts": []}],
+        9999999999,
+    )
+    app.state.host_model_catalog_cache_store = catalogs
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"X-Test-User": OWNER},
+    ) as client:
+        rev = (await client.get("/v1/me/session-choice")).json()["revision"]
+        missing = await client.put(
+            "/v1/me/session-choice",
+            json={
+                "settings": {
+                    "schemaVersion": 2,
+                    "enabled": True,
+                    "workTypes": [{"id": "work", "label": "Work"}],
+                    "limitRules": [],
+                    "presets": [
+                        {
+                            "id": "p-codex",
+                            "name": "Codex",
+                            "links": [{"agent": "codex", "model": "gpt-5.4"}],
+                        }
+                    ],
+                },
+                "expected_revision": rev,
+            },
+        )
+        assert missing.status_code == 422, missing.text
+        assert "codex" in missing.text
+        assert "gpt-5.4" in missing.text
+        assert "high" in missing.text
+
+        allowed = await client.put(
+            "/v1/me/session-choice",
+            json={
+                "settings": {
+                    "schemaVersion": 2,
+                    "enabled": True,
+                    "workTypes": [{"id": "work", "label": "Work"}],
+                    "limitRules": [],
+                    "presets": [
+                        {
+                            "id": "p-ag-o",
+                            "name": "AG O",
+                            "links": [
+                                {
+                                    "agent": "ag-acp",
+                                    "model": "gemini-pro-orchestrator-neon",
+                                }
+                            ],
+                        },
+                        {
+                            "id": "p-cursor-no-effort",
+                            "name": "Cursor no effort",
+                            "links": [{"agent": "acp:cursor", "model": "cursor-no-effort"}],
+                        },
+                        {
+                            "id": "p-codex-ok",
+                            "name": "Codex",
+                            "links": [
+                                {
+                                    "agent": "codex",
+                                    "model": "gpt-5.4",
+                                    "effort": "high",
+                                }
+                            ],
+                        },
+                    ],
+                },
+                "expected_revision": rev,
+            },
+        )
+        assert allowed.status_code == 200, allowed.text
+
+        # Stale expected_revision with an effortless link must return 409 (not 422).
+        stale = await client.put(
+            "/v1/me/session-choice",
+            json={
+                "settings": {
+                    "schemaVersion": 2,
+                    "enabled": True,
+                    "workTypes": [{"id": "work", "label": "Work"}],
+                    "limitRules": [],
+                    "presets": [
+                        {
+                            "id": "p-codex-stale",
+                            "name": "Codex",
+                            "links": [{"agent": "codex", "model": "gpt-5.4"}],
+                        }
+                    ],
+                },
+                "expected_revision": rev,
+            },
+        )
+        assert stale.status_code == 409, stale.text
+
+
+@pytest.mark.asyncio
+async def test_put_session_choice_grandfathers_stored_links_and_rejects_new_or_cleared(
+    db_uri, tmp_path
+):
+    store = SqlAlchemyUserPreferencesStore(db_uri)
+    legacy_doc = {
+        "schemaVersion": 2,
+        "enabled": True,
+        "workTypes": [
+            {"id": "work", "label": "Work"},
+            {"id": "review", "label": "Review"},
+        ],
+        "limitRules": [],
+        "presets": [
+            {
+                "id": "p-legacy",
+                "name": "Legacy",
+                "links": [{"agent": "codex", "model": "gpt-5.4"}],
+            },
+            {
+                "id": "p-effortful",
+                "name": "Effortful",
+                "links": [{"agent": "codex", "model": "gpt-5.4", "effort": "high"}],
+            },
+        ],
+        "hosts": {
+            "h-1": {
+                "work": [[{"links": [{"agent": "codex", "model": "gpt-5.4"}]}]],
+                "review": [
+                    [{"links": [{"agent": "codex", "model": "gpt-5.4", "effort": "high"}]}]
+                ],
+            }
+        },
+    }
+    rev0 = store.session_choice(OWNER)["revision"]
+    stored = store.replace_session_choice(OWNER, legacy_doc, rev0)
+    rev1 = stored["revision"]
+
+    app = _preferences_app(db_uri, tmp_path)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"X-Test-User": OWNER},
+    ) as client:
+        # Unrelated rename preserves effortless links across presets and workTypes.
+        renamed = deepcopy(legacy_doc)
+        renamed["presets"][0]["name"] = "Legacy Renamed"
+        ok = await client.put(
+            "/v1/me/session-choice",
+            json={"settings": renamed, "expected_revision": rev1},
+        )
+        assert ok.status_code == 200, ok.text
+        rev2 = ok.json()["revision"]
+
+        # Adding a new effortless link fails 422.
+        added = deepcopy(renamed)
+        added["presets"].append(
+            {
+                "id": "p-new",
+                "name": "New",
+                "links": [{"agent": "codex", "model": "gpt-5.4"}],
+            }
+        )
+        add_fail = await client.put(
+            "/v1/me/session-choice",
+            json={"settings": added, "expected_revision": rev2},
+        )
+        assert add_fail.status_code == 422, add_fail.text
+
+        # Clearing effort on an existing effortful link fails 422.
+        cleared = deepcopy(renamed)
+        cleared["presets"][1]["links"][0].pop("effort", None)
+        clear_fail = await client.put(
+            "/v1/me/session-choice",
+            json={"settings": cleared, "expected_revision": rev2},
+        )
+        assert clear_fail.status_code == 422, clear_fail.text
+
+        # Deleting a legacy effortless preset must not credit clearing effort in another preset.
+        cross_preset = deepcopy(renamed)
+        cross_preset["presets"][0]["links"] = []
+        cross_preset["presets"][1]["links"][0].pop("effort", None)
+        cross_preset_fail = await client.put(
+            "/v1/me/session-choice",
+            json={"settings": cross_preset, "expected_revision": rev2},
+        )
+        assert cross_preset_fail.status_code == 422, cross_preset_fail.text
+
+        # Deleting a legacy effortless host work-type link must not credit another work-type.
+        cross_wt = deepcopy(renamed)
+        cross_wt["hosts"]["h-1"]["work"] = [[{"links": []}]]
+        cross_wt["hosts"]["h-1"]["review"][0][0]["links"][0].pop("effort", None)
+        cross_wt_fail = await client.put(
+            "/v1/me/session-choice",
+            json={"settings": cross_wt, "expected_revision": rev2},
+        )
+        assert cross_wt_fail.status_code == 422, cross_wt_fail.text

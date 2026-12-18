@@ -165,16 +165,24 @@ export function ChoiceLinkEditor({
   const catalogEfforts = options.flatMap(
     (item) => item.supportedReasoningEfforts?.map((e) => e.reasoningEffort) ?? item.efforts ?? [],
   );
-  const efforts = [
-    ...new Set(
-      (harnessEfforts.length
-        ? harnessEfforts
-        : modelEfforts.length
-          ? modelEfforts
-          : catalogEfforts
-      ).filter((effort) => effort && effort !== "persistent"),
-    ),
-  ];
+  const explicitNoEffort =
+    effortTarget !== undefined &&
+    effortTarget.efforts !== undefined &&
+    effortTarget.efforts.length === 0 &&
+    (effortTarget.start_efforts?.length ?? 0) === 0 &&
+    (effortTarget.supportedReasoningEfforts?.length ?? 0) === 0;
+  const efforts = explicitNoEffort
+    ? []
+    : [
+        ...new Set(
+          (harnessEfforts.length
+            ? harnessEfforts
+            : modelEfforts.length
+              ? modelEfforts
+              : catalogEfforts
+          ).filter((effort) => effort && effort !== "persistent"),
+        ),
+      ];
   const cxrouter = cxrouterMeter(link, harnessKey, agent, host?.host_id, choiceMeters, meters);
   const cxrouterFallbackLower = cxrouter
     ? cxrouter.fallbackOverridden
@@ -289,7 +297,13 @@ export function ChoiceLinkEditor({
                 <Combobox
                   mode="editable"
                   aria-label="Link effort"
-                  placeholder="Default"
+                  placeholder={
+                    efforts.length > 0
+                      ? "Required"
+                      : effortTarget !== undefined
+                        ? "Not used"
+                        : "Default"
+                  }
                   value={link.effort ?? ""}
                   options={efforts.map((effort) => ({ key: effort, label: effort }))}
                   wrapOptions

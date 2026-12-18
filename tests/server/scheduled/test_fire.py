@@ -1420,7 +1420,9 @@ async def test_permission_mode_becomes_terminal_launch_args(
 ) -> None:
     """Each saved permission choice reaches its native launch representation."""
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task(permission_mode=mode)})
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(permission_mode=mode, reasoning_effort="high")}
+    )
 
     async def _launch(conv: Any, task: Any) -> None:
         return None
@@ -1452,7 +1454,9 @@ async def test_codex_native_permission_mode_becomes_terminal_launch_args(
     permission_mode: str, expected_args: list[str]
 ) -> None:
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task(permission_mode=permission_mode)})
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(permission_mode=permission_mode, reasoning_effort="high")}
+    )
 
     async def _launch(conv: Any, task: Any) -> None:
         return None
@@ -1512,7 +1516,7 @@ async def test_sdk_permission_mode_stamped_on_fired_session(
 )
 async def test_scheduled_speed_reaches_fired_session_label(harness: str, speed: str) -> None:
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task(speed=speed)})
+    store = FakeScheduledTaskStore(rows={"task_1": _task(speed=speed, reasoning_effort="high")})
 
     async def _launch(conv: Any, task: Any) -> None:
         return None
@@ -1531,7 +1535,7 @@ async def test_scheduled_speed_reaches_fired_session_label(harness: str, speed: 
 async def test_unset_permission_mode_sends_no_launch_args() -> None:
     """No permission_mode → no terminal_launch_args (agent default applies)."""
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task()})
+    store = FakeScheduledTaskStore(rows={"task_1": _task(reasoning_effort="high")})
 
     async def _launch(conv: Any, task: Any) -> None:
         return None
@@ -1588,7 +1592,9 @@ async def test_incompatible_permission_mode_fails_without_session(
 ) -> None:
     """Incompatible native and SDK modes fail before creating a session."""
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task(permission_mode=permission_mode)})
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(permission_mode=permission_mode, reasoning_effort="high")}
+    )
 
     launch = AsyncMock()
 
@@ -1666,7 +1672,9 @@ async def test_task_reasoning_effort_overrides_spec_at_fire() -> None:
 
 @pytest.mark.asyncio
 async def test_no_reasoning_effort_when_spec_has_none() -> None:
-    """A task and spec both without effort seed nothing (harness default)."""
+    """A task and spec both without effort seed nothing (human automation) or allowlist AG O."""
+    from omnigent.util.reasoning_effort import EFFORT_SOURCE_LABEL_KEY
+
     conv_store = FakeConversationStore()
     store = FakeScheduledTaskStore(rows={"task_1": _task()})
 
@@ -1680,7 +1688,26 @@ async def test_no_reasoning_effort_when_spec_has_none() -> None:
     await on_fire(0, "task_1")
     await _drain()
 
+    assert len(conv_store.created) == 1
     assert not any("reasoning_effort" in u for u in conv_store.updated)
+    assert EFFORT_SOURCE_LABEL_KEY not in conv_store.created[0]["labels"]
+
+    # AG O mode passes cleanly without effort and records allowlist source.
+    conv_store_ok = FakeConversationStore()
+    store_ok = FakeScheduledTaskStore(
+        rows={"task_1": _task(model_override="gemini-pro-orchestrator-neon")}
+    )
+    deps_ok = _deps(
+        store_ok,
+        permission_store=FakePermissionStore(),
+        conversation_store=conv_store_ok,
+        agent_store=FakeAgentStore({"ag_1": _FakeAgent("ag_1", bundle_location="ag_1/hash")}),
+        agent_cache=FakeAgentCache(harness="ag-acp", reasoning_effort=None),
+    )
+    await build_on_fire(deps_ok, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+    assert len(conv_store_ok.created) == 1
+    assert conv_store_ok.created[0]["labels"].get(EFFORT_SOURCE_LABEL_KEY) == "allowlist"
 
 
 # ── calling-defaults chain at fire (K7f) ─────────────────────────────────────
@@ -1784,6 +1811,7 @@ async def test_fire_explicit_speed_wins_over_inherited_fast(
                 project_id="proj_1",
                 speed=speed,
                 explicit_null_fields=explicit_null_fields,
+                reasoning_effort="high",
             )
         }
     )
@@ -1821,7 +1849,7 @@ async def test_projectless_fire_uses_the_master_native_layer() -> None:
         conv_store,
         harness="codex",
         preferences_store=FakePreferencesStore(
-            {"host_1": {"codex-native": {"model": "gpt-6-astra"}}}
+            {"host_1": {"codex-native": {"model": "gpt-6-astra", "effort": "high"}}}
         ),
     )
 
@@ -1847,7 +1875,7 @@ async def test_single_user_fire_reads_the_local_master_table() -> None:
         store,
         conv_store,
         preferences_store=FakePreferencesStore(
-            {"host_1": {"claude-native": {"model": "master-local"}}}
+            {"host_1": {"claude-native": {"model": "master-local", "effort": "high"}}}
         ),
     )
 
@@ -1930,7 +1958,7 @@ async def test_deleted_project_falls_back_to_master_and_warns(
         conv_store,
         project_store=_DefaultsProjectStore(),
         preferences_store=FakePreferencesStore(
-            {"host_1": {"claude-native": {"model": "gpt-6-astra"}}}
+            {"host_1": {"claude-native": {"model": "gpt-6-astra", "effort": "high"}}}
         ),
     )
 
@@ -1964,7 +1992,7 @@ async def test_fire_refuses_an_inherited_model_only_with_usable_catalog(
                 "calling_defaults": {
                     "host_1": {
                         "agent_id": "ag_1",
-                        "harnesses": {"codex": {"model": "older-model"}},
+                        "harnesses": {"codex": {"model": "older-model", "effort": "high"}},
                     }
                 }
             }
@@ -2013,7 +2041,7 @@ async def test_native_wrapper_task_stamps_terminal_first_labels() -> None:
     from omnigent.native.native_coding_agents import PI_NATIVE_AGENT_NAME
 
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task()})
+    store = FakeScheduledTaskStore(rows={"task_1": _task(reasoning_effort="high")})
     deps = _deps(
         store,
         conversation_store=conv_store,
@@ -2044,7 +2072,7 @@ async def test_non_native_host_bound_task_stamps_repl_terminal_label() -> None:
     available from creation — mirroring ``_repl_terminal_ui_labels``.
     """
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task()})
+    store = FakeScheduledTaskStore(rows={"task_1": _task(reasoning_effort="high")})
     deps = _deps(
         store,
         conversation_store=conv_store,
@@ -2098,7 +2126,7 @@ async def test_native_wrapper_labels_resolve_without_agent_cache() -> None:
     from omnigent.native.native_coding_agents import PI_NATIVE_AGENT_NAME
 
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task()})
+    store = FakeScheduledTaskStore(rows={"task_1": _task(reasoning_effort="high")})
     deps = _deps(
         store,
         conversation_store=conv_store,
@@ -5427,7 +5455,9 @@ async def test_saved_permission_mode_keeps_firing_unless_unknown(
 ) -> None:
     """Saved registered modes keep firing; unknown modes fail before session creation."""
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task(permission_mode=mode)})
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(permission_mode=mode, reasoning_effort="high")}
+    )
     launch = AsyncMock()
 
     on_fire = build_on_fire(
@@ -5455,7 +5485,7 @@ async def test_saved_permission_mode_keeps_firing_unless_unknown(
 async def test_sdk_agent_default_mode_gates_the_fire(spec_mode: str | None, fires: bool) -> None:
     """A supported Claude SDK default runs; an unknown default fails before creation."""
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task()})
+    store = FakeScheduledTaskStore(rows={"task_1": _task(reasoning_effort="high")})
     launch = AsyncMock()
     deps = _deps(
         store,
@@ -5732,7 +5762,11 @@ async def test_a_run_starts_from_a_copy_of_the_source_session(
         id=conversation_id, agent_id="ag_1", labels=labels
     )
     store = FakeScheduledTaskStore(
-        rows={"task_1": _task(source_session_id="conv_source", permission_mode=mode)}
+        rows={
+            "task_1": _task(
+                source_session_id="conv_source", permission_mode=mode, reasoning_effort="high"
+            )
+        }
     )
     launched: list[Any] = []
 
@@ -5788,7 +5822,9 @@ async def test_a_run_starts_from_a_copy_of_an_archived_source_session() -> None:
     conv_store = _ExistingConversationStore(
         _FakeConversation(id="conv_source", agent_id="ag_1", archived=True)
     )
-    store = FakeScheduledTaskStore(rows={"task_1": _task(source_session_id="conv_source")})
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(source_session_id="conv_source", reasoning_effort="high")}
+    )
     launched: list[Any] = []
 
     async def _launch(conv: Any, task: Any) -> None:
@@ -5861,7 +5897,11 @@ async def test_history_runs_create_their_own_permission_authority(
     conv_store = FakeConversationStore()
     conv_store.get_conversation = lambda _: source  # type: ignore[method-assign]
     store = FakeScheduledTaskStore(
-        rows={"task_1": _task(source_session_id=source.id, permission_mode=mode)}
+        rows={
+            "task_1": _task(
+                source_session_id=source.id, permission_mode=mode, reasoning_effort="high"
+            )
+        }
     )
     agents = FakeAgentStore(
         {agent: _FakeAgent(agent, bundle_location="bundle") for agent in {source_agent, "ag_1"}}
@@ -6029,7 +6069,9 @@ async def test_a_run_leaves_out_the_turn_running_in_its_source() -> None:
         agent_id="ag_1",
         live_status="running" if conversation_id == "conv_source" else None,
     )
-    store = FakeScheduledTaskStore(rows={"task_1": _task(source_session_id="conv_source")})
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(source_session_id="conv_source", reasoning_effort="high")}
+    )
 
     async def _launch(conv: Any, task: Any) -> None:
         pass
@@ -6051,7 +6093,9 @@ async def test_a_run_whose_source_has_no_finished_reply_in_reach_copies_nothing(
     )
     endless = SimpleNamespace(data=[tool_call] * 100, has_more=True, last_id="item_last")
     conv_store.list_items = lambda conversation_id, **kwargs: endless  # type: ignore[method-assign]
-    store = FakeScheduledTaskStore(rows={"task_1": _task(source_session_id="conv_source")})
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(source_session_id="conv_source", reasoning_effort="high")}
+    )
     launched: list[Any] = []
 
     async def _launch(conv: Any, task: Any) -> None:
@@ -6109,7 +6153,9 @@ async def test_a_run_copy_that_cannot_bind_its_host_is_deleted() -> None:
         raise RuntimeError("host binding failed")
 
     conv_store.set_host_id = _no_host  # type: ignore[method-assign]
-    store = FakeScheduledTaskStore(rows={"task_1": _task(source_session_id="conv_source")})
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(source_session_id="conv_source", reasoning_effort="high")}
+    )
     launched: list[Any] = []
 
     async def _launch(conv: Any, task: Any) -> None:
@@ -6149,7 +6195,9 @@ async def test_a_run_copies_no_attachment_the_deployment_now_refuses(
         lambda: {"filesystem_attachment_denied_extensions": ["zip"]},
     )
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task(source_session_id="conv_source")})
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(source_session_id="conv_source", reasoning_effort="high")}
+    )
     launched: list[Any] = []
 
     async def _launch(conv: Any, task: Any) -> None:
@@ -6202,7 +6250,9 @@ async def test_a_run_copies_new_source_files_for_runtime_restoration(tmp_path: P
         last_id=None,
     )
     conv_store.list_items = lambda conversation_id, **kwargs: page  # type: ignore[method-assign]
-    store = FakeScheduledTaskStore(rows={"task_1": _task(source_session_id="conv_source")})
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(source_session_id="conv_source", reasoning_effort="high")}
+    )
     launched: list[Any] = []
 
     async def _launch(conv: Any, task: Any) -> None:
@@ -6238,7 +6288,9 @@ async def test_a_run_copy_that_cannot_take_every_file_is_deleted(tmp_path: Path)
             return []
 
     conv_store = FakeConversationStore()
-    store = FakeScheduledTaskStore(rows={"task_1": _task(source_session_id="conv_source")})
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(source_session_id="conv_source", reasoning_effort="high")}
+    )
     launched: list[Any] = []
 
     async def _launch(conv: Any, task: Any) -> None:
@@ -6264,7 +6316,9 @@ async def test_a_run_copy_that_cannot_take_every_file_is_deleted(tmp_path: Path)
 async def test_a_deleted_source_session_fails_the_run_and_pauses_the_task() -> None:
     conv_store = FakeConversationStore()
     conv_store.get_conversation = lambda conversation_id: None  # type: ignore[method-assign]
-    store = FakeScheduledTaskStore(rows={"task_1": _task(source_session_id="conv_source")})
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(source_session_id="conv_source", reasoning_effort="high")}
+    )
     launched: list[Any] = []
 
     async def _launch(conv: Any, task: Any) -> None:
@@ -6967,3 +7021,66 @@ def test_a_loop_timer_fires_its_prompt_as_a_tagged_message() -> None:
         "_runtime_notice": True,
         "content": [{"type": "input_text", "text": wake}],
     }
+
+
+@pytest.mark.asyncio
+async def test_fire_records_effort_source_label_for_spec_and_explicit() -> None:
+    from omnigent.util.reasoning_effort import EFFORT_SOURCE_LABEL_KEY
+
+    async def _launch(conv: Any, task: Any) -> None:
+        return None
+
+    conv_spec = FakeConversationStore()
+    store_spec = FakeScheduledTaskStore(rows={"task_1": _task()})
+    await build_on_fire(
+        _effort_agent_deps(store_spec, conv_spec, reasoning_effort="high"),
+        launch_dispatch=_launch,
+    )(0, "task_1")
+    await _drain()
+    assert conv_spec.created[0]["labels"].get(EFFORT_SOURCE_LABEL_KEY) == "agent_spec"
+
+    conv_exp = FakeConversationStore()
+    store_exp = FakeScheduledTaskStore(rows={"task_1": _task(reasoning_effort="low")})
+    await build_on_fire(
+        _effort_agent_deps(store_exp, conv_exp, reasoning_effort="high"),
+        launch_dispatch=_launch,
+    )(0, "task_1")
+    await _drain()
+    assert conv_exp.created[0]["labels"].get(EFFORT_SOURCE_LABEL_KEY) == "explicit"
+
+
+@pytest.mark.asyncio
+async def test_fire_allows_human_saved_effortless_automation_and_refuses_agent_timer(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def _launch(conv: Any, task: Any) -> None:
+        return None
+
+    conv_human = FakeConversationStore()
+    store_human = FakeScheduledTaskStore(rows={"task_h": _task(kind="automation")})
+    with caplog.at_level("WARNING"):
+        await build_on_fire(
+            _effort_agent_deps(store_human, conv_human, reasoning_effort=None),
+            launch_dispatch=_launch,
+        )(0, "task_h")
+        await _drain()
+    assert len(conv_human.created) == 1
+    assert any("without explicit reasoning_effort" in rec.message for rec in caplog.records)
+
+    conv_agent = FakeConversationStore()
+    store_agent = FakeScheduledTaskStore(
+        rows={
+            "task_a": _task(
+                kind="timer",
+                name="Timer: check",
+                prompt="[System: timer task_a fired]\nnote: 'check'",
+            )
+        }
+    )
+    await build_on_fire(
+        _effort_agent_deps(store_agent, conv_agent, reasoning_effort=None),
+        launch_dispatch=_launch,
+    )(0, "task_a")
+    await _drain()
+    assert conv_agent.created == []
+    assert store_agent.runs and store_agent.runs[0]["error_code"] == "missing_reasoning_effort"

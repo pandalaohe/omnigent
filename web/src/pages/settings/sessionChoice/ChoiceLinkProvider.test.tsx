@@ -239,3 +239,47 @@ it("keeps the plain meter label for links outside cxrouter", () => {
   expect(screen.getByText("Meter · quota counter")).toBeInTheDocument();
   expect(screen.queryByRole("note", { name: "cxrouter live route" })).not.toBeInTheDocument();
 });
+
+it("uses start_efforts and shows Required vs Not used effort placeholders", async () => {
+  catalog.data = [
+    { id: "model-with-start-efforts", start_efforts: ["low", "high"] },
+    { id: "gemini-pro-orchestrator-neon", efforts: [] },
+  ];
+  const AgLinkEditor = ({ initial }: { initial: string }) => {
+    const [link, setLink] = useState<ChoiceLink>({ agent: "agent-ag", model: initial });
+    const [client] = useState(() => new QueryClient());
+    return (
+      <QueryClientProvider client={client}>
+        <ChoiceLinkEditor
+          link={link}
+          agents={[
+            {
+              id: "agent-ag",
+              name: "agent-ag",
+              display_name: "AG O",
+              harness: "ag-acp",
+              product: "ag",
+            },
+          ]}
+          host={{ host_id: "host-a", configured_harnesses: { "ag-acp": true } } as unknown as Host}
+          meters={[]}
+          onChange={setLink}
+          onRemove={() => {}}
+          removable={false}
+          meterPicked
+          onPickMeter={() => {}}
+        />
+      </QueryClientProvider>
+    );
+  };
+  const { unmount } = render(<AgLinkEditor initial="model-with-start-efforts" />);
+  const effortInput = screen.getByLabelText("Link effort");
+  expect(effortInput).toHaveAttribute("placeholder", "Required");
+  fireEvent.click(effortInput);
+  expect(await screen.findByRole("option", { name: "low" })).toBeInTheDocument();
+  expect(screen.getByRole("option", { name: "high" })).toBeInTheDocument();
+  unmount();
+
+  render(<AgLinkEditor initial="gemini-pro-orchestrator-neon" />);
+  expect(screen.getByLabelText("Link effort")).toHaveAttribute("placeholder", "Not used");
+});
