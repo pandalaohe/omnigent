@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
 import time
 import uuid
 import weakref
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.db.discussion_models import (
+    DISCUSSION_HELD_PRODUCER_CTX_MAX_BYTES,
     SqlDiscussionHeldInput,
     SqlDiscussionReleaseObligation,
 )
@@ -44,6 +46,7 @@ from omnigent.server.discussions.store import (
     _norm_uuid,
     _row_to_held_input,
     _row_to_obligation,
+    encode_json_bytes,
 )
 from omnigent.server.discussions.types import (
     ArtifactState,
@@ -54,6 +57,7 @@ from omnigent.server.discussions.types import (
     FocusState,
     HeldProducerKind,
     HeldReplayState,
+    SeatState,
     WakeState,
 )
 from omnigent.server.host_load_queue import start_allowed
@@ -71,9 +75,10 @@ HELD_DISCUSSION_OUTCOME = "held_discussion"
 _DEFAULT_LEASE_TTL_S = 60
 _DEFAULT_RECONCILE_GRACE_MS = 15_000
 _STALE_LABEL_RESCAN_MS = 300_000
-_ACTIVE_RESCAN_MS = 60_000
 _WRITING_ARTIFACT_TIMEOUT_MS = 30_000
 _HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
+_SAFE_REASON_CODE_RE = re.compile(r"^[a-z0-9_.:-]{1,64}$")
+_SAFE_POLICY_REASON_RE = re.compile(r"^[a-z0-9_.-]{1,48}$")
 
 _SUBAGENT_WAKE_PREFIX = "[System: sub-agent"
 _SUBAGENT_START_EVENT_TYPES = frozenset(
@@ -287,6 +292,110 @@ def _validate_release_marker(
     )
 
 
+def assert_release_fence_valid(
+    discussion_store: SqlAlchemyDiscussionStore,
+    session_id: str,
+    raw_marker: Any,
+) -> None:
+    """Raise ``CONFLICT`` unless *raw_marker* still owns the session's active drain lease."""
+    if not _validate_release_marker(discussion_store, session_id, raw_marker):
+        raise OmnigentError("Stale discussion release attempt", code=ErrorCode.CONFLICT)
+
+
+async def check_wake_admission_readiness(
+    app: Any,
+    conversation_store: ConversationStore,
+    discussion_store: SqlAlchemyDiscussionStore,
+    *,
+    session_id: str,
+    bound_wake: DiscussionWakeRecord,
+) -> tuple[str, Conversation | None]:
+    """Re-verify fresh conversation, wake/seat binding, and host/startup barriers at ingress."""
+    fresh_conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    if fresh_conv is None or fresh_conv.archived:
+        return "wake_superseded", fresh_conv
+    fresh_wake = await asyncio.to_thread(discussion_store.get_wake, bound_wake.wake_id)
+    seats = await asyncio.to_thread(discussion_store.list_seats, bound_wake.discussion_id)
+    seat = next((s for s in seats if s.letter == bound_wake.seat_letter), None)
+    if (
+        fresh_wake is None
+        or fresh_wake.state not in (WakeState.INTENT, WakeState.LIVE)
+        or seat is None
+        or seat.session_id != session_id
+        or seat.active_wake_id != fresh_wake.wake_id
+        or seat.state not in (SeatState.READY, SeatState.SPEAKING)
+    ):
+        return "wake_superseded", fresh_conv
+    if is_move_claim(fresh_conv.runner_id) or not start_allowed(fresh_conv):
+        return "seat_not_ready", fresh_conv
+    startup = session_inputs(app)
+    if startup is not None and (
+        await startup.accepts(fresh_conv, app) or await startup.has_undelivered(fresh_conv.id)
+    ):
+        return "seat_not_ready", fresh_conv
+    host_load_inputs = getattr(app.state, "host_load_inputs", None)
+    if host_load_inputs is not None and await host_load_inputs.has_undelivered(fresh_conv.id):
+        return "seat_not_ready", fresh_conv
+    return "ready", fresh_conv
+
+
+def bump_join_watermark_post_start(
+    discussion_store: SqlAlchemyDiscussionStore,
+    conversation_store: ConversationStore,
+    *,
+    session_id: str,
+    discussion_id: str,
+) -> int:
+    """Advance ``join_watermark_seq`` if pre-focus pending inputs raced ``start_discussion``."""
+    pending = conversation_store.list_pending_inputs(session_id)
+    boundaries = [
+        b
+        for p in pending
+        if (b := conversation_store.transcript_boundary_after_item(session_id, p.id)) is not None
+    ]
+    if not boundaries:
+        return 0
+    pending_wm = max(boundaries)
+    ws = current_workspace_id()
+    norm_sid = _norm_uuid(session_id)
+    norm_did = _norm_uuid(discussion_id)
+    now_ms = _now_ms()
+
+    def write(session: Session) -> int:
+        ob = session.get(SqlDiscussionReleaseObligation, (ws, norm_sid))
+        if (
+            ob is None
+            or ob.discussion_id != norm_did
+            or int(ob.focus_state) == int(FocusState.OPEN)
+            or int(ob.join_watermark_seq) >= pending_wm
+        ):
+            return 0 if ob is None else int(ob.join_watermark_seq)
+        ob.join_watermark_seq = pending_wm
+        ob.updated_at = now_ms
+        return pending_wm
+
+    return run_write_transaction(discussion_store._session, "bump_join_watermark", write)
+
+
+def get_held_input_by_id(
+    discussion_store: SqlAlchemyDiscussionStore,
+    session_id: str,
+    input_id: str,
+) -> DiscussionHeldInputRecord | None:
+    """Fetch a held input record by ``(session_id, input_id)`` in the current workspace."""
+    ws = current_workspace_id()
+    norm_sid = _norm_uuid(session_id)
+    with discussion_store._session("get_held_input_by_id") as session:
+        row = session.scalar(
+            select(SqlDiscussionHeldInput).where(
+                SqlDiscussionHeldInput.workspace_id == ws,
+                SqlDiscussionHeldInput.session_id == norm_sid,
+                SqlDiscussionHeldInput.input_id == input_id,
+            )
+        )
+        return None if row is None else _row_to_held_input(row)
+
+
 def _is_verified_prefocus_startup_context(
     request: Any,
     session_id: str,
@@ -330,6 +439,7 @@ def evaluate_focus_ingress(
     if isinstance(request, Request) and release_marker is not None:
         if _validate_release_marker(discussion_store, session_id, release_marker):
             return FocusIngressDecision(action="exempt_release")
+        raise OmnigentError("Stale discussion release attempt", code=ErrorCode.CONFLICT)
 
     ob = discussion_store.get_release_obligation(session_id)
     if ob is None or ob.focus_state == FocusState.OPEN:
@@ -434,6 +544,7 @@ def _held_retry_matches(
     discussion_store: SqlAlchemyDiscussionStore,
     existing: DiscussionHeldInputRecord,
     *,
+    discussion_id: str,
     acting_user_id: str | None,
     event_type: str,
     payload_bytes: bytes,
@@ -443,6 +554,15 @@ def _held_retry_matches(
             "stable_id already names another author's held input in this session",
             code=ErrorCode.CONFLICT,
         )
+    if existing.inline_payload is None and existing.artifact_state == ArtifactState.WRITING:
+        raise OmnigentError(
+            "Held input upload is still in progress; retry shortly.",
+            code=ErrorCode.CONFLICT,
+        )
+    if existing.discussion_id != discussion_id:
+        return False
+    if existing.replay_state == HeldReplayState.FAILED:
+        return False
     if existing.event_type != event_type:
         return False
     if existing.inline_payload is None and existing.artifact_state != ArtifactState.COMMITTED:
@@ -598,6 +718,7 @@ def hold_event_for_discussion(
         if not created and not _held_retry_matches(
             discussion_store,
             record,
+            discussion_id=obligation.discussion_id,
             acting_user_id=acting_user_id,
             event_type=body.type,
             payload_bytes=payload_bytes,
@@ -674,6 +795,26 @@ def scheduled_input_id(run_id: str | None, session_id: str, task_id: str) -> str
 
 def _fail_notice_id(session_id: str, input_id: str) -> str:
     return uuid.uuid5(uuid.NAMESPACE_URL, f"omnigent:held_fail_notice:{session_id}:{input_id}").hex
+
+
+def slash_receipt_id(session_id: str, input_id: str) -> str:
+    """Return the deterministic receipt item id confirming runner acceptance of a slash input."""
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"omnigent:slash_receipt:{session_id}:{input_id}").hex
+
+
+def _safe_public_reason(reason: str) -> str:
+    cleaned = reason.strip().lower()
+    if _SAFE_REASON_CODE_RE.fullmatch(cleaned):
+        return cleaned
+    return "delivery_failed"
+
+
+def _safe_policy_reason_code(raw: Any) -> str:
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if _SAFE_POLICY_REASON_RE.fullmatch(cleaned):
+            return cleaned
+    return "policy_denied"
 
 
 def _synthetic_release_request(
@@ -792,16 +933,25 @@ class DiscussionFocusManager:
         self._barriers: weakref.WeakValueDictionary[tuple[int, str], asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
-        self._pending_label_clears: set[tuple[int, str]] = set()
-        self._pending_fail_notices: dict[tuple[int, str, int], tuple[str | None, str]] = {}
+        self._pending_label_repairs: set[tuple[int, str]] = set()
+        self._dirty_sessions: set[tuple[int, str]] = set()
         self._stale_label_sweep_done = False
         self._last_stale_label_sweep_ms = 0
-        self._active_sweep_due = True
-        self._last_active_sweep_ms = 0
+        self._dirty_rescan_due = False
 
-    def notify_active_change(self) -> None:
-        """Schedule an ``ACTIVE`` obligation check on the next ``run_once()`` tick."""
-        self._active_sweep_due = True
+    def notify_active_change(
+        self,
+        *,
+        workspace_id: int | None = None,
+        session_ids: Sequence[str] = (),
+    ) -> None:
+        """Schedule changed sessions (or a bounded active sweep when unspecified)."""
+        if session_ids:
+            ws = current_workspace_id() if workspace_id is None else workspace_id
+            for sid in session_ids:
+                self._dirty_sessions.add((ws, sid))
+        else:
+            self._dirty_rescan_due = True
 
     def session_barrier(self, session_id: str) -> asyncio.Lock:
         """Return the in-replica lock serializing drain work for ``(workspace_id, session_id)``."""
@@ -822,26 +972,41 @@ class DiscussionFocusManager:
         return None
 
     async def run_once(self, *, batch_limit: int = _DEFAULT_BATCH_LIMIT) -> int:
-        """Sweep unresolved obligations across workspaces; return remaining unresolved count."""
-        for ws_id, sid in list(self._pending_label_clears):
+        """Sweep draining/dirty obligations across workspaces; return remaining count."""
+        for ws_id, sid in list(self._pending_label_repairs):
             with workspace_scope(ws_id):
-                ob = await asyncio.to_thread(self._store.get_release_obligation, sid)
-                if ob is None or not ob.label_sync_needed:
-                    self._pending_label_clears.discard((ws_id, sid))
-                    continue
-                if await self.reconcile_label(sid):
-                    self._pending_label_clears.discard((ws_id, sid))
+                if await self.reconcile_label(sid, force=True):
+                    self._pending_label_repairs.discard((ws_id, sid))
 
         now = self._clock_ms()
-        include_active = (
-            self._active_sweep_due or (now - self._last_active_sweep_ms) >= _ACTIVE_RESCAN_MS
+        seen_workspaces: set[int] = {current_workspace_id()}
+
+        dirty_batch = list(self._dirty_sessions)
+        self._dirty_sessions.clear()
+        for ws_id, sid in dirty_batch:
+            seen_workspaces.add(ws_id)
+            with workspace_scope(ws_id):
+                await self.drain_session(sid)
+
+        dirty_labels = await asyncio.to_thread(
+            self._sweep_label_sync_needed_all_workspaces, limit=batch_limit
         )
+        for ws_id, sid in dirty_labels:
+            seen_workspaces.add(ws_id)
+            with workspace_scope(ws_id):
+                await self.reconcile_label(sid)
+
+        periodic_recovery = (
+            not self._stale_label_sweep_done
+            or (now - self._last_stale_label_sweep_ms) >= _STALE_LABEL_RESCAN_MS
+        )
+        include_active = self._dirty_rescan_due or periodic_recovery
         sweep_states = (
             (FocusState.ACTIVE, FocusState.DRAINING) if include_active else (FocusState.DRAINING,)
         )
 
         cursor: str | None = None
-        seen_workspaces: set[int] = {current_workspace_id()}
+        draining_workspaces: set[int] = set()
         while True:
             page = await asyncio.to_thread(
                 self._store.sweep_release_obligations_all_workspaces,
@@ -851,20 +1016,24 @@ class DiscussionFocusManager:
             )
             for ws_id, sid in page.items:
                 seen_workspaces.add(ws_id)
+                draining_workspaces.add(ws_id)
                 with workspace_scope(ws_id):
                     await self.drain_session(sid)
             if not page.has_more:
                 break
             cursor = page.next_cursor
 
-        if include_active:
-            self._active_sweep_due = False
-            self._last_active_sweep_ms = now
+        if self._dirty_rescan_due:
+            self._dirty_rescan_due = False
 
-        if (
-            not self._stale_label_sweep_done
-            or now - self._last_stale_label_sweep_ms >= _STALE_LABEL_RESCAN_MS
-        ):
+        if self._store._artifact_store is not None:
+            for ws_id in sorted(draining_workspaces):
+                with workspace_scope(ws_id):
+                    await asyncio.to_thread(
+                        self._reclaim_deleting_held_artifacts_sync, limit=batch_limit
+                    )
+
+        if periodic_recovery:
             try:
                 active_ws = await asyncio.to_thread(self._conversations.list_active_workspace_ids)
                 seen_workspaces.update(active_ws)
@@ -872,20 +1041,91 @@ class DiscussionFocusManager:
                 pass
             for ws_id in sorted(seen_workspaces):
                 with workspace_scope(ws_id):
-                    failed_sids = await asyncio.to_thread(self._reconcile_stale_open_labels_sync)
+                    if self._store._artifact_store is not None:
+                        await asyncio.to_thread(
+                            self._reclaim_deleting_held_artifacts_sync, limit=batch_limit
+                        )
+                    skip_sids = {sid for w, sid in self._pending_label_repairs if w == ws_id}
+                    failed_sids = await asyncio.to_thread(
+                        self._reconcile_stale_open_labels_sync,
+                        skip_session_ids=skip_sids,
+                    )
                     for sid in failed_sids:
-                        self._pending_label_clears.add((ws_id, sid))
+                        self._pending_label_repairs.add((ws_id, sid))
             self._stale_label_sweep_done = True
             self._last_stale_label_sweep_ms = now
 
         rem = await asyncio.to_thread(
             self._store.sweep_release_obligations_all_workspaces,
-            focus_states=(FocusState.ACTIVE, FocusState.DRAINING),
+            focus_states=(FocusState.DRAINING,),
             limit=1,
         )
-        return len(rem.items) + len(self._pending_label_clears) + len(self._pending_fail_notices)
+        return len(rem.items) + len(self._pending_label_repairs) + len(self._dirty_sessions)
 
-    def _reconcile_stale_open_labels_sync(self) -> list[str]:
+    def _sweep_label_sync_needed_all_workspaces(self, *, limit: int) -> list[tuple[int, str]]:
+        capped = max(1, min(limit, _DEFAULT_BATCH_LIMIT))
+        with self._store._session("sweep_label_sync_needed") as session:
+            rows = session.execute(
+                select(
+                    SqlDiscussionReleaseObligation.workspace_id,
+                    SqlDiscussionReleaseObligation.session_id,
+                )
+                .where(SqlDiscussionReleaseObligation.label_sync_needed.is_(True))
+                .limit(capped)
+            ).all()
+            return [(int(r[0]), str(r[1])) for r in rows]
+
+    def _reclaim_deleting_held_artifacts_sync(self, *, limit: int) -> int:
+        store = self._store._artifact_store
+        if store is None:
+            return 0
+        ws = current_workspace_id()
+        capped = max(1, min(limit, _DEFAULT_BATCH_LIMIT))
+        with self._store._session("find_deleting_held_artifacts") as session:
+            rows = session.execute(
+                select(
+                    SqlDiscussionHeldInput.session_id,
+                    SqlDiscussionHeldInput.seq,
+                    SqlDiscussionHeldInput.payload_artifact_key,
+                )
+                .where(
+                    SqlDiscussionHeldInput.workspace_id == ws,
+                    SqlDiscussionHeldInput.artifact_state == int(ArtifactState.DELETING),
+                )
+                .limit(capped)
+            ).all()
+        deleting = [(str(r[0]), int(r[1]), r[2]) for r in rows]
+        if not deleting:
+            return 0
+        for _sid, _seq, key in deleting:
+            if key is not None:
+                with contextlib.suppress(OmnigentError, OSError, RuntimeError, ValueError):
+                    store.delete(key)
+
+        def finish(session: Session) -> int:
+            cnt = 0
+            for sid, seq, _ in deleting:
+                res = session.execute(
+                    update(SqlDiscussionHeldInput)
+                    .where(
+                        SqlDiscussionHeldInput.workspace_id == ws,
+                        SqlDiscussionHeldInput.session_id == sid,
+                        SqlDiscussionHeldInput.seq == seq,
+                        SqlDiscussionHeldInput.artifact_state == int(ArtifactState.DELETING),
+                    )
+                    .values(
+                        artifact_state=int(ArtifactState.NONE),
+                        payload_artifact_key=None,
+                    )
+                )
+                cnt += getattr(res, "rowcount", 0) or 0
+            return cnt
+
+        return run_write_transaction(self._store._session, "clear_deleting_held_artifacts", finish)
+
+    def _reconcile_stale_open_labels_sync(
+        self, *, skip_session_ids: set[str] | None = None
+    ) -> list[str]:
         """Clear residual ``omnigent.discussion_focus`` labels whose obligation is OPEN."""
         try:
             labelled = self._conversations.list_label_values(DISCUSSION_FOCUS_LABEL)
@@ -894,30 +1134,59 @@ class DiscussionFocusManager:
         now = self._clock_ms()
         failed_sids: list[str] = []
         for sid in list(labelled):
+            if skip_session_ids and sid in skip_session_ids:
+                continue
             ob = self._store.get_release_obligation(sid)
             if ob is None or ob.focus_state == FocusState.OPEN:
                 try:
                     self._conversations.delete_label(sid, DISCUSSION_FOCUS_LABEL)
+                    synced = True
                     if ob is not None and ob.label_sync_needed:
-                        self._store.mark_obligation_label_synced(
+                        synced = self._store.mark_obligation_label_synced(
                             sid, fence_generation=ob.fence_generation, now_ms=now
                         )
-                except Exception:
+                    latest = self._store.get_release_obligation(sid)
+                    if not synced or (
+                        latest is not None
+                        and (
+                            latest.focus_state != FocusState.OPEN
+                            or (ob is not None and latest.fence_generation != ob.fence_generation)
+                        )
+                    ):
+                        failed_sids.append(sid)
+                except (OmnigentError, OSError, RuntimeError, ValueError, TypeError) as exc:
                     _logger.warning(
-                        "Failed to clear stale focus projection label on session %s",
+                        "Failed to clear stale focus projection label on session=%s err=%s",
                         sid,
-                        exc_info=True,
+                        type(exc).__name__,
                     )
                     failed_sids.append(sid)
         return failed_sids
 
-    async def reconcile_label(self, session_id: str) -> bool:
+    async def reconcile_label(self, session_id: str, *, force: bool = False) -> bool:
         """Project ``omnigent.discussion_focus`` from authoritative obligation state."""
+        force_repair = force
         for _ in range(3):
             ob = await asyncio.to_thread(self._store.get_release_obligation, session_id)
             if ob is None:
+                if force_repair:
+                    try:
+                        await asyncio.to_thread(
+                            self._conversations.delete_label,
+                            session_id,
+                            DISCUSSION_FOCUS_LABEL,
+                        )
+                    except (OmnigentError, OSError, RuntimeError, ValueError, TypeError) as exc:
+                        _logger.warning(
+                            "Focus label delete repair failed for session=%s err=%s",
+                            session_id,
+                            type(exc).__name__,
+                        )
+                        self._pending_label_repairs.add((current_workspace_id(), session_id))
+                        return False
+                self._pending_label_repairs.discard((current_workspace_id(), session_id))
                 return True
-            if not ob.label_sync_needed:
+            if not ob.label_sync_needed and not force_repair:
                 return True
             desired = _desired_focus_label(ob)
             try:
@@ -933,14 +1202,13 @@ class DiscussionFocusManager:
                         session_id,
                         {DISCUSSION_FOCUS_LABEL: desired},
                     )
-            except Exception:
+            except (OmnigentError, OSError, RuntimeError, ValueError, TypeError) as exc:
                 _logger.warning(
-                    "Focus label projection update failed for session=%s (will retry)",
+                    "Focus label projection update failed for session=%s err=%s (will retry)",
                     session_id,
-                    exc_info=True,
+                    type(exc).__name__,
                 )
-                if ob.focus_state == FocusState.OPEN:
-                    self._pending_label_clears.add((current_workspace_id(), session_id))
+                self._pending_label_repairs.add((current_workspace_id(), session_id))
                 return False
             now = self._clock_ms()
             synced = await asyncio.to_thread(
@@ -950,10 +1218,11 @@ class DiscussionFocusManager:
                 now_ms=now,
             )
             if synced:
-                self._pending_label_clears.discard((current_workspace_id(), session_id))
+                self._pending_label_repairs.discard((current_workspace_id(), session_id))
                 return True
-        if ob.focus_state == FocusState.OPEN:
-            self._pending_label_clears.add((current_workspace_id(), session_id))
+            # Generation raced after our write; repair current generation even if its flag cleared.
+            force_repair = True
+        self._pending_label_repairs.add((current_workspace_id(), session_id))
         return False
 
     async def drain_session(self, session_id: str) -> FocusState | None:
@@ -1064,10 +1333,17 @@ class DiscussionFocusManager:
                     if (
                         repeeked is not None
                         and repeeked.seq == oldest.seq
-                        and repeeked.inline_payload is None
-                        and repeeked.artifact_state == ArtifactState.WRITING
+                        and repeeked.replay_state == HeldReplayState.HELD
                     ):
-                        if now - repeeked.created_at >= _WRITING_ARTIFACT_TIMEOUT_MS:
+                        is_stale_unclaimable = (
+                            repeeked.inline_payload is None
+                            and repeeked.artifact_state != ArtifactState.COMMITTED
+                            and (
+                                repeeked.artifact_state != ArtifactState.WRITING
+                                or (now - repeeked.created_at) >= _WRITING_ARTIFACT_TIMEOUT_MS
+                            )
+                        )
+                        if is_stale_unclaimable:
                             stale_claim = await asyncio.to_thread(
                                 self._claim_stale_writing_held_with_lease,
                                 session_id,
@@ -1077,12 +1353,17 @@ class DiscussionFocusManager:
                                 now_ms=now,
                             )
                             if stale_claim is not None:
+                                await asyncio.to_thread(
+                                    self._delete_held_artifact_blob,
+                                    stale_claim.payload_artifact_key,
+                                )
                                 if not await self._mark_failed_with_notice(
                                     ob,
                                     stale_claim,
                                     attempt_id=attempt_id,
                                     reason="payload_unavailable:incomplete_upload",
                                     now_ms=now,
+                                    clear_artifact=True,
                                 ):
                                     return FocusState.DRAINING
                                 continue
@@ -1168,11 +1449,18 @@ class DiscussionFocusManager:
                 ErrorCode.CONFLICT,
                 ErrorCode.QUOTA_STOPPED,
             }:
+                if exc.code == ErrorCode.CONFLICT and not await asyncio.to_thread(
+                    self._holds_active_lease,
+                    session_id,
+                    ob.fence_generation,
+                    self._clock_ms(),
+                ):
+                    return False
                 return await self._mark_failed_with_notice(
                     ob,
                     claimed,
                     attempt_id=attempt_id,
-                    reason=f"error:{exc.code}",
+                    reason=f"error:{_safe_policy_reason_code(exc.code)}",
                     now_ms=self._clock_ms(),
                 )
             return await self._handle_ambiguous_dispatch_error(
@@ -1214,12 +1502,12 @@ class DiscussionFocusManager:
                 )
                 return True
             if result.get("denied") is True:
-                raw_reason = redact_log_text(str(result.get("reason") or "policy"))[:120]
+                safe_policy = _safe_policy_reason_code(result.get("reason"))
                 return await self._mark_failed_with_notice(
                     ob,
                     claimed,
                     attempt_id=attempt_id,
-                    reason=f"denied:{raw_reason}",
+                    reason=f"denied:{safe_policy}",
                     now_ms=now,
                 )
             if result.get("forwarded") is True or isinstance(result.get("pending_id"), str):
@@ -1321,14 +1609,27 @@ class DiscussionFocusManager:
     ) -> str:
         """Reconcile a stale ``DISPATCHING`` or ``UNCERTAIN`` head row via correlated receipts."""
         session_id = ob.session_id
-        pending_notice = self._pending_fail_notices.get((ob.workspace_id, session_id, head.seq))
-        if pending_notice is not None:
-            pending_attempt, pending_reason = pending_notice
-            ok = await self._mark_failed_with_notice(
+        pending_notice = head.producer_context.get("pending_fail_notice")
+        if isinstance(pending_notice, Mapping):
+            pending_attempt = (
+                str(pending_notice["attempt_id"])
+                if isinstance(pending_notice.get("attempt_id"), str)
+                else head.replay_attempt_id
+            )
+            pending_reason = _safe_public_reason(
+                str(pending_notice.get("reason") or "delivery_failed")
+            )
+            pending_preview = (
+                str(pending_notice["preview"])
+                if isinstance(pending_notice.get("preview"), str)
+                else None
+            )
+            ok = await self._deliver_fail_notice_and_settle(
                 ob,
                 head,
                 attempt_id=pending_attempt,
-                reason=pending_reason,
+                safe_reason=pending_reason,
+                preview=pending_preview,
                 now_ms=now_ms,
             )
             return "failed" if ok else "still_uncertain"
@@ -1420,7 +1721,14 @@ class DiscussionFocusManager:
                 if entry.state in ("closed", "rejected"):
                     return "failed"
 
-        # 3. Correlated conversation items: startup pending item or completed assistant turn.
+        # 3. Correlated slash acceptance receipt (persisted on runner 2xx or SSE start/complete).
+        slash_receipt = await asyncio.to_thread(
+            self._conversations.get_item, session_id, slash_receipt_id(session_id, head.input_id)
+        )
+        if slash_receipt is not None:
+            return "delivered"
+
+        # 4. Correlated conversation items: startup pending item or completed assistant turn.
         # NEVER treat a raw pre-forward persist_input user row alone as delivered!
         persisted = await asyncio.to_thread(
             self._conversations.get_item, session_id, head.input_id
@@ -1445,12 +1753,8 @@ class DiscussionFocusManager:
                         item.type == "message" and getattr(item.data, "role", None) == "assistant"
                     ):
                         return "delivered"
-        elif head.replay_state == HeldReplayState.DISPATCHING and pending_id is None:
-            # Stale DISPATCHING lease with no persist_input / pending_inputs / journal entry:
-            # crashed before reaching the runner, so retrying is safe.
-            return "held"
 
-        # 4. Native uncertain error item recorded by mirror/reconcile OR previously posted notice.
+        # 5. Native uncertain error item OR fail notice (check BEFORE DISPATCHING retry).
         from omnigent.server.routes._sessions.orchestration import _runner_input_error_id
 
         raw_pending_id = pending_inputs.make_pending_id(session_id, head.input_id)
@@ -1461,13 +1765,22 @@ class DiscussionFocusManager:
             and isinstance(err_item.data, ErrorData)
             and err_item.data.code == "native_input_delivery_uncertain"
         ):
-            return "failed"
+            # Preserve ambiguity: do not retry and do not falsely mark failed.
+            return None
 
         notice_item = await asyncio.to_thread(
             self._conversations.get_item, session_id, _fail_notice_id(session_id, head.input_id)
         )
         if notice_item is not None:
             return "failed"
+
+        if (
+            head.replay_state == HeldReplayState.DISPATCHING
+            and pending_id is None
+            and persisted is None
+        ):
+            # Stale DISPATCHING lease with zero durable/uncertainty receipts: retryable.
+            return "held"
 
         return None
 
@@ -1479,11 +1792,44 @@ class DiscussionFocusManager:
         attempt_id: str | None,
         reason: str,
         now_ms: int,
+        clear_artifact: bool = False,
     ) -> bool:
-        safe_reason = redact_log_text(reason)[:120]
-        notice_key = (ob.workspace_id, ob.session_id, row.seq)
-        self._pending_fail_notices[notice_key] = (attempt_id, safe_reason)
+        safe_reason = _safe_public_reason(reason)
         preview = await asyncio.to_thread(_quoted_resend_preview, self._store, row)
+        recorded = await asyncio.to_thread(
+            self._record_failure_intent_with_lease,
+            ob.session_id,
+            seq=row.seq,
+            attempt_id=attempt_id,
+            safe_reason=safe_reason,
+            preview=preview,
+            expected_fence_generation=ob.fence_generation,
+            now_ms=now_ms,
+            clear_artifact=clear_artifact,
+        )
+        if not recorded:
+            return False
+        return await self._deliver_fail_notice_and_settle(
+            ob,
+            row,
+            attempt_id=attempt_id,
+            safe_reason=safe_reason,
+            preview=preview,
+            now_ms=now_ms,
+        )
+
+    async def _deliver_fail_notice_and_settle(
+        self,
+        ob: DiscussionReleaseObligationRecord,
+        row: DiscussionHeldInputRecord,
+        *,
+        attempt_id: str | None,
+        safe_reason: str,
+        preview: str | None,
+        now_ms: int,
+    ) -> bool:
+        if preview is None:
+            preview = await asyncio.to_thread(_quoted_resend_preview, self._store, row)
         safe_id = row.input_id if _HEX32_RE.fullmatch(row.input_id) else "invalid_id"
         notice_text = (
             f"A message held during discussion focus (input_id={safe_id}) "
@@ -1519,7 +1865,7 @@ class DiscussionFocusManager:
             )
             return False
 
-        settled = await asyncio.to_thread(
+        return await asyncio.to_thread(
             self._settle_held_with_lease,
             ob.session_id,
             seq=row.seq,
@@ -1528,10 +1874,117 @@ class DiscussionFocusManager:
             advance_cursor=True,
             now_ms=now_ms,
             expected_fence_generation=ob.fence_generation,
+            clear_fail_intent=True,
         )
-        if settled:
-            self._pending_fail_notices.pop(notice_key, None)
-        return settled
+
+    def _delete_held_artifact_blob(self, key: str | None) -> None:
+        store = self._store._artifact_store
+        if store is None or not key:
+            return
+        with contextlib.suppress(OmnigentError, OSError, RuntimeError, ValueError):
+            store.delete(key)
+
+    def _holds_active_lease(
+        self, session_id: str, expected_fence_generation: int, now_ms: int
+    ) -> bool:
+        ob = self._store.get_release_obligation(session_id)
+        return (
+            ob is not None
+            and ob.focus_state == FocusState.DRAINING
+            and ob.fence_generation == expected_fence_generation
+            and ob.lease_owner == self._worker_id
+            and (ob.lease_until is None or ob.lease_until > now_ms)
+        )
+
+    def _record_failure_intent_with_lease(
+        self,
+        session_id: str,
+        *,
+        seq: int,
+        attempt_id: str | None,
+        safe_reason: str,
+        preview: str,
+        expected_fence_generation: int,
+        now_ms: int,
+        clear_artifact: bool = False,
+    ) -> bool:
+        ws = current_workspace_id()
+        norm_sid = _norm_uuid(session_id)
+        norm_attempt = _norm_uuid(attempt_id) if attempt_id is not None else None
+        owner = self._worker_id
+
+        def write(session: Session) -> bool:
+            ob_res = session.execute(
+                update(SqlDiscussionReleaseObligation)
+                .where(
+                    SqlDiscussionReleaseObligation.workspace_id == ws,
+                    SqlDiscussionReleaseObligation.session_id == norm_sid,
+                    SqlDiscussionReleaseObligation.focus_state == int(FocusState.DRAINING),
+                    SqlDiscussionReleaseObligation.fence_generation == expected_fence_generation,
+                    SqlDiscussionReleaseObligation.lease_owner == owner,
+                    or_(
+                        SqlDiscussionReleaseObligation.lease_until.is_(None),
+                        SqlDiscussionReleaseObligation.lease_until > now_ms,
+                    ),
+                )
+                .values(updated_at=now_ms)
+            )
+            if (getattr(ob_res, "rowcount", 0) or 0) != 1:
+                return False
+            row = session.get(SqlDiscussionHeldInput, (ws, norm_sid, seq))
+            if row is None or int(row.replay_state) not in (
+                int(HeldReplayState.DISPATCHING),
+                int(HeldReplayState.UNCERTAIN),
+            ):
+                return False
+            if norm_attempt is not None and row.replay_attempt_id != norm_attempt:
+                return False
+            rec = _row_to_held_input(row)
+            ctx = dict(rec.producer_context)
+            ctx.pop("scheduled_run", None)
+            ctx.pop("headers", None)
+            intent: dict[str, Any] = {
+                "reason": safe_reason,
+                "attempt_id": attempt_id,
+                "preview": preview,
+            }
+            ctx["pending_fail_notice"] = intent
+            try:
+                ctx_bytes = encode_json_bytes(
+                    ctx,
+                    max_bytes=DISCUSSION_HELD_PRODUCER_CTX_MAX_BYTES,
+                    label="producer_context",
+                )
+            except ValueError:
+                intent.pop("preview", None)
+                ctx_bytes = encode_json_bytes(
+                    {"pending_fail_notice": intent},
+                    max_bytes=DISCUSSION_HELD_PRODUCER_CTX_MAX_BYTES,
+                    label="producer_context",
+                )
+            values: dict[str, Any] = {
+                "replay_state": int(HeldReplayState.UNCERTAIN),
+                "producer_context": ctx_bytes,
+            }
+            if clear_artifact:
+                values["artifact_state"] = int(ArtifactState.NONE)
+                values["payload_artifact_key"] = None
+            conds = [
+                SqlDiscussionHeldInput.workspace_id == ws,
+                SqlDiscussionHeldInput.session_id == norm_sid,
+                SqlDiscussionHeldInput.seq == seq,
+                SqlDiscussionHeldInput.replay_state.in_(
+                    (int(HeldReplayState.DISPATCHING), int(HeldReplayState.UNCERTAIN))
+                ),
+            ]
+            if norm_attempt is not None:
+                conds.append(SqlDiscussionHeldInput.replay_attempt_id == norm_attempt)
+            res = session.execute(update(SqlDiscussionHeldInput).where(*conds).values(**values))
+            return (getattr(res, "rowcount", 0) or 0) == 1
+
+        return run_write_transaction(
+            self._store._session, "record_failure_intent_with_lease", write
+        )
 
     # ── Lease-checked store operations (no store.py merge conflicts) ──────
 
@@ -1623,11 +2076,13 @@ class DiscussionFocusManager:
                     SqlDiscussionHeldInput.session_id == norm_sid,
                     SqlDiscussionHeldInput.seq == seq,
                     SqlDiscussionHeldInput.replay_state == int(HeldReplayState.HELD),
-                    SqlDiscussionHeldInput.artifact_state == int(ArtifactState.WRITING),
+                    SqlDiscussionHeldInput.inline_payload.is_(None),
+                    SqlDiscussionHeldInput.artifact_state != int(ArtifactState.COMMITTED),
                 )
                 .values(
                     replay_state=int(HeldReplayState.DISPATCHING),
                     replay_attempt_id=norm_attempt,
+                    artifact_state=int(ArtifactState.RECLAIMING_WRITING),
                 )
             )
             if (getattr(claim_res, "rowcount", 0) or 0) != 1:
@@ -1714,6 +2169,7 @@ class DiscussionFocusManager:
         advance_cursor: bool,
         now_ms: int,
         expected_fence_generation: int,
+        clear_fail_intent: bool = False,
     ) -> bool:
         ws = current_workspace_id()
         norm_sid = _norm_uuid(session_id)
@@ -1753,11 +2209,22 @@ class DiscussionFocusManager:
                 if new_state in (HeldReplayState.DELIVERED, HeldReplayState.FAILED)
                 else None
             )
-            res = session.execute(
-                update(SqlDiscussionHeldInput)
-                .where(*conds)
-                .values(replay_state=int(new_state), settled_at=settled_at)
-            )
+            values: dict[str, Any] = {
+                "replay_state": int(new_state),
+                "settled_at": settled_at,
+            }
+            if clear_fail_intent:
+                existing = session.get(SqlDiscussionHeldInput, (ws, norm_sid, seq))
+                if existing is not None:
+                    ctx = dict(_row_to_held_input(existing).producer_context)
+                    if "pending_fail_notice" in ctx:
+                        ctx.pop("pending_fail_notice", None)
+                        values["producer_context"] = encode_json_bytes(
+                            ctx,
+                            max_bytes=DISCUSSION_HELD_PRODUCER_CTX_MAX_BYTES,
+                            label="producer_context",
+                        )
+            res = session.execute(update(SqlDiscussionHeldInput).where(*conds).values(**values))
             if (getattr(res, "rowcount", 0) or 0) != 1:
                 return False
             if advance_cursor and new_state in (HeldReplayState.DELIVERED, HeldReplayState.FAILED):
@@ -1831,8 +2298,12 @@ __all__ = [
     "HELD_DISCUSSION_OUTCOME",
     "DiscussionFocusManager",
     "FocusIngressDecision",
+    "assert_release_fence_valid",
+    "bump_join_watermark_post_start",
+    "check_wake_admission_readiness",
     "compute_join_watermark",
     "evaluate_focus_ingress",
+    "get_held_input_by_id",
     "has_prefocus_barriers",
     "hold_direct_dispatch_if_focused",
     "hold_event_for_discussion",
@@ -1840,4 +2311,5 @@ __all__ = [
     "is_seat_prefocus_settled",
     "make_held_discussion_response",
     "scheduled_input_id",
+    "slash_receipt_id",
 ]

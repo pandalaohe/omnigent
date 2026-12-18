@@ -1302,6 +1302,26 @@ class ManagedStartupInputs:
                 dispatch_id=dispatch_id,
             )
             response = await self.dispatch(context, session_id, event)
+            if response.get("delivery_outcome") == "held_discussion":
+                # Single-owner handoff to discussion_held_inputs: clear the pending startup row.
+                await asyncio.to_thread(
+                    self.conversations.transition_pending_input,
+                    session_id,
+                    item.id,
+                    expected="in_progress",
+                    status=None,
+                )
+                pending_inputs.mark_interrupted(
+                    session_id, [pending_inputs.make_pending_id(session_id, item.id)]
+                )
+                await asyncio.to_thread(
+                    self.conversations.replace_label_if,
+                    session_id,
+                    STARTUP_LABEL,
+                    expected=conv.labels.get(STARTUP_LABEL),
+                    value="ready",
+                )
+                return "submitted"
             if response.get("denied"):
                 if annotation:
                     return "not_dispatched"

@@ -231,8 +231,12 @@ class DiscussionWakeDispatcher:
             )
             return wake
 
+        deferred = result.get("deferred") if isinstance(result, dict) else None
         forwarded = isinstance(result, dict) and result.get("forwarded") is True
         pending_id = result.get("pending_id") if isinstance(result, dict) else None
+        if deferred == "seat_not_ready":
+            # Seat has pre-focus/host-load barriers: retain INTENT without consuming an attempt.
+            return wake
         if not forwarded and not isinstance(pending_id, str):
             await asyncio.to_thread(
                 self._store.settle_wake,

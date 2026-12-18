@@ -3351,6 +3351,7 @@ def register_events_routes(
         discussion_store = getattr(request.app.state, "discussion_store", None)
         if discussion_store is not None:
             from omnigent.server.discussions.focus import (
+                check_wake_admission_readiness,
                 evaluate_focus_ingress,
                 hold_event_for_discussion,
             )
@@ -3364,16 +3365,18 @@ def register_events_routes(
                 body=body,
             )
             if focus_decision.action == "exempt_wake":
-                from omnigent.server.host_load_queue import start_allowed
-                from omnigent.server.managed_hosts import is_move_claim
-
-                wake_startup = session_inputs(request.app)
-                if (
-                    is_move_claim(conv.runner_id)
-                    or not start_allowed(conv)
-                    or (wake_startup is not None and await wake_startup.accepts(conv, request.app))
-                ):
-                    return {"queued": False, "deferred": "seat_not_ready"}
+                assert focus_decision.bound_wake is not None
+                readiness, fresh_wake_conv = await check_wake_admission_readiness(
+                    request.app,
+                    conversation_store,
+                    discussion_store,
+                    session_id=session_id,
+                    bound_wake=focus_decision.bound_wake,
+                )
+                if readiness != "ready":
+                    return {"queued": False, "deferred": readiness}
+                if fresh_wake_conv is not None:
+                    conv = fresh_wake_conv
                 bypass_startup_wait = True
             elif focus_decision.action == "exempt_bound_interrupt":
                 bound_interrupt_wake = focus_decision.bound_wake
@@ -7139,6 +7142,26 @@ def register_events_routes(
             user_preferences_store=getattr(request.app.state, "user_preferences_store", None),
             fallback_owner=created_by,
         )
+        release_marker = (
+            getattr(request.state, "discussion_release", None)
+            if isinstance(request, Request)
+            else None
+        )
+        release_disc_store = getattr(request.app.state, "discussion_store", None)
+        release_fence_check = None
+        if release_marker is not None and release_disc_store is not None:
+            from omnigent.server.discussions.focus import assert_release_fence_valid
+
+            async def _verify_release_fence() -> None:
+                await asyncio.to_thread(
+                    assert_release_fence_valid,
+                    release_disc_store,
+                    session_id,
+                    release_marker,
+                )
+
+            release_fence_check = _verify_release_fence
+
         if body.type == _SLASH_COMMAND_TYPE:
             if _agent is None:
                 raise OmnigentError(
@@ -7159,6 +7182,7 @@ def register_events_routes(
                 legacy_skill_names=_legacy_skill_names,
                 startup_input=request if isinstance(request, StartupInputContext) else None,
                 allow_terminals=turn_allow_terminals,
+                before_forward=release_fence_check,
             )
             if pending_background_title is not None:
                 pending_background_title.schedule(expected_seed_title=conv.title)
@@ -7224,6 +7248,7 @@ def register_events_routes(
                 if isinstance(request, Request)
                 else None
             ),
+            before_forward=release_fence_check,
         )
         if not dispatch.forwarded and (
             comment_ids

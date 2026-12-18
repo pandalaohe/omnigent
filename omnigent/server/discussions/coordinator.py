@@ -914,7 +914,7 @@ class DiscussionCoordinator:
             )
             if adj is None:
                 raise OmnigentError("Closing transition conflicted", code=ErrorCode.CONFLICT)
-            self._notify_focus_release()
+            self._notify_focus_release(disc=adj, seats=seats)
             return adj
 
         member_letters = {s.letter for s in seats if s.role == SeatRole.MEMBER}
@@ -1222,11 +1222,10 @@ class DiscussionCoordinator:
                     )
                     if res is not None:
                         count += 1
+                        self._notify_focus_release(disc=res, seats=seats)
             if not page.has_more:
                 break
             cursor = page.next_cursor
-        if count > 0:
-            self._notify_focus_release()
         rem = await asyncio.to_thread(
             self._store.sweep_discussions_all_workspaces,
             statuses=active_statuses,
@@ -1360,7 +1359,7 @@ class DiscussionCoordinator:
                 ensure_obligations=True,
                 release_active_guards=True,
             )
-            self._notify_focus_release()
+            self._notify_focus_release(disc=res or disc, seats=seats)
             return res or disc
 
         for m in member_ok:
@@ -1934,16 +1933,25 @@ class DiscussionCoordinator:
             ensure_obligations=True,
             release_active_guards=True,
         )
-        self._notify_focus_release()
+        self._notify_focus_release(disc=res or disc, seats=seats)
         return res or disc
 
-    def _notify_focus_release(self) -> None:
+    def _notify_focus_release(
+        self,
+        *,
+        disc: DiscussionRecord | None = None,
+        seats: tuple[DiscussionSeatRecord, ...] = (),
+    ) -> None:
         app = getattr(self._dispatcher, "_app", None)
         focus_mgr = (
             getattr(app.state, "discussion_focus_manager", None) if app is not None else None
         )
         if focus_mgr is not None:
-            focus_mgr.notify_active_change()
+            session_ids = [s.session_id for s in seats if s.session_id and s.focus_required]
+            focus_mgr.notify_active_change(
+                workspace_id=disc.workspace_id if disc is not None else None,
+                session_ids=session_ids,
+            )
 
     async def _next_attempt_no(
         self,

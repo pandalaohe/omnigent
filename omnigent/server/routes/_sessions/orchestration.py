@@ -14063,6 +14063,8 @@ async def _dispatch_session_event_to_runner_impl(
                 conversation_store, session_id, wait_for_receipt=queues_message
             ):
                 return _SessionEventDispatchResult(item_id=None, pending_id=None, forwarded=False)
+            if before_forward is not None:
+                await before_forward()
             evicted_pending_ids: list[str] = []
             pending_id: str | None = (
                 pending_inputs.record(
@@ -16100,6 +16102,40 @@ async def _relay_runner_stream_once(
                     # Track the turn's response_id from lifecycle
                     # events so persisted items share one id and live
                     # discussion wakes bind the runner's real response_id.
+                    if evt_type in (
+                        "response.created",
+                        "response.in_progress",
+                        "response.completed",
+                    ):
+                        if conversation_store is not None and isinstance(
+                            _slash_sid := input_attributes(event).get("input_stable_id"), str
+                        ):
+                            try:
+                                _slash_vis = await asyncio.to_thread(
+                                    conversation_store.get_item, session_id, _slash_sid
+                                )
+                                if _slash_vis is not None and _slash_vis.type == "slash_command":
+                                    from omnigent.server.discussions.focus import slash_receipt_id
+
+                                    _slash_receipt = NewConversationItem(
+                                        type="resource_event",
+                                        response_id=_slash_vis.response_id,
+                                        stable_id=slash_receipt_id(session_id, _slash_sid),
+                                        data=ResourceEventData(
+                                            event_type="session.slash.accepted",
+                                            resource_id=_slash_sid,
+                                            resource_type="slash_command",
+                                            resource={"item_id": _slash_vis.id},
+                                        ),
+                                    )
+                                    await asyncio.to_thread(
+                                        conversation_store.append, session_id, [_slash_receipt]
+                                    )
+                            except Exception:  # noqa: BLE001
+                                _logger.debug(
+                                    "Slash receipt persistence skipped for session=%s",
+                                    session_id,
+                                )
                     if evt_type in ("response.created", "response.in_progress"):
                         _wake_rid = (event.get("response") or {}).get("id")
                         if isinstance(_wake_rid, str) and _wake_rid:

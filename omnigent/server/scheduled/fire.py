@@ -3562,10 +3562,6 @@ async def _maybe_hold_scheduled_for_discussion(
     if not await asyncio.to_thread(disc_store.has_unresolved_focus, conv.id):
         return False
     progress = _PROMPT_SEND_PROGRESS.get()
-    if progress is not None:
-        # Checkpoint dispatch ownership before inserting the held row so a crash
-        # between operations cannot leave the run looking unsent/retryable.
-        await progress.begin()
     sched = current_scheduled_run()
     run_id = sched.run_id if sched is not None else conv.labels.get(SCHEDULED_TASK_RUN_LABEL_KEY)
     held = await asyncio.to_thread(
@@ -3582,6 +3578,8 @@ async def _maybe_hold_scheduled_for_discussion(
     )
     if held is None:
         return False
+    if progress is not None:
+        await progress.begin()
     log_prompt_sent(conv.id, dispatch_id=str(held.get("held_id") or ""))
     return True
 
@@ -4485,6 +4483,44 @@ class ClaimedRunExecutor:
             if managed:
                 await self._terminate_sandbox(run)
             return "failed"
+        disc_store = getattr(self._deps.app_state, "discussion_store", None)
+        if disc_store is not None:
+            from omnigent.db.db_models import workspace_scope
+            from omnigent.server.discussions.focus import (
+                get_held_input_by_id,
+                scheduled_input_id,
+            )
+            from omnigent.server.discussions.types import HeldReplayState
+
+            def _lookup_held() -> Any:
+                with workspace_scope(run.workspace_id):
+                    rec = get_held_input_by_id(
+                        disc_store,
+                        conv.id,
+                        scheduled_input_id(run.id, conv.id, run.scheduled_task_id),
+                    )
+                    if rec is None:
+                        rec = get_held_input_by_id(
+                            disc_store,
+                            conv.id,
+                            scheduled_input_id(None, conv.id, run.scheduled_task_id),
+                        )
+                    return rec
+
+            held_rec = await asyncio.to_thread(_lookup_held)
+            if held_rec is not None:
+                if held_rec.replay_state in (
+                    HeldReplayState.HELD,
+                    HeldReplayState.DISPATCHING,
+                    HeldReplayState.UNCERTAIN,
+                ):
+                    return "running"
+                if held_rec.replay_state == HeldReplayState.FAILED:
+                    return "failed"
+                evidence = await self._transcript_evidence(conv.id)
+                if not evidence.delivered and conv.live_status not in ("running", "waiting"):
+                    return "failed"
+                return _delivered_run_outcome(conv, evidence)
         if managed:
             return await self._inspect_managed_startup(run, conv)
         evidence = await self._transcript_evidence(conv.id)
