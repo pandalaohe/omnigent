@@ -565,7 +565,6 @@ class OpenCodeNativeForwarder:
         """
         attempt = 0
         backoff = 0.5
-        self._opencode.observe_forwarder(True)
         try:
             while True:
                 prime = self._seed_once if attempt == 0 else self._catch_up_once
@@ -585,7 +584,6 @@ class OpenCodeNativeForwarder:
                 await asyncio.sleep(min(backoff, 5.0))
                 backoff = min(backoff * 2, 5.0)
         finally:
-            self._opencode.observe_forwarder(False)
             await self._cancel_background_tasks()
 
     async def _cancel_background_tasks(self) -> None:

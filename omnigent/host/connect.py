@@ -15,7 +15,6 @@ import concurrent.futures
 import contextlib
 import errno
 import functools
-import hashlib
 import inspect
 import json
 import logging
@@ -29,7 +28,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -107,8 +106,6 @@ from omnigent.host.frames import (
     HostCloneRepositoryFrame,
     HostCodexRateLimitsFrame,
     HostConnectionErrorFrame,
-    HostContextInventoryV2Frame,
-    HostContextInventoryV2ResultFrame,
     HostCreateDirFrame,
     HostCreateDirResultFrame,
     HostCreateWorktreeFrame,
@@ -153,10 +150,6 @@ from omnigent.host.frames import (
     HostMcpToolsResultFrame,
     HostModelOptionsFrame,
     HostModelOptionsResultFrame,
-    HostOwnedRunner,
-    HostOwnerInventoryFrame,
-    HostOwnerInventoryResultFrame,
-    HostOwnerInventorySnapshot,
     HostPluginsFrame,
     HostPluginsResultFrame,
     HostPostBindHookFrame,
@@ -195,7 +188,6 @@ from omnigent.host.frames import (
     encode_host_frame,
     encode_import_local_session_frames,
     frame_for_server,
-    host_context_inventory_evidence_v2,
     parse_server_capabilities,
     workspace_missing_message,
 )
@@ -2067,23 +2059,6 @@ class HostProcess:
             return _windows_conpty_available() and bool(self._interactive_shells)
         return IS_POSIX and shutil.which("tmux") is not None and bool(self._interactive_shells)
 
-    def _owner_inventory_snapshot(self) -> HostOwnerInventorySnapshot:
-        """Copy the event-loop-owned registrations without probing or reaping."""
-        snapshot = HostOwnerInventorySnapshot(
-            runners=tuple(
-                HostOwnedRunner(
-                    runner_id, handle.incarnation_id, handle.session_id, handle.stop_requested
-                )
-                for runner_id, handle in sorted(self._runners.items())
-            ),
-            pending_runner_ids=tuple(sorted(self._pending_runner_launches)),
-            lifecycle_busy=self._runner_lifecycle_lock.locked(),
-            cleanup_pending=any(not task.done() for task in self._runner_stop_tasks),
-            registration_token="",
-        )
-        token = hashlib.sha256(json.dumps(asdict(snapshot), sort_keys=True).encode()).hexdigest()
-        return replace(snapshot, registration_token=token)
-
     def _tunnel_url(self) -> str:
         """Build the WebSocket tunnel URL.
 
@@ -2470,7 +2445,6 @@ class HostProcess:
             scheduled_run_scope(frame.scheduled_run, session_id=frame.session_id),
             log_attributes_scope(
                 startup_id=frame.request_id,
-                startup_attempt=frame.request_id,
                 runner_generation=log_runner_id,
             ),
         ):
@@ -8829,46 +8803,6 @@ class HostProcess:
             await self._send_text(ws, self._encode_frame(stop_result))
         elif isinstance(frame, HostRunnerStatusFrame):
             await self._send_text(ws, self._encode_frame(await self._handle_runner_status(frame)))
-        elif isinstance(frame, HostOwnerInventoryFrame):
-            inventory = None
-            if self._ws is ws and self._startup_generation == frame.connection_id:
-                current = self._owner_inventory_snapshot()
-                if frame.expected_registration_token in (None, current.registration_token):
-                    inventory = current
-            await self._send_text(
-                ws,
-                self._encode_frame(
-                    HostOwnerInventoryResultFrame(
-                        frame.request_id, frame.connection_id, frame.host_generation, inventory
-                    )
-                ),
-            )
-        elif isinstance(frame, HostContextInventoryV2Frame):
-            evidence = None
-            inventory = None
-            if self._ws is ws and self._startup_generation == frame.connection_id:
-                inventory = self._owner_inventory_snapshot()
-                evidence = host_context_inventory_evidence_v2(
-                    read_id=frame.read_id,
-                    session_id=frame.session_id,
-                    host_id=self._identity.host_id,
-                    connection_id=frame.connection_id,
-                    host_generation=frame.host_generation,
-                ).model_dump(mode="json")
-            await self._send_text(
-                ws,
-                self._encode_frame(
-                    HostContextInventoryV2ResultFrame(
-                        frame.request_id,
-                        frame.connection_id,
-                        frame.host_generation,
-                        frame.read_id,
-                        frame.session_id,
-                        evidence,
-                        inventory,
-                    )
-                ),
-            )
         elif isinstance(frame, HostStatFrame):
             # Even a single metadata lookup can block on a mounted filesystem.
             stat_result = await asyncio.to_thread(self._handle_stat, frame)

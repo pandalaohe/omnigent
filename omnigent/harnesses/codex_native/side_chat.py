@@ -441,9 +441,7 @@ async def fork_ephemeral_side_thread(
     # the fork's developer instructions, so set it as a fork config override.
     if settings.get("effort"):
         params["config"] = {"model_reasoning_effort": settings["effort"]}
-    response = await codex_client.request(
-        "thread/fork", params, context_provenance="managed_side_chat"
-    )
+    response = await codex_client.request("thread/fork", params)
     result = response.get("result")
     thread = result.get("thread") if isinstance(result, dict) else None
     child_thread_id = thread.get("id") if isinstance(thread, dict) else None

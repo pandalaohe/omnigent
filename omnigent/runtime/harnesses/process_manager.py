@@ -31,26 +31,22 @@ import socket
 import sys
 import time
 import uuid
-from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 import httpx
-from pydantic import TypeAdapter
 
 from omnigent._platform import IS_WINDOWS
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES, is_acp_harness
 from omnigent.cli_retention import cli_family_for_resident_harness
 from omnigent.debug_logging import debug_event
 from omnigent.harness_aliases import canonicalize_harness
-from omnigent.harness_plugins import loaded_harness_manifest, missing_install_packages
+from omnigent.harness_plugins import missing_install_packages
 from omnigent.inner import _proc
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, close_subprocess_transport
 from omnigent.inner.agent_env import strip_desktop_session_env
-from omnigent.inner.executor import ExecutorResidentInventory, ExecutorResidentOwner
 from omnigent.native.owner_claim import owner_is_gone, read_owner_claim, write_owner_claim
 from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.runner.owner_file import write_owner_entry
@@ -63,22 +59,9 @@ from omnigent.runtime.harnesses.paths import (
     HARNESS_TMP_PARENT_ENV_VAR,
     harness_tmp_parent,
 )
-from omnigent.startup_protocol import (
-    CONTEXT_INVENTORY_MAX_BYTES,
-    CONTEXT_INVENTORY_V2,
-    ContextEvidenceV2,
-    UnresolvedContextV2,
-    decode_context_evidence_v2,
-    executor_context_scope_v2,
-    harness_context_authority_v2,
-    unknown_context_evidence_v2,
-)
 from omnigent.util.json_serialization import json_dumps_transport_safe
 
 _logger = logging.getLogger(__name__)
-_RESIDENT_INVENTORY_DECODER = TypeAdapter(ExecutorResidentInventory)
-_RESIDENT_THREAD_IDS_DECODER = TypeAdapter(tuple[tuple[str, ...] | None, ...] | None)
-_MAX_RESIDENT_THREAD_IDS = 1000
 _UNCONDITIONAL_RELEASE = object()
 
 
@@ -153,8 +136,6 @@ _SOCKET_MODE = 0o600
 # NOT depend on a specific value.
 _DEFAULT_IDLE_TIMEOUT_S = 60 * 60  # 1 hour
 RETENTION_LEASE_S = 1200
-# Diagnostic candidates are bounded independently of resident capacity policy.
-_MAX_RETIRED_OWNER_CANDIDATES = 1000
 
 # How often the idle reaper wakes up to check for stale entries.
 # Picking 1/30th of the timeout keeps reaping reasonably prompt
@@ -548,59 +529,6 @@ class _SubprocessEntry:
         self.teardown_started = False
 
 
-@dataclass(frozen=True)
-class HarnessResidentSnapshot:
-    """One registered or closing harness owner; no external aliases are inferred.
-
-    Unconfirmed owners and unsupported harnesses cannot be treated as zero capacity.
-    The snapshot does not establish whether an SDK has loaded a provider context.
-    """
-
-    incarnation_id: str
-    session_id: str
-    harness: str
-    closing: bool
-    wrapper_exited: bool
-    exit_confirmed: bool
-
-
-@dataclass(frozen=True)
-class HarnessInventorySnapshot:
-    """Registered and closing harness owners; incomplete exit coverage stays sticky."""
-
-    owners: tuple[HarnessResidentSnapshot, ...]
-    exit_coverage_complete: bool
-    # When requested, each position belongs to the same position in owners; None is unknown.
-    contexts: tuple[HarnessContextInventorySnapshot | None, ...] | None = None
-
-
-@dataclass(frozen=True)
-class HarnessContextInventorySnapshot:
-    """Context evidence bound to one selected harness lifetime, never permission."""
-
-    owner: HarnessResidentSnapshot
-    release_generation: int
-    inventory: ExecutorResidentInventory
-
-
-@dataclass(frozen=True)
-class HarnessThreadInventorySnapshot:
-    """Sampled loaded IDs aligned with a selected harness's context owners."""
-
-    context: HarnessContextInventorySnapshot
-    thread_ids: tuple[tuple[str, ...] | None, ...] | None
-
-
-@dataclass(frozen=True)
-class HarnessContextEvidenceSnapshotV2:
-    """Local binding and age-adjusted observations, without a held admission guard."""
-
-    owner: HarnessResidentSnapshot
-    release_generation: int
-    evidence: ContextEvidenceV2
-    request_elapsed_s: float
-
-
 def _model_env_key(harness: str) -> str:
     """
     Return the per-harness model env-var key for *harness*.
@@ -722,9 +650,6 @@ class HarnessProcessManager:
         self._started_at: float | None = None
         self._entries: dict[str, _SubprocessEntry] = {}
         self._closing_entries: dict[str, tuple[str, _SubprocessEntry]] = {}
-        self._retired_owners: dict[str, HarnessResidentSnapshot] = {}
-        self._spawning_sessions: set[str] = set()
-        self._exit_coverage_complete = True
         # Per-conversation in-flight harness response_id. The runner's
         # ``proxy_stream`` populates it via :meth:`mark_in_flight` when
         # the harness emits ``response.created`` and clears it via
@@ -819,346 +744,6 @@ class HarnessProcessManager:
     ) -> str:
         generation = self._release_generations.get(conversation_id, 0)
         return f"{generation}:{entry.last_used_at:.9f}"
-
-    async def resident_inventory(
-        self, *, context_reads: tuple[HarnessContextInventorySnapshot, ...] | None = None
-    ) -> HarnessInventorySnapshot:
-        """Read owned harnesses without spawning, probing, or changing retention."""
-        async with self._registry_lock:
-            entries = [(session_id, entry, False) for session_id, entry in self._entries.items()]
-            entries.extend(
-                (session_id, entry, True) for session_id, entry in self._closing_entries.values()
-            )
-            snapshots = tuple(
-                HarnessResidentSnapshot(
-                    incarnation_id=entry.incarnation_id,
-                    session_id=session_id,
-                    harness=entry.harness,
-                    closing=closing,
-                    wrapper_exited=entry.process.returncode is not None,
-                    exit_confirmed=entry.exit_confirmed,
-                )
-                for session_id, entry, closing in entries
-            )
-            current_incarnations = {snapshot.incarnation_id for snapshot in snapshots}
-            retired = tuple(
-                owner
-                for incarnation, owner in self._retired_owners.items()
-                if incarnation not in current_incarnations
-            )
-            contexts = None
-            if context_reads is not None:
-                reads = {
-                    (read.owner.session_id, read.owner.incarnation_id): read
-                    for read in context_reads
-                }
-                contexts = tuple(
-                    read
-                    if (
-                        (read := reads.get((session_id, entry.incarnation_id))) is not None
-                        and read.owner == snapshot
-                        and self._entries.get(session_id) is entry
-                        and self._started
-                        and not self._shutting_down
-                        and not closing
-                        and not entry.teardown_started
-                        and not entry.exit_confirmed
-                        and entry.process.returncode is None
-                        and not entry.client.is_closed
-                        and self._release_generations.get(session_id, 0) == read.release_generation
-                    )
-                    else None
-                    for snapshot, (session_id, entry, closing) in zip(
-                        snapshots, entries, strict=True
-                    )
-                ) + (None,) * len(retired)
-            return HarnessInventorySnapshot(
-                snapshots + retired,
-                self._exit_coverage_complete and not self._spawning_sessions,
-                contexts,
-            )
-
-    async def read_resident_inventory(
-        self, owner: HarnessResidentSnapshot, *, timeout_s: float = 5.0
-    ) -> HarnessContextInventorySnapshot | None:
-        """Read an existing selected owner's channel; any stale or invalid evidence is unknown."""
-        reconcile = await self._prepare_resident_inventory(
-            owner, timeout_s=timeout_s, include_threads=False
-        )
-        snapshot = reconcile()
-        return snapshot.context if snapshot is not None else None
-
-    async def prepare_context_inventory_v2(
-        self, owner: HarnessResidentSnapshot, *, timeout_s: float = 5.0
-    ) -> Callable[[], HarnessContextEvidenceSnapshotV2]:
-        """Negotiate v2 on the selected channel; old peers and stale bindings stay unknown."""
-        read_id = uuid.uuid4().hex
-        started = time.monotonic()
-        generation = 0
-
-        def unknown(reason: str, *, unsupported: bool = False) -> HarnessContextEvidenceSnapshotV2:
-            return HarnessContextEvidenceSnapshotV2(
-                owner,
-                generation,
-                unknown_context_evidence_v2(
-                    owner.session_id, read_id, reason, unsupported=unsupported
-                ),
-                time.monotonic() - started,
-            )
-
-        if not 0 < timeout_s <= 5.0:
-            return lambda: unknown("invalid_read_budget")
-        module_manifest = tuple(sorted(_HARNESS_MODULES.copy().items()))
-        contribution_manifest = loaded_harness_manifest()
-        try:
-            async with asyncio.timeout_at(started + timeout_s):
-                selection = await self._select_resident_inventory_owner(owner)
-                if selection is None:
-                    return lambda: unknown("owner_unbound")
-                client, generation, still_current = selection
-                async with client.stream(
-                    "GET",
-                    f"/v2/sessions/{quote(owner.session_id, safe='')}/resident-context-inventory",
-                    params={"read_id": read_id},
-                    timeout=timeout_s,
-                    follow_redirects=False,
-                ) as response:
-                    if response.status_code == 404:
-                        return lambda: unknown("peer_needs_update", unsupported=True)
-                    if (
-                        response.status_code != 200
-                        or response.headers.get("Omnigent-Context-Inventory-Contract")
-                        != CONTEXT_INVENTORY_V2
-                    ):
-                        return lambda: unknown("contract_unavailable")
-                    payload = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        if len(payload) + len(chunk) > CONTEXT_INVENTORY_MAX_BYTES:
-                            return lambda: unknown("read_byte_budget")
-                        payload.extend(chunk)
-            evidence = decode_context_evidence_v2(
-                bytes(payload),
-                read_id=read_id,
-                authority=harness_context_authority_v2(owner.session_id),
-                expected_scopes=(executor_context_scope_v2(owner.session_id),),
-            )
-        except (httpx.HTTPError, TimeoutError, ValueError, RuntimeError):
-            return lambda: unknown("invalid_or_failed_read")
-
-        def reconcile() -> HarnessContextEvidenceSnapshotV2:
-            if not still_current():
-                return unknown("owner_changed")
-            current_modules = tuple(sorted(_HARNESS_MODULES.copy().items()))
-            current_contributions = loaded_harness_manifest()
-            reason = None
-            modules = dict(current_modules)
-            if (
-                current_modules != module_manifest
-                or current_contributions != contribution_manifest
-            ):
-                reason = "harness_source_manifest_changed"
-            elif current_contributions is None:
-                reason = "harness_source_manifest_unavailable"
-            elif current_contributions.load_errors:
-                reason = "harness_plugin_load_errors"
-            elif any(
-                modules.get(name) != module for name, module in current_contributions.modules
-            ):
-                reason = "harness_registry_manifest_mismatch"
-            elif not _registered_module_path(owner.harness, modules):
-                reason = "harness_source_unregistered"
-            elif _registered_module_path(
-                owner.harness, dict(current_contributions.modules)
-            ) != _registered_module_path(owner.harness, modules):
-                reason = "harness_registry_manifest_mismatch"
-            elapsed = time.monotonic() - started
-            sources = evidence.sources
-            if reason is not None:
-                sources = tuple(
-                    source.model_copy(
-                        update={
-                            "coverage": "unsupported"
-                            if source.coverage == "unsupported"
-                            else "partial",
-                            "unresolved": (
-                                *source.unresolved[:999],
-                                UnresolvedContextV2(
-                                    candidate=None,
-                                    reason=reason
-                                    if len(source.unresolved) < 1000
-                                    else "harness_manifest_reason_budget",
-                                ),
-                            ),
-                            "membership_revision": None,
-                            "context_revision": None,
-                            "work_revision": None,
-                            "revision_authority": "observation_only",
-                            "age_upper_bound_s": None,
-                            "work_bindings": None,
-                        }
-                    )
-                    for source in sources
-                )
-            aged = evidence.model_copy(
-                update={
-                    "sources": tuple(
-                        source.model_copy(
-                            update={
-                                "age_upper_bound_s": (
-                                    source.age_upper_bound_s + elapsed
-                                    if source.age_upper_bound_s is not None
-                                    else None
-                                ),
-                            }
-                        )
-                        for source in sources
-                    ),
-                }
-            )
-            return HarnessContextEvidenceSnapshotV2(owner, generation, aged, elapsed)
-
-        return reconcile
-
-    async def prepare_resident_thread_inventory(
-        self, owner: HarnessResidentSnapshot, *, timeout_s: float = 5.0
-    ) -> Callable[[], HarnessThreadInventorySnapshot | None]:
-        """Read the existing channel; recheck its binding after other sources await."""
-        return await self._prepare_resident_inventory(
-            owner, timeout_s=timeout_s, include_threads=True
-        )
-
-    async def _prepare_resident_inventory(
-        self, owner: HarnessResidentSnapshot, *, timeout_s: float, include_threads: bool
-    ) -> Callable[[], HarnessThreadInventorySnapshot | None]:
-        if not 0 < timeout_s <= 5.0:
-            return lambda: None
-        selection = await self._select_resident_inventory_owner(owner)
-        if selection is None:
-            return lambda: None
-        client, generation, still_current = selection
-        endpoint = "resident-thread-inventory" if include_threads else "resident-inventory"
-        thread_ids = None
-        try:
-            response = await asyncio.wait_for(
-                client.get(
-                    f"/v1/sessions/{quote(owner.session_id, safe='')}/{endpoint}",
-                    timeout=timeout_s,
-                    follow_redirects=False,
-                ),
-                timeout=timeout_s,
-            )
-            if response.status_code != 200:
-                return lambda: None
-            payload = response.json()
-            expected = {"inventory", "thread_ids"} if include_threads else {"inventory"}
-            if not isinstance(payload, dict) or set(payload) != expected:
-                return lambda: None
-            raw = payload["inventory"]
-            if (
-                not isinstance(raw, dict)
-                or set(raw) != {field.name for field in fields(ExecutorResidentInventory)}
-                or not isinstance(raw["owners"], list)
-                or any(
-                    not isinstance(item, dict)
-                    or set(item) != {field.name for field in fields(ExecutorResidentOwner)}
-                    for item in raw["owners"]
-                )
-            ):
-                return lambda: None
-            inventory = _RESIDENT_INVENTORY_DECODER.validate_json(json.dumps(raw), strict=True)
-            if inventory.aliases_complete or inventory.context_coverage_complete:
-                return lambda: None
-            shared_context_ids = {
-                context_id
-                for context_id, count in Counter(
-                    item.vendor_context_id
-                    for item in inventory.owners
-                    if item.vendor_context_id is not None
-                ).items()
-                if count > 1
-            }
-            if not shared_context_ids.issubset(inventory.ambiguous_context_ids):
-                return lambda: None
-            identities = {item.incarnation_id for item in inventory.owners}
-            if (
-                len(identities) != len(inventory.owners)
-                or not all(inventory.ambiguous_context_ids)
-                or len(set(inventory.ambiguous_context_ids))
-                != len(inventory.ambiguous_context_ids)
-                or any(
-                    not item.incarnation_id
-                    or not item.session_keys
-                    or not all(item.session_keys)
-                    or len(set(item.session_keys)) != len(item.session_keys)
-                    or (
-                        item.transport_generation is not None
-                        and (
-                            item.transport_generation < 0
-                            or not item.started
-                            or item.closing
-                            or item.cleanup_complete
-                        )
-                    )
-                    for item in inventory.owners
-                )
-            ):
-                return lambda: None
-            if include_threads:
-                thread_ids = _RESIDENT_THREAD_IDS_DECODER.validate_json(
-                    json.dumps(payload["thread_ids"]), strict=True
-                )
-                if thread_ids is not None and (
-                    len(thread_ids) != len(inventory.owners)
-                    or any(
-                        ids is not None
-                        and (
-                            item.transport_generation is None
-                            or len(ids) > _MAX_RESIDENT_THREAD_IDS
-                            or not all(ids)
-                            or len(set(ids)) != len(ids)
-                        )
-                        for item, ids in zip(inventory.owners, thread_ids, strict=True)
-                    )
-                ):
-                    return lambda: None
-        except (httpx.HTTPError, TimeoutError, ValueError, RuntimeError):
-            return lambda: None
-        async with self._registry_lock:
-            if not still_current():
-                return lambda: None
-            snapshot = HarnessThreadInventorySnapshot(
-                HarnessContextInventorySnapshot(owner, generation, inventory), thread_ids
-            )
-        return lambda: snapshot if still_current() else None
-
-    async def _select_resident_inventory_owner(
-        self, owner: HarnessResidentSnapshot
-    ) -> tuple[httpx.AsyncClient, int, Callable[[], bool]] | None:
-        async with self._registry_lock:
-            entry = self._entries.get(owner.session_id)
-            if entry is None or owner.closing or owner.wrapper_exited or owner.exit_confirmed:
-                return None
-            client, process = entry.client, entry.process
-            generation = self._release_generations.get(owner.session_id, 0)
-
-            def still_current() -> bool:
-                return (
-                    self._started
-                    and not self._shutting_down
-                    and self._entries.get(owner.session_id) is entry
-                    and entry.incarnation_id == owner.incarnation_id
-                    and entry.harness == owner.harness
-                    and entry.client is client
-                    and entry.process is process
-                    and not entry.teardown_started
-                    and not entry.exit_confirmed
-                    and entry.incarnation_id not in self._closing_entries
-                    and process.returncode is None
-                    and not client.is_closed
-                    and self._release_generations.get(owner.session_id, 0) == generation
-                )
-
-            return (client, generation, still_current) if still_current() else None
 
     async def retention_snapshot(
         self,
@@ -1581,14 +1166,7 @@ class HarnessProcessManager:
                         f"no live harness subprocess for conversation {conversation_id!r}"
                     )
                 refuse_when_shutting_down()
-                self._spawning_sessions.add(conversation_id)
-                try:
-                    entry = await self._spawn_entry(conversation_id, harness, env)
-                except BaseException:
-                    self._exit_coverage_complete = False
-                    raise
-                finally:
-                    self._spawning_sessions.discard(conversation_id)
+                entry = await self._spawn_entry(conversation_id, harness, env)
                 # Shutdown may have begun while we awaited readiness; discard
                 # rather than registering a process that ``shutdown``'s entry
                 # walk would miss. Release bumps generation only while holding
@@ -2212,20 +1790,6 @@ class HarnessProcessManager:
         )
 
     def _finish_closing_entry(self, session_id: str, entry: _SubprocessEntry) -> None:
-        if not entry.exit_confirmed and self._entries.get(session_id) is not entry:
-            self._exit_coverage_complete = False
-            if len(self._retired_owners) < _MAX_RETIRED_OWNER_CANDIDATES:
-                self._retired_owners.setdefault(
-                    entry.incarnation_id,
-                    HarnessResidentSnapshot(
-                        entry.incarnation_id,
-                        session_id,
-                        entry.harness,
-                        closing=True,
-                        wrapper_exited=entry.process.returncode is not None,
-                        exit_confirmed=False,
-                    ),
-                )
         self._closing_entries.pop(entry.incarnation_id, None)
 
     async def _close_entry(self, entry: _SubprocessEntry) -> bool:
