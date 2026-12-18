@@ -53,7 +53,7 @@ async def _exercise_project_cap(client, db_uri):
     assert (await client.get(path)).json() == {"cap": 4, "source": "project", "open_children": 0}
     prefs.patch_namespace(RESERVED_USER_LOCAL, "session_collab", {"childCap": 2})
     assert (await client.get(path)).json()["cap"] == 4
-    body = {"agent_id": agent["id"], "parent_session_id": parent_id}
+    body = {"agent_id": agent["id"], "parent_session_id": parent_id, "reasoning_effort": "high"}
     headers = {CREATE_ORIGIN_HEADER: CREATE_ORIGIN_AGENT}
     for _ in range(4):
         response = await client.post("/v1/sessions", json=body, headers=headers)
@@ -184,7 +184,12 @@ async def test_concurrent_agent_creates_take_only_last_slot(
     async def create(title: str) -> httpx.Response:
         return await client.post(
             "/v1/sessions",
-            json={"agent_id": agent["id"], "parent_session_id": parent_id, "title": title},
+            json={
+                "agent_id": agent["id"],
+                "parent_session_id": parent_id,
+                "title": title,
+                "reasoning_effort": "high",
+            },
             headers=headers,
         )
 
@@ -209,7 +214,9 @@ async def test_multipart_child_create_checks_cap_before_insert(
 
     response = await client.post(
         "/v1/sessions",
-        data={"metadata": json.dumps({"parent_session_id": parent_id})},
+        data={
+            "metadata": json.dumps({"parent_session_id": parent_id, "reasoning_effort": "high"})
+        },
         files={
             "bundle": ("agent.tar.gz", build_agent_bundle(name="cap-child"), "application/gzip")
         },
@@ -285,12 +292,17 @@ async def test_cancelled_multipart_insert_keeps_slot_locked_until_writer_finishe
                     "agent_id": agent["id"],
                     "parent_session_id": parent_id,
                     "title": "contender",
+                    "reasoning_effort": "high",
                 },
             )
         return await client.post(
             "/v1/sessions",
             headers=headers,
-            data={"metadata": json.dumps({"parent_session_id": parent_id})},
+            data={
+                "metadata": json.dumps(
+                    {"parent_session_id": parent_id, "reasoning_effort": "high"}
+                )
+            },
             files={
                 "bundle": (
                     "agent.tar.gz",
