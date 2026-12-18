@@ -296,13 +296,22 @@ export function AnalysisV2Items({
   filter,
   label,
   toggle,
+  sort: controlledSort,
+  onSortChange,
 }: {
   data: UsageAnalysisV2;
   filter: PageFilter;
   label: (dimension: FilterDimension, value: string) => string;
   toggle: (dimension: FilterDimension, value: string) => void;
+  sort?: { key: number; direction: 1 | -1 };
+  onSortChange?: (next: { key: number; direction: 1 | -1 }) => void;
 }) {
-  const [sort, setSort] = useState<{ key: number; direction: 1 | -1 }>({ key: 0, direction: -1 });
+  const [localSort, setLocalSort] = useState<{ key: number; direction: 1 | -1 }>({
+    key: 0,
+    direction: -1,
+  });
+  const sort = controlledSort ?? localSort;
+  const setSort = onSortChange ?? setLocalSort;
   const restricted = paymentRestricted(filter) || filter.group !== "account";
   const metrics = [
     {

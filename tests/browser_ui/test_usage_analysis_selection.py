@@ -145,6 +145,31 @@ def analysis_reads(page: Page, browser_contract: BrowserContract):
         return analysis_payload(params, now)
 
     browser_contract.json("/v1/me/usage/analysis", analysis)
+    browser_contract.json(
+        "/v1/me/usage/activity/spend",
+        {
+            "today": {
+                "currency": "USD",
+                "state": "exact",
+                "formatted": {"low": "1.00", "high": "1.00"},
+            },
+            "h24": {
+                "currency": "USD",
+                "state": "exact",
+                "formatted": {"low": "2.00", "high": "2.00"},
+            },
+            "d7": {
+                "currency": "USD",
+                "state": "exact",
+                "formatted": {"low": "5.00", "high": "5.00"},
+            },
+            "d30": {
+                "currency": "USD",
+                "state": "exact",
+                "formatted": {"low": "9.00", "high": "9.00"},
+            },
+        },
+    )
     page.add_init_script(
         "localStorage.setItem('omnigent:usage-context-preferences',"
         "JSON.stringify({version:1,board:{enabled:true}}));"

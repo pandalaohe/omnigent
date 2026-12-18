@@ -168,6 +168,8 @@ export function UsageAnalysisResults({
   label,
   change,
   toggle,
+  sort,
+  onSortChange,
 }: {
   data: UsageAnalysisV2;
   filter: PageFilter;
@@ -178,6 +180,8 @@ export function UsageAnalysisResults({
   label: (dimension: FilterDimension, key: string) => string;
   change: (next: PageFilter) => void;
   toggle: (dimension: FilterDimension, value: string) => void;
+  sort?: { key: number; direction: 1 | -1 };
+  onSortChange?: (next: { key: number; direction: 1 | -1 }) => void;
 }): ReactNode {
   const sections = getAnalysisSections();
   return (
@@ -193,9 +197,16 @@ export function UsageAnalysisResults({
         </p>
       ) : null}
       <AnalysisTotals data={data} filter={filter} />
-      <V2Cumulative data={data} />
+      <V2Cumulative data={data} group={groupFilter.group} label={label} />
       <AnalysisComparison data={data} restricted={paymentRestricted(filter)} />
-      <AnalysisV2Items data={data} filter={groupFilter} label={label} toggle={toggle} />
+      <AnalysisV2Items
+        data={data}
+        filter={groupFilter}
+        label={label}
+        toggle={toggle}
+        sort={sort}
+        onSortChange={onSortChange}
+      />
       <V2Records
         data={data}
         filter={filter}

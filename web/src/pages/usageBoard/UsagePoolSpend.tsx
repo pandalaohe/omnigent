@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { ArrowRightIcon, CircleHelpIcon } from "lucide-react";
+import { ArrowRightIcon, CircleHelpIcon, TriangleAlertIcon } from "lucide-react";
 import { useBoardPath } from "@/lib/boardFrame";
 import { Link, useSearchParams } from "@/lib/routing";
 import { UsageTipButton } from "./UsageTip";
@@ -38,12 +38,19 @@ export function isBoardMoneyRange(range?: UsageRange): boolean {
   return !!range && BOARD_MONEY_RANGES.has(range.key);
 }
 
-export function useUsageBoardSpend(accountIds: string[], moneyRange?: UsageRange, enabled = true) {
+export function useUsageBoardSpend(
+  accountIds: string[],
+  moneyRange?: UsageRange,
+  enabled = true,
+  includeBoard = true,
+) {
   const params = new URLSearchParams({ tz: Intl.DateTimeFormat().resolvedOptions().timeZone });
   for (const id of [...accountIds].sort()) params.append("board_account", id);
-  params.set("include", "board");
-  if (isBoardMoneyRange(moneyRange)) {
-    params.set("money_range", moneyRange!.key);
+  if (includeBoard) {
+    params.set("include", "board");
+    if (isBoardMoneyRange(moneyRange)) {
+      params.set("money_range", moneyRange!.key);
+    }
   }
   return useQuery({
     queryKey: ["usageBoard", "poolSpend", params.toString()],
@@ -60,6 +67,8 @@ export function useUsageBoardSpend(accountIds: string[], moneyRange?: UsageRange
 export function UsagePoolSpend({
   accountIds,
   summary,
+  unpricedCount = 0,
+  onOpenPricing,
 }: {
   accountIds: string[];
   summary?: {
@@ -67,6 +76,8 @@ export function UsagePoolSpend({
     isPending: boolean;
     isError: boolean;
   };
+  unpricedCount?: number;
+  onOpenPricing?: () => void;
 }) {
   const boardPath = useBoardPath();
   const [search] = useSearchParams();
@@ -103,6 +114,18 @@ export function UsagePoolSpend({
                 )}
               </strong>
             </Link>
+            {range === "d30" && unpricedCount > 0 && onOpenPricing ? (
+              <button
+                type="button"
+                className="usage-pool-spend-warn"
+                data-testid="usage-unpriced-warning"
+                title={t("unpricedWarning", { count: unpricedCount })}
+                aria-label={t("unpricedWarning", { count: unpricedCount })}
+                onClick={onOpenPricing}
+              >
+                <TriangleAlertIcon aria-hidden="true" className="size-3.5" />
+              </button>
+            ) : null}
             {range === "d30" || range === "d7" ? (
               <UsageTipButton
                 label={t(range === "d30" ? "poolSpendDefinition" : "poolSpendCalendar")}

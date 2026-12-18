@@ -28,15 +28,17 @@ import {
   isStale,
   neverRead,
   pickGroups,
+  stitchedCardPoolSummary,
   type UsageWindowGroup,
 } from "./usageBoardSelect";
 import {
   formatAge,
   formatFullDate,
-  formatRingPercent,
+  formatRingIntegerPercent,
+  formatShortMonthDay,
   formatTileAmount,
-  splitPercentReading,
   formatTimeLeft,
+  formatUsageValue,
   quotaSourceRejectionLabel,
   windowName,
   stateTone,
@@ -81,6 +83,7 @@ interface UsageTileProps {
   boardSummaryPending?: boolean;
   boardSummaryReady?: boolean;
   boardMoneyReady?: boolean;
+  allAccountsById?: Map<string, UsageAccountView>;
 }
 
 export function UsageTile({
@@ -103,6 +106,7 @@ export function UsageTile({
   boardSummaryPending = false,
   boardSummaryReady = false,
   boardMoneyReady = false,
+  allAccountsById,
 }: UsageTileProps) {
   const boardPath = useBoardPath();
   const arrange = arrangement !== undefined;
@@ -121,11 +125,24 @@ export function UsageTile({
   const empty = neverRead(account);
   const stopped = Boolean(account.mark?.provider_refusal) && account.state === "stopped";
   const tone = accountTone(account, stale);
+  const stitched = stitchedCardPoolSummary(account, allAccountsById);
   const picks = pickGroups(account, pinnedWindowId);
   const renewDays = renewal ? daysUntil(renewal.at) : null;
 
   const name = account.display_name;
   const plan = account.plan ?? "";
+  const planDisplay =
+    stitched && stitched.extraCount > 0
+      ? plan
+        ? `${plan} +${stitched.extraCount}`
+        : `+${stitched.extraCount}`
+      : plan;
+  const attentionTone =
+    attention?.severity === "critical"
+      ? "crit"
+      : attention?.severity === "warning"
+        ? "warn"
+        : undefined;
 
   function activate() {
     onOpen();
@@ -133,6 +150,15 @@ export function UsageTile({
 
   if (density === "mini") {
     const first = picks[0];
+    const miniWindow = stitched ? stitched.leadWindow : (first?.window ?? null);
+    const miniTone =
+      stopped || attentionTone === "crit"
+        ? "crit"
+        : attentionTone === "warn" || tone === "warn"
+          ? "warn"
+          : tone === "crit"
+            ? "crit"
+            : undefined;
     return (
       <div
         role="link"
@@ -151,17 +177,25 @@ export function UsageTile({
           }
         }}
         className="usage-mini flex flex-wrap min-h-[54px] min-w-0 cursor-pointer items-center gap-2"
-        data-tone={tone === "warn" || tone === "crit" ? tone : undefined}
+        data-tone={miniTone}
         data-testid="usage-tile"
         data-account={account.id}
       >
-        {!account.windows.length && account.balances?.length ? null : (
-          <UsageRing window={first?.window ?? null} stale={stale || empty} size={54} />
+        {!account.windows.length && !stitched && account.balances?.length ? null : (
+          <UsageRing window={miniWindow} stale={stale || empty} size={48} />
         )}
         <div className="flex min-w-0 flex-1 flex-col gap-0.5 leading-tight">
           <UsageName className="usage-mini-name">{name}</UsageName>
-          {plan ? <UsageName className="usage-caption">{plan}</UsageName> : null}
+          {planDisplay ? <UsageName className="usage-caption">{planDisplay}</UsageName> : null}
           {shownModel && <UsageName className="usage-caption">{shownModel}</UsageName>}
+          {stitched ? (
+            <span className="usage-caption tabular-nums">
+              {t("stitchedCardTotalLeft", {
+                remaining: formatUsageValue(stitched.totalRemaining, stitched.unit),
+                limit: formatUsageValue(stitched.totalLimit, stitched.unit),
+              })}
+            </span>
+          ) : null}
           <UsageBalances account={account} compact />
           {(amount?.totals.partial_rows ?? 0) > 0 ? (
             <span className="usage-caption">{t("incomplete")}</span>
@@ -179,28 +213,28 @@ export function UsageTile({
               <UsageAmountFigure amount={amount} tokens={tokens} />
             </span>
           ) : null}
-          {first?.window && first.window.percent_used !== null ? (
+          {miniWindow && miniWindow.percent_used !== null ? (
             <>
               <span
                 className="usage-mini-percent"
-                data-tone={stale || empty ? "mute" : stateTone(first.window.state)}
+                data-tone={
+                  stitched && stitched.usableCount === 0
+                    ? "crit"
+                    : stale || empty
+                      ? "mute"
+                      : stateTone(miniWindow.state)
+                }
               >
-                {splitPercentReading(formatRingPercent(first.window.percent_used)).map(
-                  (part, index) =>
-                    index ? (
-                      <span key="decimals" className="usage-unit-mark">{`${part}%`}</span>
-                    ) : (
-                      part
-                    ),
-                )}
+                {formatRingIntegerPercent(miniWindow.percent_used)}
+                <span className="usage-unit-mark">%</span>
               </span>
               <span className={cn("usage-countdown", stale && "text-muted-foreground")}>
-                {formatTimeLeft(first.window.time_left_s)}
+                {formatTimeLeft(miniWindow.time_left_s)}
               </span>
             </>
-          ) : first?.window?.used_value !== null && first?.window ? (
+          ) : miniWindow?.used_value !== null && miniWindow ? (
             <span className="usage-countdown">
-              {formatTileAmount(first.window.used_value, first.window.unit)}
+              {formatTileAmount(miniWindow.used_value, miniWindow.unit)}
             </span>
           ) : null}
         </div>
@@ -210,15 +244,38 @@ export function UsageTile({
   }
 
   const balanceGroups = account.balances ?? [];
-  const wideBoxes = picks.length + balanceGroups.length > 1;
+  const unitGroups = stitched ? 1 : picks.length;
+  const wideBoxes = unitGroups + balanceGroups.length > 1;
   const mainOf = (pick: (typeof picks)[number]) =>
     pick.pinned ? pick.window : (pick.group.windows.at(-1) ?? null);
-  const firstMain = picks[0] ? mainOf(picks[0]) : null;
+  const firstMain = stitched ? stitched.leadWindow : picks[0] ? mainOf(picks[0]) : null;
   const displayTone = (window: typeof firstMain) =>
     stale || empty || !window ? "mute" : stateTone(window.state);
-  const units = Math.max(1, picks.length + balanceGroups.length);
-  const tones = picks.map((pick) => displayTone(mainOf(pick)));
-  const alert = tones.includes("crit") ? "crit" : tones.includes("warn") ? "warn" : null;
+  const units = Math.max(1, unitGroups + balanceGroups.length);
+  const tones = stitched
+    ? [displayTone(stitched.leadWindow)]
+    : picks.map((pick) => displayTone(mainOf(pick)));
+  const alert =
+    (stitched && stitched.usableCount === 0) || tones.includes("crit")
+      ? "crit"
+      : tones.includes("warn")
+        ? "warn"
+        : null;
+  const baseTileTone = stopped
+    ? "crit"
+    : stitched
+      ? stitched.usableCount === 0
+        ? "crit"
+        : displayTone(stitched.leadWindow)
+      : !wideBoxes
+        ? displayTone(firstMain)
+        : undefined;
+  const tileTone =
+    baseTileTone === "crit" || attentionTone === "crit"
+      ? "crit"
+      : baseTileTone === "warn" || attentionTone === "warn"
+        ? "warn"
+        : baseTileTone;
   return (
     <article
       ref={drag.ref}
@@ -226,7 +283,7 @@ export function UsageTile({
       className={cn("usage-tile", wideBoxes && "usage-tile-wide")}
       data-drag-over={drag.over || undefined}
       data-span={Math.min(units, 2)}
-      data-tone={stopped ? "crit" : !wideBoxes ? displayTone(firstMain) : undefined}
+      data-tone={tileTone}
       data-testid="usage-tile"
       data-account={account.id}
       onClick={(event) => {
@@ -254,7 +311,7 @@ export function UsageTile({
           {!account.quota_source_rejection && <ReadingButton account={account} />}
           <UsageErrorMark account={account} />
         </span>
-        <UsageName className="usage-tile-plan">{plan || "\u00a0"}</UsageName>
+        <UsageName className="usage-tile-plan">{planDisplay || "\u00a0"}</UsageName>
       </div>
       {account.quota_source_rejection && <ReadingButton account={account} />}
       {attention?.reasons[0] ? (
@@ -263,90 +320,150 @@ export function UsageTile({
         </span>
       ) : null}
       <div className="usage-units">
-        {(picks.length
-          ? picks
-          : balanceGroups.length
-            ? []
-            : [{ group: { key: "", tag: null, windows: [] }, window: null, pinned: false }]
-        ).map(({ group, window, pinned }) => {
-          const main = mainOf({ group, window, pinned });
-          return (
-            <Link
-              key={group.key}
-              className={cn("usage-unit", wideBoxes && "usage-box")}
-              data-tone={wideBoxes ? displayTone(main) : undefined}
-              aria-label={`${name}${group.tag ? ` ${group.tag}` : ""}`}
-              aria-disabled={arrange || undefined}
-              tabIndex={arrange ? -1 : undefined}
-              to={boardPath(usageAccountDetailPath(account.id, group.key))}
-              onClick={(event) => {
-                if (arrange) return event.preventDefault();
-                if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-                event.preventDefault();
-                if (group.key && onOpenGroup) onOpenGroup(group.key);
-                else activate();
-              }}
+        {stitched ? (
+          <Link
+            className={cn("usage-unit usage-unit-stitched", wideBoxes && "usage-box")}
+            data-tone={
+              wideBoxes
+                ? stitched.usableCount === 0
+                  ? "crit"
+                  : displayTone(stitched.leadWindow)
+                : undefined
+            }
+            aria-label={name}
+            aria-disabled={arrange || undefined}
+            tabIndex={arrange ? -1 : undefined}
+            to={boardPath(usageAccountDetailPath(account.id))}
+            onClick={(event) => {
+              if (arrange) return event.preventDefault();
+              if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+              event.preventDefault();
+              activate();
+            }}
+          >
+            <UsageTip
+              className="usage-ring-trigger"
+              model={windowTip(account, stitched.leadWindow, null, {
+                pinned: false,
+                stale: stale || empty,
+                auto: true,
+              })}
             >
-              {wideBoxes ? (
-                <UsageName className="usage-unit-tag">{group.tag || "\u00a0"}</UsageName>
-              ) : null}
-              <UsageTip
-                className="usage-ring-trigger"
-                model={
-                  main
-                    ? windowTip(account, main, group.tag, {
-                        pinned,
-                        stale: stale || empty,
-                        auto: !pinnedWindowId || pinnedWindowId === "auto",
-                      })
-                    : readingTip(account)
-                }
-              >
-                <UsageRing window={main} stale={stale || empty} size={96} />
-              </UsageTip>
-              <span className={cn("usage-countdown", stale && "text-muted-foreground")}>
-                {main ? formatTimeLeft(main.time_left_s) || "—" : t("notReported")}
-              </span>
-              {pinned ? (
-                <UsageName className="usage-tile-plan">
-                  {`${t("pinned")} ${main ? windowName(main) : ""}`}
-                </UsageName>
-              ) : null}
-              {!pinned ? (
-                <div className="usage-satellites">
-                  {group.windows
-                    .filter((item) => item !== main)
-                    .map((item) => (
-                      <div
-                        key={item.id}
-                        className="usage-satellite"
-                        data-stale={stale || empty || undefined}
-                      >
-                        <UsageRing
-                          window={item}
-                          stale={stale || empty}
-                          size={16}
-                          showName={false}
-                        />
-                        <UsageName>{windowName(item)}</UsageName>
-                        <span>{formatTimeLeft(item.time_left_s)}</span>
-                        <b data-tone={stale || empty ? undefined : stateTone(item.state)}>
-                          {item.percent_used === null ? (
-                            "—"
-                          ) : (
-                            <>
-                              {formatRingPercent(item.percent_used)}
-                              <span className="usage-unit-mark">%</span>
-                            </>
-                          )}
-                        </b>
-                      </div>
-                    ))}
+              <UsageRing window={stitched.leadWindow} stale={stale || empty} size={96} />
+            </UsageTip>
+            <span className={cn("usage-countdown", stale && "text-muted-foreground")}>
+              {formatTimeLeft(stitched.leadWindow.time_left_s) || "—"}
+            </span>
+            <div className="usage-stitched-cards" data-testid="usage-stitched-cards">
+              {stitched.cards.map((card) => (
+                <div
+                  key={card.id}
+                  className="usage-stitched-row"
+                  data-lead={card.isLead || undefined}
+                  data-exhausted={card.exhausted || undefined}
+                >
+                  <span className="usage-stitched-name" title={card.label}>
+                    {card.isLead ? `● ${card.label}` : card.label}
+                  </span>
+                  <span className="usage-stitched-rem tabular-nums">
+                    {formatUsageValue(card.remaining, card.unit)}
+                  </span>
                 </div>
-              ) : null}
-            </Link>
-          );
-        })}
+              ))}
+              <div className="usage-stitched-total tabular-nums">
+                {t("stitchedCardTotalLeft", {
+                  remaining: formatUsageValue(stitched.totalRemaining, stitched.unit),
+                  limit: formatUsageValue(stitched.totalLimit, stitched.unit),
+                })}
+              </div>
+            </div>
+          </Link>
+        ) : (
+          (picks.length
+            ? picks
+            : balanceGroups.length
+              ? []
+              : [{ group: { key: "", tag: null, windows: [] }, window: null, pinned: false }]
+          ).map(({ group, window, pinned }) => {
+            const main = mainOf({ group, window, pinned });
+            return (
+              <Link
+                key={group.key}
+                className={cn("usage-unit", wideBoxes && "usage-box")}
+                data-tone={wideBoxes ? displayTone(main) : undefined}
+                aria-label={`${name}${group.tag ? ` ${group.tag}` : ""}`}
+                aria-disabled={arrange || undefined}
+                tabIndex={arrange ? -1 : undefined}
+                to={boardPath(usageAccountDetailPath(account.id, group.key))}
+                onClick={(event) => {
+                  if (arrange) return event.preventDefault();
+                  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                  event.preventDefault();
+                  if (group.key && onOpenGroup) onOpenGroup(group.key);
+                  else activate();
+                }}
+              >
+                {wideBoxes ? (
+                  <UsageName className="usage-unit-tag">{group.tag || "\u00a0"}</UsageName>
+                ) : null}
+                <UsageTip
+                  className="usage-ring-trigger"
+                  model={
+                    main
+                      ? windowTip(account, main, group.tag, {
+                          pinned,
+                          stale: stale || empty,
+                          auto: !pinnedWindowId || pinnedWindowId === "auto",
+                        })
+                      : readingTip(account)
+                  }
+                >
+                  <UsageRing window={main} stale={stale || empty} size={96} />
+                </UsageTip>
+                <span className={cn("usage-countdown", stale && "text-muted-foreground")}>
+                  {main ? formatTimeLeft(main.time_left_s) || "—" : t("notReported")}
+                </span>
+                {pinned ? (
+                  <UsageName className="usage-tile-plan">
+                    {`${t("pinned")} ${main ? windowName(main) : ""}`}
+                  </UsageName>
+                ) : null}
+                {!pinned ? (
+                  <div className="usage-satellites">
+                    {group.windows
+                      .filter((item) => item !== main)
+                      .map((item) => (
+                        <div
+                          key={item.id}
+                          className="usage-satellite"
+                          data-stale={stale || empty || undefined}
+                        >
+                          <UsageRing
+                            window={item}
+                            stale={stale || empty}
+                            size={16}
+                            showName={false}
+                          />
+                          <UsageName>{windowName(item)}</UsageName>
+                          <span>{formatTimeLeft(item.time_left_s)}</span>
+                          <b data-tone={stale || empty ? undefined : stateTone(item.state)}>
+                            {item.percent_used === null ? (
+                              "—"
+                            ) : (
+                              <>
+                                {formatRingIntegerPercent(item.percent_used)}
+                                <span className="usage-unit-mark">%</span>
+                              </>
+                            )}
+                          </b>
+                        </div>
+                      ))}
+                  </div>
+                ) : null}
+              </Link>
+            );
+          })
+        )}
         {balanceGroups.map((balance) => (
           <Link
             key={`balance:${balance.id}`}
@@ -391,6 +508,7 @@ export function UsageTile({
           providedMoney={boardAccountMoney?.[account.id] ?? null}
           useProvided={boardMoneyReady}
           skipFetch={boardSummaryPending}
+          hideUnconfigured
         />
       ) : null}
       {arrange ? (
@@ -431,7 +549,7 @@ export function UsageTile({
             <UsageTip model={renewalTip(renewal.at, renewal.official)}>
               <span className="usage-renewal">
                 <CalendarClockIcon className="size-3.5" aria-hidden="true" />
-                <b data-tone={renewalTone(renewDays)}>{renewDays}d</b>
+                <b data-tone={renewalTone(renewDays)}>{formatShortMonthDay(renewal.at)}</b>
               </span>
             </UsageTip>
           ) : (

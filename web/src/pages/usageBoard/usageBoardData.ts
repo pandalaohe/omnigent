@@ -54,6 +54,36 @@ export interface UsageAccountPeriod {
   moved_from: number | null;
 }
 
+export interface UsageGroupMemberView {
+  id: string;
+  kind: "account" | "inline";
+  label: string;
+  status: "available" | "exhausted" | "held" | "unread" | "disabled";
+  is_pick?: boolean;
+  pick_disagrees?: boolean;
+  available_at?: number | null;
+  state?: string | null;
+  pace_pct?: number | null;
+  deciding_window?: string | null;
+  resets_at?: number | null;
+  remaining_pct?: number | null;
+  advisory?: string | null;
+  windows: UsageWindowView[];
+}
+
+export interface UsageAccountGroupView {
+  bucket?: string | null;
+  total: number;
+  usable: number;
+  pick: string | null;
+  pick_source?: "router" | "soonest_reset" | null;
+  pick_disagrees?: boolean;
+  next_available_at?: number | null;
+  declared_by?: "router" | "user" | "import";
+  source?: string | null;
+  members: UsageGroupMemberView[];
+}
+
 export interface UsageAccountView {
   id: string;
   kind: "native" | "account";
@@ -82,6 +112,8 @@ export interface UsageAccountView {
   source_type?: string | null;
   source?: string | null;
   source_at?: number | null;
+  group?: UsageAccountGroupView | null;
+  member_of?: string[];
 }
 
 export interface UsageBalance {
@@ -148,6 +180,18 @@ export function useUsageOverview(enabled: boolean, live = true) {
     staleTime: live ? 15_000 : 300_000,
     retry: false,
   });
+}
+
+/** Archive one reported account without deleting stored history. */
+export async function archiveUsageAccount(accountId: string, reason?: string): Promise<void> {
+  const query = reason ? `?reason=${encodeURIComponent(reason)}` : "";
+  const response = await authenticatedFetch(
+    `/v1/me/usage/accounts/${encodeURIComponent(accountId)}/archive${query}`,
+    { method: "POST" },
+  );
+  if (!response.ok && response.status !== 404) {
+    throw new Error(`Could not archive the account (${response.status})`);
+  }
 }
 
 /** Remove one reported account, with its reading. Native tiles have none. */

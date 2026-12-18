@@ -7019,21 +7019,24 @@ def test_usage_board_vertical_spacing_layout(
     assert pools_box["y"] - (top_box["y"] + top_box["height"]) >= 10
     for account_id in ("pool-a", "pool-b"):
         tile = page.locator(f'[data-testid="usage-tile"][data-account="{account_id}"]')
-        pricing_link = tile.get_by_role("link", name="Set pricing")
-        expect(pricing_link).to_be_visible()
-        assert pricing_link.evaluate("el => el.getClientRects().length") == 1
-    pool_b_pricing = page.locator('[data-testid="usage-tile"][data-account="pool-b"]').get_by_role(
-        "link", name="Set pricing"
-    )
+        expect(tile.get_by_role("link", name="Set pricing")).to_have_count(0)
+    assert_layout(page.locator(".usage-surface"), f"usage-board-spacing-{width}", shots)
+    page.screenshot(path=str(shots / f"usage_board_dark_{width}.png"), full_page=True)
+    page.locator('[data-testid="usage-tile"][data-account="pool-b"]').get_by_role(
+        "button", name="Secondary Balance Pool"
+    ).click()
+    drawer = page.locator(".usage-drawer")
+    expect(drawer).to_be_visible()
+    assert _computed_bg_alpha(drawer) == pytest.approx(1.0)
+    pool_b_pricing = drawer.get_by_role("link", name="Set pricing")
+    expect(pool_b_pricing).to_be_visible()
+    assert pool_b_pricing.evaluate("el => el.getClientRects().length") == 1
     expect(pool_b_pricing).to_have_attribute(
         "href", re.compile(r"pool=pool-b.*poolView=settings.*#usage-pricing")
     )
-    assert_layout(page.locator(".usage-surface"), f"usage-board-spacing-{width}", shots)
-    page.screenshot(path=str(shots / f"usage_board_dark_{width}.png"), full_page=True)
     pool_b_pricing.click()
     expect(page).to_have_url(re.compile(r"pool=pool-b.*poolView=settings.*#usage-pricing"))
     expect(page.locator("#usage-pricing")).to_be_visible()
-    assert _computed_bg_alpha(page.locator(".usage-drawer")) == pytest.approx(1.0)
 
     page.goto(appearance_url + "/frame/usage/board/issues?theme=dark")
     back_link = page.locator(".usage-surface a").filter(has_text="Back").first

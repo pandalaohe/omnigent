@@ -1790,7 +1790,7 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/usageBoard/UsageBoardSettings.tsx › UsageBoardSettings › Switch": {
-    count: 1,
+    count: 2,
     reason: FORK_CONTROL_REASON,
   },
   "src/shell/pullRequestLinks/ChatPullRequestLinkMenu.tsx › ChatPullRequestLinkMenu › ContextMenuContent":

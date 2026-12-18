@@ -90,10 +90,10 @@ export function windowTip(
 /** The card behind the reading's state button. */
 export function readingTip(account: UsageAccountView): UsageTipModel {
   const rows: UsageTipModel["rows"] = [];
-  if (account.age_s !== null) {
+  if (account.age_s != null) {
     rows.push({ label: t("tipLastRead"), value: t("tipAgo", { age: formatAge(account.age_s) }) });
   }
-  if (account.read_at !== null) {
+  if (account.read_at != null) {
     rows.push({ label: t("tipReadAt"), value: formatFullDate(account.read_at) });
   }
   if (account.state === "unknown" || account.state === "stale") {

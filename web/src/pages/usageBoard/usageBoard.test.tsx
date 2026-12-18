@@ -12,8 +12,15 @@ import {
 
 import { UsageBoardRoute } from "./UsageBoardRoute";
 import { usageBoardData } from "./usageBoardFixtures";
-import { formatPercent, formatTimeLeft, stateTone } from "./usageBoardFormat";
+import {
+  formatPercent,
+  formatRingIntegerPercent,
+  formatTimeLeft,
+  stateTone,
+} from "./usageBoardFormat";
 import { boardBands, moveTile, seedBands } from "./usageBoardLayout";
+import { bandPeakPercent, stitchedCardPoolSummary } from "./usageBoardSelect";
+import { UsageBoardSettings } from "./UsageBoardSettings";
 import { UsageTipCard } from "./UsageTip";
 
 const mocks = vi.hoisted(() => ({
@@ -777,7 +784,7 @@ describe("layout", () => {
     const disabled = { ...active, state: "disabled", freshness: "old" as const };
     const pausedBands = boardBands(board, [disabled, ...accounts.slice(1)]);
     expect(pausedBands[0].accounts.map(({ id }) => id)).not.toContain(active.id);
-    expect(pausedBands.at(-1)).toMatchObject({ name: "Disabled", accounts: [disabled] });
+    expect(pausedBands.at(-1)).toMatchObject({ name: "Disabled / Archived", accounts: [disabled] });
     expect(boardBands(board, accounts)[0].accounts[0].id).toBe(active.id);
   });
 
@@ -812,5 +819,246 @@ describe("layout", () => {
       1,
     );
     expect(moved[1].accounts[0]).toBe(accounts[0].id);
+  });
+
+  it("auto-groups accounts by band when saved bands are empty and folds archive bands closed", () => {
+    const bandAccounts = usageBoardData().accounts;
+    const banded = [
+      { ...bandAccounts[0], id: "acct-alpha", display_name: "Alpha", band: "Primary Group" },
+      { ...bandAccounts[1], id: "acct-beta", display_name: "Beta", band: "Primary Group" },
+      { ...bandAccounts[0], id: "acct-old", display_name: "Old Card", band: "Stopped / Archived" },
+    ];
+    const bands = boardBands({ ...mocks.board.current, bands: [] }, banded);
+    expect(bands.map((band) => [band.name, band.open, band.accounts.length])).toEqual([
+      ["Primary Group", true, 2],
+      ["Stopped / Archived", false, 1],
+    ]);
+    expect(bandPeakPercent(bands[1].accounts)).toBe(
+      Math.round(Math.max(...banded[2].windows.map((w) => w.percent_used ?? 0))),
+    );
+  });
+
+  it("renders stitched monthly-card pools and rotates to the next usable card when one is used up", () => {
+    const baseAccount = usageBoardData().accounts[0];
+    const activePass = {
+      ...baseAccount,
+      id: "monthly-pool",
+      display_name: "Monthly Pass Pool",
+      plan: "Monthly Pass",
+      balances: [{ id: "bal", label: "Wallet", remaining: 64.85, unit: "CNY" }],
+      group: {
+        total: 2,
+        usable: 2,
+        pick: "card-queued",
+        members: [
+          {
+            id: "card-active",
+            kind: "account" as const,
+            label: "Monthly Card A",
+            status: "available" as const,
+            resets_at: 1_900_000_000,
+            windows: [
+              {
+                id: "card",
+                kind: "rolling",
+                label: "Card",
+                group: null,
+                percent_used: 34.37,
+                remaining_pct: 65.63,
+                window_minutes: 10080,
+                resets_at: 1_900_000_000,
+                time_left_s: 3600,
+                pace_pct: 50,
+                state: "ok",
+                ahead_pts: null,
+                used_value: 399.57,
+                limit_value: 1162.5,
+                unit: "USD",
+                past_reset: false,
+              },
+            ],
+          },
+          {
+            id: "card-queued",
+            kind: "account" as const,
+            label: "Monthly Card B",
+            status: "available" as const,
+            is_pick: true,
+            resets_at: 1_900_200_000,
+            windows: [
+              {
+                id: "card",
+                kind: "rolling",
+                label: "Card",
+                group: null,
+                percent_used: 0,
+                remaining_pct: 100,
+                window_minutes: 10080,
+                resets_at: 1_900_200_000,
+                time_left_s: 7200,
+                pace_pct: 100,
+                state: "ok",
+                ahead_pts: null,
+                used_value: 0,
+                limit_value: 1162.5,
+                unit: "USD",
+                past_reset: false,
+              },
+            ],
+          },
+        ],
+      },
+    };
+    const activeSummary = stitchedCardPoolSummary(activePass)!;
+    expect(activeSummary.leadCard.id).toBe("card-active");
+    expect(formatRingIntegerPercent(activeSummary.leadCard.usedPct)).toBe("34");
+    expect(activeSummary.totalRemaining).toBeCloseTo(1925.43, 2);
+
+    mocks.overview.current = { ...LOADED, data: { ...usageBoardData(), accounts: [activePass] } };
+    renderRoute();
+    expect(screen.getByText("Monthly Pass +1")).toBeTruthy();
+    const cardsBox = screen.getByTestId("usage-stitched-cards");
+    expect(cardsBox).toHaveTextContent("● Monthly Card A");
+    expect(cardsBox).toHaveTextContent("$762.93");
+    expect(cardsBox).toHaveTextContent("Monthly Card B");
+    expect(cardsBox).toHaveTextContent("$1,162.50");
+    expect(cardsBox).toHaveTextContent("Total $1,925.43 / $2,325.00");
+
+    // Exhaust card A and verify rotation to card B with card A clamped at $0.00.
+    const rotatedPool = {
+      ...activePass,
+      group: {
+        ...activePass.group,
+        usable: 1,
+        members: [
+          {
+            ...activePass.group.members[0],
+            status: "exhausted" as const,
+            windows: [
+              {
+                ...activePass.group.members[0].windows[0],
+                percent_used: 100,
+                remaining_pct: 0,
+                state: "exhausted",
+                used_value: 1162.5,
+              },
+            ],
+          },
+          activePass.group.members[1],
+        ],
+      },
+    };
+    const rotatedSummary = stitchedCardPoolSummary(rotatedPool)!;
+    expect(rotatedSummary.leadCard.id).toBe("card-queued");
+    expect(rotatedSummary.cards[0].remaining).toBe(0);
+    expect(rotatedSummary.totalRemaining).toBeCloseTo(1162.5, 2);
+  });
+
+  it("switches view density, exposes unpriced warning, inline group creation, and archive", async () => {
+    const data = usageBoardData();
+    const archivedAccount = { ...data.accounts[0], id: "custom-acct", kind: "account" as const };
+    mocks.overview.current = { ...LOADED, data: { ...data, accounts: [archivedAccount] } };
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("activity/spend")) {
+        return Response.json({
+          d30: { currency: "USD", state: "exact", formatted: { low: "10.00", high: "10.00" } },
+          today: { currency: "USD", state: "exact", formatted: { low: "1.00", high: "1.00" } },
+          h24: { currency: "USD", state: "exact", formatted: { low: "2.00", high: "2.00" } },
+          d7: { currency: "USD", state: "exact", formatted: { low: "5.00", high: "5.00" } },
+          board: {
+            account_classes: { "custom-acct": null },
+            account_money: {
+              "custom-acct": {
+                cost_class: null,
+                show_money: true,
+                show_payback: false,
+                estimated: false,
+                spend: { currency: "USD", state: "unknown", low: null, high: null },
+                api_value: { currency: "USD", state: "unknown", low: null, high: null },
+                paid: { currency: "USD", state: "unknown", low: null, high: null },
+                payback: { currency: "USD", state: "unknown", low: null, high: null },
+              },
+            },
+            period_accounts: [],
+          },
+        });
+      }
+      if (url.endsWith("/archive?reason=account_settings_archive")) {
+        return new Response(null, { status: 204 });
+      }
+      return Response.json({});
+    });
+    try {
+      mocks.board.current = { ...mocks.board.current, density: "mini" };
+      renderRoute();
+      expect(await screen.findByTestId("usage-unpriced-warning")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Add group" })).toBeTruthy();
+      expect(document.querySelector(".usage-mini")).toBeTruthy();
+      expect(screen.queryByText(/Set pricing/)).toBeNull();
+
+      cleanup();
+      renderRoute("/usage/board/custom-acct/settings");
+      fireEvent.click(await screen.findByRole("button", { name: "Archive" }));
+      await waitFor(() =>
+        expect(fetch).toHaveBeenCalledWith(
+          expect.stringContaining("/v1/me/usage/accounts/custom-acct/archive"),
+          expect.objectContaining({ method: "POST" }),
+        ),
+      );
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it("keeps the session usage sidebar toggle off by default in settings", () => {
+    mocks.info.current = {
+      ...SERVER_INFO,
+      features: { usage_page: true },
+    } as unknown as ServerInfo;
+    render(
+      <MemoryRouter>
+        <UsageBoardSettings />
+      </MemoryRouter>,
+    );
+    const sessionToggle = screen.getByRole("switch", {
+      name: "Show session usage page (/usage)",
+    });
+    expect(sessionToggle.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("renders sparse accounts without throwing when optional host windows or timestamps are omitted", async () => {
+    const base = usageBoardData().accounts[0];
+    const sparse = {
+      id: "sparse-pool",
+      kind: "account",
+      display_name: "Sparse Pool",
+      plan: null,
+      band: null,
+      product: null,
+      details_url: null,
+      state: "ok",
+      reason: null,
+      deciding_window: null,
+      pace_pct: null,
+      freshness: "fresh",
+      mark: null,
+      windows: [],
+      hosts: [{ host_id: "h-mac", name: "Host Mac", read_at: 1_700_000_000 }],
+      models: [],
+      balances: [{ id: "bal-1", label: "Credits", group: "Credits", remaining: 12.5, unit: "USD" }],
+      balance_freshness: "fresh",
+      balance_read_at: 1_700_000_000,
+      source_type: "quota_push",
+      member_of: [],
+    } as unknown as typeof base;
+    mocks.overview.current = {
+      ...LOADED,
+      data: { ...usageBoardData(), accounts: [sparse] },
+    };
+    renderRoute("/usage/board/sparse-pool");
+    expect(await screen.findByRole("heading", { level: 2, name: "Sparse Pool" })).toBeTruthy();
+    expect(screen.getByText("No window")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Set pricing" })).toBeTruthy();
   });
 });

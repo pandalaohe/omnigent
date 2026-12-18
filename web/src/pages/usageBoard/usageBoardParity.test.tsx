@@ -79,7 +79,7 @@ it("keeps independent pool links inside a single account tile, with a main ring 
   const pool = screen.getByRole("link", { name: "Codex Pool B" });
   expect(pool).toHaveAttribute("href", "/usage/board?pool=codex&focus=Pool+B");
   expect(within(pool).getAllByTestId("usage-ring")).toHaveLength(2);
-  expect(pool.textContent).toContain("90.61%");
+  expect(pool.textContent).toContain("91%");
   fireEvent.click(pool);
   expect(open).toHaveBeenCalledWith("Pool B");
 });
@@ -274,9 +274,9 @@ it("draws a row glyph as one used arc and a full ring with its time arc and stac
   expect(glyph.querySelectorAll("circle")).toHaveLength(2);
   expect(glyph.textContent).toBe("");
   expect(ring.querySelector(".usage-ring-time-track")).toBeTruthy();
-  const reading = ring.querySelector('[data-usage-percent="stack"]')!;
-  expect(reading.textContent).toBe("42.50%");
-  expect(reading.querySelector(".usage-ring-whole")!.textContent).toBe("42");
+  const reading = ring.querySelector('[data-usage-percent="integer"]')!;
+  expect(reading.textContent).toBe("43%");
+  expect(reading.querySelector(".usage-ring-whole")!.textContent).toBe("43");
 });
 it.each([
   [0, "0.00", "0", ".00"],

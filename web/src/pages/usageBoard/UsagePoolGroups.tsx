@@ -10,6 +10,7 @@ import { ChevronDownIcon, ChevronRightIcon, ChevronUpIcon, GripVerticalIcon } fr
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { cn } from "@/lib/utils";
 import { randomUUID } from "@/lib/randomUUID";
 import {
   editUsageBoardArrangement,
@@ -23,13 +24,14 @@ import type { UsageAccountView, UsageAttention } from "./usageBoardData";
 import type { CostClass } from "./usagePricingData";
 import {
   boardBands,
+  IMPLICIT_BAND_ID,
   moveTile,
   placePool,
   removePoolGroup,
   seedBands,
   type RenderedBand,
 } from "./usageBoardLayout";
-import { renewalOf } from "./usageBoardSelect";
+import { bandPeakPercent, renewalOf } from "./usageBoardSelect";
 import { t } from "./usageText";
 import { usePoolArrangementDrag, type PoolDropTarget } from "./usePoolArrangementDrag";
 
@@ -73,11 +75,13 @@ function GroupNameForm({
 function GroupHeader({
   band,
   arranging,
+  peakPct,
   onToggle,
   children,
 }: {
   band: RenderedBand;
   arranging: boolean;
+  peakPct: number | null;
   onToggle: () => void;
   children?: ReactNode;
 }) {
@@ -120,6 +124,11 @@ function GroupHeader({
           )}
           {band.name}
           <span className="usage-band-count">{band.accounts.length}</span>
+          {!band.open && peakPct !== null ? (
+            <span className="usage-band-max tabular-nums">
+              {t("bandPeakPct", { pct: peakPct })}
+            </span>
+          ) : null}
         </button>
       )}
     </div>
@@ -133,6 +142,7 @@ export function UsagePoolGroups({
   attention,
   selected,
   onOpen,
+  density = "std",
   boardAccountClasses,
   boardAccountMoney,
   boardSummaryPending = false,
@@ -145,6 +155,7 @@ export function UsagePoolGroups({
   attention: Map<string, UsageAttention>;
   selected: string | null;
   onOpen: (account: string, group?: string) => void;
+  density?: "std" | "mini";
   boardAccountClasses?: Record<string, CostClass | null>;
   boardAccountMoney?: Record<string, AccountMoney>;
   boardSummaryPending?: boolean;
@@ -153,12 +164,20 @@ export function UsagePoolGroups({
 }) {
   const [arranging, setArranging] = useState(false);
   const [disabledOpen, setDisabledOpen] = useState(false);
+  const [collapsedBands, setCollapsedBands] = useState<Record<string, boolean>>({});
   const [creating, setCreating] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [saveError, setSaveError] = useState(false);
   const [movement, setMovement] = useState<{ id: string; direction: -1 | 1; message: string }>();
   const boardContainer = useRef<HTMLDivElement>(null);
-  const bands = boardBands(board, accounts, disabledOpen);
+  const allAccountsById = new Map(accounts.map((account) => [account.id, account]));
+  const rawBands = boardBands(board, accounts, disabledOpen);
+  const bands = rawBands.map((band) => {
+    if (board.bands.length === 0 && !band.automatic && band.id in collapsedBands) {
+      return { ...band, open: !collapsedBands[band.id] };
+    }
+    return band;
+  });
   const editableCount = bands.filter((band) => !band.automatic).length;
   const sensor = useSensor(PointerSensor, { activationConstraint: { distance: 5 } });
 
@@ -259,12 +278,12 @@ export function UsagePoolGroups({
           >
             {t(arranging ? "poolArrangeDone" : "poolArrange")}
           </Button>
-          {arranging && !creating && editableCount < 24 ? (
+          {!creating && editableCount < 24 ? (
             <Button type="button" size="sm" variant="ghost" onClick={() => setCreating(true)}>
               {t("poolGroupAdd")}
             </Button>
           ) : null}
-          {arranging && creating ? (
+          {creating ? (
             <GroupNameForm
               onCancel={() => setCreating(false)}
               onSubmit={(name) => {
@@ -283,13 +302,22 @@ export function UsagePoolGroups({
         </div>
         {bands.map((band, index) => (
           <section key={band.id} className="usage-band">
-            {band.automatic || arranging || board.bands.length > 0 ? (
+            {band.automatic ||
+            arranging ||
+            board.bands.length > 0 ||
+            band.id !== IMPLICIT_BAND_ID ||
+            bands.length > 1 ? (
               <GroupHeader
                 band={band}
                 arranging={arranging && !band.automatic}
+                peakPct={bandPeakPercent(band.accounts, allAccountsById)}
                 onToggle={() => {
                   if (band.automatic) {
                     setDisabledOpen((value) => !value);
+                    return;
+                  }
+                  if (board.bands.length === 0) {
+                    setCollapsedBands((current) => ({ ...current, [band.id]: band.open }));
                     return;
                   }
                   update((stored) =>
@@ -355,12 +383,18 @@ export function UsagePoolGroups({
               </GroupHeader>
             ) : null}
             {(arranging && !band.automatic) || band.open ? (
-              <div className="usage-tiles">
+              <div
+                className={cn(
+                  "usage-tiles",
+                  !arranging && density === "mini" && "usage-tiles-compact",
+                )}
+                data-density={arranging ? "std" : density}
+              >
                 {band.accounts.map((account, position) => (
                   <UsageTile
                     key={account.id}
                     account={account}
-                    density="std"
+                    density={arranging ? "std" : density}
                     pinnedWindowId={board.windows[account.id]}
                     renewal={renewalOf(account, board.renewals[account.id])}
                     amount={amounts.get(account.id)}
@@ -371,6 +405,7 @@ export function UsagePoolGroups({
                     boardSummaryPending={boardSummaryPending}
                     boardSummaryReady={boardSummaryReady}
                     boardMoneyReady={boardMoneyReady}
+                    allAccountsById={allAccountsById}
                     onOpen={() => onOpen(account.id)}
                     onOpenGroup={(group) => onOpen(account.id, group)}
                     arrangement={

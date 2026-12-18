@@ -1,9 +1,10 @@
-import { Suspense, lazy, useEffect } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { Link, useLocation, useSearchParams } from "@/lib/routing";
 import { boardExitProps, useBoardPath } from "@/lib/boardFrame";
 import { UsageBoardFrame } from "./UsageBoardFrame";
 import { useUsageOverview } from "./usageBoardData";
-import { AnalysisFilterMismatch, useUsageAnalysisV2 } from "./usageAnalysisData";
+import { AnalysisFilterMismatch, analysisValueText, useUsageAnalysisV2 } from "./usageAnalysisData";
+import { useUsageBoardSpend } from "./UsagePoolSpend";
 import { AnalysisSectionState } from "./UsageAnalysisPanel";
 import { UsageAnalysisRail } from "./UsageAnalysisRail";
 import { t } from "./usageText";
@@ -12,6 +13,7 @@ import {
   filterFromQuery,
   toQuery,
   toggleAnalysisValue,
+  type AnalysisRange,
   type FilterDimension,
   type PageFilter,
 } from "./usageAnalysisFilters";
@@ -36,9 +38,25 @@ export function UsageCostPage() {
       setSearch(canonical, { replace: true });
     }
   }, [canonical, keepLegacyQuery, raw, setSearch]);
+  const [sort, setSort] = useState<{ key: number; direction: 1 | -1 }>({ key: 0, direction: -1 });
   const overview = useUsageOverview(true, false);
   const overviewAccounts = overview.data?.accounts ?? [];
   const accountKeys = overviewAccounts.map(({ id }) => id);
+  const hasSubFilters =
+    analysisDimensions.some((key) => filter[key].length > 0) || !!filter.day || !!filter.slot;
+  const boardSpend = useUsageBoardSpend(
+    accountKeys,
+    undefined,
+    !hasSubFilters && accountKeys.length > 0,
+    false,
+  );
+  const rangePreviews: Partial<Record<AnalysisRange, string>> = {};
+  for (const key of ["today", "h24", "d7", "d30"] as const) {
+    const entry = boardSpend.data?.[key];
+    if (entry && entry.state !== "unknown") {
+      rangePreviews[key] = analysisValueText(entry);
+    }
+  }
   const accounts = new Map(overviewAccounts.map(({ id, display_name }) => [id, display_name]));
   const reading = useUsageAnalysisV2(filter, { keepResults: true });
   const outdated = reading.error instanceof AnalysisFilterMismatch;
@@ -88,6 +106,9 @@ export function UsageCostPage() {
         label={name}
         onChange={change}
         showSections={!!data}
+        rangePreviews={rangePreviews}
+        sort={sort}
+        onSortChange={setSort}
       />
       {outdated ? (
         <p className="ua-v2-status" role="alert">
@@ -128,6 +149,8 @@ export function UsageCostPage() {
               label={name}
               change={change}
               toggle={toggle}
+              sort={sort}
+              onSortChange={setSort}
             />
           </Suspense>
         ) : null}

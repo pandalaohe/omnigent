@@ -51,11 +51,13 @@ export function AnalysisSection({
   id,
   title,
   folded,
+  headerActions,
   children,
 }: {
   id: string;
   title: string;
   folded?: boolean;
+  headerActions?: ReactNode;
   children: ReactNode;
 }) {
   const state = useContext(SectionOpenness);
@@ -74,7 +76,14 @@ export function AnalysisSection({
     );
   return (
     <section id={`analysis-${id}`} className="ua-panel ua-v2-section" aria-label={title}>
-      <h2>{title}</h2>
+      {headerActions ? (
+        <div className="ua-section-head">
+          <h2>{title}</h2>
+          {headerActions}
+        </div>
+      ) : (
+        <h2>{title}</h2>
+      )}
       {children}
     </section>
   );

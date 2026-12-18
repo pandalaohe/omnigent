@@ -29,6 +29,7 @@ export function UsageAccountMoney({
   providedMoney,
   useProvided = false,
   skipFetch = false,
+  hideUnconfigured = false,
 }: {
   accountId: string;
   range?: UsageRange;
@@ -36,6 +37,7 @@ export function UsageAccountMoney({
   providedMoney?: AccountMoney | null;
   useProvided?: boolean;
   skipFetch?: boolean;
+  hideUnconfigured?: boolean;
 }) {
   const boardPath = useBoardPath();
   const location = useLocation();
@@ -57,7 +59,8 @@ export function UsageAccountMoney({
   pricingSearch.delete("settings");
   pricingSearch.set("pool", accountId);
   pricingSearch.set("poolView", "settings");
-  if (!money?.cost_class)
+  if (!money?.cost_class) {
+    if (hideUnconfigured) return null;
     return (
       <div className={title}>
         {t("moneyLabel")} · {t("overviewUnknown")} ·{" "}
@@ -72,6 +75,7 @@ export function UsageAccountMoney({
         </Link>
       </div>
     );
+  }
   const figures =
     money.cost_class === "metered"
       ? [[money.estimated ? t("spendEstimated") : t("spendLabel"), moneyText(money.spend)]]

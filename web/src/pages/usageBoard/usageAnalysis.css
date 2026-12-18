@@ -16,10 +16,22 @@
   background: var(--usage-tile);
 }
 .ua-segment button {
-  height: 28px;
-  padding: 0 12px;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-height: 28px;
+  padding: 3px 12px;
   white-space: nowrap;
   color: var(--usage-ink-2);
+}
+.ua-range-fg {
+  font-size: var(--usage-fs-xs);
+  font-weight: 500;
+  color: var(--usage-ink-3);
+}
+.ua-segment [aria-pressed="true"] .ua-range-fg {
+  color: inherit;
+  opacity: 0.9;
 }
 .ua-segment button:hover {
   color: var(--usage-time);
@@ -783,8 +795,7 @@
   }
   .ua-rail .ua-segment button {
     min-height: 30px;
-    height: 30px;
-    padding-inline: 6px;
+    padding: 3px 7px;
     font-size: var(--usage-fs-xs);
   }
   .ua-filter-control {
@@ -1047,4 +1058,79 @@
 .ua-rec-pager-actions {
   display: inline-flex;
   gap: 6px;
+}
+.ua-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.ua-section-controls {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.ua-step-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--usage-line);
+  background: var(--usage-band);
+  font-size: var(--usage-fs-xs);
+  color: var(--usage-ink-3);
+  white-space: nowrap;
+}
+.ua-compare-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: var(--usage-fs-xs);
+  color: var(--usage-ink-2);
+}
+.ua-compare-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ua-compare-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex: none;
+}
+.ua-ctab-wrap {
+  max-height: 280px;
+  overflow: auto;
+  border: 1px solid var(--usage-line);
+  border-radius: 10px;
+}
+.ua-ctab {
+  width: 100%;
+  min-width: 28rem;
+  border-collapse: collapse;
+  font-size: var(--usage-fs-xs);
+  font-variant-numeric: tabular-nums;
+}
+.ua-ctab th,
+.ua-ctab td {
+  padding: 6px 10px;
+  text-align: end;
+  border-bottom: 1px solid var(--usage-line);
+  white-space: nowrap;
+}
+.ua-ctab th:first-child,
+.ua-ctab td:first-child {
+  text-align: start;
+}
+.ua-ctab thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--usage-tile);
+  color: var(--usage-ink-3);
+  font-weight: 600;
 }

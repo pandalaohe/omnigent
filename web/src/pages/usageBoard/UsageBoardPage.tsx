@@ -3,6 +3,7 @@ import { ArrowLeftIcon, SettingsIcon } from "lucide-react";
 import { clearUsagePool, usageBoardTheme } from "@/lib/boardFrame";
 
 import { Button } from "@/components/ui/button";
+import { patchUsageBoardPreferences } from "@/lib/usageContextPreferences";
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { UsageAccountPage } from "./UsageAccountPage";
 import { UsageAccountSettingsPage } from "./UsageAccountSettingsPage";
@@ -15,7 +16,7 @@ import { useUsageActivity } from "./usageActivityData";
 import { UsagePoolGroups } from "./UsagePoolGroups";
 import { UsagePoolSignals } from "./UsagePoolSignals";
 import { isBoardMoneyRange, UsagePoolSpend, useUsageBoardSpend } from "./UsagePoolSpend";
-import { onBoardAccounts } from "./usageBoardLayout";
+import { isStoppedOrArchived, onBoardAccounts } from "./usageBoardLayout";
 import { t } from "./usageText";
 
 export function UsageBoardPage() {
@@ -53,6 +54,13 @@ export function UsageBoardPage() {
       amount,
     ]),
   );
+  const unpricedCount = boardBundle?.account_money
+    ? visibleAccounts.filter((account) => {
+        if (isStoppedOrArchived(account)) return false;
+        const entry = boardBundle.account_money?.[account.id];
+        return entry !== undefined && entry.show_money !== false && entry.cost_class === null;
+      }).length
+    : 0;
 
   function poolSearch(accountId?: string, group?: string) {
     const next = clearUsagePool(search);
@@ -97,12 +105,38 @@ export function UsageBoardPage() {
       generatedAt={overview.data?.generated_at}
       loading={overview.isPending}
       error={overview.error}
+      actions={
+        <div className="usage-density-seg" role="group" aria-label={t("densityLabel")}>
+          {(
+            [
+              ["std", "densityCards"],
+              ["mini", "densityMini"],
+            ] as const
+          ).map(([value, key]) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={board.density === value}
+              onClick={() => patchUsageBoardPreferences({ density: value })}
+            >
+              {t(key)}
+            </button>
+          ))}
+        </div>
+      }
     >
       {hasPools ? (
         <div className="usage-pools flex min-w-0 flex-col gap-3">
           <UsagePoolSignals
             accounts={visibleAccounts}
-            spend={<UsagePoolSpend accountIds={[...visibleIds]} summary={boardSpend} />}
+            spend={
+              <UsagePoolSpend
+                accountIds={[...visibleIds]}
+                summary={boardSpend}
+                unpricedCount={unpricedCount}
+                onOpenPricing={openSettings}
+              />
+            }
             attention={attention}
             onAttention={(item) =>
               openPool(item.account_id, undefined, { windowId: item.window_id ?? undefined })
@@ -115,6 +149,7 @@ export function UsageBoardPage() {
             amounts={amounts}
             attention={attention}
             selected={pool}
+            density={board.density}
             boardAccountClasses={boardBundle?.account_classes}
             boardAccountMoney={boardBundle?.account_money}
             boardSummaryPending={boardSummaryPending}

@@ -438,9 +438,9 @@ describe("Pools signals", () => {
     renderBoard();
     expect(screen.getByText("Needs attention · 1")).toBeTruthy();
     expect(within(screen.getByTestId("usage-overview")).getByText("Over 90% used")).toBeTruthy();
-    const section = screen.getByText("Needs attention · 1").closest("details")!;
-    section.open = true;
-    fireEvent.click(within(section).getByRole("button", { name: /Codex.*Over 90% used/ }));
+    fireEvent.click(screen.getByTestId("usage-attention-trigger"));
+    const panel = screen.getByTestId("usage-attention-panel");
+    fireEvent.click(within(panel).getByRole("button", { name: /Codex.*Over 90% used/ }));
     const drawer = await screen.findByRole("dialog");
     expect(drawer.querySelector("[data-focused=true]")).toBeTruthy();
     expect(screen.getByTestId("board-location")).toHaveTextContent("quotaFocus=7d");

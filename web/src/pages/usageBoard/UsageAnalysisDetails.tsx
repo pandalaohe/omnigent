@@ -11,6 +11,7 @@ import {
 } from "./usageBoardFormat";
 import {
   Line,
+  LineChart,
   Bar,
   ComposedChart,
   CartesianGrid,
@@ -21,7 +22,7 @@ import {
 } from "recharts";
 import { getAnalysisSections } from "./UsageAnalysisRail";
 import { t } from "./usageText";
-import type { PageFilter } from "./usageAnalysisFilters";
+import type { FilterDimension, PageFilter } from "./usageAnalysisFilters";
 import type { UsageHostView } from "./usageBoardData";
 import {
   analysisValueText,
@@ -542,7 +543,34 @@ export function AnalysisHeatmap({
   );
 }
 
-export function V2Cumulative({ data }: { data: UsageAnalysisV2 }) {
+const COMPARE_PALETTE = ["#2f6feb", "#d97706", "#059669", "#dc2626", "#7c3aed", "#0891b2"] as const;
+
+function niceTicks(maxVal: number, segments = 4): number[] {
+  if (!Number.isFinite(maxVal) || maxVal <= 0) return [0, 1];
+  const rough = maxVal / segments;
+  const power = 10 ** Math.floor(Math.log10(rough));
+  const norm = rough / power;
+  const step = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10) * power;
+  const ticks = [0];
+  let cursor = 0;
+  while (cursor < maxVal) {
+    cursor += step;
+    ticks.push(Number(cursor.toPrecision(12)));
+  }
+  return ticks;
+}
+
+export function V2Cumulative({
+  data,
+  group = "account",
+  label,
+}: {
+  data: UsageAnalysisV2;
+  group?: FilterDimension;
+  label?: (dimension: FilterDimension, key: string) => string;
+}) {
+  const [mode, setMode] = useState<"total" | "compare">("total");
+  const [view, setView] = useState<"chart" | "table">("chart");
   const currency = data.totals.api_value.currency;
   const money = (value: number) => formatUsageValue(value, currency);
   const points = (data.cumulative ?? []).map((point) => ({
@@ -556,58 +584,268 @@ export function V2Cumulative({ data }: { data: UsageAnalysisV2 }) {
             timeZone: data.tz,
           }),
   }));
+  const isHourly = points.length > 0 && typeof points[0]?.at === "number";
+  const stepLabel = t(isHourly ? "analysisStepHourly" : "analysisStepDaily");
+
+  const compareGroups = [...data.groups]
+    .filter((row) => !row.remainder && (row.trend?.length ?? 0) > 0)
+    .sort((left, right) => (right.tokens ?? 0) - (left.tokens ?? 0))
+    .slice(0, COMPARE_PALETTE.length)
+    .map((row, idx) => {
+      const key = typeof row.key === "string" ? row.key : "";
+      const name = key === "" ? t("otherItems") : label ? label(group, key) : key;
+      const trendByAt = new Map(
+        (row.trend ?? []).map((entry) => [String(entry.at), entry.tokens ?? 0]),
+      );
+      return {
+        seriesKey: `g${idx}`,
+        name,
+        color: COMPARE_PALETTE[idx],
+        trendByAt,
+      };
+    });
+
+  const canCompare = compareGroups.length >= 2;
+  const activeMode = canCompare ? mode : "total";
+
+  const compareRows: Record<string, string | number>[] = points.map((point) => ({
+    index: point.index,
+    label: point.label,
+  }));
+  for (const series of compareGroups) {
+    let running = 0;
+    for (let idx = 0; idx < points.length; idx++) {
+      running += series.trendByAt.get(String(points[idx].at)) ?? 0;
+      compareRows[idx][series.seriesKey] = running;
+    }
+  }
+
+  const totalMax = Math.max(
+    0,
+    ...points.flatMap((point) => [point.bucket ?? 0, point.current ?? 0, point.previous ?? 0]),
+  );
+  const totalTicks = niceTicks(totalMax);
+  const totalTop = totalTicks[totalTicks.length - 1] ?? 1;
+  const totalAxisWidth = Math.max(
+    60,
+    Math.ceil(Math.max(...totalTicks.map((value) => money(value).length)) * 7.5) + 16,
+  );
+
+  const compareMax = Math.max(
+    0,
+    ...compareRows.flatMap((row) =>
+      compareGroups.map((series) => Number(row[series.seriesKey] ?? 0)),
+    ),
+  );
+  const compareTicks = niceTicks(compareMax);
+  const compareTop = compareTicks[compareTicks.length - 1] ?? 1;
+  const compareAxisWidth = Math.max(
+    58,
+    Math.ceil(Math.max(...compareTicks.map((value) => formatOverviewTokens(value).length)) * 7.5) +
+      16,
+  );
+
   const sections = getAnalysisSections();
+  const hasData = data.complete && points.length > 0;
+  const headerActions = hasData ? (
+    <div className="ua-section-controls">
+      <span className="ua-step-tag">{stepLabel}</span>
+      {canCompare ? (
+        <div className="ua-segment" role="group" aria-label={sections.cumulative}>
+          <button
+            type="button"
+            aria-pressed={activeMode === "total"}
+            onClick={() => setMode("total")}
+          >
+            {t("analysisModeTotal")}
+          </button>
+          <button
+            type="button"
+            aria-pressed={activeMode === "compare"}
+            onClick={() => setMode("compare")}
+          >
+            {t("analysisModeCompare")}
+          </button>
+        </div>
+      ) : null}
+      <div className="ua-segment" role="group" aria-label={t("analysisViewChart")}>
+        <button type="button" aria-pressed={view === "chart"} onClick={() => setView("chart")}>
+          {t("analysisViewChart")}
+        </button>
+        <button type="button" aria-pressed={view === "table"} onClick={() => setView("table")}>
+          {t("analysisViewTable")}
+        </button>
+      </div>
+    </div>
+  ) : undefined;
+
   return (
-    <AnalysisSection id="cumulative" title={sections.cumulative}>
-      {data.complete && points.length ? (
+    <AnalysisSection id="cumulative" title={sections.cumulative} headerActions={headerActions}>
+      {hasData ? (
         <>
-          <p className="usage-caption">{t("atApiPriceCurrentPrevious")}</p>
-          <div className="ua-v2-chart" role="img" aria-label={t("cumulativeApiUsageAria")}>
-            <ResponsiveContainer width="100%" height="100%" minWidth={0}>
-              <ComposedChart data={points} margin={{ top: 8, right: 14, bottom: 4, left: 0 }}>
-                <CartesianGrid vertical={false} stroke="var(--usage-line)" />
-                <XAxis
-                  dataKey="index"
-                  type="number"
-                  tickFormatter={(index: number) =>
-                    points.find((point) => point.index === index)?.label ?? ""
-                  }
-                />
-                <YAxis width={67} tickFormatter={money} />
-                <Tooltip
-                  labelFormatter={(index) =>
-                    points.find((point) => point.index === index)?.label ?? ""
-                  }
-                  formatter={(value) => (typeof value === "number" ? money(value) : "—")}
-                />
-                <Bar
-                  dataKey="bucket"
-                  name={t("usageInBucket")}
-                  fill="var(--usage-accent-soft)"
-                  isAnimationActive={false}
-                />
-                <Line
-                  dataKey="current"
-                  name={t("currentPeriodLabel")}
-                  type="stepAfter"
-                  stroke="var(--usage-time)"
-                  dot={false}
-                  connectNulls
-                  isAnimationActive={false}
-                />
-                <Line
-                  dataKey="previous"
-                  name={t("previousPeriodLabel")}
-                  type="stepAfter"
-                  stroke="var(--usage-ink-3)"
-                  strokeDasharray="4 4"
-                  dot={false}
-                  connectNulls
-                  isAnimationActive={false}
-                />
-              </ComposedChart>
-            </ResponsiveContainer>
-          </div>
+          <p className="usage-caption">
+            {activeMode === "compare"
+              ? t("analysisCompareCaption")
+              : t("atApiPriceCurrentPrevious")}
+          </p>
+          {activeMode === "compare" ? (
+            <div className="ua-compare-legend">
+              {compareGroups.map((series) => (
+                <span key={series.seriesKey} className="ua-compare-chip">
+                  <span className="ua-compare-dot" style={{ background: series.color }} />
+                  <UsageName>{series.name}</UsageName>
+                </span>
+              ))}
+            </div>
+          ) : null}
+          {view === "table" ? (
+            <div className="ua-ctab-wrap">
+              <table className="ua-ctab" aria-label={sections.cumulative}>
+                <thead>
+                  <tr>
+                    <th scope="col">{t("analysisTableTime")}</th>
+                    {activeMode === "compare" ? (
+                      compareGroups.map((series) => (
+                        <th scope="col" key={series.seriesKey}>
+                          <UsageName>{series.name}</UsageName>
+                        </th>
+                      ))
+                    ) : (
+                      <>
+                        <th scope="col">{t("analysisTableBucket")}</th>
+                        <th scope="col">{t("analysisTableCurrent")}</th>
+                        <th scope="col">{t("analysisTablePrevious")}</th>
+                      </>
+                    )}
+                  </tr>
+                </thead>
+                <tbody>
+                  {points.map((point, idx) => (
+                    <tr key={point.index}>
+                      <td>{point.label}</td>
+                      {activeMode === "compare" ? (
+                        compareGroups.map((series) => (
+                          <td key={series.seriesKey}>
+                            {formatOverviewTokens(Number(compareRows[idx][series.seriesKey] ?? 0))}
+                          </td>
+                        ))
+                      ) : (
+                        <>
+                          <td>{point.bucket != null ? money(point.bucket) : "—"}</td>
+                          <td>{point.current != null ? money(point.current) : "—"}</td>
+                          <td>{point.previous != null ? money(point.previous) : "—"}</td>
+                        </>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : activeMode === "compare" ? (
+            <div className="ua-v2-chart" role="img" aria-label={t("analysisCompareCaption")}>
+              <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+                <LineChart data={compareRows} margin={{ top: 10, right: 16, bottom: 8, left: 4 }}>
+                  <CartesianGrid vertical={false} stroke="var(--usage-line)" />
+                  <XAxis
+                    dataKey="index"
+                    type="number"
+                    domain={["dataMin", "dataMax"]}
+                    padding={{ left: 10, right: 10 }}
+                    interval="preserveStartEnd"
+                    minTickGap={24}
+                    tickMargin={6}
+                    tickFormatter={(index: number) =>
+                      points.find((point) => point.index === index)?.label ?? ""
+                    }
+                  />
+                  <YAxis
+                    width={compareAxisWidth}
+                    domain={[0, compareTop]}
+                    ticks={compareTicks}
+                    tickFormatter={(value: number) => formatOverviewTokens(value)}
+                  />
+                  <Tooltip
+                    labelFormatter={(index) =>
+                      points.find((point) => point.index === index)?.label ?? ""
+                    }
+                    formatter={(value) =>
+                      typeof value === "number" ? formatOverviewTokens(value) : "—"
+                    }
+                  />
+                  {compareGroups.map((series) => (
+                    <Line
+                      key={series.seriesKey}
+                      dataKey={series.seriesKey}
+                      name={series.name}
+                      type="stepAfter"
+                      stroke={series.color}
+                      strokeWidth={2}
+                      dot={false}
+                      connectNulls
+                      isAnimationActive={false}
+                    />
+                  ))}
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+          ) : (
+            <div className="ua-v2-chart" role="img" aria-label={t("cumulativeApiUsageAria")}>
+              <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+                <ComposedChart data={points} margin={{ top: 10, right: 16, bottom: 8, left: 4 }}>
+                  <CartesianGrid vertical={false} stroke="var(--usage-line)" />
+                  <XAxis
+                    dataKey="index"
+                    type="number"
+                    domain={["dataMin", "dataMax"]}
+                    padding={{ left: 10, right: 10 }}
+                    interval="preserveStartEnd"
+                    minTickGap={24}
+                    tickMargin={6}
+                    tickFormatter={(index: number) =>
+                      points.find((point) => point.index === index)?.label ?? ""
+                    }
+                  />
+                  <YAxis
+                    width={totalAxisWidth}
+                    domain={[0, totalTop]}
+                    ticks={totalTicks}
+                    tickFormatter={money}
+                  />
+                  <Tooltip
+                    labelFormatter={(index) =>
+                      points.find((point) => point.index === index)?.label ?? ""
+                    }
+                    formatter={(value) => (typeof value === "number" ? money(value) : "—")}
+                  />
+                  <Bar
+                    dataKey="bucket"
+                    name={t("usageInBucket")}
+                    fill="var(--usage-accent-soft)"
+                    isAnimationActive={false}
+                  />
+                  <Line
+                    dataKey="current"
+                    name={t("currentPeriodLabel")}
+                    type="stepAfter"
+                    stroke="var(--usage-time)"
+                    dot={false}
+                    connectNulls
+                    isAnimationActive={false}
+                  />
+                  <Line
+                    dataKey="previous"
+                    name={t("previousPeriodLabel")}
+                    type="stepAfter"
+                    stroke="var(--usage-ink-3)"
+                    strokeDasharray="4 4"
+                    dot={false}
+                    connectNulls
+                    isAnimationActive={false}
+                  />
+                </ComposedChart>
+              </ResponsiveContainer>
+            </div>
+          )}
         </>
       ) : (
         <AnalysisUnknown reason={t("noCompleteApiPriceSeries")} />

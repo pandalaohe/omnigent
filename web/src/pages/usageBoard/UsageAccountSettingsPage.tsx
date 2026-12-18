@@ -23,7 +23,12 @@ import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 
 import { UsagePricingPanel } from "./UsagePricingPanel";
 import { UsageTile } from "./UsageTile";
-import { deleteUsageAccount, useUsageOverview, type UsageAccountView } from "./usageBoardData";
+import {
+  archiveUsageAccount,
+  deleteUsageAccount,
+  useUsageOverview,
+  type UsageAccountView,
+} from "./usageBoardData";
 import { formatFullDate, isPercentWindow, windowName } from "./usageBoardFormat";
 import { AUTO_WINDOW, fromDateInput, pickWindow, renewalOf, toDateInput } from "./usageBoardSelect";
 import { UsageSourceConnect } from "./UsageSourceConnect";
@@ -55,6 +60,7 @@ export function UsageAccountSettingsPage({
   const shownModel = preferences.shownModels?.[accountId] ?? "";
   const [confirmingRemove, setConfirmingRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
+  const [archiving, setArchiving] = useState(false);
   const [removeError, setRemoveError] = useState<string | null>(null);
   const active = useRef(false);
   useEffect(() => {
@@ -247,12 +253,37 @@ export function UsageAccountSettingsPage({
           </label>
           {account.kind === "account" ? (
             <div className="flex min-h-[46px] flex-wrap items-center justify-between gap-2 border-t border-border py-2">
-              <span />
+              {account.state !== "archived" ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={archiving || removing}
+                  onClick={async () => {
+                    setArchiving(true);
+                    setRemoveError(null);
+                    try {
+                      await archiveUsageAccount(account.id, "account_settings_archive");
+                      await overview.refetch();
+                    } catch (error) {
+                      setRemoveError(
+                        error instanceof Error ? error.message : t("archiveAccountError"),
+                      );
+                    } finally {
+                      if (active.current) setArchiving(false);
+                    }
+                  }}
+                >
+                  {archiving ? t("archivingLabel") : t("archiveLabel")}
+                </Button>
+              ) : (
+                <span />
+              )}
               <div className="flex items-center gap-2">
                 <Button
                   variant="destructive"
                   size="sm"
-                  disabled={removing}
+                  disabled={removing || archiving}
                   onClick={async () => {
                     if (!confirmingRemove) {
                       setConfirmingRemove(true);
@@ -359,7 +390,7 @@ function RenewalRow({
   stored: number | undefined;
   onChange: (epochMs: number | null) => void;
 }) {
-  const official = account.renews_at !== null;
+  const official = account.renews_at != null && Number.isFinite(account.renews_at);
   if (!official && stored === undefined) {
     // Nothing to count down to yet, and the source gives no date: offer one.
     return (
