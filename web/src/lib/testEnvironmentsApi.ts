@@ -52,9 +52,18 @@ function printableText(value: unknown, limit: number): string | null {
 function parseLink(value: unknown): TestRunLink | null {
   if (!value || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
-  return typeof record.label === "string" && typeof record.url === "string"
-    ? { label: record.label, url: record.url }
-    : null;
+  const label = printableText(record.label, 32);
+  const url = printableText(record.url, 500);
+  if (label === null || url === null) return null;
+  try {
+    const parsed = new URL(url);
+    if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.hostname) {
+      return { label, url };
+    }
+  } catch {
+    // A malformed URL is dropped rather than rendered as a link.
+  }
+  return null;
 }
 
 function parseGroup(value: unknown): TestRunGroup | null {

@@ -103,6 +103,50 @@ describe("fetchTestEnvironments", () => {
     expect(environments[0]?.runs[0]?.group).toEqual({ id: "gate-1", label: "gate-1" });
   });
 
+  it("drops links that are not safe http or https URLs", async () => {
+    const baseRun = {
+      id: "run-1",
+      label: "pytest a",
+      status: "queued",
+      rank: 1,
+      started_at: null,
+      task: null,
+      session: null,
+      group: null,
+    };
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      Response.json({
+        environments: [
+          {
+            id: "fn",
+            label: "fn",
+            state: "live",
+            reported_at: null,
+            running: 0,
+            queued: 2,
+            runs: [
+              { ...baseRun, link: { label: "Bad", url: "javascript:alert(1)" } },
+              {
+                ...baseRun,
+                id: "run-2",
+                rank: 2,
+                link: { label: "Good", url: "https://ci.test/gate" },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+
+    const environments = await fetchTestEnvironments();
+
+    expect(environments[0]?.runs[0]?.link).toBeNull();
+    expect(environments[0]?.runs[1]?.link).toEqual({
+      label: "Good",
+      url: "https://ci.test/gate",
+    });
+  });
+
   it("throws on a non-success response", async () => {
     vi.mocked(authenticatedFetch).mockResolvedValue(
       new Response("nope", { status: 503, statusText: "Unavailable" }),

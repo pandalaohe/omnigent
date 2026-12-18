@@ -116,6 +116,32 @@ describe("useTestEnvironments", () => {
     expect(result.current.environments).toEqual([]);
   });
 
+  it("clears the error on the next successful visible tick", async () => {
+    vi.mocked(fetchTestEnvironments).mockRejectedValueOnce(new Error("offline"));
+    const { result } = renderHook(() => useTestEnvironments());
+    await flushAsync();
+    expect(result.current.error?.message).toBe("offline");
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(TEST_QUEUE_REFRESH_MS);
+    });
+    await flushAsync();
+    expect(result.current.environments).toEqual(sample);
+    expect(result.current.error).toBeNull();
+  });
+
+  it("aborts an in-flight read on unmount", async () => {
+    const pending = new Promise<TestEnvironment[]>(() => {});
+    vi.mocked(fetchTestEnvironments).mockImplementation(() => pending);
+    const { unmount } = renderHook(() => useTestEnvironments());
+    await flushAsync();
+    const options = vi.mocked(fetchTestEnvironments).mock.calls[0]?.[0];
+    expect(options?.signal?.aborted).toBe(false);
+
+    unmount();
+    expect(options?.signal?.aborted).toBe(true);
+  });
+
   it("aborts an in-flight read when hidden", async () => {
     let resolveRead!: (value: TestEnvironment[]) => void;
     const pending = new Promise<TestEnvironment[]>((resolve) => {

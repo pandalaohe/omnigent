@@ -77,7 +77,7 @@ function GroupRow({ group, nowMs }: { group: TestQueueGroup; nowMs: number }) {
       : null;
   const hiddenMembers = Math.max(0, group.members.length - MAX_VISIBLE_MEMBERS);
   return (
-    <li data-testid="test-queue-group" data-group-label={group.label}>
+    <li data-testid="test-queue-group">
       <details className="group/queue">
         <summary className="flex min-h-12 cursor-pointer list-none items-start gap-2 px-3 py-2 outline-none hover:bg-muted/40 focus-visible:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset [&::-webkit-details-marker]:hidden">
           <span className="min-w-0 flex-1">
@@ -166,7 +166,7 @@ export function TestQueuePopover({
   const [open, setOpen] = useState(false);
   const { environments, isLoading, error, updatedAt } = state;
   const summary = useMemo(() => summarizeTestEnvironments(environments), [environments]);
-  const hasSnapshot = error === null && environments.length > 0;
+  const hasSnapshot = error === null && summary.liveEnvironments.length > 0;
   const triggerLabel = hasSnapshot
     ? queueTitle(summary.totalGroups, summary.totalShards)
     : "Test queue";

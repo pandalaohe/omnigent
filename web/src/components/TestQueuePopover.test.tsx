@@ -230,7 +230,10 @@ describe("TestQueuePopover", () => {
         }}
       />,
     );
+    expect(screen.getByTestId("test-queue-trigger")).toHaveTextContent("Test queue");
     const dialog = openPopover();
+    expect(within(dialog).getByText("Test queue")).toBeInTheDocument();
+    expect(within(dialog).queryByTestId("test-queue-header-counts")).toBeNull();
     expect(within(dialog).getByTestId("test-queue-stale")).toHaveTextContent(
       /Reporting interrupted · last report \d{2}:\d{2}/,
     );

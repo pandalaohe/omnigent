@@ -3,13 +3,10 @@ import type { TestEnvironment, TestRun, TestRunLink } from "@/lib/testEnvironmen
 export interface TestQueueGroup {
   key: string;
   label: string;
-  environmentId: string;
   environmentLabel: string;
   task: string | null;
   link: TestRunLink | null;
   members: TestRun[];
-  running: TestRun[];
-  queued: TestRun[];
   runningCount: number;
   queuedCount: number;
   /** Earliest valid `started_at` among running members, in epoch ms. */
@@ -34,7 +31,6 @@ interface DraftGroup {
   key: string;
   kind: GroupKind;
   label: string;
-  environmentId: string;
   environmentLabel: string;
   runs: TestRun[];
 }
@@ -78,7 +74,6 @@ function runDescriptor(environment: TestEnvironment, run: TestRun): DraftGroup {
     key: JSON.stringify([kind, environment.id, value]),
     kind,
     label,
-    environmentId: environment.id,
     environmentLabel: environment.label,
     runs: [run],
   };
@@ -138,13 +133,10 @@ function finalizeGroup(draft: DraftGroup): TestQueueGroup {
   return {
     key: draft.key,
     label,
-    environmentId: draft.environmentId,
     environmentLabel: draft.environmentLabel,
     task,
     link: commonLink(members),
     members,
-    running,
-    queued,
     runningCount: running.length,
     queuedCount: queued.length,
     oldestStartMs,
