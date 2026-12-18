@@ -597,6 +597,17 @@ def tile_of_session(
     return matches[0] if len(matches) == 1 else None
 
 
+def _host_caps_match(
+    app: Any,
+    *,
+    host_id: str | None,
+    owner: str,
+    hosts: Iterable[str],
+    expected_caps: tuple[str, ...],
+) -> bool:
+    return _host_capabilities_for(app, host_id=host_id, owner=owner, hosts=hosts) == expected_caps
+
+
 def stop_targets(app, owner, settings, readings, products, tiles, now, *, stopping=False):
     from omnigent.runner.routing import routing_host_id
     from omnigent.server.session_collab import collab_owner_for
@@ -631,10 +642,13 @@ def stop_targets(app, owner, settings, readings, products, tiles, now, *, stoppi
                 session_prods = (
                     products
                     if products is not None
-                    and _host_capabilities_for(
-                        app, host_id=session_host, owner=owner, hosts=settings.hosts
+                    and _host_caps_match(
+                        app,
+                        host_id=session_host,
+                        owner=owner,
+                        hosts=settings.hosts,
+                        expected_caps=owner_caps,
                     )
-                    == owner_caps
                     else {
                         **(products or {}),
                         **session_products(app, settings, host=session_host, owner=owner),
@@ -683,21 +697,22 @@ def _stopped_tile(app, conv, resolved=None):
         readings = app.state.agent_quota_service.pool_readings(QuotaContext(owner, None), now=now)
         floors = app.state.user_preferences_store.choice_floor_off(owner)
         session_host = routing_host_id(conv, app.state.conversation_store)
-        owner_caps = _host_capabilities_for(app, owner=owner, hosts=settings.hosts)
+        expected_caps = (
+            resolved[2]
+            if resolved is not None and len(resolved) > 2
+            else _host_capabilities_for(app, owner=owner, hosts=settings.hosts)
+        )
         # Re-resolve when settings or host capabilities changed, to avoid stale pool mappings.
         host_prods = (
             resolved[1]
             if resolved is not None
             and resolved[0] == settings
-            and (
-                (len(resolved) > 2 and resolved[2] == session_host)
-                or (
-                    len(resolved) == 2
-                    and _host_capabilities_for(
-                        app, host_id=session_host, owner=owner, hosts=settings.hosts
-                    )
-                    == owner_caps
-                )
+            and _host_caps_match(
+                app,
+                host_id=session_host,
+                owner=owner,
+                hosts=settings.hosts,
+                expected_caps=expected_caps,
             )
             else session_products(app, settings, host=session_host, owner=owner)
         )
@@ -835,6 +850,9 @@ async def enforce_stop_lines(app):
                 if not stopped:
                     continue
                 products = await asyncio.to_thread(session_products, app, settings, owner=owner)
+                owner_caps = await asyncio.to_thread(
+                    _host_capabilities_for, app, owner=owner, hosts=settings.hosts
+                )
                 targets = await asyncio.to_thread(
                     stop_targets,
                     app,
@@ -848,7 +866,7 @@ async def enforce_stop_lines(app):
                 )
                 await asyncio.gather(
                     *(
-                        cut(owner, sid, (settings, products))
+                        cut(owner, sid, (settings, products, owner_caps))
                         for ids in targets.values()
                         for sid in ids
                     )

@@ -9433,6 +9433,32 @@ async def test_ag_acp_context_request_and_two_host_route_claims_resolve_without_
     )
     assert running_custom_b.id in hetero_targets["antigravity:m1"]
     assert running_custom_plain.id in hetero_targets["acp:m1"]
+    hetero_doc = hetero_settings.model_dump(by_alias=True, exclude_none=True)
+    env.prefs.replace_session_choice(
+        owner, hetero_doc, env.prefs.session_choice(owner)["revision"]
+    )
+    usage_readings = {
+        **hetero_readings,
+        "antigravity:m2": UsageAccountView(
+            id="antigravity:m2",
+            kind="account",
+            display_name="AG 2",
+            product="antigravity",
+            state="ok",
+            freshness="fresh",
+        ),
+    }
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            env.app.state.agent_quota_service,
+            "pool_readings",
+            lambda *args, **kwargs: usage_readings,
+        )
+        lines_resp = await env.client.get("/v1/me/usage/lines?running=1")
+    assert lines_resp.status_code == 200, lines_resp.text
+    tiles = lines_resp.json()["tiles"]
+    assert running_custom_b.id in tiles["antigravity:m1"]["running"]
+    assert running_custom_plain.id in tiles["acp:m1"]["running"]
 
     # Unmetered link resolves via pool_of to antigravity:<model>.
     unmetered = Link(agent=ag_agent["id"], model="gemini-3-pro")

@@ -567,6 +567,18 @@ export function SideChatPane({
     }
   };
 
+  const bubbleList = showsList
+    ? bubbles.map((bubble, index) => (
+        <BubbleView
+          key={bubbleKey(bubble)}
+          bubble={bubble}
+          isLastAssistant={index === lastAssistantIndex}
+          showsWorking={showsWorking}
+          recoveryDisabled={readOnly}
+        />
+      ))
+    : null;
+
   return (
     <ConversationScopeContext.Provider value={childId}>
       {/* Keys pressed in here belong to the side chat, not the parent's question. */}
@@ -646,27 +658,9 @@ export function SideChatPane({
                 value={readOnly || starting ? null : editSentMessage}
               >
                 {readOnly ? (
-                  bubbles.map((bubble, index) => (
-                    <BubbleView
-                      key={bubbleKey(bubble)}
-                      bubble={bubble}
-                      isLastAssistant={index === lastAssistantIndex}
-                      showsWorking={showsWorking}
-                      recoveryDisabled={readOnly}
-                    />
-                  ))
+                  bubbleList
                 ) : (
-                  <QuotaWaitCancelProvider>
-                    {bubbles.map((bubble, index) => (
-                      <BubbleView
-                        key={bubbleKey(bubble)}
-                        bubble={bubble}
-                        isLastAssistant={index === lastAssistantIndex}
-                        showsWorking={showsWorking}
-                        recoveryDisabled={readOnly}
-                      />
-                    ))}
-                  </QuotaWaitCancelProvider>
+                  <QuotaWaitCancelProvider>{bubbleList}</QuotaWaitCancelProvider>
                 )}
               </EditSentMessageContext.Provider>
               <WorkingIndicatorRow key={childId} show={showsWorkingRow} />

@@ -328,7 +328,9 @@ def create_agent_quota_router(
             )
             result["scoped"]["savedRevision"] = saved.revision
         if running:
-            products = await asyncio.to_thread(session_products, request.app, settings)
+            products = await asyncio.to_thread(
+                session_products, request.app, settings, owner=owner
+            )
             targets = await asyncio.to_thread(
                 stop_targets,
                 request.app,

@@ -71,7 +71,6 @@ export function QuotaRecoverySettings() {
         >
           <Switch
             {...settingsControlProps(QUOTA_RECOVERY_ENTRY, "report")}
-            aria-label="Report quota stops to the parent"
             checked={report}
             disabled={saving}
             onCheckedChange={(checked) => {
@@ -86,7 +85,6 @@ export function QuotaRecoverySettings() {
         >
           <Input
             {...settingsControlProps(QUOTA_RECOVERY_ENTRY, "maxWait")}
-            aria-label="Maximum automatic wait"
             className="h-9 w-20"
             inputMode="numeric"
             disabled={saving}
@@ -101,7 +99,11 @@ export function QuotaRecoverySettings() {
         </SettingRow>
         <div className="flex flex-wrap items-center gap-3">
           <Button
-            {...settingsControlProps(QUOTA_RECOVERY_ENTRY, "save")}
+            {...settingsControlProps(
+              QUOTA_RECOVERY_ENTRY,
+              "save",
+              saving ? { alternative: "busy" } : undefined,
+            )}
             type="button"
             disabled={saving}
             onClick={() => void save()}
