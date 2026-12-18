@@ -214,6 +214,30 @@ def test_gate_pushes_false_allows_recoverable_commands_on_gated_harnesses(
     assert asyncio.run(_verdict()) == "allow"
 
 
+@pytest.mark.parametrize(
+    ("push", "other", "expected"),
+    [
+        ("origin HEAD:refs/heads/topic", "docker compose up -d --force-recreate", "ASK"),
+        ("origin main", "echo --force", "ASK"),
+        ("origin main # --force", "true", "ASK"),
+        ("--force-recreate origin main", "true", "ASK"),
+        ("--force origin main", "true", "DENY"),
+        ("origin +HEAD:refs/heads/topic", "true", "DENY"),
+        ("-fu origin main", "true", "DENY"),
+        ("--force-if-includes origin main", "true", "DENY"),
+        ("--force-with-lease=refs/heads/topic: origin HEAD:refs/heads/topic", "true", "DENY"),
+        ('-o "a;b" --force origin main', "true", "DENY"),
+        ('-o "a;b" --force origin "$(echo main)"', "true", "DENY"),
+    ],
+)
+def test_heredoc_push_force_is_statement_local(push: str, other: str, expected: str) -> None:
+    command = f"ssh root@host 'bash -s' <<'SH'\ngit push {push}\n{other}\nSH"
+    event = {"type": "tool_call", "data": {"name": "Bash", "arguments": {"command": command}}}
+    assert blast_radius()(event, {})["result"] == expected
+    action = asyncio.run(_blast_radius_gate().evaluate_tool_call("Bash", {"command": command}))
+    assert action.action == ("deny" if expected == "DENY" else "allow")
+
+
 _CREATE_ONLY_LEASE_ALLOWED = [
     (
         "git push --porcelain --force-with-lease=refs/heads/fix/new-branch: "
