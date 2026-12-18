@@ -46,7 +46,8 @@ import {
 import { QueryClientContext, type QueryClient } from "@tanstack/react-query";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { isSingleUserWithoutBrowserApproval } from "@/lib/capabilities";
+import { isFeatureEnabled, isSingleUserWithoutBrowserApproval } from "@/lib/capabilities";
+import { DiscussionAsk, schemaOptions } from "@/discussion/DiscussionAsk";
 import { interfaceText } from "@/lib/interfaceText";
 import {
   isHostRestartPolicyName,
@@ -687,6 +688,7 @@ export function ApprovalCard({
   className,
 }: ApprovalCardProps) {
   const serverInfo = useServerInfo();
+  const discussionAsk = phase === "discussion_ask" && isFeatureEnabled(serverInfo, "discussions");
   const isTerminalAccess = Boolean(terminalAccess) || isTerminalAccessPolicyName(policyName);
   const isHostRestart = isHostRestartPolicyName(policyName);
   const browserApprovalBlocked =
@@ -866,7 +868,7 @@ export function ApprovalCard({
   // Native prompts also stamp a constant, internal-sounding phase
   // ("pre_tool_use", "codex_command_approval", ...). It carries no
   // information the card doesn't already show, so hide it for them.
-  const showPhase = phase !== "" && !isNativePolicy;
+  const showPhase = phase !== "" && !isNativePolicy && !discussionAsk;
   const structuredQuestionAgentName =
     nativeCodingAgentForPolicyName(policyName)?.displayName ??
     sdkAgentNameForPolicyName(policyName) ??
@@ -1227,6 +1229,9 @@ export function ApprovalCard({
         </Tooltip>
       );
       label = nativeDelivery ? "Resolved in Kiro" : "Resolved elsewhere";
+    } else if (discussionAsk && !accepted) {
+      icon = <ClockIcon className="size-4 text-muted-foreground" />;
+      label = "稍后决定 · 可在讨论中回答";
     } else if (response.action === "cancel") {
       icon = <InfoIcon className="size-4 text-muted-foreground" />;
       label = response["_meta"]?.interrupt === true ? "Interrupted" : "Cancelled";
@@ -1743,6 +1748,13 @@ export function ApprovalCard({
                   </a>
                 </Button>
               </div>
+            ) : discussionAsk && isSchemaForm ? (
+              <DiscussionAsk
+                key={elicitationId}
+                options={schemaOptions(requestedSchema)}
+                onAnswer={(answer) => submitSchemaAnswers({ ...answer })}
+                onDismiss={() => submitBinary("decline")}
+              />
             ) : isSchemaForm ? (
               <ElicitationSchemaForm
                 fields={schemaFormFields}

@@ -1,4 +1,5 @@
 import { AgentBadge } from "@/components/AgentBadge";
+import { DiscussionRows } from "@/discussion/DiscussionLinks";
 import { WorktreeStatusMark } from "@/components/WorktreeStatusMark";
 import { WORKTREE_LIST_POLL_MS, worktreeStatusQueryKey } from "@/hooks/useWorktreeStatus";
 import { copyText } from "@/lib/clipboard";
@@ -10474,6 +10475,11 @@ function ConversationRowImpl({
         <SessionShortcutHint slot={shortcutSlot} overlayTop={overlayTop} />
       )}
       {actionDialogs}
+      {!selectionMode &&
+        !isTempConvId(conversation.id) &&
+        isFeatureEnabled(serverInfo, "discussions") && (
+          <DiscussionRows session={conversation.id} active={isActive} onNavigate={onClick} />
+        )}
       {worktreeDetailsOpen && (
         <WorktreeDetailsDialog
           sessionId={conversation.id}

@@ -1,6 +1,7 @@
 import { parseNativePermissionDelivery } from "./nativePermissionDelivery";
 import { parsePermissionReviewRecord } from "./permissionReview";
 import { mcpAppFromItem } from "./mcpAppResource";
+import { summaryFromItem } from "@/discussion/api";
 import { parseTerminalAccess } from "./terminalAccess";
 // Mirrors sdks/python-client/omnigent_client/_sse.py.
 //
@@ -1715,6 +1716,10 @@ function parseOutputItem(data: Record<string, unknown>): StreamEvent | null {
   const messageId = typeof data.message_id === "string" ? data.message_id : undefined;
 
   const app = mcpAppFromItem(rec);
+  const discussion = summaryFromItem(rec);
+  if (discussion && itemId && responseId) {
+    return { type: "discussion_summary", summary: discussion, itemId, responseId };
+  }
   if (app && itemId && responseId) {
     return { type: "mcp_app", app, itemId, responseId } satisfies McpAppEvent;
   }

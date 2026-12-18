@@ -85,6 +85,7 @@ export function latestActivityErrorWindow(
       case "compaction":
       case "handover_note":
       case "mcp_app":
+      case "discussion_summary":
       case "permission_review":
         break;
       default: {

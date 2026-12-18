@@ -657,6 +657,13 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
       return;
     }
 
+    case "discussion_summary":
+      yield {
+        type: "discussion_summary",
+        ctx: ctx(state, event.itemId, event.responseId),
+        summary: event.summary,
+      };
+      return;
     case "mcp_app":
       yield {
         type: "mcp_app",
