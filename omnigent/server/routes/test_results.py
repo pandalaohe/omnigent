@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import time
 from typing import Annotated, Literal
 
@@ -22,8 +21,6 @@ from omnigent.server.user_preferences_store import (
     UserPreferencesValidationError,
 )
 from omnigent.stores.host_store import HostStore
-
-_logger = logging.getLogger(__name__)
 
 _SHORT = Annotated[str, Field(min_length=1, max_length=64)]
 _LABEL = Annotated[str, Field(min_length=1, max_length=80)]

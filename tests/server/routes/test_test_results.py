@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
@@ -13,9 +16,12 @@ from starlette.requests import HTTPConnection
 
 from omnigent.errors import OmnigentError
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
+from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.auth import AuthProvider, UnifiedAuthProvider
 from omnigent.server.routes.test_results import create_test_results_router
+from omnigent.server.test_run_notices import TestRunNotices
 from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 
 HOST_A = "a" * 32
@@ -254,10 +260,17 @@ def test_post_results_validates_batch_and_returns_503_without_receiver(
         assert unavailable.status_code == 503
 
 
-def test_me_test_notices_roundtrip_and_validation(db_uri: str, tmp_path: Path) -> None:
+def test_me_test_notices_roundtrip_validation_and_isolation(db_uri: str, tmp_path: Path) -> None:
     app, prefs, _, _ = _app(db_uri, tmp_path)
     with TestClient(app) as client:
         assert client.get("/v1/me/test-notices").status_code == 401
+        assert (
+            client.put(
+                "/v1/me/test-notices",
+                json={"v": 1, "environments": {"fn": "off"}},
+            ).status_code
+            == 401
+        )
         headers = {"x-test-user": ALICE}
         initial = client.get("/v1/me/test-notices", headers=headers)
         assert initial.status_code == 200
@@ -274,6 +287,19 @@ def test_me_test_notices_roundtrip_and_validation(db_uri: str, tmp_path: Path) -
         row, unreadable = prefs.read_test_notices(ALICE)
         assert not unreadable
         assert row == {"v": 1, "environments": {"fn": "all", "hds": "off"}}
+
+        bob_headers = {"x-test-user": BOB}
+        assert client.get("/v1/me/test-notices", headers=bob_headers).json() == {
+            "v": 1,
+            "environments": {},
+        }
+        bob_saved = client.put(
+            "/v1/me/test-notices",
+            headers=bob_headers,
+            json={"v": 1, "environments": {"fn": "failures"}},
+        )
+        assert bob_saved.status_code == 200
+        assert client.get("/v1/me/test-notices", headers=headers).json() == saved.json()
 
         assert (
             client.put(
@@ -294,19 +320,156 @@ def test_me_test_notices_roundtrip_and_validation(db_uri: str, tmp_path: Path) -
         assert client.get("/v1/me/test-notices", headers=headers).json() == saved.json()
 
 
+def test_me_test_notices_corrupt_row_falls_back(
+    db_uri: str, tmp_path: Path, monkeypatch: Any
+) -> None:
+    app, prefs, _, _ = _app(db_uri, tmp_path)
+    headers = {"x-test-user": ALICE}
+    with TestClient(app) as client:
+        monkeypatch.setattr(prefs, "read_test_notices", lambda _user: ({"v": 99}, False))
+        assert client.get("/v1/me/test-notices", headers=headers).json() == {
+            "v": 1,
+            "environments": {},
+        }
+        monkeypatch.setattr(prefs, "read_test_notices", lambda _user: (None, True))
+        assert client.get("/v1/me/test-notices", headers=headers).json() == {
+            "v": 1,
+            "environments": {},
+        }
+
+
 def test_accounts_mode_put_requires_existing_account(db_uri: str, tmp_path: Path) -> None:
     provider = _AccountsHeaderProvider()
-    app, _, _, _ = _app(db_uri, tmp_path, provider=provider)
+    app, prefs, _, _ = _app(db_uri, tmp_path, provider=provider)
     provider._source = "accounts"
+    SqlAlchemyAccountStore(f"sqlite:///{tmp_path / 'prefs.db'}").create_user_with_password(
+        ALICE, "test-password-hash"
+    )
     with TestClient(app) as client:
-        headers = {"x-test-user": "ghost@example.com"}
-        assert client.get("/v1/me/test-notices", headers=headers).json() == {
+        headers = {"x-test-user": ALICE}
+        saved = client.put(
+            "/v1/me/test-notices",
+            headers=headers,
+            json={"v": 1, "environments": {"fn": "off"}},
+        )
+        assert saved.status_code == 200, saved.text
+        assert prefs.read_test_notices(ALICE)[0] == {"v": 1, "environments": {"fn": "off"}}
+
+        ghost_headers = {"x-test-user": "ghost@example.com"}
+        assert client.get("/v1/me/test-notices", headers=ghost_headers).json() == {
             "v": 1,
             "environments": {},
         }
         refused = client.put(
             "/v1/me/test-notices",
-            headers=headers,
+            headers=ghost_headers,
             json={"v": 1, "environments": {"fn": "off"}},
         )
         assert refused.status_code == 401
+
+
+async def test_route_policy_uses_real_preferences_row(
+    db_uri: str, tmp_path: Path, monkeypatch: Any
+) -> None:
+    app, prefs, hosts, _ = _app(db_uri, tmp_path, notices=None)
+    hosts.upsert_on_connect(HOST_A, "laptop", ALICE)
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation(title="session")
+    posts: list[str] = []
+
+    async def true_state(_session: Any, **_kwargs: Any) -> tuple[str, bool | None]:
+        return "idle", True
+
+    async def post_event(_request: Any, session_id: str, _event: Any, **_kwargs: Any) -> None:
+        posts.append(session_id)
+
+    notices = TestRunNotices(
+        conversation_store=store,
+        owner_for=lambda _conv: ALICE,
+        owns_parent=lambda _parent: True,
+        true_state=true_state,
+        post_event=post_event,
+        prefs_store=prefs,
+    )
+    app.state.test_run_notices = notices
+    finished = datetime.now(UTC) - timedelta(minutes=1)
+    expires = finished + timedelta(hours=1)
+    headers = {"x-test-user": ALICE}
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            saved = await client.put(
+                "/v1/me/test-notices",
+                headers=headers,
+                json={"v": 1, "environments": {"fn": "all"}},
+            )
+            assert saved.status_code == 200
+            posted = await client.post(
+                f"/v1/hosts/{HOST_A}/test-results",
+                headers=headers,
+                json={
+                    "results": [
+                        _result(
+                            "passed-run",
+                            session=session.id,
+                            conclusion="passed",
+                            failed_count=0,
+                            failed_first=[],
+                            finished_at=finished.isoformat(),
+                            expires_at=expires.isoformat(),
+                        )
+                    ]
+                },
+            )
+            assert posted.status_code == 200
+            assert posted.json() == {"consumed": []}
+            await notices.tick(app)
+            await asyncio.gather(*list(notices._tasks.values()))
+            assert posts == [session.id]
+
+            off = await client.put(
+                "/v1/me/test-notices",
+                headers=headers,
+                json={"v": 1, "environments": {"fn": "off"}},
+            )
+            assert off.status_code == 200
+            refused = await client.post(
+                f"/v1/hosts/{HOST_A}/test-results",
+                headers=headers,
+                json={
+                    "results": [
+                        _result(
+                            "failed-run",
+                            session=session.id,
+                            finished_at=finished.isoformat(),
+                            expires_at=expires.isoformat(),
+                        )
+                    ]
+                },
+            )
+            assert refused.status_code == 200
+            assert refused.json() == {"consumed": ["failed-run"]}
+            assert posts == [session.id]
+
+            monkeypatch.setattr(prefs, "read_test_notices", lambda _user: (None, True))
+            fallback = await client.post(
+                f"/v1/hosts/{HOST_A}/test-results",
+                headers=headers,
+                json={
+                    "results": [
+                        _result(
+                            "fallback-run",
+                            session=session.id,
+                            finished_at=finished.isoformat(),
+                            expires_at=expires.isoformat(),
+                        )
+                    ]
+                },
+            )
+            assert fallback.status_code == 200
+            assert fallback.json() == {"consumed": []}
+            await notices.tick(app)
+            await asyncio.gather(*list(notices._tasks.values()))
+            assert posts == [session.id, session.id]
+    finally:
+        await notices.shutdown()

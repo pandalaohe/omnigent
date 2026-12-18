@@ -26,7 +26,6 @@ from omnigent.util.session_lifecycle import is_session_closed
 _logger = logging.getLogger(__name__)
 
 TestNoticePolicy = Literal["failures", "all", "off"]
-NOTICE_KEY = "test_notices"
 _MAX_ENVIRONMENTS = 32
 _MAX_PENDING = 1000
 _MAX_DELIVERED = 5000
@@ -69,33 +68,40 @@ def should_notify(result: RunResult, policy: TestNoticePolicy) -> bool:
     return result.conclusion in ("failed", "incomplete")
 
 
+def _plain(value: str) -> str:
+    return "".join(character if character.isprintable() else " " for character in value).strip()
+
+
 def notice_text(result: RunResult, *, include_preexisting_info: bool) -> str:
     """Render the one-line runtime notice for a finished run."""
     if result.conclusion == "failed":
         total = f" of {result.total}" if result.total is not None else ""
         phrase = f"failed — {result.failed_count}{total} failed"
         if result.failed_first:
-            phrase += f": {', '.join(result.failed_first)}"
+            phrase += f": {', '.join(_plain(name) for name in result.failed_first)}"
     elif result.conclusion == "incomplete":
         phrase = "did not finish"
     elif result.conclusion == "passed":
         phrase = "passed"
     else:
         phrase = "only failures that also fail on base"
-    parts = [
-        f"[System: test run finished] {result.label} on {result.environment_label}: {phrase}."
-    ]
+    headline = (
+        f"[System: test run finished] {_plain(result.label)} on "
+        f"{_plain(result.environment_label)}: {phrase}."
+    )
+    parts = [headline]
     if result.task:
-        parts.append(f"Task {result.task}.")
+        parts.append(f"Task {_plain(result.task)}.")
     if result.record:
-        parts.append(f"Record: {result.record}.")
+        parts.append(f"Record: {_plain(result.record)}.")
     if (
         include_preexisting_info
         and result.conclusion != "preexisting"
         and result.preexisting_first
     ):
-        parts.append(f"Also failing on base: {', '.join(result.preexisting_first)}.")
-    parts.append(f"Run {result.run}.")
+        preexisting = ", ".join(_plain(name) for name in result.preexisting_first)
+        parts.append(f"Also failing on base: {preexisting}.")
+    parts.append(f"Run {_plain(result.run)}.")
     return " ".join(parts)[:2000]
 
 

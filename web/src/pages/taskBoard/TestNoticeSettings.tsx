@@ -12,6 +12,7 @@ export function TestNoticeSettings() {
   const [saved, setSaved] = useState<Record<string, TestNoticePolicy>>({});
   const [environments, setEnvironments] = useState<TestEnvironment[]>([]);
   const [loaded, setLoaded] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
@@ -24,8 +25,10 @@ export function TestNoticeSettings() {
         if (notices.status === "fulfilled") {
           setSaved(notices.value.environments);
         } else {
+          setLoadFailed(true);
           setError(t("testNotices.loadFailed"));
         }
+        // Environment snapshots are only a label source; saved keys still render on failure.
         if (environmentResult.status === "fulfilled") {
           setEnvironments(environmentResult.value);
         }
@@ -93,7 +96,7 @@ export function TestNoticeSettings() {
             <div className="tb-setting-control">
               <select
                 {...settingsControlProps(TEST_NOTICE_ENTRY, "environment", { runtime: row.label })}
-                disabled={busy || error === t("testNotices.loadFailed")}
+                disabled={busy || loadFailed}
                 value={saved[row.id] ?? "failures"}
                 onChange={(event) =>
                   void changePolicy(row.id, event.target.value as TestNoticePolicy)

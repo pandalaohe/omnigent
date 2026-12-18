@@ -67,8 +67,12 @@ def env(db_uri: str):
     clock = SimpleNamespace(now=NOW.timestamp(), state="idle", online=True, result={}, error=None)
     posts: list[tuple[str, str, str | None]] = []
     owns = {"value": True}
+    state_calls: list[tuple[str, dict[str, Any]]] = []
 
     async def true_state(session: Any, **kwargs: Any) -> tuple[str, bool | None]:
+        state_calls.append((session.id, dict(kwargs)))
+        if session.parent_conversation_id and kwargs.get("receiver") is not True:
+            return "steerable", clock.online
         return clock.state, clock.online
 
     async def post_event(request: Any, session_id: str, event: Any, **kwargs: Any) -> Any:
@@ -88,9 +92,18 @@ def env(db_uri: str):
     )
 
     def create(
-        *, title: str = "session", labels: dict[str, str] | None = None, owner: str = OWNER
+        *,
+        title: str = "session",
+        labels: dict[str, str] | None = None,
+        owner: str = OWNER,
+        parent_conversation_id: str | None = None,
     ):
-        conv = store.create_conversation(title=title, labels=labels)
+        conv = store.create_conversation(
+            title=title,
+            labels=labels,
+            parent_conversation_id=parent_conversation_id,
+            kind="sub_agent" if parent_conversation_id else "default",
+        )
         owners[conv.id] = owner
         return conv
 
@@ -101,6 +114,7 @@ def env(db_uri: str):
         clock=clock,
         posts=posts,
         owns=owns,
+        state_calls=state_calls,
         notices=notices,
         create=create,
     )
@@ -159,6 +173,26 @@ def test_should_notify_policies_and_text():
         include_preexisting_info=True,
     )
     assert "only failures that also fail on base" in only_base
+
+
+def test_notice_text_flattens_control_characters():
+    text = notice_text(
+        _result(
+            label="line1\nline2",
+            environment_label="Host\tA",
+            task="T261212-ABC-001\ninjected",
+            record="/tmp/re\nport.json",
+            failed_first=["tests/test_a.py::test_one\x1b[31mfake"],
+            run="run\n1",
+        ),
+        include_preexisting_info=True,
+    )
+    assert "\n" not in text
+    assert "\t" not in text
+    assert "\x1b" not in text
+    assert "line1 line2" in text
+    assert "Host A" in text
+    assert "test_one [31mfake" in text
 
 
 async def test_default_policy_notifies_failures_only(env):
@@ -261,10 +295,13 @@ async def test_duplicate_posts_and_republish_after_delivery(env):
     assert len(env.posts) == 2
 
 
-async def test_successor_receives_when_old_session_moved(env):
+@pytest.mark.parametrize("archived", [False, True])
+async def test_successor_receives_when_old_session_moved(env, archived: bool):
     old = env.create(title="old")
     new = env.create(title="new")
     env.store.set_labels(old.id, {SUCCEEDED_BY_LABEL_KEY: new.id})
+    if archived:
+        env.store.update_conversation(old.id, archived=True)
     assert await _receive(env, _result(session=old.id, run="moved")) == []
     assert [post[0] for post in env.posts] == [new.id]
 
@@ -317,17 +354,20 @@ async def test_unavailable_target_is_terminal(env, kind: str):
     assert await _receive(env, result) == ["gone"]
 
 
-async def test_busy_session_defers_and_retries_after_idle(env):
-    session = env.create()
-    result = _result(session=session.id, run="busy")
-    env.clock.state = "busy"
+async def test_busy_child_defers_until_first_idle_tick(env):
+    parent = env.create(title="parent")
+    child = env.create(title="child", parent_conversation_id=parent.id)
+    result = _result(session=child.id, run="busy")
+    env.clock.state = "running"
     assert await _receive(env, result) == []
     assert env.posts == []
+    assert env.state_calls
+    assert all(call[1].get("receiver") is True for call in env.state_calls)
     await _tick(env)
     assert env.posts == []
-    env.clock.state = "steerable"
+    env.clock.state = "idle"
     await _tick(env)
-    assert len(env.posts) == 1
+    assert [post[0] for post in env.posts] == [child.id]
     assert await _receive(env, result) == ["busy"]
 
 
@@ -335,6 +375,15 @@ async def test_owner_mismatch_is_dropped(env):
     session = env.create(owner="bob@example.com")
     result = _result(session=session.id, run="foreign")
     assert await _receive(env, result) == ["foreign"]
+    assert env.posts == []
+
+
+async def test_successor_owner_mismatch_is_dropped(env):
+    old = env.create(title="old")
+    new = env.create(title="new", owner="bob@example.com")
+    env.store.set_labels(old.id, {SUCCEEDED_BY_LABEL_KEY: new.id})
+    result = _result(session=old.id, run="foreign-successor")
+    assert await _receive(env, result) == ["foreign-successor"]
     assert env.posts == []
 
 
