@@ -39,7 +39,7 @@ export function SubagentActivityMessage({ data, noticeCount, createdAtS }: Activ
       <span aria-hidden="true" className="min-w-0 flex-1 border-t border-dashed border-border" />
       <div className="flex min-w-0 max-w-[85%] items-center gap-1.5 rounded-full border border-transparent px-3 py-1 text-center transition-colors hover:border-border focus-within:border-border">
         <BotIcon aria-hidden="true" className="size-4 shrink-0" />
-        <span className="min-w-0 break-words">
+        <span className="min-w-0 break-words wrap-anywhere">
           {label}{" "}
           <Link
             to={to}

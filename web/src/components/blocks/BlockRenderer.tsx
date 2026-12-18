@@ -823,7 +823,7 @@ function TurnWorkedFold({
       key="turn-worked-fold"
       open={shownOpen}
       onOpenChange={onShownOpenChange}
-      className="group/turn-fold not-prose w-full"
+      className="group/turn-fold not-prose w-full min-w-0 max-w-full"
       data-testid="turn-worked-fold"
     >
       <div
@@ -850,11 +850,13 @@ function TurnWorkedFold({
           height animation. */}
       <CollapsibleContent
         className={cn(
-          "turn-fold-content",
+          "turn-fold-content min-w-0 max-w-full",
           (userOpened || findRevealed) && "turn-fold-content-instant",
         )}
       >
-        <div className={cn("relative flex flex-col", inPlace ? "gap-1.5" : "gap-1 pt-2 pl-4")}>
+        <div
+          className={cn("relative flex min-w-0 flex-col", inPlace ? "gap-1.5" : "gap-1 pt-2 pl-4")}
+        >
           {!inPlace && (
             <span
               aria-hidden

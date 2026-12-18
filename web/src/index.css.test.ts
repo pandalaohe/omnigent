@@ -2048,3 +2048,24 @@ describe("space Create session dimming", () => {
     sidebar.remove();
   });
 });
+
+describe("index.css horizontal overflow containment rules", () => {
+  it("keeps non-Streamdown pre and table elements inside transcript and alert surfaces self-scrolling", () => {
+    const preRule = cssBlocks.find(
+      ([block]) =>
+        block.includes(".chat-conversation-content") &&
+        block.includes("pre:not([data-streamdown=") &&
+        /overflow-x:\s*auto/.test(block),
+    )?.[0];
+    const tableRule = cssBlocks.find(
+      ([block]) =>
+        block.includes(".chat-conversation-content") &&
+        block.includes("table:not([data-streamdown=") &&
+        /overflow-x:\s*auto/.test(block),
+    )?.[0];
+    expect(preRule).toBeDefined();
+    expect(preRule).toContain("max-width: 100%");
+    expect(tableRule).toBeDefined();
+    expect(tableRule).toContain("max-width: 100%");
+  });
+});

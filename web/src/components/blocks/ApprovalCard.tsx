@@ -289,19 +289,23 @@ function ElicitationSourceLine({
   return (
     <p
       data-testid="approval-card-source"
-      className="flex flex-wrap items-baseline gap-x-1.5 text-sm text-muted-foreground"
+      className="flex min-w-0 max-w-full flex-wrap items-baseline gap-x-1.5 text-sm text-muted-foreground wrap-anywhere"
     >
-      <span>From child session {source.label}</span>
+      <span className="min-w-0 max-w-full">From child session {source.label}</span>
       {provenance.map((part) => (
-        <span key={part} title={fullName ? `${source.agent ?? ""} @ ${fullName}` : undefined}>
+        <span
+          key={part}
+          className="min-w-0 max-w-full"
+          title={fullName ? `${source.agent ?? ""} @ ${fullName}` : undefined}
+        >
           · {part}
           {fullName && <span className="sr-only"> (host {fullName})</span>}
         </span>
       ))}
       {source.cwd && (
-        <span>
+        <span className="min-w-0 max-w-full">
           ·{" "}
-          <code className="font-mono" title={source.cwd}>
+          <code className="font-mono wrap-anywhere" title={source.cwd}>
             {source.cwd}
           </code>
         </span>
@@ -445,7 +449,10 @@ function SubagentRequesterLine({ sessionId, ancestorSessionId }: SubagentRequest
     </Link>
   );
   return (
-    <span data-testid="approval-card-requester" className="text-sm">
+    <span
+      data-testid="approval-card-requester"
+      className="min-w-0 max-w-full wrap-anywhere text-sm"
+    >
       {label ? <>Requested by sub-agent {link}</> : <>Requested by a {link}</>}
     </span>
   );
@@ -1081,7 +1088,10 @@ export function ApprovalCard({
         <Button
           size="sm"
           variant="outline"
-          className={MOBILE_CHOICE_CLASS}
+          className={cn(
+            "max-w-full whitespace-normal wrap-anywhere text-left",
+            MOBILE_CHOICE_CLASS,
+          )}
           onClick={submitRemember}
           title={rememberTitle}
           data-testid="approval-card-remember"
@@ -1168,9 +1178,11 @@ export function ApprovalCard({
         data-state={nativeDelivery.state}
         className={cn("flex flex-col gap-2", className)}
       >
-        <AlertTitle className="flex items-center gap-2 text-ui max-md:flex-wrap max-md:gap-y-0.5">
+        <AlertTitle className="flex min-w-0 flex-wrap items-center gap-2 gap-y-0.5 text-ui [&>svg]:shrink-0">
           <ClockIcon className="size-4 text-muted-foreground" />
-          {unconfirmed ? "Approval delivery unconfirmed" : "Waiting for Kiro to confirm"}
+          <span className="min-w-0 wrap-anywhere">
+            {unconfirmed ? "Approval delivery unconfirmed" : "Waiting for Kiro to confirm"}
+          </span>
         </AlertTitle>
         <AlertDescription className="flex flex-col gap-2 text-sm">
           {requesterLine}
@@ -1180,7 +1192,7 @@ export function ApprovalCard({
               : "This request stays pending until Kiro confirms your decision."}
           </span>
           {formattedPreview && (
-            <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words">
+            <pre className="max-h-64 max-w-full min-w-0 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words wrap-anywhere">
               {formattedPreview}
             </pre>
           )}
@@ -1346,10 +1358,14 @@ export function ApprovalCard({
         data-state="responded"
         className={cn("flex flex-col gap-1 border-muted", className)}
       >
-        <AlertTitle className="flex items-center gap-2 text-ui max-md:flex-wrap max-md:gap-y-0.5">
+        <AlertTitle className="flex min-w-0 flex-wrap items-center gap-2 gap-y-0.5 text-ui [&>svg]:shrink-0">
           {icon}
-          {label}
-          {policyLabel && <span className="text-muted-foreground text-sm">· {policyLabel}</span>}
+          <span className="min-w-0 wrap-anywhere">{label}</span>
+          {policyLabel && (
+            <span className="min-w-0 wrap-anywhere text-muted-foreground text-sm">
+              · {policyLabel}
+            </span>
+          )}
         </AlertTitle>
         {answerer?.reason && (
           <p className="break-words whitespace-pre-wrap text-sm">{answerer.reason}</p>
@@ -1363,13 +1379,13 @@ export function ApprovalCard({
             {isCodexCommandApproval ? (
               <>
                 {codexCommand.reason && <span>{codexCommand.reason}</span>}
-                <pre className="max-h-64 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap">
+                <pre className="max-h-64 max-w-full min-w-0 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap wrap-anywhere">
                   {codexCommand.command}
                 </pre>
                 {codexCommand.cwd && (
-                  <span>
+                  <span className="min-w-0 wrap-anywhere">
                     <span className="text-muted-foreground">cwd: </span>
-                    <code className="rounded bg-muted px-1 py-0.5 font-mono text-sm">
+                    <code className="rounded bg-muted px-1 py-0.5 font-mono text-sm wrap-anywhere">
                       {codexCommand.cwd}
                     </code>
                   </span>
@@ -1649,7 +1665,7 @@ export function ApprovalCard({
           <span className="break-words whitespace-pre-wrap">{reviewerReason}</span>
         </div>
       )}
-      <AlertTitle className="flex items-center gap-2 text-ui max-md:flex-wrap max-md:gap-y-0.5">
+      <AlertTitle className="flex min-w-0 flex-wrap items-center gap-2 gap-y-0.5 text-ui [&>svg]:shrink-0">
         {isCodexCommandApproval ? (
           <TerminalIcon className="size-4 text-yellow-600 dark:text-yellow-400" />
         ) : isExitPlanMode ? (
@@ -1657,22 +1673,26 @@ export function ApprovalCard({
         ) : (
           <MessageCircleQuestionMark className="size-4 text-yellow-600 dark:text-yellow-400" />
         )}
-        {isTerminalAccess
-          ? "Root terminal access"
-          : isCodexCommandApproval
-            ? "Command approval"
-            : isExitPlanMode
-              ? "Plan review"
-              : isAskUserQuestion
-                ? askUserQuestionTitle
-                : isMultiChoice
-                  ? "Choose an option"
-                  : "Approval required"}
+        <span className="min-w-0 wrap-anywhere">
+          {isTerminalAccess
+            ? "Root terminal access"
+            : isCodexCommandApproval
+              ? "Command approval"
+              : isExitPlanMode
+                ? "Plan review"
+                : isAskUserQuestion
+                  ? askUserQuestionTitle
+                  : isMultiChoice
+                    ? "Choose an option"
+                    : "Approval required"}
+        </span>
         {policyLabel && !isAskUserQuestion && !isExitPlanMode && (
-          <span className="text-muted-foreground text-sm">· {policyLabel}</span>
+          <span className="min-w-0 wrap-anywhere text-muted-foreground text-sm">
+            · {policyLabel}
+          </span>
         )}
         {showPhase && !isMultiChoice && !isAskUserQuestion && !isExitPlanMode && (
-          <span className="text-muted-foreground text-sm">({phase})</span>
+          <span className="min-w-0 wrap-anywhere text-muted-foreground text-sm">({phase})</span>
         )}
         {asyncKind && (
           <span
@@ -1729,13 +1749,15 @@ export function ApprovalCard({
           <>
             <span>Codex wants to run this command.</span>
             {codexCommand.reason && <span className="text-foreground">{codexCommand.reason}</span>}
-            <pre className="max-h-64 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap">
+            <pre className="max-h-64 max-w-full min-w-0 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap wrap-anywhere">
               {codexCommand.command}
             </pre>
             {codexCommand.cwd && (
-              <span className="text-sm">
+              <span className="min-w-0 text-sm wrap-anywhere">
                 cwd:{" "}
-                <code className="rounded bg-muted px-1 py-0.5 font-mono">{codexCommand.cwd}</code>
+                <code className="rounded bg-muted px-1 py-0.5 font-mono wrap-anywhere">
+                  {codexCommand.cwd}
+                </code>
               </span>
             )}
             {codexCommandButtons}
@@ -1745,7 +1767,7 @@ export function ApprovalCard({
             <ElicitationMessage message={message} className="whitespace-pre-line" />
             {terminalAccess && (
               <dl
-                className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm"
+                className="grid min-w-0 max-w-full grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-sm"
                 data-testid="terminal-access-details"
               >
                 <dt>Host</dt>
@@ -1776,7 +1798,7 @@ export function ApprovalCard({
               </span>
             )}
             {formattedPreview && (
-              <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words">
+              <pre className="max-h-64 max-w-full min-w-0 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words wrap-anywhere">
                 {formattedPreview}
               </pre>
             )}
@@ -1827,7 +1849,10 @@ export function ApprovalCard({
                     key={optLabel}
                     size="sm"
                     variant="outline"
-                    className={MOBILE_CHOICE_CLASS}
+                    className={cn(
+                      "max-w-full whitespace-normal wrap-anywhere text-left",
+                      MOBILE_CHOICE_CLASS,
+                    )}
                     onClick={() => submitOption(optLabel)}
                   >
                     {optLabel}

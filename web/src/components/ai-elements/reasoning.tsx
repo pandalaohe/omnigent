@@ -88,7 +88,7 @@ export const Reasoning = memo(
     return (
       <ReasoningContext.Provider value={contextValue}>
         <Collapsible
-          className={cn("not-prose", className)}
+          className={cn("not-prose w-full min-w-0 max-w-full", className)}
           // Radix locks interaction when disabled — keeps the header from
           // being clickable / focusable when there's nothing to reveal.
           disabled={!expandable}
@@ -155,7 +155,7 @@ export const ReasoningTrigger = memo(
       return (
         <div
           className={cn(
-            "flex w-full items-center gap-1.5 py-0.5 text-left text-muted-foreground text-sm",
+            "flex w-full min-w-0 items-center gap-1.5 py-0.5 text-left text-muted-foreground text-sm",
             className,
           )}
         >
@@ -167,7 +167,7 @@ export const ReasoningTrigger = memo(
     return (
       <CollapsibleTrigger
         className={cn(
-          "flex w-full cursor-pointer items-center gap-1.5 py-0.5 text-left text-muted-foreground text-sm transition-colors hover:text-foreground",
+          "flex w-full min-w-0 cursor-pointer items-center gap-1.5 py-0.5 text-left text-muted-foreground text-sm transition-colors hover:text-foreground",
           className,
         )}
         {...props}
@@ -195,7 +195,7 @@ export const ReasoningContent = memo(({ className, children, ...props }: Reasoni
   return (
     <CollapsibleContent
       className={cn(
-        "mt-1 ml-2 border-l pl-3 py-1 text-sm",
+        "mt-1 ml-2 min-w-0 max-w-full wrap-anywhere border-l pl-3 py-1 text-sm",
         "data-[state=closed]:fade-out-0 data-[state=closed]:slide-out-to-top-2 data-[state=open]:slide-in-from-top-2 text-muted-foreground outline-none data-[state=closed]:animate-out data-[state=open]:animate-in",
         className,
       )}
@@ -207,6 +207,7 @@ export const ReasoningContent = memo(({ className, children, ...props }: Reasoni
         <Streamdown
           {...MERMAID_STREAMDOWN_PROPS}
           key={themeMode}
+          className="message-markdown min-w-0 max-w-full wrap-anywhere"
           plugins={STREAMDOWN_PLUGINS}
           mermaid={mermaidOptions}
           // Let links open on a plain click (and cmd/ctrl-click in a new tab)

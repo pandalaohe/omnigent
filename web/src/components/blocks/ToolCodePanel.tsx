@@ -25,7 +25,7 @@ export function ToolErrorBox({ children, className }: { children: ReactNode; cla
   return (
     <div
       className={cn(
-        "max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-destructive text-sm",
+        "max-h-60 min-w-0 max-w-full overflow-auto whitespace-pre-wrap break-words wrap-anywhere rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-destructive text-sm",
         className,
       )}
       data-testid="tool-error-box"
