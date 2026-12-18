@@ -18475,7 +18475,7 @@ async def _publish_while_streaming(
     """
     from omnigent.runtime import session_stream
     from tests._helpers.polling import poll_until_async
-    from tests._helpers.timing import budget
+    from tests.budgets import budget
     from tests.server.integration.test_sessions_permissions import _end_stream_via_close
 
     task = asyncio.create_task(client.get(f"/v1/sessions/{session_id}/stream"))
