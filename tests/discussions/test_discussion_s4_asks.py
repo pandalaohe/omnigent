@@ -265,17 +265,22 @@ async def test_s4_ask_answered_by_card_inbox_schema_and_first_wins(tmp_path: Pat
         assert disc_before.status_code == 200
         assert disc_before.json()["open_ask"]["card_elicitation_id"] == eid
 
-        # Answer through the card resolve URL.
+        # Answer through the card resolve URL; forged _meta actor must be replaced by auth user.
         res_card = await client.post(
             f"/v1/sessions/{s_starter}/elicitations/{eid}/resolve",
             headers={"X-Test-User": "alice"},
-            json={"action": "accept", "content": {"choice": "extend_rounds"}},
+            json={
+                "action": "accept",
+                "content": {"choice": "extend_rounds"},
+                "_meta": {"omnigent_discussion_actor": "mallory"},
+            },
         )
         assert res_card.status_code == 202
 
         # Discussion resumed, advanced to round 3, card/open_ask retired, zero model messages.
         disc_after = disc_store.get_discussion(did)
         assert disc_after is not None
+        assert disc_after.extensions[-1]["by"] == "alice"
         assert disc_after.status == DiscussionStatus.RUNNING
         assert disc_after.max_rounds == 3
         assert disc_after.round == 3
@@ -373,9 +378,17 @@ async def test_s4_ask_answered_by_action_retires_card_and_end_supersedes(tmp_pat
             open_ask_hit_limits=["rounds"],
         )
         await coord.tick_discussion(did)
-        ask2_id = disc_store.get_discussion(did).open_ask_id  # type: ignore[union-attr]
+        disc2 = disc_store.get_discussion(did)
+        assert disc2 is not None
+        ask2_id = disc2.open_ask_id
         assert ask2_id is not None
         assert len(pending_elicitations.snapshot_for(s_starter)) == 1
+
+        # Stale-generation _enter_closing CAS conflict must leave the live card intact.
+        conflicted = await coord._enter_closing(disc2, gen=0, reason="stale_cas", now_ms=clock.now)
+        assert conflicted.status == DiscussionStatus.ASKING
+        assert len(pending_elicitations.snapshot_for(s_starter)) == 1
+        assert len(conv_store.list_detached_cards()) == 1
 
         end_resp = await client.post(
             f"/v1/discussions/{did}/actions",
@@ -817,7 +830,7 @@ async def test_s4_summary_routing_starter_toggle_and_fresh_all(tmp_path: Path) -
         summary_to_seats: bool,
         fresh_all: bool,
         auto_close: bool,
-    ) -> tuple[SqlAlchemyConversationStore, str, str, str, str, str]:
+    ) -> tuple[SqlAlchemyDiscussionStore, SqlAlchemyConversationStore, str, str, str, str, str]:
         sub_dir = tmp_path / f"case_{summary_to_seats}_{fresh_all}_{auto_close}"
         sub_dir.mkdir(parents=True, exist_ok=True)
         db_uri = f"sqlite:///{sub_dir / 'test.db'}"
@@ -967,9 +980,24 @@ async def test_s4_summary_routing_starter_toggle_and_fresh_all(tmp_path: Path) -
                                 "text": "Agreed",
                                 "cites": ["E1"],
                                 "excerpt": "PRIVATE_SECRET_EXCERPT_NEVER_INLINE",
+                                "nested": {"full_text": "PRIVATE_SECRET_FULL_TEXT"},
+                            }
+                        ],
+                        "gaps": [
+                            {
+                                "seat": "B",
+                                "reason": "partial",
+                                "excerpt": "PRIVATE_SECRET_EXCERPT_NEVER_INLINE",
                             }
                         ],
                         "follow_ups": [{"title": "Follow up work"}],
+                        "stats": {
+                            "rounds": 1,
+                            "debug": {
+                                "excerpt": "PRIVATE_SECRET_EXCERPT_NEVER_INLINE",
+                                "full_text": "PRIVATE_SECRET_FULL_TEXT",
+                            },
+                        },
                     },
                 )
             await asyncio.wait_for(sub_task, timeout=3.0)
@@ -980,15 +1008,22 @@ async def test_s4_summary_routing_starter_toggle_and_fresh_all(tmp_path: Path) -
 
         assert len(live_events) == 1
         assert live_events[0]["item"]["event_type"] == SUMMARY_EVENT_TYPE
-        return conv_store, did, s_starter, s_a, s_b, s_c
+        live_json = json.dumps(live_events[0])
+        assert "PRIVATE_SECRET_EXCERPT_NEVER_INLINE" not in live_json
+        assert "PRIVATE_SECRET_FULL_TEXT" not in live_json
+        return disc_store, conv_store, did, s_starter, s_a, s_b, s_c
 
     def _uid() -> str:
         return uuid.uuid4().hex
 
-    # Case 1: default summary_to_seats=False -> starter only, no inline excerpt.
-    c1, did1, st1, _a1, b1, c_seat1 = await _run_closing(
+    # Case 1: default summary_to_seats=False -> starter only, no inline excerpt/full_text anywhere.
+    d1, c1, did1, st1, _a1, b1, c_seat1 = await _run_closing(
         summary_to_seats=False, fresh_all=False, auto_close=False
     )
+    disc1 = d1.get_discussion(did1)
+    assert disc1 is not None and disc1.summary is not None
+    assert "PRIVATE_SECRET_EXCERPT_NEVER_INLINE" not in json.dumps(disc1.summary)
+    assert "PRIVATE_SECRET_FULL_TEXT" not in json.dumps(disc1.summary)
     st1_items = [it for it in c1.list_items(st1).data if it.type == "resource_event"]
     assert len(st1_items) == 1
     assert st1_items[0].data.event_type == SUMMARY_EVENT_TYPE  # type: ignore[union-attr]
@@ -997,11 +1032,12 @@ async def test_s4_summary_routing_starter_toggle_and_fresh_all(tmp_path: Path) -
     assert res1 is not None and res1["evidence_ids"] == ["E1"]
     assert res1["record_url"] == f"/v1/discussions/{did1}"
     assert "PRIVATE_SECRET_EXCERPT_NEVER_INLINE" not in json.dumps(res1)
+    assert "PRIVATE_SECRET_FULL_TEXT" not in json.dumps(res1)
     assert c1.list_items(b1).data == []
     assert c1.list_items(c_seat1).data == []
 
     # Case 2: summary_to_seats=True + fresh_all + auto_assembled -> starter + all seats get 1.
-    c2, did2, st2, a2, b2, c_seat2 = await _run_closing(
+    _d2, c2, did2, st2, a2, b2, c_seat2 = await _run_closing(
         summary_to_seats=True, fresh_all=True, auto_close=True
     )
     for sid in (st2, a2, b2, c_seat2):

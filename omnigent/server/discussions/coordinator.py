@@ -23,10 +23,11 @@ from omnigent.server.discussions.asks import (
 )
 from omnigent.server.discussions.evidence import derive_and_save_evidence
 from omnigent.server.discussions.store import SqlAlchemyDiscussionStore
-from omnigent.server.discussions.summary import route_summary_cards
+from omnigent.server.discussions.summary import route_summary_cards, strip_inline_evidence
 from omnigent.server.discussions.types import (
     ALLOWED_ANSWER_CHOICES,
     ArtifactState,
+    AskStatus,
     DeferredTransition,
     DiscussionAskRecord,
     DiscussionContributionRecord,
@@ -87,14 +88,14 @@ def _validate_closing_summary(raw: dict[str, Any], *, ev_ids: list[str]) -> dict
                     f"closing_summary.{field} must be a list",
                     code=ErrorCode.INVALID_INPUT,
                 )
-            out[field] = val
+            out[field] = strip_inline_evidence(val)
     if "stats" in raw and raw["stats"] is not None:
         if not isinstance(raw["stats"], dict):
             raise OmnigentError(
                 "closing_summary.stats must be an object",
                 code=ErrorCode.INVALID_INPUT,
             )
-        out["stats"] = raw["stats"]
+        out["stats"] = strip_inline_evidence(raw["stats"])
     out["evidence_ids"] = list(ev_ids)
     out["auto_assembled"] = False
     try:
@@ -580,7 +581,8 @@ class DiscussionCoordinator:
                 latest_disc = await asyncio.to_thread(self._store.get_discussion, discussion_id)
                 assert latest_ask is not None and latest_disc is not None
                 if (
-                    latest_ask.card_elicitation_id
+                    latest_ask.status != AskStatus.OPEN
+                    and latest_ask.card_elicitation_id
                     and latest_ask.card_elicitation_id != answered_card_elicitation_id
                 ):
                     await self._ask_manager.retire_card(
@@ -647,7 +649,8 @@ class DiscussionCoordinator:
             latest_disc = await asyncio.to_thread(self._store.get_discussion, discussion_id)
             assert latest_ask is not None and latest_disc is not None
             if (
-                latest_ask.card_elicitation_id
+                latest_ask.status != AskStatus.OPEN
+                and latest_ask.card_elicitation_id
                 and latest_ask.card_elicitation_id != answered_card_elicitation_id
             ):
                 await self._ask_manager.retire_card(
@@ -1880,10 +1883,11 @@ class DiscussionCoordinator:
             ensure_obligations=True,
             supersede_open_ask=disc.open_ask_id is not None,
         )
+        if res is None:
+            return (await asyncio.to_thread(self._store.get_discussion, disc.id)) or disc
         if open_card_eid:
-            await self._ask_manager.retire_card(disc.starting_session_id, open_card_eid)
-        updated = res or disc
-        return await self._tick_closing(updated, seats, gen=gen, now_ms=now_ms)
+            await self._ask_manager.retire_card(res.starting_session_id, open_card_eid)
+        return await self._tick_closing(res, seats, gen=gen, now_ms=now_ms)
 
     async def _tick_closing(
         self,

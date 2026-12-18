@@ -23,16 +23,17 @@ _EVIDENCE_ID_RE = re.compile(r"^E[1-9]\d*$")
 _FORBIDDEN_INLINE_EVIDENCE_KEYS = frozenset({"excerpt", "full_text"})
 
 
-def _strip_inline_evidence_fields(entries: Sequence[Any]) -> list[Any]:
-    cleaned: list[Any] = []
-    for entry in entries:
-        if isinstance(entry, Mapping):
-            cleaned.append(
-                {k: v for k, v in entry.items() if k not in _FORBIDDEN_INLINE_EVIDENCE_KEYS}
-            )
-        else:
-            cleaned.append(entry)
-    return cleaned
+def strip_inline_evidence(value: Any) -> Any:
+    """Recursively drop inline ``excerpt`` / ``full_text`` keys from summary payloads."""
+    if isinstance(value, Mapping):
+        return {
+            key: strip_inline_evidence(val)
+            for key, val in value.items()
+            if key not in _FORBIDDEN_INLINE_EVIDENCE_KEYS
+        }
+    if isinstance(value, (list, tuple)):
+        return [strip_inline_evidence(item) for item in value]
+    return value
 
 
 def build_summary_card_payload(
@@ -56,18 +57,14 @@ def build_summary_card_payload(
         "auto_assembled": bool(summary.get("auto_assembled", disc.auto_assembled)),
         "adjourned_at": disc.adjourned_at,
         "record_url": f"/v1/discussions/{disc.id}",
-        "settled_points": _strip_inline_evidence_fields(list(summary.get("settled_points") or ())),
-        "contested_points": _strip_inline_evidence_fields(
-            list(summary.get("contested_points") or ())
-        ),
-        "dissent": _strip_inline_evidence_fields(list(summary.get("dissent") or ())),
-        "open_objections": _strip_inline_evidence_fields(
-            list(summary.get("open_objections") or ())
-        ),
-        "gaps": list(summary.get("gaps") or ()),
+        "settled_points": strip_inline_evidence(list(summary.get("settled_points") or ())),
+        "contested_points": strip_inline_evidence(list(summary.get("contested_points") or ())),
+        "dissent": strip_inline_evidence(list(summary.get("dissent") or ())),
+        "open_objections": strip_inline_evidence(list(summary.get("open_objections") or ())),
+        "gaps": strip_inline_evidence(list(summary.get("gaps") or ())),
         "evidence_ids": ev_ids,
-        "follow_ups": _strip_inline_evidence_fields(list(summary.get("follow_ups") or ())),
-        "stats": dict(summary.get("stats") or {}),
+        "follow_ups": strip_inline_evidence(list(summary.get("follow_ups") or ())),
+        "stats": strip_inline_evidence(dict(summary.get("stats") or {})),
     }
 
 
