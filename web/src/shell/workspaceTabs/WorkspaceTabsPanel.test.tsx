@@ -3308,4 +3308,67 @@ describe("a tab shown as a pane", () => {
     act(() => appPaneTabActions(conversationId)!.close(filesId!));
     await waitFor(() => expect(session.store.findTab(filesId!)).toBeUndefined());
   });
+
+  it("preserves saved successor shell tabs across reload while continuous-chat lineage resolves", async () => {
+    const predId = "conv-rot-reload-pred";
+    const succId = "conv-rot-reload-succ";
+    const savedTab = {
+      id: "tab-saved-shell",
+      place: { kind: "terminal" as const, key: "terminal:terminal_zsh_succ" },
+      binding: { kind: "terminal" as const, key: "terminal:terminal_zsh_succ" },
+      openedBy: "user" as const,
+    };
+    saveWorkspaceTabsSession(predId, {
+      tabs: [savedTab],
+      selectedTabId: savedTab.id,
+      closed: [],
+      timeline: [{ tabId: savedTab.id, place: savedTab.place }],
+      cursor: 0,
+    });
+    const { useTerminals } = await import("@/hooks/useTerminals");
+    const useTerminalsMock = vi.mocked(useTerminals);
+    const prevImpl = useTerminalsMock.getMockImplementation();
+    onTestFinished(() => {
+      useTerminalsMock.mockImplementation(
+        prevImpl ?? (() => ({ terminals: [], isLoading: false, error: null })),
+      );
+    });
+    useTerminalsMock.mockImplementation(
+      (sessionId: string | null) =>
+        ({
+          terminals:
+            sessionId === succId
+              ? [{ id: "terminal_zsh_succ", name: "zsh", session: "succ", running: true }]
+              : [],
+          isLoading: false,
+          isFetching: false,
+          error: null,
+          listCompleteAt: sessionId ? 100 : 0,
+        }) as unknown as ReturnType<typeof UseTerminalsModule.useTerminals>,
+    );
+
+    const view = renderPanels([
+      {
+        conversationId: predId,
+        terminalSessionId: predId,
+        terminalInventoryPending: true,
+        terminalKeys: [],
+      },
+    ]);
+    // Predecessor inventory is empty while lineage is pending; saved successor shell tab survives.
+    const { store } = workspaceTabsSession(predId);
+    expect(store.findTab(savedTab.id)).toBeDefined();
+    expect(store.resourceState(savedTab.id)).toBe("unknown");
+
+    view.rerender([
+      {
+        conversationId: predId,
+        terminalSessionId: succId,
+        terminalInventoryPending: false,
+        terminalKeys: ["terminal:terminal_zsh_succ"],
+      },
+    ]);
+    expect(store.findTab(savedTab.id)).toBeDefined();
+    expect(store.resourceState(savedTab.id)).toBe("live");
+  });
 });

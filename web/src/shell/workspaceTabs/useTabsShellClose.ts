@@ -126,12 +126,12 @@ export function useTabsShellClose({
     [question, settle],
   );
 
-  // A close still asking when the sidebar goes keeps its shell.
+  // A close still asking when the sidebar goes or its owning session switches keeps its shell.
   useEffect(
     () => () => {
       if (pending.current) settle(pending.current, false);
     },
-    [settle],
+    [settle, sessionId],
   );
 
   return { confirmCloseShell, confirmCloseShells, endShell, question, answerQuestion };

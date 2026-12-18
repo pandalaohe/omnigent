@@ -1432,4 +1432,92 @@ describe("useDeleteTerminal", () => {
     });
     expect(shown).toHaveBeenCalledTimes(toasts);
   });
+
+  it("isolates create and delete cache updates to the originating session across rotation", async () => {
+    let resolveCreate: ((response: Response) => void) | null = null;
+    let resolveDelete: ((response: Response) => void) | null = null;
+    fetchMock.mockImplementation((_url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        return new Promise<Response>((resolve) => {
+          resolveCreate = resolve;
+        });
+      }
+      if (init?.method === "DELETE") {
+        return new Promise<Response>((resolve) => {
+          resolveDelete = resolve;
+        });
+      }
+      return Promise.resolve(mockResponse({ data: [] }));
+    });
+    const predTerminal: TerminalInfo = {
+      id: "terminal_zsh_pred",
+      name: "zsh",
+      session: "pred",
+      running: true,
+    };
+    const succTerminal: TerminalInfo = {
+      id: "terminal_zsh_succ",
+      name: "zsh",
+      session: "succ",
+      running: true,
+    };
+    const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    client.setQueryData<TerminalInfo[]>(terminalsQueryKey("conv_pred"), []);
+    client.setQueryData<TerminalInfo[]>(terminalsQueryKey("conv_succ"), [succTerminal]);
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client }, children);
+
+    const createHook = renderHook(({ id }) => useCreateTerminal(id), {
+      initialProps: { id: "conv_pred" },
+      wrapper,
+    });
+    let createPromise!: Promise<TerminalInfo>;
+    act(() => {
+      createPromise = createHook.result.current.mutateAsync("zsh");
+    });
+    await vi.waitFor(() => expect(resolveCreate).not.toBeNull());
+    expect(createHook.result.current.isPending).toBe(true);
+    createHook.rerender({ id: "conv_succ" });
+    expect(createHook.result.current.isPending).toBe(false);
+
+    await act(async () => {
+      resolveCreate!(
+        mockResponse({
+          id: predTerminal.id,
+          metadata: { terminal_name: "zsh", session_key: "pred", running: true },
+        }),
+      );
+      await createPromise;
+    });
+    expect(
+      client.getQueryData<TerminalInfo[]>(terminalsQueryKey("conv_pred"))?.map((t) => t.id),
+    ).toEqual([predTerminal.id]);
+    expect(
+      client.getQueryData<TerminalInfo[]>(terminalsQueryKey("conv_succ"))?.map((t) => t.id),
+    ).toEqual([succTerminal.id]);
+
+    const deleteHook = renderHook(({ id }) => useDeleteTerminal(id), {
+      initialProps: { id: "conv_pred" },
+      wrapper,
+    });
+    // Use an identical terminal id on both sessions to prove cache keying doesn't cross sessions.
+    client.setQueryData<TerminalInfo[]>(terminalsQueryKey("conv_pred"), [succTerminal]);
+    let deletePromise!: Promise<void>;
+    act(() => {
+      deletePromise = deleteHook.result.current.mutateAsync(succTerminal.id);
+    });
+    await vi.waitFor(() => expect(resolveDelete).not.toBeNull());
+    expect(deleteHook.result.current.isPending).toBe(true);
+    deleteHook.rerender({ id: "conv_succ" });
+    expect(deleteHook.result.current.isPending).toBe(false);
+
+    await act(async () => {
+      resolveDelete!(mockResponse({ deleted: true }));
+      await deletePromise;
+    });
+    expect(client.getQueryData<TerminalInfo[]>(terminalsQueryKey("conv_pred"))).toEqual([]);
+    expect(
+      client.getQueryData<TerminalInfo[]>(terminalsQueryKey("conv_succ"))?.map((t) => t.id),
+    ).toEqual([succTerminal.id]);
+  });
 });

@@ -1,6 +1,7 @@
 import { memo } from "react";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { ArchiveLibraryRail } from "@/components/archive/ArchiveLibraryRail";
+import type { SessionLiveness } from "@/hooks/useSessionLiveness";
 import { isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
 import { ContentSearchPanel } from "./ContentSearchPanel";
 import { ExecutionLogsPanel } from "./ExecutionLogsPanel";
@@ -24,6 +25,7 @@ export interface AppShellWorkspacePanelsProps {
   setPanelInitialKey: (key: string | null) => void;
   permissionLevel: number | null;
   terminalPermissionLevel?: number | null;
+  terminalLiveness?: SessionLiveness;
   executionLogsOpen: boolean;
   executionLogsKey: string | null;
   setExecutionLogsKey: (key: string | null) => void;
@@ -70,6 +72,7 @@ export const AppShellWorkspacePanels = memo(function AppShellWorkspacePanels({
   setPanelInitialKey,
   permissionLevel,
   terminalPermissionLevel,
+  terminalLiveness,
   executionLogsOpen,
   executionLogsKey,
   setExecutionLogsKey,
@@ -104,6 +107,7 @@ export const AppShellWorkspacePanels = memo(function AppShellWorkspacePanels({
   const terminalConvId = terminalSessionId ?? conversationId;
   const terminalPermLevel =
     terminalPermissionLevel === undefined ? permissionLevel : terminalPermissionLevel;
+  const canCreateShell = isEditorLevel(terminalPermLevel);
   return (
     <>
       {/* Push panels — flex siblings to main, animate width. Only one is open at a time.
@@ -111,6 +115,7 @@ export const AppShellWorkspacePanels = memo(function AppShellWorkspacePanels({
           (via MainTerminalView in ChatPage) and never mount the drawer. */}
       {terminalConvId && !terminalFirst && (
         <TerminalsPanel
+          key={terminalConvId}
           open={panelOpen}
           conversationId={terminalConvId}
           initialTerminalKey={panelInitialKey}
@@ -120,6 +125,8 @@ export const AppShellWorkspacePanels = memo(function AppShellWorkspacePanels({
           // Non-owners attach read-only: a shared PTY can't attribute
           // input per-user, so only the owner may type (server-enforced).
           readOnly={!isOwnerLevel(terminalPermLevel)}
+          canCreate={canCreateShell}
+          liveness={terminalLiveness}
           onClose={() => setPanelInitialKey(null)}
         />
       )}
@@ -175,9 +182,12 @@ export const AppShellWorkspacePanels = memo(function AppShellWorkspacePanels({
           testId="shells-panel-drawer"
         >
           <InlineTerminalsSection
+            key={terminalConvId}
             conversationId={terminalConvId}
             onExpand={openTerminalsPanel}
-            canClose={isEditorLevel(terminalPermLevel)}
+            canClose={canCreateShell}
+            canCreate={canCreateShell}
+            liveness={terminalLiveness}
             // Mobile has no tab strip "+" menu, so the drawer carries
             // the "+ New shell" create row.
             showNewShell

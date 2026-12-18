@@ -340,6 +340,7 @@ function NewTabMenu({
   onCreateStart,
   onCreateError,
   liveness,
+  canEdit = true,
   menuAlign,
 }: {
   conversationId: string;
@@ -365,6 +366,8 @@ function NewTabMenu({
   /** Open session's derived liveness — drives the "Shell" item's connect
    *  affordance. Absent is treated as ready. */
   liveness?: SessionLiveness;
+  /** Whether the caller holds edit access to open a new shell. */
+  canEdit?: boolean;
   /** Menu edge to line up with the trigger: "end" once "+" sits at the right edge. */
   menuAlign: "start" | "end";
 }) {
@@ -380,9 +383,9 @@ function NewTabMenu({
     setMenuOpen(open);
   };
   // Shell access mirrors NewTerminalButton's gate: the agent's spec must
-  // declare a non-empty ``terminals:`` block.
+  // declare a non-empty ``terminals:`` block, and creation requires edit access.
   const declaredTerminals = agent?.terminals ?? [];
-  const canOpenShell = declaredTerminals.length > 0;
+  const canOpenShell = canEdit && declaredTerminals.length > 0;
   if (
     !canOpenShell &&
     !onOpenBrowser &&
@@ -2056,6 +2059,7 @@ function WorkspacePanelImpl({
       onCreateStart={onShellCreateStart}
       onCreateError={onShellCreateFailed}
       liveness={terminalLive}
+      canEdit={isEditorLevel(terminalPermLevel)}
       menuAlign={menuAlign}
     />
   );
@@ -2440,7 +2444,7 @@ function WorkspacePanelImpl({
           : undefined;
       if (terminalShown && selectedTerminalKey !== null) {
         // Viewers can't close shells; the tab shows no close button for them either.
-        if (!isEditorLevel(permissionLevel)) return true;
+        if (!isEditorLevel(terminalPermLevel)) return true;
         // A terminal already closing gets no second request.
         if (!closingTerminalKeys.includes(selectedTerminalKey)) closeTerminal(selectedTerminalKey);
       } else if (selectedFilePath !== null) {

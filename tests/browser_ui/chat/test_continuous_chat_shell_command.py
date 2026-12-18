@@ -9,9 +9,9 @@ from contextlib import ExitStack, contextmanager
 from urllib.parse import urlparse
 
 import pytest
-from playwright.sync_api import Page, Route, WebSocketRoute, expect
+from playwright.sync_api import Page, Request, Route, WebSocketRoute, expect
 
-from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
 from tests.browser_ui.chat.session_contract import (
     chat_session_handle,
     list_payload,
@@ -71,8 +71,20 @@ def test_rotated_continuous_chat_shell_command_targets_successor(
 
         pred.agent_id = "pred-agent"
         succ.agent_id = "succ-agent"
-        pred.update_session(permission_level=LEVEL_OWNER)
-        succ.update_session(permission_level=LEVEL_OWNER)
+        pred.update_session(
+            permission_level=LEVEL_READ,
+            host_id="host-pred",
+            runner_online=False,
+            host_online=False,
+        )
+        succ.update_session(
+            permission_level=LEVEL_OWNER,
+            host_id="host-succ",
+            runner_online=False,
+            host_online=False,
+        )
+        pred.set_health(runner_online=False, host_online=False)
+        succ.set_health(runner_online=True, host_online=True)
         pred.set_items(
             [
                 message_item(
@@ -94,7 +106,7 @@ def test_rotated_continuous_chat_shell_command_targets_successor(
             ]
         )
 
-        pred_agent = _agent_payload(pred.agent_id, [])
+        pred_agent = _agent_payload(pred.agent_id, ["bash"])
         succ_agent = _agent_payload(succ.agent_id, ["zsh"])
 
         browser_contract.json(
@@ -135,13 +147,25 @@ def test_rotated_continuous_chat_shell_command_targets_successor(
             lambda _req: list_payload([pred.session_snapshot(), succ.session_snapshot()]),
         )
         browser_contract.json(
-            "/health",
-            {
-                "sessions": {
-                    pred.session_id: {"runner_online": True, "host_online": True},
-                    succ.session_id: {"runner_online": True, "host_online": True},
-                }
-            },
+            re.compile(
+                rf"^{re.escape(browser_contract.base_url)}/v1/hosts/[^/]+/worktrees(?:\?.*)?$"
+            ),
+            list_payload([]),
+        )
+        health_urls: list[str] = []
+
+        def handle_health(req: Request) -> dict[str, object]:
+            health_urls.append(req.url)
+            sessions: dict[str, object] = {}
+            if pred.session_id in req.url or "session_ids=" not in req.url:
+                sessions[pred.session_id] = {"runner_online": False, "host_online": False}
+            if succ.session_id in req.url:
+                sessions[succ.session_id] = {"runner_online": True, "host_online": True}
+            return {"sessions": sessions}
+
+        browser_contract.json(
+            re.compile(rf"^{re.escape(browser_contract.base_url)}/health(?:\?.*)?$"),
+            handle_health,
         )
 
         rotated = False
@@ -278,7 +302,7 @@ def test_rotated_continuous_chat_shell_command_targets_successor(
         expect(page.get_by_text("echo from-predecessor")).to_be_visible(timeout=20_000)
         pred.wait_for_stream()
 
-        # Before rotation, predecessor has no shells declared so Open in a new shell is absent.
+        # Before rotation, predecessor is read-only/offline so shell launch stays hidden.
         expect(page.get_by_role("button", name="Open in a new shell", exact=True)).to_have_count(0)
 
         # Rotate continuous chat from pred -> succ while keeping URL on /c/pred-session.
@@ -316,6 +340,7 @@ def test_rotated_continuous_chat_shell_command_targets_successor(
         assert pred_ws_attaches == []
         assert len(succ_terminal_posts) == 1
         assert succ_terminal_posts[0].get("terminal") == "zsh"
+        assert any(succ.session_id in url for url in health_urls)
         assert len(succ_ws_attaches) == 1
         assert urlparse(page.url).path == f"/c/{pred.session_id}"
 

@@ -429,6 +429,7 @@ export function useCreateTerminal(conversationId: string) {
     );
   };
   const mutation = useMutation({
+    mutationKey: ["terminals", "create", conversationId],
     mutationFn: (request: string | TerminalCreateRequest) =>
       typeof request === "string"
         ? createTerminal(conversationId, request)
@@ -621,6 +622,7 @@ export function useDeleteTerminal(
 ) {
   const queryClient = useQueryClient();
   return useMutation({
+    mutationKey: ["terminals", "delete", conversationId],
     // A shell still being created has nothing to DELETE yet: its launch
     // deletes it once the create returns.
     mutationFn: async (terminalId: string) => {

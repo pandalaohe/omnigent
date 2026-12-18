@@ -1389,7 +1389,7 @@ function TabsShellProbe() {
 describe("continuous-chat shell rotation with workspace_sidebar_v2", () => {
   it("targets the live successor for shell creation, drafts, and tabs-host props", async () => {
     onTestFinished(() => {
-      useChatStore.setState({ continuousRoute: null });
+      useChatStore.setState({ continuousRoute: null, continuousRoutePendingId: null });
       vi.mocked(useSessionAgent).mockReturnValue({ data: undefined } as ReturnType<
         typeof useSessionAgent
       >);
@@ -1452,16 +1452,31 @@ describe("continuous-chat shell rotation with workspace_sidebar_v2", () => {
       error: null,
     }));
     useChatStore.setState({
-      continuousRoute: { openedId: "conv_pred", activeId: "conv_succ" },
+      continuousRoutePendingId: "conv_pred",
     });
 
     renderShell(withFlag(true), "/c/conv_pred");
     await screen.findByTestId("tabs-host");
     expect(tabs.host).toMatchObject({
       conversationId: "conv_pred",
-      terminalSessionId: "conv_succ",
-      terminalPermissionLevel: LEVEL_OWNER,
+      terminalSessionId: "conv_pred",
+      terminalInventoryPending: true,
     });
+
+    act(() => {
+      useChatStore.setState({
+        continuousRoute: { openedId: "conv_pred", activeId: "conv_succ" },
+        continuousRoutePendingId: null,
+      });
+    });
+    await waitFor(() =>
+      expect(tabs.host).toMatchObject({
+        conversationId: "conv_pred",
+        terminalSessionId: "conv_succ",
+        terminalInventoryPending: false,
+        terminalPermissionLevel: LEVEL_OWNER,
+      }),
+    );
 
     fireEvent.click(screen.getByRole("button", { name: "Open rotated tabs shell" }));
     await waitFor(() =>

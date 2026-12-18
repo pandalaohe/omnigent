@@ -7,6 +7,7 @@
 
 import { TerminalIcon, XIcon } from "lucide-react";
 import { useMemo, useState } from "react";
+import type { SessionLiveness } from "@/hooks/useSessionLiveness";
 import {
   inventoryTerminals,
   terminalTabKey,
@@ -38,6 +39,8 @@ interface InlineTerminalsSectionProps {
    *  there's no tab strip, so the drawer stays a usable create entry point. */
   showNewShell?: boolean;
   canClose?: boolean;
+  canCreate?: boolean;
+  liveness?: SessionLiveness;
 }
 
 export function InlineTerminalsSection({
@@ -45,6 +48,8 @@ export function InlineTerminalsSection({
   onExpand,
   showNewShell = false,
   canClose = true,
+  canCreate = canClose,
+  liveness,
 }: InlineTerminalsSectionProps) {
   const { terminals: allTerminals } = useTerminals(conversationId);
   const close = useDeleteTerminal(conversationId);
@@ -67,7 +72,13 @@ export function InlineTerminalsSection({
           there's no tab strip "+" menu. */}
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto py-1">
         {showNewShell && (
-          <NewTerminalButton conversationId={conversationId} onCreated={onExpand} variant="row" />
+          <NewTerminalButton
+            conversationId={conversationId}
+            onCreated={onExpand}
+            variant="row"
+            canCreate={canCreate}
+            liveness={liveness}
+          />
         )}
         {terminals.map((t) => (
           <div key={terminalTabKey(t)} className="flex items-center gap-1">

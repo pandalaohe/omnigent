@@ -400,6 +400,9 @@ function renderWorkspace(
     observeLocation?: boolean;
     registerNavigationGuard?: (guard: FileNavigationGuard) => () => void;
     permissionLevel?: number | null;
+    terminalSessionId?: string;
+    terminalPermissionLevel?: number | null;
+    terminalLiveness?: SessionLiveness;
     rootSessionId?: string | null;
     /** The main session's Chat/Terminal choice; omitted means not terminal-first. */
     mainView?: TerminalFirstView;
@@ -446,6 +449,9 @@ function renderWorkspace(
       <TooltipProvider delayDuration={0}>
         <WorkspacePanel
           conversationId={overrides.conversationId ?? "conv_ws"}
+          terminalSessionId={overrides.terminalSessionId}
+          terminalPermissionLevel={overrides.terminalPermissionLevel}
+          terminalLiveness={overrides.terminalLiveness}
           contained={overrides.contained}
           keyboardTarget={overrides.keyboardTarget}
           width={overrides.width ?? 360}
@@ -2540,6 +2546,20 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     fireEvent.click(shell);
     expect(launch).not.toHaveBeenCalled();
   });
+
+  it("hides shell creation when the rotated successor grants only viewer access", async () => {
+    declaresShell();
+    renderWorkspace({
+      permissionLevel: 4,
+      terminalSessionId: "conv_succ",
+      terminalPermissionLevel: 1,
+      showBrowserTab: true,
+    });
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+    expect(await screen.findByRole("menuitem", { name: "Browser" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: /shell/i })).toBeNull();
+  });
 });
 
 describe("WorkspacePanel maximize", () => {
@@ -3740,6 +3760,33 @@ describe("WorkspacePanel desktop menu commands", () => {
     focusRail();
     close();
     expect(onCloseTerminal).not.toHaveBeenCalled();
+  });
+
+  it("follows rotated successor permission on desktop Close shortcut", () => {
+    const allowed = renderWorkspace({
+      conversationId: "conv_pred",
+      terminalSessionId: "conv_succ",
+      openTerminals: ["terminal:zsh"],
+      selectedTerminalKey: "terminal:zsh",
+      permissionLevel: 1,
+      terminalPermissionLevel: 2,
+    });
+    focusRail();
+    close();
+    expect(allowed.onCloseTerminal).toHaveBeenCalledWith("terminal:zsh", expect.any(Object));
+    cleanup();
+
+    const denied = renderWorkspace({
+      conversationId: "conv_pred",
+      terminalSessionId: "conv_succ",
+      openTerminals: ["terminal:zsh"],
+      selectedTerminalKey: "terminal:zsh",
+      permissionLevel: 2,
+      terminalPermissionLevel: 1,
+    });
+    focusRail();
+    close();
+    expect(denied.onCloseTerminal).not.toHaveBeenCalled();
   });
 
   it("closes the open file tab", () => {

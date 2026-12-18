@@ -182,4 +182,19 @@ describe("unified shell entry", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open shell" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("host unavailable");
   });
+
+  it("hides the entry when canCreate is false", () => {
+    state.shells = ["zsh"];
+    render(<NewTerminalButton conversationId="session" canCreate={false} />);
+    expect(screen.queryByRole("button", { name: "New shell" })).toBeNull();
+  });
+
+  it.each([{ kind: "host_offline", isOwner: true }, { kind: "local_stranded" }] as const)(
+    "disables creation when session liveness is %s",
+    (liveness) => {
+      state.shells = ["zsh"];
+      render(<NewTerminalButton conversationId="session" liveness={liveness} />);
+      expect(screen.getByRole("button", { name: "New shell" })).toBeDisabled();
+    },
+  );
 });

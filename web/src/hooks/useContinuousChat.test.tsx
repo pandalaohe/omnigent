@@ -133,3 +133,43 @@ it("responds to a saved preference change and focus", async () => {
   expect(result.current.chat).toBeNull();
   expect(useChatStore.getState().continuousRoute).toBeNull();
 });
+
+it("marks continuousRoutePendingId while initial lineage resolves and clears on settle or error", async () => {
+  let resolve!: (value: ReturnType<typeof page>) => void;
+  let reject!: (error: Error) => void;
+  read.mockImplementationOnce(
+    () =>
+      new Promise<ReturnType<typeof page>>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      }),
+  );
+  mount();
+  expect(useChatStore.getState().continuousRoutePendingId).toBe("a");
+
+  await act(async () => {
+    resolve(page(["c", "a"]));
+  });
+  await waitFor(() => {
+    expect(useChatStore.getState().continuousRoutePendingId).toBeNull();
+    expect(useChatStore.getState().continuousRoute).toEqual({ openedId: "a", activeId: "c" });
+  });
+
+  cleanup();
+  expect(useChatStore.getState().continuousRoutePendingId).toBeNull();
+  expect(useChatStore.getState().continuousRoute).toBeNull();
+
+  read.mockImplementationOnce(
+    () =>
+      new Promise<ReturnType<typeof page>>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      }),
+  );
+  mount();
+  expect(useChatStore.getState().continuousRoutePendingId).toBe("a");
+  await act(async () => {
+    reject(new Error("network down"));
+  });
+  await waitFor(() => expect(useChatStore.getState().continuousRoutePendingId).toBeNull());
+});

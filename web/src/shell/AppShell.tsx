@@ -104,7 +104,7 @@ import {
   publishClassicViewingTarget,
   setViewingSourceMode,
 } from "@/lib/activeViewingTarget";
-import { derivePermissionLevel, isOwnerLevel } from "@/lib/permissionsApi";
+import { derivePermissionLevel, isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
 import {
   cancelPendingRightSidebarFit,
   closeDesktopWindow,
@@ -206,6 +206,7 @@ import {
   livenessRowFromSession,
   useSessionLiveness,
 } from "@/hooks/useSessionLiveness";
+import { useRunnerHealthRegistration } from "@/hooks/RunnerHealthProvider";
 import { type InlinePanelContent, useResizableInlinePanel } from "@/hooks/useResizableInlinePanel";
 import { panelKindFamily } from "@/lib/panelKind";
 import {
@@ -316,6 +317,7 @@ import { useAdoptStartedSpaceSession } from "@/spaces/ui/useAdoptStartedSpaceSes
 // means "use the configured default." Keep an explicit marker so choosing Chat
 // can override a Terminal default when the user returns to that conversation.
 const CHAT_VIEW_STORAGE_VALUE = "__chat__";
+const NO_RUNNER_HEALTH_SESSIONS: { id: string }[] = [];
 
 /**
  * Resolve the terminal-view target for `?view=terminal`.
@@ -684,6 +686,10 @@ function AppShellImpl() {
       : serverConversationId,
   );
   const shellRotated = shellSessionId !== undefined && shellSessionId !== serverConversationId;
+  const shellRoutePending = useChatStore(
+    (s) =>
+      serverConversationId !== undefined && s.continuousRoutePendingId === serverConversationId,
+  );
   const shellSessionRef = useRef<string | undefined>(shellSessionId);
   shellSessionRef.current = shellSessionId;
   const pendingConversation = conversationId != null && serverConversationId == null;
@@ -703,7 +709,11 @@ function AppShellImpl() {
   // The panes view shows the incoming session's panes from the store's switch, before the route
   // commits; its column switches with them, so they never paint in the outgoing session's card.
   const columnConversationId = panesView ? headerConversationId : conversationId;
-  const splitOnScreen = useSplitOnScreen(columnConversationId);
+  const splitSessionId =
+    columnConversationId === conversationId && shellSessionId
+      ? shellSessionId
+      : columnConversationId;
+  const splitOnScreen = useSplitOnScreen(splitSessionId);
   const tabsModeRef = useRef(false);
   tabsModeRef.current = tabsSidebar;
   const tabsSessionRef = useRef<string | null>(null);
@@ -1210,6 +1220,11 @@ function AppShellImpl() {
     },
   );
   const shellLiveness = shellRotated ? rotatedShellLiveness : liveness;
+  const rotatedHealthSessions = useMemo(
+    () => (shellRotated && shellSessionId ? [{ id: shellSessionId }] : NO_RUNNER_HEALTH_SESSIONS),
+    [shellRotated, shellSessionId],
+  );
+  useRunnerHealthRegistration(rotatedHealthSessions);
   // Labels can come from the sidebar row (``activeConv``) for top-level
   // sessions OR the per-session snapshot (``activeSession``) for ALL
   // sessions including children. The sidebar list omits child (sub-agent)
@@ -1246,12 +1261,12 @@ function AppShellImpl() {
     terminalFirst: shellTerminalFirst,
     terminalPending,
   });
-  const isClaudeNative = sessionLabels["omnigent.wrapper"] === "claude-code-native-ui";
+  const isClaudeNative = shellLabels["omnigent.wrapper"] === "claude-code-native-ui";
   // Native-CLI wrapper of either family. Keys harness behavior gates
   // (composer slash commands, `/model`); terminal-first SDK sessions
   // (embedded Omnigent REPL terminal) have NO wrapper label and must
   // keep regular chat behavior. See TerminalFirstContext.tsx.
-  const isNativeWrapper = isNativeWrapperLabel(sessionLabels["omnigent.wrapper"]);
+  const isNativeWrapper = isNativeWrapperLabel(shellLabels["omnigent.wrapper"]);
   // A sub-agent runs in its parent's working directory but records no
   // host/workspace of its own (the parent owns the tmux pane), which would drop
   // the fork dialog into its no-directory mode. The parent's sidebar row backs
@@ -3561,6 +3576,7 @@ function AppShellImpl() {
   const createTerminal = useCreateTerminal(shellSessionId ?? "");
   const shellLaunchable =
     agentSupportsShells &&
+    isEditorLevel(shellPermissionLevel) &&
     !!shellSessionId &&
     !createTerminal.isPending &&
     shellLiveness?.kind !== "host_offline" &&
@@ -4103,7 +4119,7 @@ function AppShellImpl() {
         return;
       }
       if (agentTerminal === null) {
-        if (terminalFirst) setPanelInitialKey(PANEL_NO_TERMINAL_KEY);
+        if (shellTerminalFirst) setPanelInitialKey(PANEL_NO_TERMINAL_KEY);
         return;
       }
       // The pill targets only the agent's REPL/vendor pane. A user shell may
@@ -4111,7 +4127,7 @@ function AppShellImpl() {
       // rail and must never become the main Terminal view.
       setPanelInitialKey(terminalTabKey(agentTerminal));
     },
-    [terminalFirst, agentTerminal, setPanelInitialKey],
+    [shellTerminalFirst, agentTerminal, setPanelInitialKey],
   );
 
   // Shells do not make the Terminal-view toggle available: that control owns
@@ -4146,20 +4162,23 @@ function AppShellImpl() {
   // Until the liveness row or session snapshot hydrates, a brand-new
   // session is indistinguishable from a stopped one — treat the unobserved
   // window as starting so the stopped UI can't flash during startup.
-  const livenessRowPending =
-    activeConv === null && activeSession === null && (conversationsLoading || sessionLoading);
+  const livenessRowPending = shellRotated
+    ? shellConv === null &&
+      shellSession === null &&
+      (conversationsLoading || rotatedShellSessionLoading)
+    : activeConv === null && activeSession === null && (conversationsLoading || sessionLoading);
   // The runner can register online before its auto-created PTY reaches the
   // inventory; hold startup through that gap inside the cold-boot grace. A
   // PTY seen for THIS conversation and then removed is a stop, not a gap.
-  const createdAtS = livenessRow?.created_at;
+  const createdAtS = (shellRotated ? rotatedShellLivenessRow : livenessRow)?.created_at;
   const hadPtyForConvRef = useRef<string | null>(null);
   useEffect(() => {
-    if (agentTerminal) hadPtyForConvRef.current = conversationId ?? null;
-  }, [conversationId, agentTerminal]);
+    if (agentTerminal) hadPtyForConvRef.current = shellSessionId ?? null;
+  }, [shellSessionId, agentTerminal]);
   const freshOnlineGrace =
-    terminalFirst &&
-    liveness.kind === "online" &&
-    hadPtyForConvRef.current !== conversationId &&
+    shellTerminalFirst &&
+    shellLiveness.kind === "online" &&
+    hadPtyForConvRef.current !== (shellSessionId ?? null) &&
     typeof createdAtS === "number" &&
     createdAtS > 0 &&
     Date.now() / 1000 - createdAtS < STARTING_GRACE_S;
@@ -4167,7 +4186,7 @@ function AppShellImpl() {
   // spawned — is a thread inside the parent's CLI and never gets a terminal of
   // its own, so this spinner would spin forever instead of resolving.
   const isNativeSubagentMirror =
-    nativeCodingAgentForSubagentWrapper(sessionLabels[WRAPPER_LABEL_KEY]) !== undefined;
+    nativeCodingAgentForSubagentWrapper(shellLabels[WRAPPER_LABEL_KEY]) !== undefined;
   const terminalStartingUp =
     !isNativeSubagentMirror &&
     !terminalsAvailable &&
@@ -4178,12 +4197,12 @@ function AppShellImpl() {
       // terminal_pending is the runner's own "creating the PTY" signal,
       // accurate in the snapshot after a reload; gate on an alive-ish
       // liveness so a stale flag from a dead runner can't pin the spinner.
-      ((terminalPending || activeSession?.terminalPending === true) &&
-        (liveness.kind === "online" ||
-          liveness.kind === "starting" ||
-          liveness.kind === "unknown")) ||
+      ((terminalPending || shellSession?.terminalPending === true) &&
+        (shellLiveness.kind === "online" ||
+          shellLiveness.kind === "starting" ||
+          shellLiveness.kind === "unknown")) ||
       // A send in flight is this client (re)launching the runner now.
-      (chatStatus === "streaming" && liveness.kind !== "online") ||
+      (chatStatus === "streaming" && shellLiveness.kind !== "online") ||
       freshOnlineGrace);
   // A rail-opened shell (any open terminal key other than the agent's
   // own terminal) takes over the main view chrome-free:
@@ -4191,7 +4210,8 @@ function AppShellImpl() {
   // is true, and MainTerminalView renders the shell with its own close
   // affordance. The PANEL_NO_TERMINAL_KEY sentinel ("") is falsy, so
   // "open with no target" keeps the switcher.
-  const isShellView = terminalFirst && !!panelInitialKey && !isAgentTerminalKey(panelInitialKey);
+  const isShellView =
+    shellTerminalFirst && !!panelInitialKey && !isAgentTerminalKey(panelInitialKey);
   // With floating panes a split on screen draws cards of its own, so the session's column is no
   // card then; marking it "terminal" takes the chat card's styling off, as the Terminal view's does.
   const panesDrawCards = floatingPanesShown && panesView && splitOnScreen;
@@ -4226,14 +4246,14 @@ function AppShellImpl() {
   useEffect(() => {
     const previous = lastVisibleShellRef.current;
     lastVisibleShellRef.current = shellViewTargetAvailable
-      ? { conversationId, key: panelInitialKey }
+      ? { conversationId: shellSessionId, key: panelInitialKey }
       : null;
     if (
-      terminalFirst &&
+      shellTerminalFirst &&
       panelOpen &&
       isShellView &&
       previous !== null &&
-      previous.conversationId === conversationId &&
+      previous.conversationId === shellSessionId &&
       previous.key === panelInitialKey &&
       !shellViewTargetAvailable &&
       !terminalStartingUp
@@ -4242,9 +4262,9 @@ function AppShellImpl() {
       if (mobileViewport && openTerminals.length === 0) restoreMobileWorkspaceAfterLastTab();
     }
   }, [
-    conversationId,
+    shellSessionId,
     panelInitialKey,
-    terminalFirst,
+    shellTerminalFirst,
     panelOpen,
     isShellView,
     shellViewTargetAvailable,
@@ -4259,7 +4279,7 @@ function AppShellImpl() {
     () => ({
       isClaudeNative,
       isNativeWrapper,
-      isTerminalFirst: terminalFirst,
+      isTerminalFirst: shellTerminalFirst,
       isShellView,
       view: panelOpen ? "terminal" : "chat",
       terminalViewKey: panelInitialKey,
@@ -4270,7 +4290,7 @@ function AppShellImpl() {
     [
       isClaudeNative,
       isNativeWrapper,
-      terminalFirst,
+      shellTerminalFirst,
       isShellView,
       panelOpen,
       panelInitialKey,
@@ -4821,6 +4841,7 @@ function AppShellImpl() {
                         placement={tabsInDrawer ? "drawer" : "rail"}
                         conversationId={conversationId}
                         terminalSessionId={shellSessionId}
+                        terminalInventoryPending={shellRoutePending}
                         pending={pendingConversation}
                         browserActive={browserActive}
                         width={inlinePanelWidth}
@@ -4998,12 +5019,13 @@ function AppShellImpl() {
               <AppShellWorkspacePanels
                 conversationId={conversationId}
                 terminalSessionId={shellSessionId}
-                terminalFirst={terminalFirst}
+                terminalFirst={shellTerminalFirst}
                 panelOpen={panelOpen}
                 panelInitialKey={panelInitialKey}
                 setPanelInitialKey={setPanelInitialKey}
                 permissionLevel={permissionLevel}
                 terminalPermissionLevel={shellPermissionLevel}
+                terminalLiveness={shellLiveness}
                 executionLogsOpen={executionLogsOpen}
                 executionLogsKey={executionLogsKey}
                 setExecutionLogsKey={setExecutionLogsKey}

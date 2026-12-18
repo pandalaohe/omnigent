@@ -205,6 +205,8 @@ export interface WorkspaceTabsPanelProps {
   terminalSessionId?: string;
   terminalPermissionLevel?: number | null;
   terminalLiveness?: SessionLiveness;
+  /** Defer terminal inventory reconciliation while continuous-chat lineage resolves on load. */
+  terminalInventoryPending?: boolean;
   /** Keep the panel inside an independently scoped grid workspace. */
   contained?: boolean;
   /**
@@ -375,6 +377,7 @@ function WorkspaceTabsPanelImpl({
   terminalSessionId,
   terminalPermissionLevel,
   terminalLiveness,
+  terminalInventoryPending = false,
   browserActive = true,
   contained = false,
   placement = "rail",
@@ -566,7 +569,7 @@ function WorkspaceTabsPanelImpl({
     listCompleteAt,
     isFetching: terminalsFetching,
     error: terminalsError,
-  } = useTerminals(pending ? null : terminalConvId);
+  } = useTerminals(pending || terminalInventoryPending ? null : terminalConvId);
   const terminalsLoaded = (listCompleteAt ?? 0) > 0 && terminalsError === null;
   const shellOf = (tab: WorkspaceTab, key: string) => ({
     key,
@@ -685,12 +688,25 @@ function WorkspaceTabsPanelImpl({
   );
   useEffect(() => {
     if (pending) return;
+    // Check both the reactive prop and live store flag so an un-settled initial commit cannot
+    // delete saved successor shell tabs against an empty predecessor inventory.
+    const routePending =
+      terminalInventoryPending ||
+      useChatStore.getState().continuousRoutePendingId === conversationId;
     store.setTerminalInventory(
-      terminalsLoaded && terminalsKnown
+      !routePending && terminalsLoaded && terminalsKnown
         ? { status: "loaded", keys: terminalSignature ? terminalSignature.split("\n") : [] }
         : { status: "unknown" },
     );
-  }, [store, terminalsLoaded, terminalsKnown, terminalSignature, pending]);
+  }, [
+    store,
+    conversationId,
+    terminalInventoryPending,
+    terminalsLoaded,
+    terminalsKnown,
+    terminalSignature,
+    pending,
+  ]);
 
   // Side-chat and sub-agent tabs go once their session is known not to exist; a
   // lookup that fails for any other reason keeps them.
@@ -1377,6 +1393,12 @@ function WorkspaceTabsPanelImpl({
   const framesPaused = useRef<(() => void) | null>(null);
   // A maximized sidebar covers the panes, so a tab dragged over it stays in the sidebar.
   const dragOutOffered = paneAgentKey !== null && !maximized;
+  const pendingDropTargetRef = useRef<string | null>(null);
+  const clearPendingDrop = useCallback(() => {
+    if (!pendingDropTargetRef.current) return;
+    setPendingAppPaneDrop(pendingDropTargetRef.current, null);
+    pendingDropTargetRef.current = null;
+  }, []);
   // A drag over the panes whose strip can no longer drop there, as when the agent's pane goes
   // or the session switches, lets the frames take the pointer again and drops its preview.
   useEffect(() => {
@@ -1385,9 +1407,11 @@ function WorkspaceTabsPanelImpl({
       if (!framesPaused.current) return;
       framesPaused.current();
       framesPaused.current = null;
+      clearPendingDrop();
       setPendingAppPaneDrop(conversationId, null);
+      if (terminalConvId !== conversationId) setPendingAppPaneDrop(terminalConvId, null);
     };
-  }, [conversationId, dragOutOffered]);
+  }, [conversationId, terminalConvId, dragOutOffered, clearPendingDrop]);
   const paneDropAt = (tabId: TabId | null, point: { x: number; y: number }) => {
     if (tabId === null) return null;
     const shellKey = shellKeyOfTab(tabId);
@@ -1404,11 +1428,17 @@ function WorkspaceTabsPanelImpl({
       if (!point) {
         framesPaused.current?.();
         framesPaused.current = null;
+        clearPendingDrop();
+        return;
       }
-      setPendingAppPaneDrop(
-        conversationId,
-        point ? paneDropAt(tabOfStripEntry(entryKey), point) : null,
-      );
+      const tabId = tabOfStripEntry(entryKey);
+      const targetId =
+        tabId !== null && shellKeyOfTab(tabId) !== null ? terminalConvId : conversationId;
+      if (pendingDropTargetRef.current && pendingDropTargetRef.current !== targetId) {
+        setPendingAppPaneDrop(pendingDropTargetRef.current, null);
+      }
+      pendingDropTargetRef.current = targetId;
+      setPendingAppPaneDrop(targetId, paneDropAt(tabId, point));
     },
     drop: (entryKey, point) => {
       const tabId = tabOfStripEntry(entryKey);

@@ -20,7 +20,9 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { useSessionAgent } from "@/hooks/useAgents";
+import type { SessionLiveness } from "@/hooks/useSessionLiveness";
 import { ShellMenuEntry } from "./ShellMenuEntry";
+import { shellConnectState } from "./workspaceCommands/model";
 
 interface NewTerminalButtonProps {
   conversationId: string;
@@ -31,6 +33,10 @@ interface NewTerminalButtonProps {
    * concept omit it.
    */
   onCreated?: (terminalKey: string) => void;
+  /** Whether the caller holds edit permission to create shells. */
+  canCreate?: boolean;
+  /** Target session's derived liveness; offline hosts disable creation. */
+  liveness?: SessionLiveness;
   /**
    * Visual shape. `"icon"` (default) is the compact tooltip-wrapped
    * plus used in headers and tab strips; `"row"` renders as a
@@ -44,24 +50,28 @@ interface NewTerminalButtonProps {
 export function NewTerminalButton({
   conversationId,
   onCreated,
+  canCreate = true,
+  liveness,
   variant = "icon",
 }: NewTerminalButtonProps) {
   const { data: agent } = useSessionAgent(conversationId);
-  if (!agent?.terminals?.length) return null;
+  if (!canCreate || !agent?.terminals?.length) return null;
+  const offline = shellConnectState(liveness) === "offline";
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
         <button
           type="button"
           aria-label="New shell"
-          className="flex items-center gap-2 rounded p-1 text-muted-foreground hover:bg-muted"
+          disabled={offline}
+          className="flex items-center gap-2 rounded p-1 text-muted-foreground hover:bg-muted disabled:pointer-events-none disabled:opacity-50"
         >
           <PlusIcon className="size-3.5" />
           {variant === "row" && "New shell"}
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
-        <ShellMenuEntry conversationId={conversationId} onCreated={onCreated} />
+        <ShellMenuEntry conversationId={conversationId} onCreated={onCreated} disabled={offline} />
       </DropdownMenuContent>
     </DropdownMenu>
   );
