@@ -1433,6 +1433,7 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
       startedAt: performance.now(),
     });
 
+    mocks.fetch.mockClear();
     const { rerender, container } = render(
       <QueryClientProvider client={client}>
         <TaskBoardNavBadge isTaskBoardPage={true} />
@@ -1441,14 +1442,16 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
     await waitFor(() =>
       expect(screen.getByTestId("task-board-nav-badge").textContent).toBe(String(expectedCount)),
     );
+    expect(mocks.fetch).not.toHaveBeenCalled();
 
-    // Navigating away from the Task Board preserves the exact same badge count
+    // Navigating away from the Task Board preserves the exact same badge count and starts polling
     rerender(
       <QueryClientProvider client={client}>
         <TaskBoardNavBadge isTaskBoardPage={false} />
       </QueryClientProvider>,
     );
     expect(screen.getByTestId("task-board-nav-badge").textContent).toBe(String(expectedCount));
+    await waitFor(() => expect(mocks.fetch).toHaveBeenCalled());
 
     // Turning the feature flag off immediately hides the badge
     mocks.info = { task_board_enabled: true, task_board_native_attention_enabled: false };

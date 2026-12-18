@@ -4089,7 +4089,7 @@ function ConversationList({
       );
       const project =
         projects.find((p) => p.id === destination.project_id)?.name ??
-        destination.labels[PROJECT_LABEL_KEY];
+        destination.labels?.[PROJECT_LABEL_KEY];
       if (project) expandProject(project);
     }
     moveToNest.mutate({ id, destination });
@@ -9833,7 +9833,7 @@ function ConversationRowImpl({
       <div className="flex w-full items-center gap-1.5">
         <AgentBadge
           agentId={
-            conversation.labels[AGENT_TEMPLATE_LABEL] ??
+            conversation.labels?.[AGENT_TEMPLATE_LABEL] ??
             conversation.agent_template_id ??
             conversation.agent_id ??
             null

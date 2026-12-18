@@ -482,6 +482,14 @@ it("shows the task board entry only when deployment and user switches are on", (
   expect(screen.queryByTestId("task-board-nav")).toBeNull();
 });
 
+it("renders conversation rows whose payload omits labels", () => {
+  mockConversations([
+    { ...conv("no-labels", "Session without labels"), labels: undefined as never },
+  ]);
+  renderSidebar();
+  expect(screen.getByText("Session without labels")).toBeInTheDocument();
+});
+
 it("replaces the phone board menu entry without doubling the router basename", () => {
   const previous = window.__OMNIGENT_BASE_PATH__;
   window.__OMNIGENT_BASE_PATH__ = "/mount";
