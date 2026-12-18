@@ -269,12 +269,12 @@ def test_efforts_for_harness_resolves_aliases() -> None:
     assert efforts_for_harness("claude-code") == efforts_for_harness(canonical)
 
 
-@pytest.mark.parametrize("model", ["gemini-4-neon", "gemini-4-hydrogen"])
+@pytest.mark.parametrize("model", ["gemini-4-neon", "gemini-4-hydrogen", "gemini-helium"])
 @pytest.mark.parametrize("effort", ["xhigh", "max", "ultra"])
-def test_antigravity_caps_keep_xhigh_for_gemini_4_models_that_offer_it(
+def test_antigravity_caps_keep_xhigh_for_gemini_models_that_offer_it(
     model: str, effort: str
 ) -> None:
-    """Gemini 4 Neon and Hydrogen support xhigh and its aliases."""
+    """Verified Gemini models support xhigh and its aliases."""
     assert clamp_antigravity_effort(effort, model) == "xhigh"
 
 
