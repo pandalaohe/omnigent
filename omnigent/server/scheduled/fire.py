@@ -4705,7 +4705,11 @@ class ClaimedRunExecutor:
                 return _delivered_run_outcome(conv, evidence)
             # Attaching a continued session precedes enqueue. Its transcript
             # and live status can belong entirely to earlier occurrences.
-            if run.prompt_dispatch == "not_started":
+            # A session created for this run still needs normal launch recovery.
+            if (
+                run.prompt_dispatch == "not_started"
+                and conv.labels.get(SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY) != run.id
+            ):
                 return "unsent"
         if managed:
             return await self._inspect_managed_startup(run, conv)

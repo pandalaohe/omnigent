@@ -2740,6 +2740,7 @@ async def test_s3_scheduled_hold_persists_session_before_enqueue_and_rechecks_un
     db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """R1 #3/#4: persist conversation_id before hold; re-check focus under session_barrier."""
+    from dataclasses import replace
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -2751,6 +2752,7 @@ async def test_s3_scheduled_hold_persists_session_before_enqueue_and_rechecks_un
         _ClaimedRunRecorder,
         _maybe_hold_scheduled_for_discussion,
     )
+    from omnigent.server.scheduled.schedule import sandbox_host_id
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 
     app, disc_store, conv_store, perm_store, _ = _setup_app(db_uri, tmp_path)
@@ -2856,6 +2858,24 @@ async def test_s3_scheduled_hold_persists_session_before_enqueue_and_rechecks_un
     assert persisted_run is not None and persisted_run.conversation_id == s_b
     assert outcomes == ["unsent", "running"]
     assert await checker._inspect_startup(persisted_run) == "running"
+
+    # A fresh sandbox still needs launch cleanup before the first dispatch.
+    fresh = conv_store.create_conversation(title="fresh sandbox")
+    conv_store.set_labels(fresh.id, {fire_mod.SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: run.id})
+    startup = SimpleNamespace(record_launch_failure=AsyncMock())
+    sandbox_checker = ClaimedRunExecutor(
+        replace(deps, startup_inputs=startup), now=lambda: float(due_task.next_run_at)
+    )
+    sandbox_run = replace(
+        run,
+        conversation_id=fresh.id,
+        trigger_key="fresh",
+        host_id=sandbox_host_id(task.id, run.workspace_id, "fresh"),
+        lease_expires_at=0,
+        prompt_dispatch="not_started",
+    )
+    assert await sandbox_checker._inspect_startup(sandbox_run) == "unsent"
+    startup.record_launch_failure.assert_awaited_once()
 
     # R1 #4: focus begins during _ensure_runner_session_initialized -> barriered re-check holds.
     s_late = conv_store.create_conversation(title="late-focus").id
