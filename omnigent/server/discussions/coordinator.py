@@ -1254,13 +1254,21 @@ class DiscussionCoordinator:
     async def prepare_starter_delete(self, session_ids: Sequence[str]) -> None:
         """Adjourn active discussions, set delete fences, and open empty release obligations."""
         now = self._clock_ms()
-        owned_dids: list[str] = []
-        for sid in session_ids:
-            await self._adjourn_for_starter_lifecycle(sid, reason="starter_deleted")
-            fenced = await asyncio.to_thread(
-                self._store.fence_discussions_for_starter, sid, now_ms=now
+        active_starters = await asyncio.to_thread(
+            self._store.list_active_starters_for_sessions, session_ids
+        )
+        for sid in active_starters:
+            await self._adjourn_for_starter_lifecycle(
+                sid, reason="starter_deleted", fence_delete=True
             )
-            owned_dids.extend(fenced)
+        owned_dids, still_active = await asyncio.to_thread(
+            self._store.fence_discussions_for_starters, session_ids, now_ms=now
+        )
+        # If a concurrent POST /v1/discussions slipped in before fencing, adjourn it too.
+        for sid in still_active:
+            await self._adjourn_for_starter_lifecycle(
+                sid, reason="starter_deleted", fence_delete=True
+            )
         unique_dids = list(dict.fromkeys(owned_dids))
         if not unique_dids:
             return
@@ -1290,7 +1298,7 @@ class DiscussionCoordinator:
                 )
 
     async def _adjourn_for_starter_lifecycle(
-        self, starting_session_id: str, *, reason: str
+        self, starting_session_id: str, *, reason: str, fence_delete: bool = False
     ) -> DiscussionRecord | None:
         disc = await asyncio.to_thread(
             self._store.get_active_discussion_by_starter, starting_session_id
@@ -1326,25 +1334,31 @@ class DiscussionCoordinator:
             for s in seats
             if s.owes_round or s.active_wake_id is not None
         ]
-        return await asyncio.to_thread(
+        updates: dict[str, Any] = {
+            "status": DiscussionStatus.ADJOURNED,
+            "stop_reason": reason,
+            "summary": summary,
+            "auto_assembled": True,
+            "clock_checkpoint_s": ckpt_s,
+            "clock_elapsed_ms": elapsed_ms,
+            "adjourned_at": now,
+            "last_clock_tick_ms": None,
+        }
+        if fence_delete:
+            updates["delete_fenced_at"] = now
+        updated = await asyncio.to_thread(
             self._store.apply_coordinator_transition,
             disc.id,
             expected_lease_generation=gen,
             now_ms=now,
-            discussion_updates={
-                "status": DiscussionStatus.ADJOURNED,
-                "stop_reason": reason,
-                "summary": summary,
-                "auto_assembled": True,
-                "clock_checkpoint_s": ckpt_s,
-                "clock_elapsed_ms": elapsed_ms,
-                "adjourned_at": now,
-                "last_clock_tick_ms": None,
-            },
+            discussion_updates=updates,
             seat_updates=seat_updates,
             ensure_obligations=True,
             release_active_guards=True,
         )
+        if updated is not None:
+            await self._archive_created_seats(seats)
+        return updated
 
     async def _archive_created_seats(self, seats: Sequence[DiscussionSeatRecord]) -> None:
         """Archive discussion-created child sessions at adjourn (D5)."""
@@ -1388,10 +1402,23 @@ class DiscussionCoordinator:
                     )
             except Exception:
                 _logger.warning(
-                    "Failed to archive created discussion seat %s at adjourn",
+                    "Archive transition failed for discussion seat %s; falling back to store",
                     sid,
                     exc_info=True,
                 )
+                try:
+                    await asyncio.to_thread(
+                        self._conversations.update_conversation_with_changes,
+                        sid,
+                        archived=True,
+                        close_cli_on_archive=True,
+                    )
+                except Exception:
+                    _logger.warning(
+                        "Failed to archive created discussion seat %s at adjourn",
+                        sid,
+                        exc_info=True,
+                    )
 
     async def reconcile_turn_end_fallback(
         self, session_id: str, final_text: str, *, status: str = "completed"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 import uuid
 from collections.abc import Iterable, Sequence
 from typing import Any
@@ -12,7 +13,7 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import current_workspace_id
+from omnigent.db.db_models import SqlConversation, current_workspace_id
 from omnigent.db.discussion_models import (
     DISCUSSION_CONTRIBUTION_CITES_MAX_BYTES,
     DISCUSSION_CONTRIBUTION_OPS_MAX_BYTES,
@@ -80,6 +81,7 @@ from omnigent.server.discussions.types import (
     mask_to_hit_limits,
 )
 from omnigent.stores.artifact_store import ArtifactStore
+from omnigent.stores.conversation_store import DELETION_CLAIM_STALE_AFTER_S
 from omnigent.util.uuid import uuid_to_bytes
 
 _MAX_LATE_SUBMISSIONS_PER_DISCUSSION = 50
@@ -391,6 +393,18 @@ class SqlAlchemyDiscussionStore:
         )
 
         def write(session: Session) -> tuple[DiscussionRecord, tuple[DiscussionSeatRecord, ...]]:
+            starter_row = session.get(SqlConversation, (ws, norm_starter))
+            stale_before = int(time.time()) - DELETION_CLAIM_STALE_AFTER_S
+            if (
+                starter_row is not None
+                and starter_row.deletion_claim_token is not None
+                and starter_row.deletion_claimed_at is not None
+                and int(starter_row.deletion_claimed_at) >= stale_before
+            ):
+                raise OmnigentError(
+                    "Starting session deletion is in progress",
+                    code=ErrorCode.CONFLICT,
+                )
             session.add(
                 SqlDiscussionActiveStarter(
                     workspace_id=ws,
@@ -652,35 +666,73 @@ class SqlAlchemyDiscussionStore:
 
         run_write_transaction(self._session, "abort_setup_discussion", write)
 
-    def fence_discussions_for_starter(self, starting_session_id: str, *, now_ms: int) -> list[str]:
-        """Set ``delete_fenced_at`` on all discussions owned by *starting_session_id*."""
+    def list_active_starters_for_sessions(self, starting_session_ids: Sequence[str]) -> list[str]:
+        """Return starter session ids from *starting_session_ids* with an active discussion."""
         ws = current_workspace_id()
-        norm_sid = _norm_uuid(starting_session_id)
-
-        def write(session: Session) -> list[str]:
-            dids = list(
-                session.scalars(
-                    select(SqlDiscussion.id).where(
-                        SqlDiscussion.workspace_id == ws,
-                        SqlDiscussion.starting_session_id == norm_sid,
+        norm_ids = list(dict.fromkeys(_norm_uuid(sid) for sid in starting_session_ids if sid))
+        if not norm_ids:
+            return []
+        found: list[str] = []
+        with self._session("list_active_starters_for_sessions") as session:
+            for idx in range(0, len(norm_ids), 500):
+                chunk = norm_ids[idx : idx + 500]
+                rows = session.scalars(
+                    select(SqlDiscussionActiveStarter.starting_session_id).where(
+                        SqlDiscussionActiveStarter.workspace_id == ws,
+                        SqlDiscussionActiveStarter.starting_session_id.in_(chunk),
                     )
                 ).all()
-            )
-            if dids:
-                session.execute(
-                    update(SqlDiscussion)
-                    .where(
-                        SqlDiscussion.workspace_id == ws,
-                        SqlDiscussion.id.in_(dids),
-                    )
-                    .values(
-                        delete_fenced_at=func.coalesce(SqlDiscussion.delete_fenced_at, now_ms),
-                        updated_at=now_ms,
-                    )
-                )
-            return dids
+                found.extend(str(sid) for sid in rows)
+        return found
 
-        return run_write_transaction(self._session, "fence_discussions_for_starter", write)
+    def fence_discussions_for_starters(
+        self, starting_session_ids: Sequence[str], *, now_ms: int
+    ) -> tuple[list[str], list[str]]:
+        """Atomically fence discussions owned by *starting_session_ids* in bounded batches.
+
+        :returns: ``(fenced_discussion_ids, still_active_starter_ids)`` so callers can
+            adjourn any discussion that slipped in concurrently before fencing.
+        """
+        ws = current_workspace_id()
+        norm_ids = list(dict.fromkeys(_norm_uuid(sid) for sid in starting_session_ids if sid))
+        if not norm_ids:
+            return [], []
+
+        def write(session: Session) -> tuple[list[str], list[str]]:
+            fenced_dids: list[str] = []
+            still_active: list[str] = []
+            for idx in range(0, len(norm_ids), 500):
+                chunk = norm_ids[idx : idx + 500]
+                rows = session.execute(
+                    select(
+                        SqlDiscussion.id,
+                        SqlDiscussion.starting_session_id,
+                        SqlDiscussion.status,
+                    ).where(
+                        SqlDiscussion.workspace_id == ws,
+                        SqlDiscussion.starting_session_id.in_(chunk),
+                    )
+                ).all()
+                chunk_dids = [str(row[0]) for row in rows]
+                if chunk_dids:
+                    session.execute(
+                        update(SqlDiscussion)
+                        .where(
+                            SqlDiscussion.workspace_id == ws,
+                            SqlDiscussion.id.in_(chunk_dids),
+                        )
+                        .values(
+                            delete_fenced_at=func.coalesce(SqlDiscussion.delete_fenced_at, now_ms),
+                            updated_at=now_ms,
+                        )
+                    )
+                    fenced_dids.extend(chunk_dids)
+                for _, starter_id, status_val in rows:
+                    if int(status_val) != int(DiscussionStatus.ADJOURNED):
+                        still_active.append(str(starter_id))
+            return fenced_dids, list(dict.fromkeys(still_active))
+
+        return run_write_transaction(self._session, "fence_discussions_for_starters", write)
 
     def list_seats(self, discussion_id: str) -> tuple[DiscussionSeatRecord, ...]:
         ws = current_workspace_id()

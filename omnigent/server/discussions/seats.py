@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import uuid
 from dataclasses import dataclass
 from typing import Any, Literal
 
+import httpx
 from fastapi import HTTPException, Request
 from starlette.datastructures import Headers
 
@@ -27,6 +29,11 @@ from omnigent.server.discussions.types import (
 )
 from omnigent.server.host_load_queue import start_allowed
 from omnigent.server.routes._auth_helpers import check_session_access
+from omnigent.server.routes._sessions.helpers import _delete_session_tree_files
+from omnigent.server.routes._sessions.orchestration import (
+    _best_effort_stop,
+    _get_runner_client,
+)
 from omnigent.server.routes.sessions.routes_peer import effective_owner_id
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.server.session_choice import active_on
@@ -34,8 +41,11 @@ from omnigent.server.session_choice_runtime import (
     CHOICE_PROTOCOL_HEADER,
     choice_settings_snapshot,
 )
+from omnigent.server.session_live_state import forget_live_status
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
+
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -75,7 +85,6 @@ class ResolvedSeatPlan:
     session_id: str | None
     create_spec: SeatCreateSpec | None
     focus_required: bool
-    reason: str
 
 
 class _InternalSeatCreateRequest:
@@ -212,7 +221,6 @@ async def resolve_seat_plan(
         origin: Literal["reused", "created"]
         target_session_id: str | None = item.session_id
         create_spec: SeatCreateSpec | None = item.create
-        reason: str
 
         if sourcing == "fresh_all":
             if item.session_id is not None:
@@ -228,16 +236,13 @@ async def resolve_seat_plan(
                 )
             origin = "created"
             create_spec = create_spec or SeatCreateSpec()
-            reason = "fresh_all"
         elif sourcing == "fresh_others":
             if item.role == "moderator":
                 if create_spec is not None:
                     origin = "created"
-                    reason = "created_on_spot"
                 else:
                     target_session_id = target_session_id or starting_session_id
                     origin = "reused"
-                    reason = "fresh_others_starter_mod"
             else:
                 if item.session_id is not None:
                     raise OmnigentError(
@@ -246,11 +251,9 @@ async def resolve_seat_plan(
                     )
                 origin = "created"
                 create_spec = create_spec or SeatCreateSpec()
-                reason = "fresh_others"
         elif sourcing == "reuse":
             if create_spec is not None:
                 origin = "created"
-                reason = "created_on_spot"
             else:
                 if target_session_id is None and item.role == "moderator":
                     target_session_id = starting_session_id
@@ -260,12 +263,10 @@ async def resolve_seat_plan(
                         code=ErrorCode.INVALID_INPUT,
                     )
                 origin = "reused"
-                reason = "reuse"
         else:
             # "starter" (default, D1)
             if create_spec is not None:
                 origin = "created"
-                reason = "created_on_spot"
             elif target_session_id is not None:
                 if item.auto_source:
                     cand_conv = await asyncio.to_thread(
@@ -275,9 +276,8 @@ async def resolve_seat_plan(
                         origin = "created"
                         target_session_id = None
                         create_spec = SeatCreateSpec()
-                        reason = "starter_candidate_unavailable"
                     else:
-                        busy, busy_reason = await is_session_busy_for_discussion(
+                        busy, _ = await is_session_busy_for_discussion(
                             cand_conv,
                             discussion_store=discussion_store,
                             app=app,
@@ -286,21 +286,16 @@ async def resolve_seat_plan(
                             origin = "created"
                             target_session_id = None
                             create_spec = SeatCreateSpec()
-                            reason = f"starter_busy:{busy_reason}"
                         else:
                             origin = "reused"
-                            reason = "reused_idle"
                 else:
                     origin = "reused"
-                    reason = "starter_reused"
             elif item.role == "moderator":
                 target_session_id = starting_session_id
                 origin = "reused"
-                reason = "starter_mod"
             else:
                 origin = "created"
                 create_spec = SeatCreateSpec()
-                reason = "starter_no_candidate"
 
         if origin == "reused":
             assert target_session_id is not None
@@ -356,7 +351,6 @@ async def resolve_seat_plan(
                     session_id=target_session_id,
                     create_spec=None,
                     focus_required=True,
-                    reason=reason,
                 )
             )
         else:
@@ -368,7 +362,6 @@ async def resolve_seat_plan(
                     session_id=None,
                     create_spec=create_spec or SeatCreateSpec(),
                     focus_required=False,
-                    reason=reason,
                 )
             )
 
@@ -572,9 +565,58 @@ async def create_discussion_with_seats(
             now_ms=now_ms,
         )
         return disc, seats
-    except Exception:
-        for sid in created_session_ids:
-            with contextlib.suppress(Exception):
-                await conversation_store.delete_conversation(sid)
-        await asyncio.to_thread(discussion_store.abort_setup_discussion, did)
+    except BaseException:
+        await _rollback_created_seats_and_setup(
+            did=did,
+            created_session_ids=created_session_ids,
+            app=request.app,
+            conversation_store=conversation_store,
+            discussion_store=discussion_store,
+        )
         raise
+
+
+async def _rollback_created_seats_and_setup(
+    *,
+    did: str,
+    created_session_ids: list[str],
+    app: Any,
+    conversation_store: ConversationStore,
+    discussion_store: SqlAlchemyDiscussionStore,
+) -> None:
+    """Abort setup discussion and clean up any already-created seat sessions."""
+    try:
+        await asyncio.to_thread(discussion_store.abort_setup_discussion, did)
+    except Exception:
+        _logger.warning("Failed to abort setup discussion %s during rollback", did, exc_info=True)
+    runner_router = getattr(app.state, "runner_router", None)
+    file_store = getattr(app.state, "file_store", None)
+    artifact_store = getattr(app.state, "artifact_store", None)
+    for sid in created_session_ids:
+        try:
+            conv = await asyncio.to_thread(conversation_store.get_conversation, sid)
+            await _best_effort_stop(sid, conversation_store, runner_router)
+            if conv is not None and runner_router is not None:
+                runner_client = None
+                with contextlib.suppress(OmnigentError):
+                    runner_client = await _get_runner_client(
+                        sid, runner_router, conversation=conv, for_control=True
+                    )
+                if runner_client is not None:
+                    with contextlib.suppress(httpx.HTTPError, ConnectionError):
+                        await runner_client.delete(f"/v1/sessions/{sid}", timeout=10.0)
+            from omnigent.runtime import get_terminal_registry
+
+            with contextlib.suppress(RuntimeError):
+                await get_terminal_registry().cleanup_conversation(sid)
+            await conversation_store.delete_conversation(sid)
+            forget_live_status(sid)
+            if file_store is not None and artifact_store is not None:
+                await _delete_session_tree_files(file_store, artifact_store, sid, ())
+        except Exception:
+            _logger.warning(
+                "Failed to clean up rolled-back discussion seat %s for %s",
+                sid,
+                did,
+                exc_info=True,
+            )

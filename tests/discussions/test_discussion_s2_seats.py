@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -254,6 +255,90 @@ async def test_s2_seat_sourcing_modes_bounds_owner_and_rollback(tmp_path: Path) 
         assert bad_create_rollback.status_code == 404
         assert conv_store.list_child_conversation_ids_by_parent([starter.id])[starter.id] == []
         assert app.state.discussion_store.get_active_discussion_by_starter(starter.id) is None
+
+        # Cancellation mid-seat-creation also rolls back created seats and SETUP row.
+        orig_session_create = app.state.session_create
+        create_calls = 0
+
+        async def _cancel_on_second(*args: Any, **kwargs: Any) -> Any:
+            nonlocal create_calls
+            create_calls += 1
+            if create_calls == 2:
+                raise asyncio.CancelledError()
+            return await orig_session_create(*args, **kwargs)
+
+        from starlette.requests import Request
+
+        from omnigent.server.discussions.seats import (
+            SeatCreateSpec,
+            SeatRequestInput,
+            create_discussion_with_seats,
+        )
+        from omnigent.server.discussions.types import DiscussionSettings
+
+        fake_req = Request(
+            {
+                "type": "http",
+                "app": app,
+                "headers": [(b"x-test-user", b"alice")],
+                "method": "POST",
+                "path": "/v1/discussions",
+                "query_string": b"",
+                "scheme": "http",
+                "server": ("test", 80),
+            }
+        )
+        starter_row = conv_store.get_conversation(starter.id)
+        assert starter_row is not None
+        app.state.session_create = _cancel_on_second
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await create_discussion_with_seats(
+                    request=fake_req,
+                    starting_session_id=starter.id,
+                    starter_conv=starter_row,
+                    starter_owner="alice",
+                    user_id="alice",
+                    question="Cancel check",
+                    settings=DiscussionSettings(seat_sourcing="fresh_others"),
+                    seat_inputs=[
+                        SeatRequestInput(letter="A", role="moderator"),
+                        SeatRequestInput(letter="B", create=SeatCreateSpec(agent_id=agent_id)),
+                        SeatRequestInput(letter="C", create=SeatCreateSpec(agent_id=agent_id)),
+                    ],
+                    discussion_store=app.state.discussion_store,
+                    conversation_store=conv_store,
+                    permission_store=perm_store,
+                    now_ms=app.state.discussion_coordinator._clock_ms(),
+                )
+        finally:
+            app.state.session_create = orig_session_create
+        assert conv_store.list_child_conversation_ids_by_parent([starter.id])[starter.id] == []
+        assert app.state.discussion_store.get_active_discussion_by_starter(starter.id) is None
+
+        # Active deletion claim on starter refuses concurrent discussion open (409).
+        import time
+
+        assert (
+            conv_store.claim_conversation_deletion(
+                starter.id, "claim-1", claimed_at=int(time.time()), stale_before=0
+            )
+            == "claimed"
+        )
+        try:
+            while_deleting = await client.post(
+                "/v1/discussions",
+                headers=headers_alice,
+                json={
+                    "starting_session_id": starter.id,
+                    "question": "While deleting?",
+                    "settings": {"seat_sourcing": "fresh_all"},
+                    "seats": [{"role": "moderator"}, {}, {}],
+                },
+            )
+            assert while_deleting.status_code == 409
+        finally:
+            conv_store.release_conversation_deletion(starter.id, "claim-1")
 
         # Starter default (D1): idle candidate reused, busy candidate replaced with created seat,
         # explicit on-the-spot create honoured.
@@ -903,12 +988,13 @@ async def test_s2_archive_at_adjourn_and_active_starter_archive_delete_fence(
         )
         del_fenced = await client.delete(f"/v1/sessions/{starter3.id}")
         assert del_fenced.status_code == 409
-        # Discussion was adjourned + delete_fenced_at set until obligations open.
+        # Discussion adjourned + fenced + created seat archived until obligations open.
         d3_fenced = disc_store.get_discussion(d3["id"])
         assert d3_fenced is not None
         assert d3_fenced.status == DiscussionStatus.ADJOURNED
         assert d3_fenced.stop_reason == "starter_deleted"
         assert d3_fenced.delete_fenced_at is not None
+        assert conv_store.get_conversation(c3_id).archived is True
 
         # Settle held input & open reused3 obligation -> starter3 delete succeeds and purges blobs!
         from omnigent.server.discussions.types import HeldReplayState
