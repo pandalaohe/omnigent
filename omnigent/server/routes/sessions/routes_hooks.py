@@ -1829,6 +1829,7 @@ def _park_detached_card(
         timeout_s=timeout_s,
         timeout_policy=timeout_policy,
         elicitation_id=card.elicitation_id,
+        created_at=card.created_at,
         published=published,
     )
     advice_block = params.get("approval_advice")

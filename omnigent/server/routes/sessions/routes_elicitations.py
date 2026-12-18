@@ -336,6 +336,7 @@ def register_elicitations_routes(
             params = projected_params
         return {
             "status": "pending",
+            "created_at": event.get("created_at"),
             "message": params.get("message", "Approval required"),
             "phase": params.get("phase", ""),
             "policy_name": params.get("policy_name", ""),

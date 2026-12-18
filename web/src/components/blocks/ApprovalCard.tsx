@@ -48,7 +48,9 @@ import { useViewerId } from "@/hooks/useViewerId";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled, isSingleUserWithoutBrowserApproval } from "@/lib/capabilities";
 import { DiscussionAsk, schemaOptions } from "@/discussion/DiscussionAsk";
+import { useNowSelector } from "@/hooks/useNow";
 import { interfaceText } from "@/lib/interfaceText";
+import { uiLanguage } from "@/lib/uiLanguage";
 import {
   isHostRestartPolicyName,
   isTerminalAccessPolicyName,
@@ -456,6 +458,7 @@ interface ApprovalCardProps {
   approvalClass?: ApprovalClassStamp | null;
   approvalAdvice?: ApprovalAdvice | null;
   approvalExpiry?: ApprovalExpiryStamp | null;
+  createdAtS?: number;
   approvalBlind?: boolean;
   terminalAccess?: TerminalAccessRequest | null;
   /** Shown in the open chat, where Esc declines it; not its copy in Inbox. */
@@ -647,6 +650,36 @@ function TerminalAccessActions({
   );
 }
 
+function CardAge({ created }: { created: Date }) {
+  const minutes = useNowSelector(
+    (now) => Math.max(0, Math.floor((now.getTime() - created.getTime()) / 60_000)),
+    { enabled: true },
+  );
+  const format = new Intl.RelativeTimeFormat(uiLanguage, { numeric: "auto" });
+  const age =
+    minutes === 0
+      ? format.format(0, "second")
+      : minutes < 60
+        ? format.format(-minutes, "minute")
+        : minutes < 1440
+          ? format.format(-Math.floor(minutes / 60), "hour")
+          : format.format(-Math.floor(minutes / 1440), "day");
+  return (
+    <time
+      dateTime={created.toISOString()}
+      title={created.toLocaleString(uiLanguage)}
+      className="ml-auto shrink-0 whitespace-nowrap text-xs tabular-nums text-muted-foreground"
+    >
+      {created.toLocaleTimeString(uiLanguage, {
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      })}{" "}
+      · {age}
+    </time>
+  );
+}
+
 export function ApprovalCard({
   discussionSeat,
   triage,
@@ -654,6 +687,7 @@ export function ApprovalCard({
   approvalClass,
   approvalAdvice,
   approvalExpiry,
+  createdAtS,
   approvalBlind = false,
   terminalAccess,
   inChat = false,
@@ -1454,6 +1488,10 @@ export function ApprovalCard({
         ? interfaceText("approvalAdviceSourceModel")
         : interfaceText("approvalAdviceSourceSelf");
 
+  const created =
+    typeof createdAtS === "number" && createdAtS > 0 ? new Date(createdAtS * 1000) : null;
+  const showAge = created && Number.isFinite(created.getTime());
+
   // Pending state.
   const card = (
     <Alert
@@ -1472,9 +1510,9 @@ export function ApprovalCard({
           </p>
         </div>
       )}
-      {(approvalClass || approvalExpiry) && (
+      {(approvalClass || approvalExpiry || showAge) && (
         <div
-          className="flex flex-wrap items-center gap-1.5"
+          className="@container flex flex-wrap items-center gap-1.5"
           data-testid="approval-card-policy-stamps"
         >
           {approvalClass && (
@@ -1491,7 +1529,7 @@ export function ApprovalCard({
           {approvalExpiry && (
             <span
               data-testid="approval-card-expiry-badge"
-              className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-xs text-muted-foreground"
+              className="order-last @lg:order-none inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-xs text-muted-foreground"
             >
               <ClockIcon className="size-3" aria-hidden="true" />
               <span>
@@ -1501,6 +1539,7 @@ export function ApprovalCard({
               </span>
             </span>
           )}
+          {showAge && <CardAge created={created} />}
         </div>
       )}
       {approvalBlind && (
@@ -1851,6 +1890,7 @@ export function ElicitationCard({
       approvalClass={item.approvalClass}
       approvalAdvice={item.approvalAdvice}
       approvalExpiry={item.approvalExpiry}
+      createdAtS={item.createdAtS}
       approvalBlind={item.approvalBlind}
       targetSessionId={item.targetSessionId}
       nativeDelivery={item.nativeDelivery}

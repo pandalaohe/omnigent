@@ -68,6 +68,22 @@ def _elicit_event(elicitation_id: str, tool_name: str | None = None) -> dict[str
     return event
 
 
+def test_created_at_survives_republish_and_snapshot() -> None:
+    event = _elicit_event("elicit_1", "shell")
+    pending_elicitations.record_publish("conv_a", event)
+    raised = event["created_at"]
+    assert raised > 0
+    assert event["params"] == {"tool_name": "shell"}
+    mirror = {**event, "advice_update": True}
+    pending_elicitations.record_publish("conv_b", mirror)
+    assert pending_elicitations.snapshot_for("conv_b")[0]["created_at"] == raised
+
+    restored = _elicit_event("elicit_1", "shell")
+    restored["created_at"] = 1234567890
+    pending_elicitations.record_publish("conv_a", restored)
+    assert pending_elicitations.snapshot_for("conv_a")[0]["created_at"] == 1234567890
+
+
 def test_record_publish_increments_count_for_elicitation_event() -> None:
     """
     An elicitation_request event with a valid id increments

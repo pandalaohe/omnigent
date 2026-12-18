@@ -6572,6 +6572,7 @@ class ElicitationRequestEvent(_SSEEventBase):
     # different method literal will fail validation loudly.
     method: Literal["elicitation/create"] = "elicitation/create"
     params: ElicitationRequestParams
+    created_at: float | None = None
     advice_update: bool | None = None
 
 

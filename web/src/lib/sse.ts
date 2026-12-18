@@ -1530,6 +1530,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
     const adviceUpdate = data.advice_update === true;
     return {
       type: "elicitation_request",
+      ...(typeof data.created_at === "number" ? { createdAtS: data.created_at } : {}),
       ...(triage ? { triage } : {}),
       ...(approvalClass ? { approvalClass } : {}),
       ...(approvalAdvice ? { approvalAdvice } : {}),

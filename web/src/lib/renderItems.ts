@@ -225,6 +225,7 @@ export type RenderItem =
       approvalClass?: ApprovalClassStamp | null;
       approvalAdvice?: ApprovalAdvice | null;
       approvalExpiry?: ApprovalExpiryStamp | null;
+      createdAtS?: number;
       approvalBlind?: boolean;
     };
 
@@ -2171,6 +2172,7 @@ function buildAssistantItems(
         ...(b.approvalClass !== undefined ? { approvalClass: b.approvalClass } : {}),
         ...(b.approvalAdvice !== undefined ? { approvalAdvice: b.approvalAdvice } : {}),
         ...(b.approvalExpiry !== undefined ? { approvalExpiry: b.approvalExpiry } : {}),
+        ...(b.createdAtS !== undefined ? { createdAtS: b.createdAtS } : {}),
         ...(b.approvalBlind ? { approvalBlind: true } : {}),
       });
       i += 1;

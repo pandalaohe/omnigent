@@ -1038,7 +1038,9 @@ async def test_grandchild_approval_source_stamp_on_streams_and_snapshots(
                 "host": "a" * 32,
                 "cwd": "/tmp/cwd",
             }
+            assert own_event["created_at"] > 0
             for event in (root_event, parent_event):
+                assert event["created_at"] == own_event["created_at"]
                 assert event["params"]["target_session_id"] == grandchild.id
                 assert event["params"]["source"] == expected_source
             # The child's own event is the original: no target, no source.
@@ -1060,6 +1062,7 @@ async def test_grandchild_approval_source_stamp_on_streams_and_snapshots(
                 ]
                 assert len(pending) == 1, snapshot.text
                 assert pending[0]["params"]["source"] == expected_source
+                assert pending[0]["created_at"] == own_event["created_at"]
 
             verdict = await client.post(
                 f"/v1/sessions/{grandchild.id}/elicitations/{elicitation_id}/resolve",
