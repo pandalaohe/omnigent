@@ -2535,6 +2535,21 @@ async def test_s3_wake_deferral_startup_handoff_and_scheduled_recovery(
         conversation_id=s_b,
         prompt_dispatch="not_started",
     )
+    # An old task-scoped hold is not evidence for this occurrence.
+    assert (
+        hold_direct_dispatch_if_focused(
+            discussion_store=disc_store,
+            session_id=s_b,
+            body=SessionEventInput(
+                type="message",
+                data={"role": "user", "content": [{"type": "input_text", "text": task.prompt}]},
+            ),
+            producer_kind=HeldProducerKind.SCHEDULED_FIRE,
+            acting_user_id="alice",
+            input_id=scheduled_input_id(None, s_b, task.id),
+        )
+        is not None
+    )
     assert await rec_checker._inspect_startup(run_unsent) == "unsent"
 
 
@@ -2725,6 +2740,7 @@ async def test_s3_scheduled_hold_persists_session_before_enqueue_and_rechecks_un
     db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """R1 #3/#4: persist conversation_id before hold; re-check focus under session_barrier."""
+    from dataclasses import replace
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -2736,6 +2752,7 @@ async def test_s3_scheduled_hold_persists_session_before_enqueue_and_rechecks_un
         _ClaimedRunRecorder,
         _maybe_hold_scheduled_for_discussion,
     )
+    from omnigent.server.scheduled.schedule import sandbox_host_id
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 
     app, disc_store, conv_store, perm_store, _ = _setup_app(db_uri, tmp_path)
@@ -2782,8 +2799,35 @@ async def test_s3_scheduled_hold_persists_session_before_enqueue_and_rechecks_un
     conv_b = conv_store.get_conversation(s_b)
     assert conv_b is not None
 
-    # R1 #3: crash immediately after enqueue leaves run.conversation_id persisted -> "running".
-    progress = _PromptSendProgress(recorder.dispatching, attach_session=recorder.session_created)
+    conv_store.append(
+        s_b,
+        [
+            NewConversationItem(
+                type="message",
+                status="completed",
+                response_id="previous-turn",
+                data={"role": "user", "content": [{"type": "input_text", "text": "older prompt"}]},
+            )
+        ],
+    )
+    checker = ClaimedRunExecutor(deps, now=lambda: float(due_task.next_run_at))
+    outcomes = []
+
+    async def inspect_boundary() -> None:
+        snapshot = sched_store.get_run(run.id)
+        assert snapshot is not None and snapshot.conversation_id == s_b
+        assert snapshot.prompt_dispatch == "not_started"
+        outcomes.append(await checker._inspect_startup(snapshot))
+
+    async def attach(session_id: str) -> None:
+        await recorder.session_created(session_id)
+        await inspect_boundary()
+
+    async def begin() -> None:
+        await inspect_boundary()
+        await recorder.dispatching()
+
+    progress = _PromptSendProgress(begin, attach_session=attach)
     tok = _PROMPT_SEND_PROGRESS.set(progress)
     try:
         with scheduled_run_scope(
@@ -2812,8 +2856,26 @@ async def test_s3_scheduled_hold_persists_session_before_enqueue_and_rechecks_un
 
     persisted_run = sched_store.get_run(run.id)
     assert persisted_run is not None and persisted_run.conversation_id == s_b
-    checker = ClaimedRunExecutor(deps, now=lambda: float(due_task.next_run_at))
+    assert outcomes == ["unsent", "running"]
     assert await checker._inspect_startup(persisted_run) == "running"
+
+    # A fresh sandbox still needs launch cleanup before the first dispatch.
+    fresh = conv_store.create_conversation(title="fresh sandbox")
+    conv_store.set_labels(fresh.id, {fire_mod.SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: run.id})
+    startup = SimpleNamespace(record_launch_failure=AsyncMock())
+    sandbox_checker = ClaimedRunExecutor(
+        replace(deps, startup_inputs=startup), now=lambda: float(due_task.next_run_at)
+    )
+    sandbox_run = replace(
+        run,
+        conversation_id=fresh.id,
+        trigger_key="fresh",
+        host_id=sandbox_host_id(task.id, run.workspace_id, "fresh"),
+        lease_expires_at=0,
+        prompt_dispatch="not_started",
+    )
+    assert await sandbox_checker._inspect_startup(sandbox_run) == "unsent"
+    startup.record_launch_failure.assert_awaited_once()
 
     # R1 #4: focus begins during _ensure_runner_session_initialized -> barriered re-check holds.
     s_late = conv_store.create_conversation(title="late-focus").id
@@ -3006,3 +3068,59 @@ async def test_s3_reclaim_deleting_artifacts_preserves_failed_deletions_for_retr
                 for r in sess.scalars(select(SqlDiscussionHeldInput)).all()
             }
         assert rows_after[h1.seq] == (int(ArtifactState.NONE), None)
+
+
+@pytest.mark.asyncio
+async def test_setup_restart_releases_only_expired_focus(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, store, conversations, permissions, _ = _setup_app(db_uri, tmp_path)
+    old, starter, sid, _ = _create_three_seat_discussion(
+        store,
+        conversations,
+        permissions,
+        status=DiscussionStatus.SETUP,
+    )
+    store.enqueue_held_input(
+        session_id=sid,
+        discussion_id=old,
+        input_id="before-crash",
+        producer_kind=HeldProducerKind.COMPOSER,
+        acting_user_id="alice",
+        event_type="message",
+        payload_bytes=b"hello",
+        producer_context={},
+        cancel_generation=0,
+        now_ms=1_000_001,
+    )
+    coord: DiscussionCoordinator = app.state.discussion_coordinator
+    live, _, _, _ = _create_three_seat_discussion(
+        store,
+        conversations,
+        permissions,
+        status=DiscussionStatus.SETUP,
+        now_ms=coord._clock_ms(),
+    )
+    racing, _, racing_sid, _ = _create_three_seat_discussion(
+        store,
+        conversations,
+        permissions,
+        status=DiscussionStatus.SETUP,
+    )
+    abort = store.abort_setup_discussion
+
+    def finish_before_abort(discussion_id: str, **kwargs: Any) -> list[tuple[str, int]]:
+        if discussion_id == racing:
+            assert store.promote_setup_to_starting(racing, now_ms=coord._clock_ms()) is not None
+        return abort(discussion_id, **kwargs)
+
+    monkeypatch.setattr(store, "abort_setup_discussion", finish_before_abort)
+    await coord.run_once()
+    assert store.promote_setup_to_starting(live, now_ms=coord._clock_ms()) is not None
+    assert store.list_active_starters_for_sessions([starter]) == []
+    obligation = store.get_release_obligation(sid)
+    assert obligation is not None and obligation.focus_state == FocusState.DRAINING
+    assert store.promote_setup_to_starting(old, now_ms=coord._clock_ms()) is None
+    winner = store.get_discussion(racing)
+    assert winner is not None and winner.status == DiscussionStatus.STARTING
+    assert store.has_unresolved_focus(racing_sid)

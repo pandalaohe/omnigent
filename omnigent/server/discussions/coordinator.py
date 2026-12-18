@@ -53,6 +53,7 @@ from omnigent.stores.permission_store import PermissionStore
 
 _logger = logging.getLogger(__name__)
 _LEASE_TTL_S = 60
+_REUSED_SETUP_TIMEOUT_MS = 5 * 60 * 1000
 _ALLOWED_STANCES_CONTRIBUTE = frozenset(
     {"propose", "agree", "object", "clarify", "interject_reply"}
 )
@@ -333,6 +334,18 @@ class DiscussionCoordinator:
                 break
             cursor = page.next_cursor
 
+        # A creator can die after committing the focus fences and before
+        # promotion. The rollback rechecks SETUP atomically against a live creator.
+        now = self._clock_ms()
+        expired = await asyncio.to_thread(
+            self._store.expired_reused_setups,
+            created_before_ms=now - _REUSED_SETUP_TIMEOUT_MS,
+            limit=batch_limit,
+        )
+        for ws_id, did in expired:
+            with workspace_scope(ws_id):
+                await asyncio.to_thread(self._store.abort_setup_discussion, did, now_ms=now)
+        # The focus worker sweeps DRAINING obligations and pending label repairs.
         cutoff_ms = self._clock_ms() - reclaim_older_than_ms
         for ws_id in sorted(seen_workspaces):
             with workspace_scope(ws_id):
