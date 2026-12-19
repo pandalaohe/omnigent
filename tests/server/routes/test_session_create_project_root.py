@@ -377,18 +377,26 @@ async def test_subagent_create_switch_and_manual_exemption(
     assert parent.status_code == 201, parent.text
     child = await client.post(
         "/v1/sessions",
-        json={"agent_id": AGENT_ID, "parent_session_id": parent.json()["id"]},
+        json={
+            "reasoning_effort": "high",
+            "agent_id": AGENT_ID,
+            "parent_session_id": parent.json()["id"],
+        },
         headers=_agent_headers(),
     )
     assert child.status_code == 201, child.text
     child_id = child.json()["id"]
-    metadata = {"agent_id": AGENT_ID, "parent_session_id": child_id}
+    metadata = {"reasoning_effort": "high", "agent_id": AGENT_ID, "parent_session_id": child_id}
 
     async def create(headers: dict[str, str]) -> httpx.Response:
         if bundled:
             return await client.post(
                 "/v1/sessions",
-                data={"metadata": json.dumps({"parent_session_id": child_id})},
+                data={
+                    "metadata": json.dumps(
+                        {"parent_session_id": child_id, "reasoning_effort": "high"}
+                    )
+                },
                 files={
                     "bundle": (
                         "agent.tar.gz",
@@ -435,6 +443,7 @@ async def test_only_agent_child_creates_spend_the_open_rate_budget(
             web_child = await client.post(
                 "/v1/sessions",
                 json={
+                    "reasoning_effort": "high",
                     "agent_id": AGENT_ID,
                     "parent_session_id": parent_id,
                     "title": f"web-child-{index}",
@@ -447,6 +456,7 @@ async def test_only_agent_child_creates_spend_the_open_rate_budget(
             child = await client.post(
                 "/v1/sessions",
                 json={
+                    "reasoning_effort": "high",
                     "agent_id": AGENT_ID,
                     "parent_session_id": parent_id,
                     "title": f"child-{index}",
@@ -457,6 +467,7 @@ async def test_only_agent_child_creates_spend_the_open_rate_budget(
         refused = await client.post(
             "/v1/sessions",
             json={
+                "reasoning_effort": "high",
                 "agent_id": AGENT_ID,
                 "parent_session_id": parent_id,
                 "title": "child-10",
@@ -469,6 +480,7 @@ async def test_only_agent_child_creates_spend_the_open_rate_budget(
         web = await client.post(
             "/v1/sessions",
             json={
+                "reasoning_effort": "high",
                 "agent_id": AGENT_ID,
                 "parent_session_id": parent_id,
                 "title": "web-after-limit",
@@ -507,6 +519,7 @@ async def test_named_sub_agent_creates_do_not_spend_the_budget(
             child = await client.post(
                 "/v1/sessions",
                 json={
+                    "reasoning_effort": "high",
                     "agent_id": parent_agent.json()["id"],
                     "parent_session_id": parent_id,
                     "sub_agent_name": "worker",
@@ -534,7 +547,11 @@ async def test_multipart_child_create_spends_the_budget(
         for index in range(10):
             response = await client.post(
                 "/v1/sessions",
-                data={"metadata": json.dumps({"parent_session_id": parent_id})},
+                data={
+                    "metadata": json.dumps(
+                        {"parent_session_id": parent_id, "reasoning_effort": "high"}
+                    )
+                },
                 files={
                     "bundle": (
                         "agent.tar.gz",
@@ -547,7 +564,11 @@ async def test_multipart_child_create_spends_the_budget(
             assert response.status_code == 201, response.text
         refused = await client.post(
             "/v1/sessions",
-            data={"metadata": json.dumps({"parent_session_id": parent_id})},
+            data={
+                "metadata": json.dumps(
+                    {"parent_session_id": parent_id, "reasoning_effort": "high"}
+                )
+            },
             files={
                 "bundle": (
                     "agent.tar.gz",
@@ -579,13 +600,21 @@ async def test_changed_open_rate_setting_applies_to_child_creates(
         for index in range(2):
             child = await client.post(
                 "/v1/sessions",
-                json={"agent_id": AGENT_ID, "parent_session_id": parent.json()["id"]},
+                json={
+                    "reasoning_effort": "high",
+                    "agent_id": AGENT_ID,
+                    "parent_session_id": parent.json()["id"],
+                },
                 headers=_agent_headers(),
             )
             assert child.status_code == 201, child.text
         refused = await client.post(
             "/v1/sessions",
-            json={"agent_id": AGENT_ID, "parent_session_id": parent.json()["id"]},
+            json={
+                "reasoning_effort": "high",
+                "agent_id": AGENT_ID,
+                "parent_session_id": parent.json()["id"],
+            },
             headers=_agent_headers(),
         )
         assert refused.status_code == 429, refused.text
@@ -593,7 +622,11 @@ async def test_changed_open_rate_setting_applies_to_child_creates(
         prefs.settings = {"openRateCount": 10}
         admitted = await client.post(
             "/v1/sessions",
-            json={"agent_id": AGENT_ID, "parent_session_id": parent.json()["id"]},
+            json={
+                "reasoning_effort": "high",
+                "agent_id": AGENT_ID,
+                "parent_session_id": parent.json()["id"],
+            },
             headers=_agent_headers(),
         )
         assert admitted.status_code == 201, admitted.text
@@ -618,7 +651,11 @@ async def test_child_create_authorizes_the_parent_before_charging_rate(
         parent_id = parent.json()["id"]
         forged = await client.post(
             "/v1/sessions",
-            json={"agent_id": AGENT_ID, "parent_session_id": parent_id},
+            json={
+                "reasoning_effort": "high",
+                "agent_id": AGENT_ID,
+                "parent_session_id": parent_id,
+            },
             headers=_agent_headers(bob),
         )
         assert forged.status_code == 404, forged.text
@@ -626,19 +663,31 @@ async def test_child_create_authorizes_the_parent_before_charging_rate(
         # the create route's own parent authorization still refuses it.
         web_forged = await client.post(
             "/v1/sessions",
-            json={"agent_id": AGENT_ID, "parent_session_id": parent_id},
+            json={
+                "reasoning_effort": "high",
+                "agent_id": AGENT_ID,
+                "parent_session_id": parent_id,
+            },
             headers=_headers(bob),
         )
         assert web_forged.status_code == 404, web_forged.text
         admitted = await client.post(
             "/v1/sessions",
-            json={"agent_id": AGENT_ID, "parent_session_id": parent_id},
+            json={
+                "reasoning_effort": "high",
+                "agent_id": AGENT_ID,
+                "parent_session_id": parent_id,
+            },
             headers=_agent_headers(),
         )
         assert admitted.status_code == 201, admitted.text
         refused = await client.post(
             "/v1/sessions",
-            json={"agent_id": AGENT_ID, "parent_session_id": parent_id},
+            json={
+                "reasoning_effort": "high",
+                "agent_id": AGENT_ID,
+                "parent_session_id": parent_id,
+            },
             headers=_agent_headers(),
         )
         assert refused.status_code == 429, refused.text
@@ -661,13 +710,21 @@ async def test_create_origin_header_value_is_case_insensitive(
         parent_id = parent.json()["id"]
         first = await client.post(
             "/v1/sessions",
-            json={"agent_id": AGENT_ID, "parent_session_id": parent_id},
+            json={
+                "reasoning_effort": "high",
+                "agent_id": AGENT_ID,
+                "parent_session_id": parent_id,
+            },
             headers=_agent_headers(origin="AGENT"),
         )
         assert first.status_code == 201, first.text
         second = await client.post(
             "/v1/sessions",
-            json={"agent_id": AGENT_ID, "parent_session_id": parent_id},
+            json={
+                "reasoning_effort": "high",
+                "agent_id": AGENT_ID,
+                "parent_session_id": parent_id,
+            },
             headers=_agent_headers(origin="Agent"),
         )
         assert second.status_code == 429, second.text

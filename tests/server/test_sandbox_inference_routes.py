@@ -1502,6 +1502,7 @@ async def test_managed_named_child_and_unready_catalog_mapped_refusal(env: _Env,
     named_child = await env.client.post(
         "/v1/sessions",
         json={
+            "reasoning_effort": "high",
             "agent_id": agent["id"],
             "parent_session_id": parent_id,
             "host_type": "managed",

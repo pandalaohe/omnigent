@@ -154,7 +154,7 @@ async def _project_with_identity(
         actor_user_id=ALICE,
         name="Reviewer",
         agent_id=IDENTITY_AGENT_ID,
-        session_overrides={"workspace": "/work/reviewer"},
+        session_overrides={"effort": "high", "workspace": "/work/reviewer"},
     )
     return project_id, identity.id
 
@@ -766,7 +766,7 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
         identity_id,
         actor_user_id=ALICE,
         agent_id=parent,
-        session_overrides={"workspace": "/work/reviewer"},
+        session_overrides={"effort": "high", "workspace": "/work/reviewer"},
     )
     agent = _agent_in(db_uri, project_id, placed=True)
 
@@ -826,6 +826,7 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
         child = await client.post(
             "/v1/sessions",
             json={
+                "reasoning_effort": "high",
                 "agent_id": parent,
                 "parent_session_id": role_session["id"],
                 "sub_agent_name": sub_agent,
@@ -861,6 +862,7 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
         grandchild = await client.post(
             "/v1/sessions",
             json={
+                "reasoning_effort": "high",
                 "agent_id": parent,
                 "parent_session_id": session.id,
                 "sub_agent_name": "default_native",
@@ -1336,7 +1338,7 @@ async def test_an_identity_session_takes_no_mode_from_whoever_starts_it(
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     # The identity runs its starter's harness, so the starter's mode could carry over.
     identities = SqlAlchemyProjectIdentityStore(db_uri)
-    placement = {"workspace": "/work/reviewer"}
+    placement = {"effort": "high", "workspace": "/work/reviewer"}
     identities.update_identity(
         project_id,
         identity_id,
@@ -1607,6 +1609,7 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
             actor_user_id=ALICE,
             agent_id=NATIVE_AGENT_ID,
             session_overrides={
+                "effort": "high",
                 "host_id": host_id,
                 "workspace": "/work/reviewer",
             },
@@ -1708,6 +1711,7 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
                 (AS_BOB, {}, 403),
                 (_token_only(ALICE), {}, 403),
                 (HEADERS, {"permission_mode": "bypassPermissions"}, 400),
+                (HEADERS, {"labels": {**labels, "omnigent.effort_source": "forged"}}, 400),
                 (
                     HEADERS,
                     {"labels": {**labels, PROJECT_IDENTITY_LABEL_KEY: uuid.uuid4().hex}},

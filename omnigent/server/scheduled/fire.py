@@ -249,6 +249,7 @@ class _PromptSendProgress:
     started: bool = False
     # A failure a retry would only repeat, such as a wake the server is backing off from.
     retry_would_repeat: bool = False
+    prompt_sent_at: float | None = None
 
     async def begin(self) -> None:
         """Record the dispatch, then mark the send as begun."""
@@ -605,7 +606,15 @@ def unattended_run_note(sent_at: float) -> str:
 
 def _prompt_event(prompt: str) -> SessionEventInput:
     """Build the user-message event that carries a task's prompt to the runner."""
-    text = f"{strip_trigger_header(prompt).rstrip()}\n\n{unattended_run_note(time.time())}"
+    # A retry of this dispatch must reproduce the same held input across second boundaries.
+    progress = _PROMPT_SEND_PROGRESS.get()
+    if progress is None:
+        sent_at = time.time()
+    else:
+        if progress.prompt_sent_at is None:
+            progress.prompt_sent_at = time.time()
+        sent_at = progress.prompt_sent_at
+    text = f"{strip_trigger_header(prompt).rstrip()}\n\n{unattended_run_note(sent_at)}"
     return SessionEventInput(
         type="message",
         data={"role": "user", "content": [{"type": "input_text", "text": text}]},

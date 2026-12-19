@@ -1212,6 +1212,7 @@ async def test_sub_agent_child_keeps_an_unset_model(
     child = await calling_client.post(
         "/v1/sessions",
         json={
+            "reasoning_effort": "medium",
             "agent_id": parent_agent.json()["id"],
             "parent_session_id": parent_session_id,
             "sub_agent_name": "impl",
@@ -1222,7 +1223,7 @@ async def test_sub_agent_child_keeps_an_unset_model(
     )
     assert child.status_code == 201, child.text
     assert child.json()["model_override"] is None
-    assert child.json()["reasoning_effort"] is None
+    assert child.json()["reasoning_effort"] == "medium"
     assert "omnigent.speed_tier" not in child.json()["labels"]
     assert "omnigent.codex_sdk.approval_mode" not in child.json()["labels"]
 

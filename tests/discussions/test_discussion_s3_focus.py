@@ -59,6 +59,7 @@ from omnigent.server.scheduled.fire import (
 )
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.startup_inputs import StartupInputContext
+from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
@@ -109,6 +110,7 @@ def _setup_app(
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
         permission_store=perm_store,
         peer_message_store=peer_store,
+        user_preferences_store=SqlAlchemyUserPreferencesStore(db_uri),
         auth_provider=_HeaderAuth() if with_auth else None,
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
         runner_tunnel_tokens=runner_tunnel_tokens,
@@ -556,7 +558,7 @@ async def test_s3_prefocus_startup_exempt_and_joining_to_ready_and_wake_bypass(
 
 @pytest.mark.asyncio
 async def test_s3_direct_dispatch_scheduled_child_wake_and_peer_handoff(
-    db_uri: str, tmp_path: Path
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#6: scheduled/fire.py, orchestration._wake_parent_for_blocked_child,
     and SDK peer handoff.
@@ -664,11 +666,20 @@ async def test_s3_direct_dispatch_scheduled_child_wake_and_peer_handoff(
             ),
             session_id=s_b,
         ):
+            from types import SimpleNamespace
+
+            from omnigent.server.scheduled import fire as fire_mod
+
+            # Exercise retries across seconds without changing the database or asyncio clock.
+            now = 1_000
+            monkeypatch.setattr(fire_mod, "time", SimpleNamespace(time=lambda: now))
             await _make_reuse_dispatch(deps)(conv_b, task)
             assert progress.started is True
             assert dispatched_marks == ["begun"]
 
+            now += 1
             await _send_prompt(deps, conv_b, None, task)
+            now += 1
             await _make_managed_sandbox_dispatch(deps)(conv_b, task)
     finally:
         _PROMPT_SEND_PROGRESS.reset(tok)

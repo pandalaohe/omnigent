@@ -1020,6 +1020,7 @@ async def authorize_role_continuation(
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     )
+    from omnigent.util.reasoning_effort import EFFORT_SOURCE_LABEL_KEY
 
     source_id = body.labels.pop(ROLE_CONTINUATION_SOURCE_LABEL_KEY, None)
     if source_id is None:
@@ -1060,6 +1061,7 @@ async def authorize_role_continuation(
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
         CREATED_BY_SESSION_LABEL_KEY,
+        EFFORT_SOURCE_LABEL_KEY,
     ):
         if key in body.labels:
             if body.labels[key] != source.labels.get(key):

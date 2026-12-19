@@ -574,6 +574,7 @@ async def test_named_children_cannot_select_root_only_services(client, launch_re
     child = await client.post(
         "/v1/sessions",
         json={
+            "reasoning_effort": "high",
             "agent_id": source["id"],
             "parent_session_id": source["_session_id"],
             "sub_agent_name": "child",
@@ -583,6 +584,7 @@ async def test_named_children_cannot_select_root_only_services(client, launch_re
     explicit = await client.post(
         "/v1/sessions",
         json={
+            "reasoning_effort": "high",
             "agent_id": source["id"],
             "parent_session_id": source["_session_id"],
             "sub_agent_name": "child",

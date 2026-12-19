@@ -198,7 +198,7 @@ async def test_independent_creation_uses_owner_open_rate(
     monkeypatch.setattr(routes_core, "_run_managed_launch", AsyncMock())
     conversations = SqlAlchemyConversationStore(db_uri)
     before = {row.id for row in conversations.list_conversations().data}
-    payload = {"agent_id": source["agent_id"], "host_type": "managed"}
+    payload = {"reasoning_effort": "high", "agent_id": source["agent_id"], "host_type": "managed"}
     headers = {ORCHESTRATION_SOURCE_HEADER: source["id"]}
     first = await auth_client.post("/v1/sessions/orchestrated", headers=headers, json=payload)
     second = await auth_client.post("/v1/sessions/orchestrated", headers=headers, json=payload)
@@ -215,7 +215,11 @@ async def test_independent_creation_respects_child_open_restriction(
     source, _, _ = peers
     child_response = await auth_client.post(
         "/v1/sessions",
-        json={"agent_id": source["agent_id"], "parent_session_id": source["id"]},
+        json={
+            "reasoning_effort": "high",
+            "agent_id": source["agent_id"],
+            "parent_session_id": source["id"],
+        },
     )
     assert child_response.status_code == 201, child_response.text
     child = child_response.json()
@@ -227,7 +231,7 @@ async def test_independent_creation_respects_child_open_restriction(
     response = await auth_client.post(
         "/v1/sessions/orchestrated",
         headers={ORCHESTRATION_SOURCE_HEADER: child["id"]},
-        json={"agent_id": source["agent_id"], "host_type": "managed"},
+        json={"reasoning_effort": "high", "agent_id": source["agent_id"], "host_type": "managed"},
     )
     assert response.status_code == 403, response.text
     assert "Sub-agent sessions may not open" in response.text
@@ -457,7 +461,11 @@ async def test_archived_or_closed_session_refusal_says_why(
     if state in {"archived_parent", "closed_parent"}:
         response = await auth_client.post(
             "/v1/sessions",
-            json={"agent_id": receiver["agent_id"], "parent_session_id": receiver["id"]},
+            json={
+                "reasoning_effort": "high",
+                "agent_id": receiver["agent_id"],
+                "parent_session_id": receiver["id"],
+            },
         )
         assert response.status_code == 201, response.text
         if state == "archived_parent":
@@ -494,7 +502,11 @@ async def test_view_only_sharing_keeps_new_controls(auth_client, peers, db_uri, 
             f"/v1/sessions/{source['id']}/fork" if manager_kind == "side_chat" else "/v1/sessions",
             json={"side_chat": True}
             if manager_kind == "side_chat"
-            else {"agent_id": source["agent_id"], "parent_session_id": source["id"]},
+            else {
+                "reasoning_effort": "high",
+                "agent_id": source["agent_id"],
+                "parent_session_id": source["id"],
+            },
         )
         assert response.status_code == 201, response.text
         manager = response.json()
@@ -525,7 +537,11 @@ async def test_editor_beyond_first_grant_page_blocks_controls(auth_client, peers
         permissions.ensure_user(f"viewer-{index:03d}")
         permissions.grant(f"viewer-{index:03d}", source["id"], LEVEL_READ)
     assert (await _send(auth_client, source, target)).get("queued") is True
-    metadata = {"agent_id": source["agent_id"], "sibling_source_id": source["id"]}
+    metadata = {
+        "reasoning_effort": "high",
+        "agent_id": source["agent_id"],
+        "sibling_source_id": source["id"],
+    }
     assert (await auth_client.post("/v1/sessions", json=metadata)).status_code == 201
     permissions.ensure_user("zed")
     permissions.grant("zed", source["id"], LEVEL_EDIT)
@@ -599,6 +615,7 @@ async def test_child_inherits_source_sharing(auth_client, peers, db_uri):
     response = await auth_client.post(
         "/v1/sessions",
         json={
+            "reasoning_effort": "high",
             "agent_id": source["agent_id"],
             "parent_session_id": source["id"],
         },
@@ -634,7 +651,11 @@ async def test_side_chat_inherits_sharing_for_new_controls(
             else "/v1/sessions",
             json={"side_chat": True}
             if descendant == "nested_side_chat"
-            else {"agent_id": side["agent_id"], "parent_session_id": side["id"]},
+            else {
+                "reasoning_effort": "high",
+                "agent_id": side["agent_id"],
+                "parent_session_id": side["id"],
+            },
         )
         assert response.status_code == 201, response.text
         manager = response.json()
@@ -656,7 +677,13 @@ async def test_side_chat_inherits_sharing_for_new_controls(
         result = json.loads(
             await execute_tool(
                 tool_name="sys_session_create",
-                arguments=json.dumps({"agent_id": side["agent_id"], "placement": placement}),
+                arguments=json.dumps(
+                    {
+                        "reasoning_effort": "high",
+                        "agent_id": side["agent_id"],
+                        "placement": placement,
+                    }
+                ),
                 server_client=auth_client,
                 conversation_id=manager["id"],
             )
@@ -711,7 +738,12 @@ async def test_side_chat_requires_resolvable_source(
     assert not captured.get("posts")
 
     nested = await auth_client.post(
-        "/v1/sessions", json={"agent_id": source["agent_id"], "sibling_source_id": side["id"]}
+        "/v1/sessions",
+        json={
+            "reasoning_effort": "high",
+            "agent_id": source["agent_id"],
+            "sibling_source_id": side["id"],
+        },
     )
     assert nested.status_code == 403, nested.text
     assert store.get_conversation(side["id"]).family_id is None
@@ -797,7 +829,13 @@ async def test_scheduled_origin_allows_new_controls_children_and_reads(
             result = json.loads(
                 await execute_tool(
                     tool_name="sys_session_create",
-                    arguments=json.dumps({"agent_id": source["agent_id"], "placement": placement}),
+                    arguments=json.dumps(
+                        {
+                            "reasoning_effort": "high",
+                            "agent_id": source["agent_id"],
+                            "placement": placement,
+                        }
+                    ),
                     server_client=auth_client,
                     conversation_id=scheduled["id"],
                 )
@@ -823,7 +861,11 @@ async def test_scheduled_origin_allows_new_controls_children_and_reads(
         if depth < 2:
             response = await auth_client.post(
                 "/v1/sessions",
-                json={"agent_id": source["agent_id"], "parent_session_id": scheduled["id"]},
+                json={
+                    "reasoning_effort": "high",
+                    "agent_id": source["agent_id"],
+                    "parent_session_id": scheduled["id"],
+                },
             )
             assert response.status_code == 201, response.text
             scheduled = response.json()
@@ -956,7 +998,9 @@ async def test_scheduled_origin_workers_use_the_automation_permission_mode(
     result = json.loads(
         await execute_tool(
             tool_name="sys_session_create",
-            arguments=json.dumps({"agent_id": worker_agent_id, "placement": "managed"}),
+            arguments=json.dumps(
+                {"reasoning_effort": "high", "agent_id": worker_agent_id, "placement": "managed"}
+            ),
             server_client=auth_client,
             conversation_id=source["id"],
         )
@@ -1028,6 +1072,7 @@ async def test_requested_permission_mode_wins_over_the_automation_mode(
             tool_name="sys_session_create",
             arguments=json.dumps(
                 {
+                    "reasoning_effort": "high",
                     "agent_id": worker_agent_id,
                     "placement": "managed",
                     "permission_mode": requested_mode,
@@ -1087,7 +1132,13 @@ async def test_worker_started_before_a_legacy_run_is_recorded_uses_the_automatio
             json.loads(
                 await execute_tool(
                     tool_name="sys_session_create",
-                    arguments=json.dumps({"agent_id": worker_agent_id, "placement": "managed"}),
+                    arguments=json.dumps(
+                        {
+                            "reasoning_effort": "high",
+                            "agent_id": worker_agent_id,
+                            "placement": "managed",
+                        }
+                    ),
                     server_client=auth_client,
                     conversation_id=session.id,
                 )
@@ -1162,7 +1213,14 @@ async def _launch_worker(auth_client, agent_id, launcher_id, placement="managed"
     return json.loads(
         await execute_tool(
             tool_name="sys_session_create",
-            arguments=json.dumps({"agent_id": agent_id, "placement": placement, **arguments}),
+            arguments=json.dumps(
+                {
+                    "reasoning_effort": "high",
+                    "agent_id": agent_id,
+                    "placement": placement,
+                    **arguments,
+                }
+            ),
             server_client=auth_client,
             conversation_id=launcher_id,
         )
@@ -1546,7 +1604,13 @@ async def test_same_host_creation_from_runner_keeps_source_surface(
     result = json.loads(
         await execute_tool(
             tool_name="sys_session_create",
-            arguments=json.dumps({"agent_id": source["agent_id"], "placement": "same_host"}),
+            arguments=json.dumps(
+                {
+                    "reasoning_effort": "high",
+                    "agent_id": source["agent_id"],
+                    "placement": "same_host",
+                }
+            ),
             server_client=auth_client,
             conversation_id=source["id"],
         )
@@ -1618,7 +1682,11 @@ async def test_same_host_creation_uses_current_source_and_stays_private(
     if child_manager:
         response = await auth_client.post(
             "/v1/sessions",
-            json={"agent_id": source["agent_id"], "parent_session_id": source["id"]},
+            json={
+                "reasoning_effort": "high",
+                "agent_id": source["agent_id"],
+                "parent_session_id": source["id"],
+            },
         )
         assert response.status_code == 201, response.text
         manager = response.json()
@@ -1662,6 +1730,7 @@ async def test_same_host_creation_uses_current_source_and_stays_private(
                 tool_name="sys_session_create",
                 arguments=json.dumps(
                     {
+                        "reasoning_effort": "high",
                         "agent_id": source["agent_id"],
                         "placement": "same_host",
                         "message": "Start",
@@ -1681,7 +1750,9 @@ async def test_same_host_creation_uses_current_source_and_stays_private(
         result = json.loads(
             await execute_tool(
                 tool_name="sys_session_create",
-                arguments=json.dumps({"placement": "same_host", "work_type": "work"}),
+                arguments=json.dumps(
+                    {"placement": "same_host", "work_type": "work", "reasoning_effort": "high"}
+                ),
                 server_client=auth_client,
                 conversation_id=manager["id"],
             )
@@ -1696,6 +1767,7 @@ async def test_same_host_creation_uses_current_source_and_stays_private(
                 "/v1/sessions/orchestrated",
                 headers={ORCHESTRATION_SOURCE_HEADER: manager["id"]},
                 json={
+                    "reasoning_effort": "high",
                     "agent_id": source["agent_id"],
                     "host_id": hosts[2],
                     "workspace": "/requested",
@@ -1778,7 +1850,9 @@ async def _upload_native_worker(
         executor={"config": {"harness": harness, **config}},
         sub_agents=sub_agents,
     )
-    uploaded = await post_session_bundle(auth_client.post, "/v1/sessions", bundle)
+    uploaded = await post_session_bundle(
+        auth_client.post, "/v1/sessions", bundle, metadata={"reasoning_effort": "high"}
+    )
     assert uploaded.status_code == 201, uploaded.text
     return uploaded.json()["agent_id"]
 
@@ -1838,7 +1912,7 @@ async def test_created_session_launches_in_the_requested_permission_mode(
         pass
 
     monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
-    arguments = {"agent_id": worker_agent_id, "placement": placement}
+    arguments = {"reasoning_effort": "high", "agent_id": worker_agent_id, "placement": placement}
     if permission_mode is not None:
         arguments["permission_mode"] = permission_mode
     result = json.loads(
@@ -1874,7 +1948,12 @@ async def test_a_session_an_agent_starts_in_auto_schedules_without_asking(
         pass
 
     monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
-    arguments = {"agent_id": worker_agent_id, "placement": placement, "permission_mode": "auto"}
+    arguments = {
+        "reasoning_effort": "high",
+        "agent_id": worker_agent_id,
+        "placement": placement,
+        "permission_mode": "auto",
+    }
     result = json.loads(
         await execute_tool(
             tool_name="sys_session_create",
@@ -2020,7 +2099,7 @@ async def test_nested_agent_starts_in_its_creators_permission_mode(
         pass
 
     monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
-    arguments = {"agent_id": agent_id, "placement": placement}
+    arguments = {"reasoning_effort": "high", "agent_id": agent_id, "placement": placement}
     if placement in ("own-host", "other-host"):
         from tests.server.integration.test_sessions_permissions import _register_online_host
 
@@ -2066,7 +2145,13 @@ async def test_a_planted_reported_mode_does_not_skip_approval_for_nested_agents(
     result = json.loads(
         await execute_tool(
             tool_name="sys_session_create",
-            arguments=json.dumps({"agent_id": creator["agent_id"], "placement": "same_host"}),
+            arguments=json.dumps(
+                {
+                    "reasoning_effort": "high",
+                    "agent_id": creator["agent_id"],
+                    "placement": "same_host",
+                }
+            ),
             server_client=creator_client,
             conversation_id=session_id,
         )
@@ -2112,7 +2197,9 @@ async def test_a_worker_whose_spec_cannot_be_read_keeps_its_agent_default(
         "codex-native-ui",
         executor={"config": {"harness": "codex-native", "permission_mode": "read-only"}},
     )
-    uploaded = await post_session_bundle(creator_client.post, "/v1/sessions", bundle)
+    uploaded = await post_session_bundle(
+        creator_client.post, "/v1/sessions", bundle, metadata={"reasoning_effort": "high"}
+    )
     assert uploaded.status_code == 201, uploaded.text
     worker_agent_id = uploaded.json()["agent_id"]
     real_load = AgentCache.load
@@ -2130,7 +2217,9 @@ async def test_a_worker_whose_spec_cannot_be_read_keeps_its_agent_default(
     result = json.loads(
         await execute_tool(
             tool_name="sys_session_create",
-            arguments=json.dumps({"agent_id": worker_agent_id, "placement": "managed"}),
+            arguments=json.dumps(
+                {"reasoning_effort": "high", "agent_id": worker_agent_id, "placement": "managed"}
+            ),
             server_client=creator_client,
             conversation_id=creator["session_id"],
         )
@@ -2197,7 +2286,9 @@ async def test_sub_agent_starts_in_its_parents_permission_mode(
     result = json.loads(
         await execute_tool(
             tool_name="sys_session_create",
-            arguments=json.dumps({"agent_id": worker_agent_id, **request_fields}),
+            arguments=json.dumps(
+                {"reasoning_effort": "high", "agent_id": worker_agent_id, **request_fields}
+            ),
             server_client=auth_client,
             conversation_id=source["id"],
         )
@@ -2216,7 +2307,9 @@ async def test_custom_native_parent_passes_on_its_mode(auth_client, peers, db_ur
     bundle = build_agent_bundle(
         "custom-claude-parent", executor={"config": {"harness": "claude-native"}}
     )
-    uploaded = await post_session_bundle(auth_client.post, "/v1/sessions", bundle)
+    uploaded = await post_session_bundle(
+        auth_client.post, "/v1/sessions", bundle, metadata={"reasoning_effort": "high"}
+    )
     assert uploaded.status_code == 201, uploaded.text
     parent_id = uploaded.json()["session_id"]
     store = SqlAlchemyConversationStore(db_uri)
@@ -2271,7 +2364,10 @@ async def test_uploaded_child_starts_in_its_parents_permission_mode(
         executor={"config": {"harness": child_harness, **spec_config}},
     )
     uploaded = await post_session_bundle(
-        auth_client.post, "/v1/sessions", bundle, metadata={"parent_session_id": source["id"]}
+        auth_client.post,
+        "/v1/sessions",
+        bundle,
+        metadata={"reasoning_effort": "high", "parent_session_id": source["id"]},
     )
     assert uploaded.status_code == 201, uploaded.text
     child = SqlAlchemyConversationStore(db_uri).get_conversation(uploaded.json()["session_id"])
@@ -2291,7 +2387,11 @@ async def test_added_agent_and_independent_worker_inheritance(
     # A REST client creates the child with a plain POST /v1/sessions call.
     response = await auth_client.post(
         "/v1/sessions",
-        json={"agent_id": worker_agent_id, "parent_session_id": source["id"]},
+        json={
+            "reasoning_effort": "high",
+            "agent_id": worker_agent_id,
+            "parent_session_id": source["id"],
+        },
     )
     assert response.status_code == 201, response.text
     added = store.get_conversation(response.json()["id"])
@@ -2305,7 +2405,9 @@ async def test_added_agent_and_independent_worker_inheritance(
     result = json.loads(
         await execute_tool(
             tool_name="sys_session_create",
-            arguments=json.dumps({"agent_id": worker_agent_id, "placement": "managed"}),
+            arguments=json.dumps(
+                {"reasoning_effort": "high", "agent_id": worker_agent_id, "placement": "managed"}
+            ),
             server_client=auth_client,
             conversation_id=source["id"],
         )
@@ -2341,7 +2443,12 @@ async def test_created_session_refuses_an_unusable_permission_mode(
     before = {conversation.id for conversation in store.list_conversations().data}
     response = await auth_client.post(
         "/v1/sessions",
-        json={"agent_id": worker_agent_id, "parent_session_id": source["id"], **fields},
+        json={
+            "reasoning_effort": "high",
+            "agent_id": worker_agent_id,
+            "parent_session_id": source["id"],
+            **fields,
+        },
         headers={CREATE_ORIGIN_HEADER: CREATE_ORIGIN_AGENT},
     )
     assert response.status_code == 400, response.text
@@ -2376,6 +2483,7 @@ async def test_created_sdk_session_takes_the_requested_permission_mode(
     response = await auth_client.post(
         "/v1/sessions",
         json={
+            "reasoning_effort": "high",
             "agent_id": worker_agent_id,
             "parent_session_id": source["id"],
             "permission_mode": permission_mode,
@@ -2423,6 +2531,7 @@ async def test_created_session_starts_as_a_run_of_a_saved_workflow(
             tool_name="sys_session_create",
             arguments=json.dumps(
                 {
+                    "reasoning_effort": "high",
                     "agent_id": worker_agent_id,
                     "placement": placement,
                     "workflow_id": workflow["id"],
@@ -2535,6 +2644,7 @@ async def test_managed_creation_uses_default_provider_and_saves_private_first_ta
                     tool_name="sys_session_create",
                     arguments=json.dumps(
                         {
+                            "reasoning_effort": "high",
                             "agent_id": source["agent_id"],
                             "placement": "managed",
                             "message": first_task,
@@ -2625,6 +2735,7 @@ async def test_cancelled_request_still_finishes_an_independent_create(
             "/v1/sessions/orchestrated",
             headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
             json={
+                "reasoning_effort": "high",
                 "agent_id": source["agent_id"],
                 "host_type": "managed",
                 "initial_input": {"type": "message", "data": first},
@@ -2634,6 +2745,7 @@ async def test_cancelled_request_still_finishes_an_independent_create(
         create = auth_client.post(
             "/v1/sessions",
             json={
+                "reasoning_effort": "high",
                 "agent_id": source["agent_id"],
                 "parent_session_id": source["id"],
                 "host_type": "managed",
@@ -2702,7 +2814,11 @@ async def test_cancelled_child_create_is_removed_after_its_grant_lands(
     request = asyncio.create_task(
         auth_client.post(
             "/v1/sessions",
-            json={"agent_id": source["agent_id"], "parent_session_id": source["id"]},
+            json={
+                "reasoning_effort": "high",
+                "agent_id": source["agent_id"],
+                "parent_session_id": source["id"],
+            },
         )
     )
     try:
@@ -2795,6 +2911,7 @@ async def test_cancelled_child_create_settles_its_first_input_writes(
             "omnigent.server.routes.sessions._get_runner_client", AsyncMock(return_value=None)
         )
         body = {
+            "reasoning_effort": "high",
             "agent_id": source["agent_id"],
             "parent_session_id": target["id"],
             "initial_items": [{"type": "message", "data": first}],
@@ -2812,12 +2929,14 @@ async def test_cancelled_child_create_settles_its_first_input_writes(
         )
         assert saved.status_code == 200, saved.text
         body = {
+            "reasoning_effort": "high",
             "agent_id": source["agent_id"],
             "parent_session_id": source["id"],
             "workflow_id": saved.json()["id"],
         }
     else:
         body = {
+            "reasoning_effort": "high",
             "agent_id": source["agent_id"],
             "parent_session_id": source["id"],
             "host_type": "managed",
@@ -2897,7 +3016,12 @@ async def test_managed_worker_starts_with_the_source_mcp_services(
             await execute_tool(
                 tool_name="sys_session_create",
                 arguments=json.dumps(
-                    {"agent_id": source["agent_id"], "placement": "managed", "message": "Go"}
+                    {
+                        "reasoning_effort": "high",
+                        "agent_id": source["agent_id"],
+                        "placement": "managed",
+                        "message": "Go",
+                    }
                 ),
                 server_client=auth_client,
                 conversation_id=source["id"],
@@ -3262,6 +3386,7 @@ async def test_managed_create_is_addressed_before_provisioning(
                 tool_name="sys_session_create",
                 arguments=json.dumps(
                     {
+                        "reasoning_effort": "high",
                         "agent_id": source["agent_id"],
                         "placement": "managed",
                         "message": "First task",
@@ -3311,7 +3436,11 @@ async def test_same_host_creation_across_replicas(
         response = await stack.tunnel_client.post(
             "/v1/sessions",
             headers=headers,
-            json={"agent_id": source["agent_id"], "parent_session_id": source["id"]},
+            json={
+                "reasoning_effort": "high",
+                "agent_id": source["agent_id"],
+                "parent_session_id": source["id"],
+            },
         )
         assert response.status_code == 201, response.text
         manager = response.json()
@@ -3365,6 +3494,7 @@ async def test_same_host_creation_across_replicas(
                 tool_name="sys_session_create",
                 arguments=json.dumps(
                     {
+                        "reasoning_effort": "high",
                         "agent_id": source["agent_id"],
                         "placement": "same_host",
                         "title": "Review worker",
@@ -3478,7 +3608,7 @@ async def test_nested_agent_gate_tracks_request_context_before_creation(
             assert info["sibling_sessions"] is info["features"]["sibling_sessions"] is active
             before = {row.id for row in store.list_conversations().data}
             launches_before = len(launched)
-            metadata = {"sibling_source_id": source["id"]}
+            metadata = {"reasoning_effort": "high", "sibling_source_id": source["id"]}
             if entry == "multipart":
                 response = await auth_client.post(
                     "/v1/sessions",
@@ -3493,7 +3623,8 @@ async def test_nested_agent_gate_tracks_request_context_before_creation(
                 )
             elif entry == "json":
                 response = await auth_client.post(
-                    "/v1/sessions", json={"agent_id": source["agent_id"], **metadata}
+                    "/v1/sessions",
+                    json={"agent_id": source["agent_id"], **metadata},
                 )
             elif entry.startswith("mcp_"):
                 result = json.loads(
@@ -3501,6 +3632,7 @@ async def test_nested_agent_gate_tracks_request_context_before_creation(
                         tool_name="sys_session_create",
                         arguments=json.dumps(
                             {
+                                "reasoning_effort": "high",
                                 "agent_id": source["agent_id"],
                                 "placement": entry.removeprefix("mcp_"),
                             }
@@ -3516,6 +3648,7 @@ async def test_nested_agent_gate_tracks_request_context_before_creation(
                     "/v1/sessions/orchestrated",
                     headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
                     json={
+                        "reasoning_effort": "high",
                         "agent_id": source["agent_id"],
                         "host_type": "managed" if entry == "managed" else "external",
                     },
@@ -3547,7 +3680,8 @@ async def test_nested_agent_gate_tracks_request_context_before_creation(
     assert (await _send(auth_client, source, {"id": sibling_id})).get("queued") is True
     for parent in ({}, {"parent_session_id": source["id"]}):
         ordinary = await auth_client.post(
-            "/v1/sessions", json={"agent_id": source["agent_id"], **parent}
+            "/v1/sessions",
+            json={"reasoning_effort": "high", "agent_id": source["agent_id"], **parent},
         )
         assert ordinary.status_code == 201, ordinary.text
 
@@ -3581,7 +3715,11 @@ async def test_siblings_are_private_roots_and_owner_only_in_lists(
     permissions.ensure_user("reader")
     permissions.grant("reader", source["id"], LEVEL_READ)
     auth_app.state.default_public_sessions = lambda: DefaultPublicSessions.ALL
-    metadata = {"sibling_source_id": source["id"], "title": "Private sibling"}
+    metadata = {
+        "reasoning_effort": "high",
+        "sibling_source_id": source["id"],
+        "title": "Private sibling",
+    }
     # Leave a distinct timestamp between the target and sibling for the side chat.
     monkeypatch.setattr(
         "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch",
@@ -3602,7 +3740,8 @@ async def test_siblings_are_private_roots_and_owner_only_in_lists(
         sibling_id = response.json().get("session_id")
     else:
         response = await auth_client.post(
-            "/v1/sessions", json={"agent_id": source["agent_id"], **metadata}
+            "/v1/sessions",
+            json={"agent_id": source["agent_id"], **metadata},
         )
         sibling_id = response.json().get("id")
     assert response.status_code == 201, response.text
@@ -3727,6 +3866,7 @@ async def test_siblings_are_private_roots_and_owner_only_in_lists(
     refused = await auth_client.post(
         "/v1/sessions",
         json={
+            "reasoning_effort": "high",
             "agent_id": source["agent_id"],
             **metadata,
             "host_id": host_id,
@@ -3739,7 +3879,11 @@ async def test_siblings_are_private_roots_and_owner_only_in_lists(
     assert side.status_code == 201, side.text
     from_side = await auth_client.post(
         "/v1/sessions",
-        json={"agent_id": source["agent_id"], "sibling_source_id": side.json()["id"]},
+        json={
+            "reasoning_effort": "high",
+            "agent_id": source["agent_id"],
+            "sibling_source_id": side.json()["id"],
+        },
     )
     assert from_side.status_code == 201, from_side.text
     assert store.get_conversation(from_side.json()["id"]).family_id == source["id"]
@@ -3774,7 +3918,8 @@ async def test_siblings_are_private_roots_and_owner_only_in_lists(
     assert admin_checks == ["alice"]
     permissions.grant("reader", source["id"], LEVEL_EDIT)
     response = await auth_client.post(
-        "/v1/sessions", json={"agent_id": source["agent_id"], **metadata}
+        "/v1/sessions",
+        json={"agent_id": source["agent_id"], **metadata},
     )
     assert response.status_code == 403, response.text
 
@@ -3838,7 +3983,11 @@ async def test_sibling_destination_policy_is_enforced_before_creation(
         traffic.append(kwargs)
 
     monkeypatch.setattr(routes_core, "_run_managed_launch", finish_managed_launch)
-    body = {"agent_id": source["agent_id"], "sibling_source_id": source["id"]}
+    body = {
+        "reasoning_effort": "high",
+        "agent_id": source["agent_id"],
+        "sibling_source_id": source["id"],
+    }
     if target in {"current", "other"}:
         body.update(
             {
@@ -3950,6 +4099,7 @@ async def test_family_project_removal_precedes_archive(auth_client, peers, db_ur
     response = await auth_client.post(
         "/v1/sessions",
         json={
+            "reasoning_effort": "high",
             "agent_id": source["agent_id"],
             "sibling_source_id": source["id"],
         },
@@ -4038,7 +4188,11 @@ async def test_archive_and_unfile_updates_family_pin(auth_client, peers, db_uri,
     source_id = source["id"]
     sibling = await auth_client.post(
         "/v1/sessions",
-        json={"agent_id": source["agent_id"], "sibling_source_id": source_id},
+        json={
+            "reasoning_effort": "high",
+            "agent_id": source["agent_id"],
+            "sibling_source_id": source_id,
+        },
     )
     assert sibling.status_code == 201, sibling.text
     sibling_id = sibling.json()["id"]
@@ -4127,6 +4281,7 @@ async def test_scripted_host_worktree_respects_ownership_and_policy(
             tool_name="sys_session_create",
             arguments=json.dumps(
                 {
+                    "reasoning_effort": "high",
                     "agent_id": source["agent_id"],
                     "placement": "host",
                     "host_id": host,

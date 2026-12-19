@@ -4009,6 +4009,7 @@ async def test_skill_slash_command_retries_frontmatter_name_on_older_runner(
             child = await client.post(
                 "/v1/sessions",
                 json={
+                    "reasoning_effort": "high",
                     "agent_id": agent["id"],
                     "parent_session_id": session["id"],
                     "sub_agent_name": "worker",
@@ -9368,6 +9369,7 @@ async def test_post_external_session_status_idle_forwards_persisted_assistant_ou
         child_resp = await client.post(
             "/v1/sessions",
             json={
+                "reasoning_effort": "high",
                 "agent_id": agent["id"],
                 "parent_session_id": parent["id"],
                 "sub_agent_name": "worker",
@@ -9504,6 +9506,7 @@ async def test_post_external_structured_terminal_ignores_stale_assistant_opener(
         child_resp = await client.post(
             "/v1/sessions",
             json={
+                "reasoning_effort": "high",
                 "agent_id": agent["id"],
                 "parent_session_id": parent["id"],
                 "sub_agent_name": "worker",
@@ -9633,6 +9636,7 @@ async def test_post_external_session_status_failed_forwards_persisted_assistant_
         child_resp = await client.post(
             "/v1/sessions",
             json={
+                "reasoning_effort": "high",
                 "agent_id": agent["id"],
                 "parent_session_id": parent["id"],
                 "sub_agent_name": "worker",
@@ -10275,6 +10279,7 @@ async def test_post_external_session_status_propagates_runner_delivery_failure(
         child_resp = await client.post(
             "/v1/sessions",
             json={
+                "reasoning_effort": "high",
                 "agent_id": agent["id"],
                 "parent_session_id": parent["id"],
                 "sub_agent_name": "worker",
@@ -21926,6 +21931,7 @@ async def test_permission_protocol_named_child_uses_own_harness(client, child_ha
     response = await client.post(
         "/v1/sessions",
         json={
+            "reasoning_effort": "high",
             "agent_id": agent["id"],
             "parent_session_id": agent["_session_id"],
             "sub_agent_name": "worker",

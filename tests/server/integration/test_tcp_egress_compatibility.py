@@ -116,6 +116,7 @@ async def test_create_checks_runtime_support_before_side_effects(
         response = await client.post(
             "/v1/sessions",
             json={
+                "reasoning_effort": "high",
                 "agent_id": source["agent_id"],
                 **({"sub_agent_name": "child"} if feature == "tcp" else {}),
                 **metadata,

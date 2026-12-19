@@ -1604,6 +1604,7 @@ async def test_named_sub_agent_child_sends_no_entry(
     resp = await client.post(
         "/v1/sessions",
         json={
+            "reasoning_effort": "high",
             "agent_id": parent_agent.json()["id"],
             "parent_session_id": parent_id,
             "sub_agent_name": "worker",

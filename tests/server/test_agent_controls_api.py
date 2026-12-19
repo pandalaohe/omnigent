@@ -295,7 +295,7 @@ def test_session_create_permission_mode_and_ag_omni_auto(tmp_path: Path, db_uri:
         refused = client.post(
             "/v1/sessions",
             headers={"X-Omnigent-Create-Origin": "agent"},
-            json={"agent_id": claude_id, "permission_mode": "default"},
+            json={"reasoning_effort": "high", "agent_id": claude_id, "permission_mode": "default"},
         )
         assert refused.status_code == 400
         assert "skips approval" in refused.text

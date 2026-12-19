@@ -107,6 +107,7 @@ async def _start_worker(
                     tool_name="sys_session_create",
                     arguments=json.dumps(
                         {
+                            "reasoning_effort": "high",
                             "agent_id": source["agent_id"],
                             "placement": "managed",
                             "message": "Go",
@@ -128,7 +129,12 @@ async def _start_worker(
             response = await auth_client.post(
                 "/v1/sessions/orchestrated",
                 headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
-                json={"agent_id": source["agent_id"], "host_type": "managed", **body},
+                json={
+                    "reasoning_effort": "high",
+                    "agent_id": source["agent_id"],
+                    "host_type": "managed",
+                    **body,
+                },
             )
             assert response.status_code == 201, response.text
             worker_id = response.json()["id"]
@@ -182,7 +188,11 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
         project_id = await _project(
             auth_client,
             "Triage",
-            {"agent_id": other_agent, **_DEFAULTS_THAT_WOULD_CHANGE_THE_WORKER},
+            {
+                "reasoning_effort": "high",
+                "agent_id": other_agent,
+                **_DEFAULTS_THAT_WOULD_CHANGE_THE_WORKER,
+            },
         )
         await _file(auth_client, db_uri, source["id"], project_id)
 
@@ -193,6 +203,7 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
         response = await auth_client.post(
             "/v1/sessions",
             json={
+                "reasoning_effort": "high",
                 "agent_id": source["agent_id"],
                 "parent_session_id": source["id"],
                 "project_id": None,
@@ -245,7 +256,12 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
             await execute_tool(
                 tool_name="sys_session_create",
                 arguments=json.dumps(
-                    {"agent_id": source["agent_id"], "placement": "same_host", "message": "Go"}
+                    {
+                        "reasoning_effort": "high",
+                        "agent_id": source["agent_id"],
+                        "placement": "same_host",
+                        "message": "Go",
+                    }
                 ),
                 server_client=auth_client,
                 conversation_id=sender["id"],
@@ -256,6 +272,7 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
             "/v1/sessions/orchestrated",
             headers={ORCHESTRATION_SOURCE_HEADER: sender["id"]},
             json={
+                "reasoning_effort": "high",
                 "agent_id": source["agent_id"],
                 "host_type": "external",
             },
@@ -310,7 +327,7 @@ async def test_worker_handles_unavailable_source_project(
     response = await auth_client.post(
         "/v1/sessions/orchestrated",
         headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
-        json={"agent_id": source["agent_id"], "host_type": "managed"},
+        json={"reasoning_effort": "high", "agent_id": source["agent_id"], "host_type": "managed"},
     )
     assert response.status_code == 404
     assert SqlAlchemyConversationStore(db_uri).get_conversation(source["id"]).family_id is None
@@ -498,6 +515,7 @@ async def test_same_host_worker_in_a_named_project_starts_no_worktree(
             tool_name="sys_session_create",
             arguments=json.dumps(
                 {
+                    "reasoning_effort": "high",
                     "agent_id": source["agent_id"],
                     "placement": "same_host",
                     "project_name": "Elsewhere",

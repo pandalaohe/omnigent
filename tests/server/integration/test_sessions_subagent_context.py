@@ -481,6 +481,7 @@ async def _named_send(
     return await client.post(
         "/v1/sessions",
         json={
+            "reasoning_effort": "high",
             "agent_id": agent_id,
             "parent_session_id": parent_session_id,
             "sub_agent_name": sub_agent_name,

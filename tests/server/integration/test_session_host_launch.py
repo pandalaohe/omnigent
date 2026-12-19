@@ -626,6 +626,7 @@ async def test_inline_launch_stamps_terminal_view_label_for_custom_native_harnes
     if harness in {"pi-native", "native-pi"}:
         expected_labels.update(
             {
+                "omnigent.effort_source": "unknown",
                 "omnigent.pi.permission_tier": "auto",
                 "omnigent.permission_tier.state": (
                     '{"revision":1,"status":"ready","transaction_id":null}'

@@ -528,7 +528,7 @@ async def test_acp_executor_windows_unwraps_agy_and_sets_short_temp(
         return _FakeProc()
 
     monkeypatch.setattr(acp_mod.asyncio, "create_subprocess_exec", fake_spawn)
-    await executor._start_process_unobserved(requested_model="claude-opus-5-5")
+    await executor._start_process(requested_model="claude-opus-5-5")
 
     assert len(spawned) == 1
     argv, kwargs = spawned[0]
@@ -822,7 +822,7 @@ async def test_acp_executor_honors_env_unset_and_cleans_up_temp_on_spawn_error(
         return _FakeProc()
 
     monkeypatch.setattr(acp_mod.asyncio, "create_subprocess_exec", fake_spawn)
-    await executor._start_process_unobserved()
+    await executor._start_process()
     assert "PATH" not in seen_env[0]
     assert "TEMP" not in seen_env[0]
     assert "TMP" not in seen_env[0]
@@ -844,7 +844,7 @@ async def test_acp_executor_honors_env_unset_and_cleans_up_temp_on_spawn_error(
 
     monkeypatch.setattr(acp_mod.asyncio, "create_subprocess_exec", failing_spawn)
     with pytest.raises(OSError, match="spawn failed"):
-        await failing_executor._start_process_unobserved()
+        await failing_executor._start_process()
     assert len(created_during_spawn) == 1
     assert not created_during_spawn[0].exists()
     assert failing_executor._agy_runtime_temp_dir is None

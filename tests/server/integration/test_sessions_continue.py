@@ -350,6 +350,7 @@ async def test_continue_copies_run_configuration_and_allowlisted_labels(
     assert continued.terminal_launch_args == ["--permission-mode", "acceptEdits"]
     assert continued.inference_snapshot == _SNAPSHOT_LOCAL
     assert continued.labels == {
+        "omnigent.effort_source": "inherited",
         _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: "acceptEdits",
         CLAUDE_SDK_PERMISSION_MODE_LABEL_KEY: "acceptEdits",
         CODEX_SDK_APPROVAL_MODE_LABEL_KEY: "never",

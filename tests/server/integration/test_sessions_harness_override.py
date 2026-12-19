@@ -142,7 +142,11 @@ async def test_spec_permission_args_require_matching_effective_harness(
     )
     body: dict[str, Any] = {"agent_id": agent["id"], "harness_override": override}
     if named:
-        body.update(parent_session_id=agent["_session_id"], sub_agent_name="worker")
+        body.update(
+            parent_session_id=agent["_session_id"],
+            sub_agent_name="worker",
+            reasoning_effort="high",
+        )
     if permission_mode is not None:
         body["permission_mode"] = permission_mode
     created = await client.post("/v1/sessions", json=body)
