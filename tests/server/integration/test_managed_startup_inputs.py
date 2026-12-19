@@ -1907,9 +1907,12 @@ async def test_finished_startup_skips_pending_input_reads(
     env.conv_store.set_host_id(session_id, host_id, "/tmp/managed-workspace")
     env.conv_store.set_runner_id(session_id, uuid4().hex)
     startup = env.app.state.startup_inputs
+    lookups = Mock(wraps=env.conv_store.get_conversation)
+    monkeypatch.setattr(env.conv_store, "get_conversation", lookups)
     assert (
         await startup._recover_session(env.app, session_id, _connect_host(env, host_id)) is False
     )
+    lookups.assert_called_once_with(session_id)
     reads = AsyncMock()
     monkeypatch.setattr(env.conv_store, "list_pending_inputs", reads)
     conv = env.conv_store.get_conversation(session_id)
@@ -2581,6 +2584,63 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
     assert reads.call_count == len(delays)
     deliver.assert_awaited_once_with(env.app, first_page[0].id, first_page[0])
     assert not startup._runner_workers
+
+
+@pytest.mark.parametrize("activity", ["idle", "busy", "wake", "invalid_json", "non_object"])
+async def test_host_worker_skips_archives_and_backs_off_after_a_complete_scan(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, activity: str
+) -> None:
+    from omnigent.server import startup_inputs
+
+    env = startup_env
+    startup = env.app.state.startup_inputs
+    host_id = uuid4().hex
+    hosts = Mock()
+    hosts.get.return_value = _connect_host(env, host_id)
+    page = [f"{index:032x}" for index in range(32)]
+    last = uuid4().hex
+    delays: list[float] = []
+    recovered: list[str] = []
+
+    def list_ids(_: str, *, after: str | None) -> list[str]:
+        return page if after is None else [last]
+
+    def read_activity(ids: list[str]) -> dict[str, Any]:
+        if ids == page and activity == "invalid_json":
+            raise json.JSONDecodeError("bad usage", "", 0)
+        if ids == page and activity == "non_object":
+            raise AttributeError("usage is not an object")
+        return {sid: SimpleNamespace(archived=sid != page[0]) for sid in ids}
+
+    async def recover(_: Any, sid: str, connection: Any) -> bool:
+        if activity == "invalid_json" and sid == page[0]:
+            raise json.JSONDecodeError("bad usage", "", 0)
+        recovered.append(sid)
+        return activity == "busy" and len(delays) == 4 and sid == page[0]
+
+    async def wait_for(awaitable: Any, *, timeout: float) -> None:
+        awaitable.close()
+        delays.append(timeout)
+        if len(delays) == 6:
+            hosts.get.return_value = None
+        if activity == "wake" and len(delays) == 5:
+            return  # A wake for an earlier page must trigger another scan soon.
+        raise TimeoutError
+
+    monkeypatch.setattr(startup, "hosts", hosts)
+    monkeypatch.setattr(env.conv_store, "list_host_conversation_ids", list_ids)
+    monkeypatch.setattr(env.conv_store, "get_session_activity", read_activity)
+    monkeypatch.setattr(startup, "_recover_session", recover)
+    monkeypatch.setattr(
+        startup_inputs, "asyncio", SimpleNamespace(**{**vars(asyncio), "wait_for": wait_for})
+    )
+    startup.host_changed(env.app, host_id)
+    [(_, worker, _)] = startup._workers.values()
+    await asyncio.wait_for(worker, timeout=5)
+    final_delay = 0.25 if activity in {"busy", "wake"} else 2.0
+    assert delays == [0.25, 0.5, 0.25, 1.0, 0.25, final_delay]
+    expected = {"invalid_json": page[1:], "non_object": page}.get(activity, [page[0]])
+    assert recovered == expected * 3
 
 
 async def test_waking_a_host_worker_sets_its_event(startup_env: _Env) -> None:

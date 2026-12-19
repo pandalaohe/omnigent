@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -3781,6 +3781,71 @@ def test_stall_skips_a_shelved_task(db_uri: str, tmp_path: Path) -> None:
         },
     )
     assert _stall_count(app, time.time() + 65 * 60) == 0
+
+
+@pytest.mark.asyncio
+async def test_stall_tick_batches_distinct_sessions_and_refreshes_after_host_check(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from collections.abc import Sequence
+
+    from omnigent.server.attention.stall import evaluate_stalls_and_done_unticked_tick
+    from omnigent.server.auth import LEVEL_OWNER
+
+    project_id = uuid.uuid4().hex
+    app = _linked_task_app(db_uri, tmp_path, project_id)
+    store: SqlAlchemyConversationStore = app.state.conversation_store
+    board: TaskBoardStore = app.state.task_board_store
+    ids = [uuid.uuid4().hex for _ in range(8)]
+    for index, sid in enumerate(ids):
+        _make_conv(store, sid, project_id=project_id)
+        store.set_session_live_status(sid, "idle")
+        _write_linked_task(
+            board,
+            f"batch-{index}",
+            {
+                "@type": "Task",
+                "uid": "linked",
+                "title": "Check session activity",
+                "progress": "in-process",
+                "updated": "2026-06-10T09:00:00Z",
+                "omnigent.ai:group": {"id": project_id},
+                "omnigent.ai:owner": f"session:{uuid.UUID(sid)}",
+            },
+        )
+
+    single = Mock(wraps=store.get_conversation)
+    bulk = Mock(wraps=store.get_conversations)
+    monkeypatch.setattr(store, "get_conversation", single)
+    monkeypatch.setattr(store, "get_conversations", bulk)
+    permissions = Mock()
+    permissions.list_for_session.return_value = ([], None)
+
+    async def owned(keys: Sequence[str]) -> Sequence[str]:
+        store.set_session_live_status(ids[0], "running")
+        other = SimpleNamespace(level=LEVEL_OWNER, user_id="other@example.com")
+        permissions.list_for_session.side_effect = lambda sid, **kw: (
+            [other] if sid == ids[1] else [],
+            None,
+        )
+        return keys
+
+    stats = await evaluate_stalls_and_done_unticked_tick(
+        hub=app.state.attention_hub,
+        task_board_store=board,
+        project_store=app.state.project_store,
+        conversation_store=store,
+        permission_store=permissions,
+        user_preferences_store=None,
+        owned_hosts=owned,
+        target_host_key=lambda ws, target: f"{ws}:{_HOST_A}",
+        now=time.time() + 7200,
+    )
+    assert stats["stalls_enqueued"] == len(ids) - 2
+    assert _stall_targets(app, "batch-0/linked") == []
+    assert _stall_targets(app, "batch-1/linked") == []
+    assert [set(call.args[0]) for call in bulk.call_args_list] == [set(ids), set(ids)]
+    single.assert_not_called()
 
 
 @pytest.mark.asyncio

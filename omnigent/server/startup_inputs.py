@@ -814,24 +814,48 @@ class ManagedStartupInputs:
 
         async def serve() -> None:
             after = None
-            delay = 0.25
+            idle_delay = 0.25
+            scan_busy = False
             while self.hosts.get(host_id) is connection:
-                busy = False
                 try:
                     ids = await asyncio.to_thread(
                         self.conversations.list_host_conversation_ids, host_id, after=after
                     )
+                    # The host index includes archived sessions. Screen the page in bulk,
+                    # then recheck the current host and labels before acting on a live row.
+                    try:
+                        activity = await asyncio.to_thread(
+                            self.conversations.get_session_activity, ids
+                        )
+                    except (AttributeError, ValueError):
+                        # A malformed usage record must not strand the page's saved inputs.
+                        activity = {}
                     for session_id in ids:
                         if self.hosts.get(host_id) is not connection:
                             return
-                        busy |= await self._recover_session(app, session_id, connection)
+                        if session_id in activity and activity[session_id].archived:
+                            continue
+                        try:
+                            scan_busy |= await self._recover_session(app, session_id, connection)
+                        except json.JSONDecodeError:
+                            _logger.warning(
+                                "Skipping malformed startup data for session %s", session_id
+                            )
                     after = ids[-1] if len(ids) == 32 else None
-                    delay = 0.25 if busy or after else min(delay * 2, 30.0)
                 except Exception:
                     _logger.exception("Unable to recover startup messages on host %s", host_id)
                     after = None
+                if after is None:
+                    # Back off once per idle scan, including hosts with multiple pages.
+                    idle_delay = 0.25 if scan_busy else min(idle_delay * 2, 30.0)
+                    scan_busy = False
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(wake.wait(), timeout=delay)
+                    await asyncio.wait_for(
+                        wake.wait(), timeout=0.25 if after is not None else idle_delay
+                    )
+                    # An input may have arrived on a page we already scanned.
+                    if after is not None:
+                        scan_busy = True
                 wake.clear()
 
         task = asyncio.create_task(serve(), name=f"startup-inputs-{host_id}")
@@ -1103,11 +1127,12 @@ class ManagedStartupInputs:
             reconcile_turn_recovery,
         )
 
-        await reconcile_turn_recovery(self.conversations, conv)
-        await ensure_turn_recovery_input(self.conversations, conv)
-        conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
-        if conv is None:
-            return False
+        if RECOVERY_INPUT_LABEL in conv.labels:
+            await reconcile_turn_recovery(self.conversations, conv)
+            await ensure_turn_recovery_input(self.conversations, conv)
+            conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+            if conv is None:
+                return False
         state = conv.labels.get(STARTUP_LABEL)
         if state == "failed":
             return False

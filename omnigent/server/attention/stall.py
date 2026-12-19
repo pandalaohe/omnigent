@@ -9,9 +9,11 @@ import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from itertools import batched
 from typing import Any
 
 from sqlalchemy import and_, exists, or_, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.db_models import (
     SqlTaskBoardAttention,
@@ -26,7 +28,7 @@ from omnigent.server.attention.hub import (
     AttentionHub,
     bounded_dedupe_key,
 )
-from omnigent.server.attention.star import follow_successor
+from omnigent.server.attention.star import _is_owned_live_session, follow_successor
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.task_board.models import (
     OPEN_PROGRESS,
@@ -43,6 +45,7 @@ from omnigent.server.task_board.settings import (
     normalize_stored_attention,
 )
 from omnigent.stores import ConversationStore
+from omnigent.stores.conversation_store import SUCCEEDED_BY_LABEL_KEY
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.task_board_attention_store import AttentionStore
@@ -157,6 +160,27 @@ def _stall_eligible(item: Mapping[str, Any]) -> bool:
     )
 
 
+def _prefetch_linked_sessions(
+    conversation_store: ConversationStore,
+    items: Sequence[Mapping[str, Any]],
+    conv_cache: dict[str, Any],
+) -> None:
+    """Load direct links, including misses, for one owner on one side of the host check."""
+    ids = {
+        sid
+        for item in items
+        for raw in _linked_session_ids(item)
+        if (sid := parse_uuid(raw)) is not None and sid not in conv_cache
+    }
+    for chunk in batched(ids, 250):
+        try:
+            rows = conversation_store.get_conversations(list(chunk))
+        except (SQLAlchemyError, ValueError):
+            # A bad row must not prevent other items from using the individual lookup.
+            continue
+        conv_cache.update((sid, rows.get(sid)) for sid in chunk)
+
+
 def _resolve_live_session(
     conversation_store: ConversationStore,
     session_id: str,
@@ -164,12 +188,26 @@ def _resolve_live_session(
     owner: str,
     permission_store: PermissionStore | None = None,
     successor_cache: dict[str, str | None] | None = None,
+    conv_cache: dict[str, Any] | None = None,
 ) -> str | None:
     if successor_cache is not None and session_id in successor_cache:
         return successor_cache[session_id]
-    live = follow_successor(
-        conversation_store, session_id, owner=owner, permission_store=permission_store
-    )
+    conv = None
+    if conv_cache and (normalized := parse_uuid(session_id)) and normalized in conv_cache:
+        conv = conv_cache[normalized]
+        if conv is None:
+            return None
+    if conv is not None and not (conv.labels or {}).get(SUCCEEDED_BY_LABEL_KEY):
+        live = (
+            conv.id
+            if _is_owned_live_session(owner, conv, conversation_store, permission_store)
+            else None
+        )
+    else:
+        # Keep the existing hop limit, cycle handling and final-owner check for successors.
+        live = follow_successor(
+            conversation_store, session_id, owner=owner, permission_store=permission_store
+        )
     if successor_cache is not None:
         successor_cache[session_id] = live
     return live
@@ -196,6 +234,7 @@ def _resolve_owner_or_worker_session(
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None = None,
     successor_cache: dict[str, str | None] | None = None,
+    conv_cache: dict[str, Any] | None = None,
 ) -> str | None:
     """Resolve item owner session, falling back to newest live workedBy session."""
     for sid in _linked_session_ids(item):
@@ -205,6 +244,7 @@ def _resolve_owner_or_worker_session(
             owner=owner,
             permission_store=permission_store,
             successor_cache=successor_cache,
+            conv_cache=conv_cache,
         )
         if live is not None:
             return live
@@ -233,6 +273,7 @@ def _item_project_id(
             owner=owner,
             permission_store=permission_store,
             successor_cache=successor_cache,
+            conv_cache=conv_cache,
         )
         conv = (
             _get_cached_conversation(conversation_store, live, conv_cache=conv_cache)
@@ -392,6 +433,7 @@ def evaluate_done_unticked_for_items(
                 conversation_store=conversation_store,
                 permission_store=permission_store,
                 successor_cache=succ_cache,
+                conv_cache=conversation_cache,
             )
             if target_sid is None:
                 continue
@@ -750,6 +792,7 @@ def evaluate_stalls_for_owner(
                 owner=owner,
                 permission_store=permission_store,
                 successor_cache=succ_cache,
+                conv_cache=conversation_cache,
             )
             if live_sid is None or live_sid in live_sids:
                 continue
@@ -1015,6 +1058,8 @@ async def evaluate_stalls_and_done_unticked_tick(
                 )
                 keys: dict[str, str] = {}
                 successor_cache: dict[str, str | None] = {}
+                conv_cache: dict[str, Any] = {}
+                _prefetch_linked_sessions(conversation_store, open_items, conv_cache)
                 open_ref_to_sid: dict[tuple[str, str], str] = {}
                 for item in open_items:
                     if not _stall_eligible(item):
@@ -1026,6 +1071,7 @@ async def evaluate_stalls_and_done_unticked_tick(
                             conversation_store=conversation_store,
                             permission_store=permission_store,
                             successor_cache=successor_cache,
+                            conv_cache=conv_cache,
                         )
                         if live is not None:
                             if live not in keys:
@@ -1043,6 +1089,7 @@ async def evaluate_stalls_and_done_unticked_tick(
                     loaded = _load_completed_items_by_refs(
                         task_board_store, own, set(unticked_refs)
                     )
+                    _prefetch_linked_sessions(conversation_store, loaded, conv_cache)
                     for item in loaded:
                         try:
                             live = _resolve_owner_or_worker_session(
@@ -1051,6 +1098,7 @@ async def evaluate_stalls_and_done_unticked_tick(
                                 conversation_store=conversation_store,
                                 permission_store=permission_store,
                                 successor_cache=successor_cache,
+                                conv_cache=conv_cache,
                             )
                             if live is not None:
                                 if live not in keys:
@@ -1100,6 +1148,7 @@ async def evaluate_stalls_and_done_unticked_tick(
                     if open_refs
                     else []
                 )
+                _prefetch_linked_sessions(conversation_store, fresh_open, post_conv_cache)
                 stalled = (
                     evaluate_stalls_for_owner(
                         own,
@@ -1124,6 +1173,7 @@ async def evaluate_stalls_and_done_unticked_tick(
                     fresh_completed = _load_completed_items_by_refs(
                         task_board_store, own, completed_refs
                     )
+                    _prefetch_linked_sessions(conversation_store, fresh_completed, post_conv_cache)
                     owned_completed = [
                         item
                         for item in fresh_completed
@@ -1133,6 +1183,7 @@ async def evaluate_stalls_and_done_unticked_tick(
                             conversation_store=conversation_store,
                             permission_store=permission_store,
                             successor_cache=post_succ_cache,
+                            conv_cache=post_conv_cache,
                         )
                         in allowed
                     ]
