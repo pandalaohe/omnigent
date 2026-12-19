@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import math
+import threading
 import time
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
@@ -15,6 +16,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC
 from typing import Any, Literal, cast
 
+from cachetools import TTLCache
 from fastapi import HTTPException
 
 from omnigent.entities import Conversation
@@ -499,23 +501,58 @@ def session_lines(app, session, settings, readings, products, floors, now):
     return tile, lines
 
 
-def session_products(app, settings, *, host: str | None = None, owner: str | None = None):
-    from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
+@dataclass
+class _StopProducts:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    products: dict[str, str | None] | None = None
+
+
+_stop_products_lock = threading.Lock()
+
+
+def session_products(
+    app, settings, *, host: str | None = None, owner: str | None = None, memoize: bool = False
+):
+    from omnigent.db.db_models import current_workspace_id
 
     host_capabilities = (
         _host_capabilities_for(app, host_id=host, owner=owner, hosts=settings.hosts)
         if host is not None or owner is not None
         else ()
     )
+    agents = tuple(dict.fromkeys(link.agent_id for link in ordered_links(settings)))
+    if not memoize:
+        return _resolve_products(app, agents, host_capabilities)
+
+    # Share only the configured agents' products. Sessions on the same host can have
+    # different model rules, bound pools and manual releases, even between two calls.
+    key = (current_workspace_id(), owner, host, host_capabilities, agents)
+    with _stop_products_lock:
+        cache = getattr(app.state, "stop_line_products", None)
+        if cache is None:
+            cache = app.state.stop_line_products = TTLCache(
+                maxsize=256, ttl=15, timer=time.monotonic
+            )
+        entry = cache.setdefault(key, _StopProducts())
+    # Coalesce simultaneous misses without holding the cache lock over store reads.
+    with entry.lock:
+        if entry.products is None:
+            entry.products = _resolve_products(app, agents, host_capabilities)
+        return entry.products
+
+
+def _resolve_products(app, agents, host_capabilities):
+    from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
+
     return {
-        link.agent_id: choice_quota_product(
+        agent_id: choice_quota_product(
             _resolve_harness_impl(
                 Conversation(
                     id="",
                     root_conversation_id="",
                     created_at=0,
                     updated_at=0,
-                    agent_id=link.agent_id,
+                    agent_id=agent_id,
                 ),
                 agent_store=getattr(app.state, "agent_store", None),
                 agent_cache=getattr(app.state, "agent_cache", None),
@@ -523,7 +560,7 @@ def session_products(app, settings, *, host: str | None = None, owner: str | Non
             ),
             host_capabilities=host_capabilities,
         )
-        for link in ordered_links(settings)
+        for agent_id in agents
     }
 
 
@@ -686,13 +723,19 @@ def stop_targets(app, owner, settings, readings, products, tiles, now, *, stoppi
         after = page.last_id
 
 
-def _stopped_tile(app, conv, resolved=None):
+def _stopped_tile(app, conv, resolved=None, *, memoize_products=False):
     from omnigent.runner.routing import routing_host_id
     from omnigent.server.session_collab import collab_owner_for
 
     def read():
         owner = collab_owner_for(conv, app.state.conversation_store, app.state.permission_store)
         settings = choice_settings(app, owner)
+        if not any(
+            cap.reserve and cap.reserve.stop_pct is not None for cap in settings.limits.values()
+        ) and not any(
+            rule.reserve and rule.reserve.stop_pct is not None for rule in settings.limit_rules
+        ):
+            return None
         now = time.time()
         readings = app.state.agent_quota_service.pool_readings(QuotaContext(owner, None), now=now)
         floors = app.state.user_preferences_store.choice_floor_off(owner)
@@ -714,7 +757,9 @@ def _stopped_tile(app, conv, resolved=None):
                 hosts=settings.hosts,
                 expected_caps=expected_caps,
             )
-            else session_products(app, settings, host=session_host, owner=owner)
+            else session_products(
+                app, settings, host=session_host, owner=owner, memoize=memoize_products
+            )
         )
         tile, lines = session_lines(
             app,
@@ -731,7 +776,7 @@ def _stopped_tile(app, conv, resolved=None):
 
 
 def stopped_line(app, conv):
-    stopped = _stopped_tile(app, conv)
+    stopped = _stopped_tile(app, conv, memoize_products=True)
     return stopped[1] if stopped else None
 
 

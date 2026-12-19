@@ -113,6 +113,61 @@ def test_live_refusal_release_and_unknown_fail_open(stop_env):
     assert stopped_line(env.app, env.conv) is None
 
 
+def test_stop_checks_skip_quota_reads_until_a_stop_is_configured(stop_env, monkeypatch):
+    env = stop_env
+    reads = _count_pool_reads(env, monkeypatch)
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL, document(), env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"]
+    )
+    assert stopped_line(env.app, env.conv) is None
+    assert reads == [0]
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL, env.value, env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"]
+    )
+    line = stopped_line(env.app, env.conv)
+    assert line is not None and line.state == "stop"
+    assert reads == [1]
+
+
+@pytest.mark.asyncio
+async def test_stop_checks_share_products_but_refresh_a_changed_agent(
+    stop_env, client, monkeypatch
+):
+    from omnigent.server import session_choice_runtime as runtime
+    from omnigent.server.agent_quota import QuotaContext
+    from tests.server.helpers import create_test_agent
+
+    env = stop_env
+    agent = await create_test_agent(
+        client,
+        name="stop-mapping",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+    )
+    for row in [env.value["presets"][0], env.value["hosts"]["host-a"]["implementation"][0][0]]:
+        row["links"][0]["agent"] = agent["id"]
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL, env.value, env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"]
+    )
+    # Two accounts require a matching agent product to identify the stopped pool.
+    readings = env.service.pool_readings(QuotaContext(RESERVED_USER_LOCAL, None))
+    readings["other"] = readings["account-a"].model_copy(update={"id": "other"})
+    monkeypatch.setattr(env.service, "pool_readings", lambda *args, **kwargs: readings)
+    clock = [100.0]
+    monkeypatch.setattr(
+        runtime, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock[0])
+    )
+    conv = replace(env.conv, model_override="gpt-example", host_id="a" * 32)
+    line = stopped_line(env.app, conv)
+    assert line is not None and line.state == "stop"
+    monkeypatch.setattr(env.app.state.agent_store, "get", lambda _: None)
+    clock[0] += 14
+    assert stopped_line(env.app, replace(conv, id="another")) == line
+    assert stopped_line(env.app, replace(conv, host_id="b" * 32)) is None
+    refuse_if_stopped(env.app, conv)
+    clock[0] += 1
+    assert stopped_line(env.app, conv) is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("schema_version", [1, 2])
 async def test_renamed_pool_limits_tiles_floors_and_stop_scan_agree(
