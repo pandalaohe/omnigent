@@ -2663,8 +2663,22 @@ async def test_relay_survives_a_failed_recovery_read_and_keeps_delivering(
     silently drop every later runner event for the session. The recovery must
     fail soft: keep the existing ``failed`` status and keep streaming.
     """
+    from structlog.dev import ConsoleRenderer, RichTracebackFormatter, plain_traceback
+
     from omnigent.runtime import session_stream
     from omnigent.server.routes import sessions as sessions_module
+
+    # Keep the injected errors and tracebacks, but don't spend the relay deadline
+    # synchronously highlighting source code in the pytest console.
+    logger: logging.Logger | None = logging.getLogger("omnigent.server.routes.sessions")
+    while logger is not None:
+        for handler in logger.handlers:
+            for renderer in getattr(handler.formatter, "processors", ()):
+                if isinstance(renderer, ConsoleRenderer) and isinstance(
+                    renderer.exception_formatter, RichTracebackFormatter
+                ):
+                    monkeypatch.setattr(renderer, "exception_formatter", plain_traceback)
+        logger = logger.parent if logger.propagate else None
 
     monkeypatch.setattr(
         "omnigent.server.routes._sessions.orchestration.RUNNER_DISCONNECT_GRACE_S",
