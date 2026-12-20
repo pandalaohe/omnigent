@@ -1651,6 +1651,15 @@ def register_resources_routes(
             f"/{_runner_environment_segment(environment_id)}/filesystem/{encoded}"
         )
 
+    def _is_rooted_browse_path(path: str) -> bool:
+        """Classify potentially absolute paths across host platforms for authorization.
+
+        Python 3.13's ``ntpath.isabs`` excludes paths starting with exactly
+        one slash or backslash. Keep treating those as rooted alongside
+        Windows drive and UNC roots.
+        """
+        return path.startswith(("/", "\\")) or ntpath.isabs(path)
+
     def _browse_level(client_path: str, *, within_workspace: int) -> int:
         """Permission level a filesystem request needs for *client_path*.
 
@@ -1664,32 +1673,18 @@ def register_resources_routes(
         behind the workspace picker) is owner-scoped. Anything weaker here
         would make a shared session a way around that check.
 
-        This is the ONLY place the boundary is decided. The runner is handed
-        the path and, for the owner, a ``scope=reach`` mark letting a
-        workspace symlink lead outside the workspace: it cannot see who is
-        asking, so it does not try to — it enforces the sandbox grants, this
-        enforces identity.
+        The server checks the caller's identity, and the runner enforces
+        sandbox grants. For the owner, a ``scope=reach`` mark lets the
+        runner follow a workspace symlink outside the workspace.
 
-        ``ntpath.isabs`` is used deliberately, and on every platform: it is
-        true for BOTH a POSIX leading slash (the wire form this API defines)
-        and a Windows drive or UNC root. A gate about identity has to fail
-        closed on anything that could be absolute *anywhere*, not just on the
-        shape the current deployment happens to send — otherwise a
-        ``C:\\Users\\...`` path would slip through at the collaborator level
-        and be stopped only by the runner rejecting it further down.
+        Authorization checks for roots on any supported host platform. The
+        runner URL uses a leading ``/`` to encode an absolute path.
 
-        Note this is the AUTHORIZATION predicate, not the wire-format one.
-        Deciding how to encode the path for the runner stays
-        ``startswith("/")``, because that is a URL question and URLs use ``/``
-        on every platform. The two can disagree only for a Windows-style
-        path, where the result is a stricter gate plus a runner-side refusal
-        — closed on both counts.
-
-        :param client_path: Client-supplied path; a leading ``/`` is absolute.
+        :param client_path: Client-supplied path.
         :param within_workspace: Level required for a workspace-relative path.
         :returns: The required permission level.
         """
-        return LEVEL_OWNER if ntpath.isabs(client_path) else within_workspace
+        return LEVEL_OWNER if _is_rooted_browse_path(client_path) else within_workspace
 
     async def _authorize_browse_read(
         session_id: str,
@@ -1720,8 +1715,8 @@ def register_resources_routes(
         :param request: Incoming request; ``None`` for internal (no-auth)
             calls, which are admitted at read level like ``_validate_session``.
         :param client_path: Client-supplied path (``""`` for the whole-
-            workspace surfaces such as ``/changes``). A leading ``/`` — on any
-            platform — marks it absolute and forces the owner gate.
+            workspace surfaces such as ``/changes``). A rooted path requires
+            owner access.
         :returns: The authorized conversation.
         :raises OmnigentError: 401/403/404 on auth failure.
         """
@@ -1747,7 +1742,7 @@ def register_resources_routes(
         :returns: ``(conversation, owner)``.
         :raises OmnigentError: 401/403/404 on auth failure.
         """
-        if ntpath.isabs(client_path):
+        if _is_rooted_browse_path(client_path):
             return await _validate_session(session_id, request, LEVEL_OWNER), True
         if request is None:
             return await _validate_session(session_id, request, LEVEL_READ), True
@@ -4630,7 +4625,7 @@ def register_resources_routes(
             conv, owner = await _authorize_browse_read_with_owner(
                 session_id, request, relative_path
             )
-        if scope == "workspace" and (absolute or ntpath.isabs(relative_path)):
+        if scope == "workspace" and (absolute or _is_rooted_browse_path(relative_path)):
             raise HTTPException(status_code=400, detail="Workspace scope requires a relative path")
 
         # The owner may browse a workspace symlink's outside target by absolute
