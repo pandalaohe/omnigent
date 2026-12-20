@@ -9,7 +9,6 @@ from pathlib import Path
 from unittest.mock import MagicMock, Mock
 
 import pytest
-import sqlalchemy
 
 from omnigent import debug_logging as dl
 from omnigent.db import utils as db_utils
@@ -280,7 +279,7 @@ def test_databricks_app_resolves_telemetry_before_first_engine_and_gates_zerobus
     monkeypatch.setattr(db_utils, "_initialize_or_verify_schema", lambda _eng, _uri: None)
     monkeypatch.setattr(db_utils, "_engine_cache", {})
     monkeypatch.setattr(
-        sqlalchemy, "create_engine", lambda *a, **kw: MagicMock(name="databricks-engine")
+        db_utils, "create_engine", lambda *a, **kw: MagicMock(name="databricks-engine")
     )
     import omnigent.runtime as runtime
     import omnigent.server.auth as auth
