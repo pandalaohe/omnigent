@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import copy
 import hashlib
 import json
@@ -105,6 +106,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_agent_name,
     native_coding_agent_for_harness,
     native_coding_agent_for_wrapper_label,
+    public_agent_name,
 )
 from omnigent.onboarding.provider_config import harness_owns_its_credential
 from omnigent.policies.types import (
@@ -191,6 +193,7 @@ from omnigent.server.bundles import (
 )
 from omnigent.server.child_keep_warm import (
     ARCHIVE_REASON_LABEL,
+    ChildKeepWarmSweeper,
     keep_warm_family_for_harness,
     keep_warm_status_from_labels,
     pi_cache_label,
@@ -232,6 +235,9 @@ from omnigent.server.routes._errors import agent_removed as _agent_removed
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._session_create_validation import (
     _authorize_host_for_workspace,
+    load_effort_catalog,
+    preserve_acp_harness,
+    require_session_effort,
     validate_codex_persistent_effort,
     validate_session_agent,
     validate_session_model_metadata,
@@ -602,6 +608,12 @@ from omnigent.telemetry.events import SessionCreatedEvent as _TelSessionCreatedE
 from omnigent.telemetry.events import TurnEndEvent as _TelTurnEndEvent
 from omnigent.telemetry.installation_id import get_installation_id as _get_installation_id
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY, resolve_session_surface
+from omnigent.util.reasoning_effort import (
+    EFFORT_SOURCE_LABEL_KEY,
+    EffortSource,
+    parse_effort_source,
+    resolve_model_effort_support,
+)
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
     CLOSED_LABEL_VALUE,
@@ -614,6 +626,7 @@ from omnigent.util.tmux_compat import MIN_TMUX_VERSION_HINT
 if TYPE_CHECKING:
     from omnigent.entities.workflow import Workflow
     from omnigent.server.host_session_recovery import HostSessionRecoverer
+    from omnigent.server.user_preferences_store import KeepWarmSettings
 
 
 def _harness_elicitation_request_fingerprint(params: ElicitationRequestParams) -> str:
@@ -1289,6 +1302,7 @@ async def _publish_and_wait_for_harness_elicitation(
     tool_input: dict[str, Any] | None = None,
     timeout_policy: HarnessTimeoutPolicy | None = None,
     published: asyncio.Event | None = None,
+    created_at: float | None = None,
     user_preferences_store: Any | None = None,
     advice_owner_id: str | None = None,
 ) -> ElicitationResult | None:
@@ -1527,7 +1541,10 @@ async def _publish_and_wait_for_harness_elicitation(
                 None,
                 resolved_owner_id,
             )
+        if created_at is None and timeout_snapshot is not None:
+            created_at = timeout_snapshot.created_at
         event = ElicitationRequestEvent(
+            created_at=created_at,
             type="response.elicitation_request",
             elicitation_id=elicitation_id,
             params=params,
@@ -1860,6 +1877,7 @@ def start_detached_elicitation(
     timeout_policy: HarnessTimeoutPolicy | None = None,
     elicitation_id: str | None = None,
     published: asyncio.Event | None = None,
+    created_at: float | None = None,
 ) -> str:
     """
     Park an elicitation with no HTTP request attached and return immediately.
@@ -1903,6 +1921,7 @@ def start_detached_elicitation(
                 conversation_store=conversation_store,
                 elicitation_id=elicitation_id,
                 published=published,
+                created_at=created_at,
                 timeout_policy=timeout_policy,
             )
             if result is not None:
@@ -3684,6 +3703,7 @@ def _build_session_list_item(
         runner_id=conv.runner_id,
         host_id=conv.host_id,
         reasoning_effort=conv.reasoning_effort,
+        reasoning_effort_source=parse_effort_source(conv.labels),
         permission_level=level,
         owner=owner,
         external_session_id=conv.external_session_id,
@@ -3933,6 +3953,19 @@ class _UnresolvedHarness:
 _UNRESOLVED_HARNESS = _UnresolvedHarness()
 
 
+class _UnresolvedSnapshotField:
+    """A snapshot field the caller has left for the builder to read."""
+
+
+_UNRESOLVED_SNAPSHOT_FIELD = _UnresolvedSnapshotField()
+
+
+def _session_agent_template_id(agent_store: AgentStore | None, agent_id: str | None) -> str | None:
+    if agent_store is None or agent_id is None:
+        return None
+    return getattr(agent_store, "get_template_ids", lambda _ids: {})([agent_id]).get(agent_id)
+
+
 def _build_session_response(
     conv: Conversation,
     items: list[ConversationItem],
@@ -3959,6 +3992,7 @@ def _build_session_response(
     agent: Agent | None = None,
     background_agents: list[BackgroundTaskInfo] | None = None,
     harness: str | _UnresolvedHarness | None = _UNRESOLVED_HARNESS,
+    agent_template_id: str | _UnresolvedSnapshotField | None = _UNRESOLVED_SNAPSHOT_FIELD,
 ) -> SessionResponse:
     """
     Build a :class:`SessionResponse` from store-side entities.
@@ -4039,6 +4073,8 @@ def _build_session_response(
         e.g. ``"claude-sdk"``; resolved here from the agent spec otherwise.
     :param agent: The bound agent row when the caller already read it, so the
         harness resolution does not read it again.
+    :param agent_template_id: Preloaded template id, or ``None`` if no template
+        was found. When omitted, look up the template here.
     :returns: The :class:`SessionResponse` for the API.
     :raises OmnigentError: If ``conv.agent_id`` is ``None``.
     """
@@ -4171,16 +4207,12 @@ def _build_session_response(
     entry_binding = decode_permission_entry_label(conv.labels.get(PERMISSION_ENTRY_LABEL_KEY))
     permission_entry = entry_binding["tier"] if entry_binding is not None else None
 
+    if isinstance(agent_template_id, _UnresolvedSnapshotField):
+        agent_template_id = _session_agent_template_id(agent_store, conv.agent_id)
     return SessionResponse(
         id=conv.id,
         agent_id=conv.agent_id,
-        agent_template_id=(
-            getattr(agent_store, "get_template_ids", lambda _ids: {})([conv.agent_id]).get(
-                conv.agent_id
-            )
-            if agent_store is not None and conv.agent_id is not None
-            else None
-        ),
+        agent_template_id=agent_template_id,
         agent_name=agent_name,
         status=status,
         blocked_on=_blocked_on_for(conv.id, conv.blocked_on),
@@ -4204,6 +4236,7 @@ def _build_session_response(
         effective_cwd=effective_placement.cwd,
         effective_git_branch=effective_placement.git_branch,
         reasoning_effort=conv.reasoning_effort,
+        reasoning_effort_source=parse_effort_source(conv.labels),
         items=[annotate_handover_note(item, conv) for item in items],
         permission_level=permission_level,
         sub_agent_name=conv.sub_agent_name,
@@ -5626,6 +5659,8 @@ async def _persist_elicitation_answer(
 ) -> None:
     """Save the user's complete answer before resolving or delivering the card."""
     content = result.content or {}
+    if params.get("phase") == "discussion_ask":
+        return
     if not content and not _question_card_image_ids(result):
         return
     from omnigent.runtime.pending_elicitations import redact_for_c4_text
@@ -5827,6 +5862,43 @@ async def _resolve_native_delivery(
     return True
 
 
+def _is_pending_discussion_ask_card(session_id: str, elicitation_id: str) -> bool:
+    if not elicitation_id:
+        return False
+    entry = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+    if entry is None:
+        return False
+    params = entry[1].get("params")
+    return (
+        isinstance(params, dict)
+        and params.get("phase") == "discussion_ask"
+        and _harness_elicitation_registry.get(elicitation_id) is not None
+        and _harness_elicitation_owners.get(elicitation_id) == session_id
+    )
+
+
+_elicitation_resolve_app_state_var: contextvars.ContextVar[State | None] = contextvars.ContextVar(
+    "_elicitation_resolve_app_state_var", default=None
+)
+_elicitation_resolve_actor_user_id_var: contextvars.ContextVar[str | None] = (
+    contextvars.ContextVar("_elicitation_resolve_actor_user_id_var", default=None)
+)
+
+
+@contextlib.contextmanager
+def _elicitation_resolve_scope(
+    *, app_state: State | None = None, actor_user_id: str | None = None
+) -> Iterator[None]:
+    """Bind HTTP route state and actor user without changing ``_resolve_elicitation`` args."""
+    t_state = _elicitation_resolve_app_state_var.set(app_state)
+    t_actor = _elicitation_resolve_actor_user_id_var.set(actor_user_id)
+    try:
+        yield
+    finally:
+        _elicitation_resolve_actor_user_id_var.reset(t_actor)
+        _elicitation_resolve_app_state_var.reset(t_state)
+
+
 async def _resolve_elicitation_with_outcome(
     session_id: str,
     data: dict[str, Any],
@@ -5835,12 +5907,29 @@ async def _resolve_elicitation_with_outcome(
     file_store: FileStore | None = None,
 ) -> Literal["won", "already_resolved"]:
     """Serialize a card's durable receipt and verdict; unused locks are collected."""
-    key = (session_id, str(data.get("elicitation_id", "")))
+    app_state = _elicitation_resolve_app_state_var.get()
+    actor_user_id = _elicitation_resolve_actor_user_id_var.get()
+    elicitation_id = str(data.get("elicitation_id", ""))
+    key = (session_id, elicitation_id)
     lock = _elicitation_resolution_locks.setdefault(key, asyncio.Lock())
+    wait_discussion_ask = False
     async with lock:
-        return await _resolve_elicitation_locked(
-            session_id, data, runner_router, conversation_store, file_store
+        had_pending_ask = _is_pending_discussion_ask_card(session_id, elicitation_id)
+        outcome = await _resolve_elicitation_locked(
+            session_id,
+            data,
+            runner_router,
+            conversation_store,
+            file_store,
+            app_state=app_state,
+            actor_user_id=actor_user_id,
         )
+        wait_discussion_ask = outcome == "won" and had_pending_ask
+    if wait_discussion_ask:
+        from omnigent.server.discussions.asks import wait_for_discussion_ask_card_settled
+
+        await wait_for_discussion_ask_card_settled(elicitation_id, timeout_s=5.0)
+    return outcome
 
 
 async def _resolve_elicitation(
@@ -5865,6 +5954,8 @@ async def _resolve_elicitation_locked(
     *,
     answered_by: dict[str, str] | None = None,
     skip_runner_forward: bool = False,
+    app_state: State | None = None,
+    actor_user_id: str | None = None,
 ) -> Literal["won", "already_resolved"]:
     """
     Resolve one outstanding elicitation from an approval payload.
@@ -5927,8 +6018,11 @@ async def _resolve_elicitation_locked(
     # answer path, never by a user's resolve payload or a runner's metadata.
     meta = dict(data["_meta"]) if isinstance(data.get("_meta"), dict) else {}
     meta.pop("omnigent_answered_by", None)
+    meta.pop("omnigent_discussion_actor", None)
     if answered_by is not None:
         meta["omnigent_answered_by"] = answered_by
+    if actor_user_id is not None:
+        meta["omnigent_discussion_actor"] = actor_user_id
     if meta:
         data["_meta"] = meta
     else:
@@ -5974,6 +6068,19 @@ async def _resolve_elicitation_locked(
 
         _cancel_relay_elicitation_expiry_timer(session_id, elicitation_id)
         cancel_advice_task(session_id, elicitation_id)
+
+    from omnigent.server.discussions.asks import (
+        DISCUSSION_ASK_PHASE,
+        is_known_discussion_ask_id,
+        validate_discussion_ask_resolution,
+    )
+
+    pending_params = pending_entry.get("params") if pending_entry is not None else None
+    is_discussion_ask = (
+        isinstance(pending_params, dict) and pending_params.get("phase") == DISCUSSION_ASK_PHASE
+    ) or (isinstance(elicitation_id, str) and is_known_discussion_ask_id(elicitation_id))
+    if is_discussion_ask:
+        skip_runner_forward = True
     reuse_verdict = False
     if (
         pending_entry is None
@@ -6054,6 +6161,29 @@ async def _resolve_elicitation_locked(
                     "This command approval changed. Refresh it before answering.",
                     code=ErrorCode.INVALID_INPUT,
                 )
+    if (
+        not reuse_verdict
+        and is_discussion_ask
+        and isinstance(pending_params, dict)
+        and pending_params.get("phase") == DISCUSSION_ASK_PHASE
+    ):
+        resolved_app_state = (
+            app_state
+            if app_state is not None
+            else (
+                _get_relay_auto_rotation_app_state(conversation_store)
+                if conversation_store is not None
+                else None
+            )
+        )
+        await validate_discussion_ask_resolution(
+            session_id=session_id,
+            elicitation_id=str(elicitation_id),
+            params=pending_params,
+            action=data.get("action"),
+            content=data.get("content"),
+            app_state=resolved_app_state,
+        )
     if isinstance(elicitation_id, str) and await _resolve_native_delivery(
         session_id, elicitation_id, data, conversation_store
     ):
@@ -6161,6 +6291,7 @@ async def _resolve_elicitation_locked(
         and isinstance(elicitation_id, str)
         and elicitation_id
         and not reuse_verdict
+        and not is_discussion_ask
     ):
         # Nothing parked (severed long-poll mid-retry, or a runner-side
         # id that just ages out) — tombstone the verdict so a re-park
@@ -14563,6 +14694,8 @@ async def _dispatch_session_event_to_runner_impl(
                 conversation_store, session_id, wait_for_receipt=queues_message
             ):
                 return _SessionEventDispatchResult(item_id=None, pending_id=None, forwarded=False)
+            if before_forward is not None:
+                await before_forward()
             evicted_pending_ids: list[str] = []
             pending_id: str | None = (
                 pending_inputs.record(
@@ -16014,6 +16147,50 @@ def configure_relay_auto_rotation(
         pass
 
 
+def _enrich_router_error_with_pool(
+    error: Any,
+    conv: Any,
+    *,
+    raw_detail: str | None = None,
+) -> tuple[Any, bool]:
+    """Attach the server-chosen pool and refusal family classification to relayed errors."""
+    from omnigent.router_refusal import (
+        ROUTER_RECLASSIFIABLE_ERROR_CODES,
+        format_router_refusal_info,
+        parse_router_refusal,
+    )
+    from omnigent.runner.launch_failure import diagnose_router_refusal
+    from omnigent.server.session_choice_runtime import choice_record
+
+    if error.code not in ROUTER_RECLASSIFIABLE_ERROR_CODES:
+        return error, False
+    source = (
+        raw_detail.strip() if isinstance(raw_detail, str) and raw_detail.strip() else error.message
+    )
+    info = parse_router_refusal(source)
+    if info is None:
+        return error, False
+    raw_pool = (choice_record(conv) or {}).get("pool")
+    pool = raw_pool if isinstance(raw_pool, str) and raw_pool else None
+    formatted = format_router_refusal_info(info, pool=pool)
+    diag = diagnose_router_refusal(source, pool=pool)
+    updates: dict[str, Any] = {
+        "code": info.error_code,
+        "message": formatted,
+    }
+    if diag is not None:
+        if not error.title or parse_router_refusal(error.title) is not None:
+            updates["title"] = diag.title
+        if not error.cause or parse_router_refusal(error.cause) is not None:
+            updates["cause"] = diag.cause
+        if not error.remediation:
+            updates["remediation"] = diag.remediation
+    changed = any(getattr(error, key, None) != value for key, value in updates.items())
+    if not changed:
+        return error, False
+    return error.model_copy(update=updates), True
+
+
 async def _relay_runner_stream_once(
     session_id: str,
     runner_client: httpx.AsyncClient,
@@ -16447,14 +16624,25 @@ async def _relay_runner_stream_once(
                                 else None
                             )
                             if status == "failed" and status_error is not None:
+                                from omnigent.router_refusal import parse_router_refusal
                                 from omnigent.server.model_resolution import (
                                     annotate_mapped_model_error,
                                 )
 
+                                raw_failure_detail = (
+                                    event.get("failure_detail")
+                                    if isinstance(event.get("failure_detail"), str)
+                                    else None
+                                )
                                 relay_conv = await asyncio.to_thread(
                                     conversation_store.get_conversation, session_id
                                 )
                                 if relay_conv is not None:
+                                    status_error, _ = _enrich_router_error_with_pool(
+                                        status_error,
+                                        relay_conv,
+                                        raw_detail=raw_failure_detail,
+                                    )
                                     annotated_status = annotate_mapped_model_error(
                                         status_error.message,
                                         relay_conv.labels,
@@ -16465,6 +16653,97 @@ async def _relay_runner_stream_once(
                                         status_error = status_error.model_copy(
                                             update={"message": annotated_status}
                                         )
+                                    proof = raw_failure_detail or status_error.message
+                                    _relay_app_state = (
+                                        auto_rotation_app_state
+                                        if auto_rotation_app_state is not None
+                                        else _get_relay_auto_rotation_app_state(conversation_store)
+                                    )
+                                    if (
+                                        _relay_app_state is not None
+                                        and isinstance(proof, str)
+                                        and proof.strip()
+                                        and parse_router_refusal(proof) is not None
+                                    ):
+                                        _ag_harness = await asyncio.to_thread(
+                                            _resolve_harness,
+                                            relay_conv,
+                                            agent_store=getattr(
+                                                _relay_app_state, "agent_store", None
+                                            ),
+                                            agent_cache=getattr(
+                                                _relay_app_state, "agent_cache", None
+                                            ),
+                                        )
+                                        if _ag_harness in {"ag-acp", "antigravity-acp"}:
+                                            from types import SimpleNamespace
+
+                                            from omnigent.server.session_choice_runtime import (
+                                                record_quota_exhaustion,
+                                            )
+
+                                            _quota_resumes = getattr(
+                                                _relay_app_state, "quota_resumes", None
+                                            )
+                                            _quota_app = getattr(
+                                                _quota_resumes, "_app", None
+                                            ) or SimpleNamespace(state=_relay_app_state)
+                                            _ag_turn_id = (
+                                                event.get("response_id") or current_response_id
+                                            )
+                                            try:
+                                                await record_quota_exhaustion(
+                                                    _quota_app,
+                                                    relay_conv,
+                                                    proof,
+                                                    actor=None,
+                                                    from_runner=True,
+                                                    response_id=(
+                                                        _ag_turn_id
+                                                        if isinstance(_ag_turn_id, str)
+                                                        else None
+                                                    ),
+                                                    failure_context=event.get("failure_context"),
+                                                )
+                                                if (
+                                                    _quota_resumes is not None
+                                                    and getattr(_quota_resumes, "_app", None)
+                                                    is not None
+                                                    and isinstance(_ag_turn_id, str)
+                                                    and _ag_turn_id
+                                                ):
+                                                    cut = await _quota_resumes.record(
+                                                        _quota_resumes._app,
+                                                        relay_conv,
+                                                        harness=_ag_harness,
+                                                        error=status_error,
+                                                        proof=proof,
+                                                        turn_id=_ag_turn_id,
+                                                        observed_at=time.time(),
+                                                        allow_reset=True,
+                                                    )
+                                                    if cut is not None:
+                                                        cut_code, cut_message = cut.notice()
+                                                        status_error = status_error.model_copy(
+                                                            update={
+                                                                "code": cut_code,
+                                                                "title": cut_message,
+                                                                "message": cut_message,
+                                                                "cause": (
+                                                                    status_error.cause
+                                                                    or status_error.message
+                                                                ),
+                                                                "remediation": None,
+                                                                "input_stable_id": cut.id,
+                                                            }
+                                                        )
+                                            except Exception:  # noqa: BLE001
+                                                _logger.warning(
+                                                    "Relay: AG quota stop failed for session=%s",
+                                                    session_id,
+                                                    exc_info=True,
+                                                    extra={"session_id": session_id},
+                                                )
                                 await _persist_session_status_error_labels(
                                     session_id,
                                     status_error,
@@ -16601,6 +16880,40 @@ async def _relay_runner_stream_once(
                     # Track the turn's response_id from lifecycle
                     # events so persisted items share one id and live
                     # discussion wakes bind the runner's real response_id.
+                    if evt_type in (
+                        "response.created",
+                        "response.in_progress",
+                        "response.completed",
+                    ):
+                        if conversation_store is not None and isinstance(
+                            _slash_sid := input_attributes(event).get("input_stable_id"), str
+                        ):
+                            try:
+                                _slash_vis = await asyncio.to_thread(
+                                    conversation_store.get_item, session_id, _slash_sid
+                                )
+                                if _slash_vis is not None and _slash_vis.type == "slash_command":
+                                    from omnigent.server.discussions.focus import slash_receipt_id
+
+                                    _slash_receipt = NewConversationItem(
+                                        type="resource_event",
+                                        response_id=_slash_vis.response_id,
+                                        stable_id=slash_receipt_id(session_id, _slash_sid),
+                                        data=ResourceEventData(
+                                            event_type="session.slash.accepted",
+                                            resource_id=_slash_sid,
+                                            resource_type="slash_command",
+                                            resource={"item_id": _slash_vis.id},
+                                        ),
+                                    )
+                                    await asyncio.to_thread(
+                                        conversation_store.append, session_id, [_slash_receipt]
+                                    )
+                            except Exception:  # noqa: BLE001
+                                _logger.debug(
+                                    "Slash receipt persistence skipped for session=%s",
+                                    session_id,
+                                )
                     if evt_type in ("response.created", "response.in_progress"):
                         _wake_rid = (event.get("response") or {}).get("id")
                         if isinstance(_wake_rid, str) and _wake_rid:
@@ -16945,16 +17258,39 @@ async def _relay_runner_stream_once(
                                 conversation_store.get_conversation, session_id
                             )
                             if relay_error_conv is not None:
+                                current_error_data = error_item.data
+                                updated_error_data, enriched = _enrich_router_error_with_pool(
+                                    current_error_data,
+                                    relay_error_conv,
+                                )
+                                if enriched and isinstance(updated_error_data, ErrorData):
+                                    current_error_data = updated_error_data
+                                    error_item = error_item.model_copy(
+                                        update={"data": current_error_data}
+                                    )
+                                    for envelope in (event, event.get("response")):
+                                        if not isinstance(envelope, dict):
+                                            continue
+                                        envelope_error = envelope.get("error")
+                                        if isinstance(envelope_error, dict):
+                                            envelope_error["code"] = current_error_data.code
+                                            envelope_error["message"] = current_error_data.message
+                                            for opt_key in ("title", "cause", "remediation"):
+                                                opt_val = getattr(
+                                                    current_error_data, opt_key, None
+                                                )
+                                                if opt_val is not None:
+                                                    envelope_error[opt_key] = opt_val
                                 annotated_error_message = annotate_mapped_model_error(
-                                    error_item.data.message,
+                                    current_error_data.message,
                                     relay_error_conv.labels,
                                     relay_error_conv.model_override,
-                                    code=error_item.data.code,
+                                    code=current_error_data.code,
                                 )
-                                if annotated_error_message != error_item.data.message:
+                                if annotated_error_message != current_error_data.message:
                                     error_item = error_item.model_copy(
                                         update={
-                                            "data": error_item.data.model_copy(
+                                            "data": current_error_data.model_copy(
                                                 update={"message": annotated_error_message}
                                             )
                                         }
@@ -17344,6 +17680,7 @@ async def _relay_runner_stream_once(
                         # Only the server stamps offers and policy metadata. Strip runner-supplied
                         # policy fields on ingress; reconnects adopt the live indexed stamp.
                         event = {**event, "params": {**event.get("params", {})}}
+                        event.pop("created_at", None)
                         for server_only_k in (
                             "triage",
                             "approval_class",
@@ -18559,6 +18896,7 @@ async def _post_system_message(
     card_answer_wake: _CardAnswerWake | None = None,
     wake_generation: int | None = None,
     approval_notice_id: str | None = None,
+    hold_for_discussion: bool = False,
 ) -> bool:
     """
     Deliver a synthetic ``[System: …]`` user message to a session's runner.
@@ -18613,6 +18951,49 @@ async def _post_system_message(
         return False
     if card_answer_wake is not None and not _can_wake_for_card_answer(conv):
         return False
+    if (
+        hold_for_discussion
+        and card_answer_wake is None
+        and approval_notice_id is None
+        and not confirm_delivery
+    ):
+        disc_store = _resolve_discussion_store(conversation_store)
+        if disc_store is not None:
+            from omnigent.server.discussions.focus import hold_direct_dispatch_if_focused
+            from omnigent.server.discussions.types import HeldProducerKind
+            from omnigent.server.routes.sessions.routes_peer import effective_owner_id
+
+            app_state = _get_relay_auto_rotation_app_state(conversation_store)
+            perm_store = getattr(app_state, "permission_store", None) or getattr(
+                getattr(app_state, "discussion_coordinator", None), "_permissions", None
+            )
+            acting_user = (
+                await asyncio.to_thread(effective_owner_id, conv, conversation_store, perm_store)
+                if perm_store is not None
+                else None
+            )
+            held_body = SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": text}],
+                    "runtime_notice": True,
+                    "_runtime_notice": True,
+                },
+            )
+            held = await asyncio.to_thread(
+                hold_direct_dispatch_if_focused,
+                discussion_store=disc_store,
+                session_id=session_id,
+                body=held_body,
+                producer_kind=HeldProducerKind.CHILD_NOTICE,
+                acting_user_id=acting_user,
+                cancel_generation=(
+                    wake_generation if wake_generation is not None else conv.cancel_generation
+                ),
+            )
+            if held is not None:
+                return True
     runner_client = await _get_runner_client(session_id, runner_router)
     initialize_woken_runner = card_answer_wake is not None and card_answer_wake.attempted
     if (
@@ -18829,6 +19210,7 @@ async def _wake_parent_for_blocked_child(
         conversation_store=conversation_store,
         runner_router=runner_router,
         agent_store=agent_store,
+        hold_for_discussion=True,
     )
 
 
@@ -19983,6 +20365,23 @@ async def _resolve_create_project_context(
     )
 
 
+def _admit_calling_project(
+    project_ctx: _CreateProjectContext, *, created_by_session_id: str | None
+) -> Project | None:
+    """Return the project whose calling defaults apply during Session Choice admission."""
+    body = project_ctx.body
+    if (
+        created_by_session_id is None
+        or body.sub_agent_name is not None
+        or "agent_id" not in project_ctx.request_fields_set
+        or getattr(body, "agent_id", None) is None
+        or bool(getattr(body, "user_named", False))
+        or not getattr(body, "choice_reason", None)
+    ):
+        return project_ctx.effective_project
+    return None
+
+
 async def _create_session_from_existing_agent(
     conversation_store: ConversationStore,
     agent_store: AgentStore,
@@ -20018,6 +20417,7 @@ async def _create_session_from_existing_agent(
         return await _create_session_from_existing_agent_impl(
             conversation_store, agent_store, runner_router, body, request, **kwargs
         )
+    discussion_seat_id: str | None = kwargs.get("discussion_seat_id")
     if not getattr(body, "require_work_type", False):
         user_id = kwargs.get("user_id")
         project_ctx = await _resolve_create_project_context(
@@ -20038,7 +20438,8 @@ async def _create_session_from_existing_agent(
             project_ctx.body,
             caller,
             user_id,
-            calling_project=project_ctx.effective_project,
+            calling_project=_admit_calling_project(project_ctx, created_by_session_id=source_id),
+            discussion_seat=discussion_seat_id is not None,
         ) as selection:
             return await _create_session_from_existing_agent_impl(
                 conversation_store,
@@ -20088,6 +20489,10 @@ async def _create_session_from_existing_agent(
         caller,
         user_id,
         project=project_ctx.effective_project,
+        calling_project=_admit_calling_project(
+            project_ctx, created_by_session_id=kwargs.get("created_by_session_id")
+        ),
+        discussion_seat=discussion_seat_id is not None,
     ) as selection:
         return await _create_session_from_existing_agent_impl(
             conversation_store,
@@ -20159,6 +20564,7 @@ async def _create_session_from_existing_agent_impl(
         Callable[[str, Conversation | None, Callable[[], Awaitable[None]] | None], None] | None
     ) = None,
     identity_source_session_id: str | None = None,
+    discussion_seat_id: str | None = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
     """
     Create a session bound to an already-registered agent.
@@ -20245,6 +20651,7 @@ async def _create_session_from_existing_agent_impl(
         permission_store=permission_store,
     )
     continuation_source_project: Any = None
+    continuation_inherited_effort = False
     if continuation is not None:
         continuation_harness = await asyncio.to_thread(
             _resolve_harness, continuation, agent_store=agent_store, agent_cache=agent_cache
@@ -20258,19 +20665,25 @@ async def _create_session_from_existing_agent_impl(
             if project_store is not None and continuation.project_id is not None
             else None
         )
-        body = body.model_copy(
-            update={
-                "sub_agent_name": continuation.sub_agent_name,
-                "harness_override": continuation.harness_override,
-                "project_id": (
-                    continuation_source_project.id
-                    if continuation_source_project is not None
-                    else None
-                ),
-            }
-        )
+        continuation_update: dict[str, Any] = {
+            "sub_agent_name": continuation.sub_agent_name,
+            "harness_override": continuation.harness_override,
+            "project_id": (
+                continuation_source_project.id if continuation_source_project is not None else None
+            ),
+        }
+        if (
+            body.reasoning_effort is None
+            and "reasoning_effort" not in body.model_fields_set
+            and continuation.reasoning_effort is not None
+        ):
+            continuation_update["reasoning_effort"] = continuation.reasoning_effort
+            continuation_inherited_effort = True
+        body = body.model_copy(update=continuation_update)
         # Continuations retain live filing, without applying new-project launch defaults.
         body.model_fields_set.discard("project_id")
+        if continuation_inherited_effort:
+            body.model_fields_set.discard("reasoning_effort")
     if pre_resolved_context is not None:
         project_ctx = pre_resolved_context
     else:
@@ -20323,6 +20736,7 @@ async def _create_session_from_existing_agent_impl(
         effective_choice_source = "project_default"
     calling_warnings: list[str] = []
     factory = getattr(request.app.state, "factory", None)
+    user_named_explicit = bool(getattr(body, "user_named", False))
     project_resolution = await resolve_project_session_create(
         body=body,
         user_id=user_id,
@@ -20339,14 +20753,15 @@ async def _create_session_from_existing_agent_impl(
         apply_project_calling_defaults=(
             created_by_session_id is None
             or independent_j1_default
-            or effective_choice_source == "explicit_agent"
+            or (effective_choice_source == "explicit_agent" and user_named_explicit)
         ),
         apply_project_modes=created_by_session_id is None or independent_j1_default,
         apply_project_placement_defaults=created_by_session_id is None,
         parent_project=parent_project,
         calling_project=(
             source_project
-            if independent_j1_default or effective_choice_source == "explicit_agent"
+            if independent_j1_default
+            or (effective_choice_source == "explicit_agent" and user_named_explicit)
             else None
         ),
         parent_host_id=parent_host_id,
@@ -20601,6 +21016,16 @@ async def _create_session_from_existing_agent_impl(
         reasoning_effort=body.reasoning_effort,
         allow_codex_persistent=True,
     )
+    effort_source: EffortSource | None = None
+    if reasoning_effort is not None:
+        if "reasoning_effort" in request_fields_set:
+            effort_source = "explicit"
+        elif choice_admission is not None and choice_admission.choice.effort_source is not None:
+            effort_source = choice_admission.choice.effort_source
+        elif project_resolution.effort_source is not None:
+            effort_source = project_resolution.effort_source
+        elif continuation_inherited_effort:
+            effort_source = "inherited"
 
     # Validated before any row exists so a bad value never creates an
     # orphan session; None (unset) defers to the spec default.
@@ -21034,6 +21459,7 @@ async def _create_session_from_existing_agent_impl(
             harness=selected_harness,
             model=model_override,
             host_id=persistent_host_id,
+            catalog_rows=choice_admission.persistent_catalog if choice_admission else None,
             agent_default_model=target_spec.executor.model if target_spec is not None else None,
             request=request,
         )
@@ -21080,7 +21506,6 @@ async def _create_session_from_existing_agent_impl(
                     project_store.get, effective_project_id, user_id=user_id
                 )
             if block_project is not None:
-                from omnigent.native.native_coding_agents import public_agent_name
                 from omnigent.project_agent_blocks import assert_agent_allowed
                 from omnigent.runner.routing import routing_host_id
 
@@ -21119,6 +21544,55 @@ async def _create_session_from_existing_agent_impl(
                 selected_harness,
                 launch_model,
             )
+            if reasoning_effort is not None and choice_admission.choice.effort_source is not None:
+                effort_source = choice_admission.choice.effort_source
+    effort_target_spec = sub_spec if sub_spec is not None else selection_spec
+    if (
+        reasoning_effort is None
+        and not effort_cleared
+        and effort_target_spec is not None
+        and effort_target_spec.executor.reasoning_effort is not None
+    ):
+        _, reasoning_effort = validate_session_model_metadata(
+            model_override=None,
+            reasoning_effort=effort_target_spec.executor.reasoning_effort,
+            harness=_spec_harness(effort_target_spec),
+        )
+        if reasoning_effort is not None:
+            effort_source = "agent_spec"
+    effort_harness = preserve_acp_harness(
+        selected_harness, harness_override=body.harness_override, spec=effort_target_spec
+    )
+    effort_model = model_override or (
+        effort_target_spec.executor.model if effort_target_spec is not None else None
+    )
+    effort_host_id = (
+        None
+        if body.host_type == "managed"
+        else (runtime_host_id or parent_host_id or body.requested_host_id)
+    )
+    is_agent_start = (
+        agent_create
+        or request_from_agent(request)
+        or created_by_session_id is not None
+        or (body.sub_agent_name is not None and bool(body.sub_agent_name.strip()))
+    )
+    if selected_harness != "auto" and not _spec_auto_brain and not _native_smart_routing:
+        effort_catalog = await load_effort_catalog(
+            catalog_store=getattr(request.app.state, "host_model_catalog_cache_store", None),
+            host_id=effort_host_id,
+            harness=effort_harness,
+        )
+        reasoning_effort, effort_source = require_session_effort(
+            agent_label=public_agent_name(agent.name) or agent.name or agent.id,
+            harness=effort_harness,
+            model=effort_model,
+            reasoning_effort=reasoning_effort,
+            effort_source=effort_source,
+            catalog_models=effort_catalog,
+            enforce=is_agent_start,
+            allow_codex_persistent=True,
+        )
     if approval_spec is not None:
         from omnigent.factory.agent_rules import require_spec_keeps_approval
 
@@ -21224,197 +21698,6 @@ async def _create_session_from_existing_agent_impl(
         from omnigent.factory.role_launch import role_permission_args
 
         permission_launch_args = role_permission_args(selected_harness, body.permission_mode)
-
-    # Git worktree options (optional). Two modes on body.git:
-    #  - create (default): make a worktree; it becomes the stored
-    #    workspace and its branch is recorded.
-    #  - bind (existing_worktree): workspace already IS the worktree;
-    #    record its branch only, create nothing.
-    git_branch: str | None = None
-    # Set to the created worktree path ONLY when Omnigent creates one.
-    # Gates create-rollback: an existing worktree bound via
-    # existing_worktree must never be force-removed on failure — it is
-    # the user's, not an Omnigent orphan.
-    created_worktree_path: str | None = None
-    # Canonical root of a just-created worktree, recorded as the session
-    # worktree; ``None`` unless Omnigent created one above.
-    canonical_worktree_root: str | None = None
-    if body.git is not None:
-        if body.git.existing_worktree:
-            # Starting in a pre-existing worktree: no worktree is created, but
-            # record its branch so the sidebar shows it and the opt-in delete
-            # flow can offer to remove it. Validate the name (the host never
-            # runs git for this path, so the server is the only gate).
-            from omnigent.host.git_worktree import WorktreeError, validate_branch_name
-
-            try:
-                validate_branch_name(body.git.branch_name)
-            except WorktreeError as exc:
-                raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
-            from omnigent.server.routes._host_worktree import refresh_worktree_admission_fence
-
-            registry = getattr(request.app.state, "host_registry", None)
-            conn = registry.get(body.host_id) if registry is not None else None
-            if (
-                registry is not None
-                and conn is not None
-                and canonical_workspace is not None
-                and body.host_id is not None
-            ):
-                await refresh_worktree_admission_fence(
-                    host_registry=registry,
-                    host_conn=conn,
-                    conversation_store=conversation_store,
-                    host_id=body.host_id,
-                    workspace=canonical_workspace,
-                    branch=body.git.branch_name,
-                )
-            git_branch = body.git.branch_name
-        else:
-            # A worktree made from the entry is sourced from the project's
-            # checkout, not the entry itself.
-            source_repo = canonical_workspace
-            if (
-                project_resolution.worktree_entry is not None
-                and project_resolution.worktree_checkout is not None
-                and canonical_workspace is not None
-                and same_canonical_path(canonical_workspace, project_resolution.worktree_entry)
-            ):
-                source_repo = project_resolution.worktree_checkout
-                if not same_canonical_path(source_repo, canonical_workspace):
-                    # The checkout never passed the caller's workspace
-                    # validation; check it against the agent's boundary
-                    # before the host cuts from it.
-                    assert body.host_id is not None
-                    source_repo = await _validate_session_workspace(
-                        user_id=user_id,
-                        host_id=body.host_id,
-                        workspace=source_repo,
-                        agent=agent,
-                        agent_cache=agent_cache,
-                        request=request,
-                    )
-            # The owner's worktree location template rides the frame; an
-            # unset preference keeps the upstream sibling layout.
-            path_template = await asyncio.to_thread(
-                read_worktree_path_template,
-                getattr(request.app.state, "user_preferences_store", None),
-                user_id or RESERVED_USER_LOCAL,
-            )
-            # A new branch with no explicit base forks from the project's
-            # code repository when it has one; a child without its own
-            # project inherits the parent project's.
-            worktree_project = parent_project
-            if project_resolution.project_id is not None and project_store is not None:
-                worktree_project = await asyncio.to_thread(
-                    project_store.get,
-                    project_resolution.project_id,
-                    user_id=user_id,
-                )
-            created_worktree = await _create_session_worktree(
-                host_id=body.host_id,
-                source_repo=source_repo,
-                git=body.git,
-                request=request,
-                entry=project_resolution.worktree_entry,
-                path_template=path_template,
-                project=worktree_project,
-            )
-            # The host's path is canonicalised before any comparison or
-            # persistence; rollback keeps the raw path it returned.
-            created_worktree_path = created_worktree.worktree_path
-            try:
-                canonical_workspace = await _canonical_worktree_path(
-                    host_id=body.host_id,
-                    worktree_path=created_worktree.workspace or created_worktree_path,
-                    request=request,
-                )
-                # The recorded worktree is the canonical ROOT: the launch may
-                # relocate into a subdirectory of the new worktree, while
-                # delete cleanup, sharer checks and git readers key on the root.
-                # The host reports a workspace even for an unrelocated worktree;
-                # only a relocated one needs a second canonicalisation.
-                canonical_worktree_root = (
-                    await _canonical_worktree_path(
-                        host_id=body.host_id,
-                        worktree_path=created_worktree_path,
-                        request=request,
-                    )
-                    if created_worktree.workspace is not None
-                    and not same_canonical_path(created_worktree.workspace, created_worktree_path)
-                    else canonical_workspace
-                )
-                from omnigent.server.routes._host_worktree import refresh_worktree_admission_fence
-
-                registry = getattr(request.app.state, "host_registry", None)
-                conn = registry.get(body.host_id) if registry is not None else None
-                if registry is not None and conn is not None and body.host_id is not None:
-                    await refresh_worktree_admission_fence(
-                        host_registry=registry,
-                        host_conn=conn,
-                        conversation_store=conversation_store,
-                        host_id=body.host_id,
-                        workspace=canonical_worktree_root,
-                        branch=created_worktree.branch,
-                    )
-            except Exception:
-                # The host already created this worktree; a failure
-                # resolving its canonical path must not leak it. Same
-                # branch-preservation rule as the create_conversation
-                # rollback below: never -D a pre-existing branch.
-                if body.host_id is not None:
-                    await _remove_session_worktree_best_effort(
-                        host_id=body.host_id,
-                        worktree_path=created_worktree_path,
-                        branch=created_worktree.branch,
-                        delete_branch=body.git is None or not body.git.existing_branch,
-                        host_registry=getattr(request.app.state, "host_registry", None),
-                        reason="create-rollback",
-                    )
-                raise
-            git_branch = created_worktree.branch
-
-    # The launch directory and recorded worktree. A child created without
-    # an explicit workspace keeps its directory and takes the parent's
-    # worktree; everything else launches at the target.
-    inherit_parent: Conversation | None = None
-    if (
-        body.parent_session_id is not None
-        and "workspace" not in request_fields_set
-        and body.git is None
-        and parent_conv is not None
-    ):
-        inherit_parent = parent_conv
-
-    if body.git is None and inherit_parent is None and body.host_id is not None:
-        from omnigent.server.routes._host_worktree import (
-            existing_linked_worktree,
-            refresh_worktree_admission_fence,
-        )
-
-        registry = getattr(request.app.state, "host_registry", None)
-        bound = await existing_linked_worktree(
-            host_registry=registry, host_id=body.host_id, workspace=canonical_workspace
-        )
-        if bound is not None:
-            canonical_worktree_root, git_branch = bound
-            conn = registry.get(body.host_id) if registry is not None else None
-            if registry is not None and conn is not None:
-                await refresh_worktree_admission_fence(
-                    host_registry=registry,
-                    host_conn=conn,
-                    conversation_store=conversation_store,
-                    host_id=body.host_id,
-                    workspace=canonical_worktree_root,
-                    branch=git_branch,
-                )
-
-    workspace, worktree = _place_project_session(
-        target=canonical_workspace,
-        git_used=body.git is not None or git_branch is not None,
-        parent=inherit_parent,
-        worktree_root=canonical_worktree_root,
-    )
 
     # Native-terminal pass-through args.
     #
@@ -21727,6 +22010,8 @@ async def _create_session_from_existing_agent_impl(
                 reasoning_effort=spec_effort,
                 harness=_spec_harness(effort_spec) if effort_spec is not None else None,
             )
+            if reasoning_effort is not None and effort_source is None:
+                effort_source = "agent_spec"
 
     selected_spec = sub_spec if sub_spec is not None else own_spec
     spec_speed = selected_spec.executor.config.get("service_tier") if selected_spec else None
@@ -21754,6 +22039,10 @@ async def _create_session_from_existing_agent_impl(
     initial_labels = dict(body.labels) if body.labels else {}
     if host_load_hold:
         initial_labels["omnigent.startup.host_load"] = f"queued@{host_load_hold.host_id}"
+    if discussion_seat_id is not None:
+        from omnigent.stores.conversation_store import DISCUSSION_SEAT_LABEL_KEY
+
+        initial_labels[DISCUSSION_SEAT_LABEL_KEY] = discussion_seat_id
     client_surface = resolve_session_surface(
         request.headers,
         parent_labels=_parent_for_routing.labels if _parent_for_routing is not None else None,
@@ -21779,15 +22068,6 @@ async def _create_session_from_existing_agent_impl(
         initial_labels.update(muted_labels(user_id))
     initial_labels.update(automation_permission_labels)
     initial_labels.update(creator_permission_labels)
-    if canonical_worktree_root is not None:
-        from omnigent.server.routes._host_worktree import (
-            WORKTREE_ROOT_LABEL_KEY,
-            worktree_root_fingerprint,
-        )
-
-        initial_labels[WORKTREE_ROOT_LABEL_KEY] = worktree_root_fingerprint(
-            canonical_worktree_root
-        )
     if native_agent is not None:
         initial_labels.update(native_agent.presentation_labels)
     elif (
@@ -21986,19 +22266,224 @@ async def _create_session_from_existing_agent_impl(
                 for label_key, label_val in controls_app.labels.items():
                     if label_key not in initial_labels:
                         initial_labels[label_key] = label_val
+
+    # Git worktree options (optional). Two modes on body.git:
+    #  - create (default): make a worktree; it becomes the stored
+    #    workspace and its branch is recorded.
+    #  - bind (existing_worktree): workspace already IS the worktree;
+    #    record its branch only, create nothing.
+    git_branch: str | None = None
+    # Set to the created worktree path ONLY when Omnigent creates one.
+    # Gates create-rollback: an existing worktree bound via
+    # existing_worktree must never be force-removed on failure — it is
+    # the user's, not an Omnigent orphan.
+    created_worktree_path: str | None = None
+    # Canonical root of a just-created worktree, recorded as the session
+    # worktree; ``None`` unless Omnigent created one above.
+    canonical_worktree_root: str | None = None
+    if body.git is not None:
+        if body.git.existing_worktree:
+            # Starting in a pre-existing worktree: no worktree is created, but
+            # record its branch so the sidebar shows it and the opt-in delete
+            # flow can offer to remove it. Validate the name (the host never
+            # runs git for this path, so the server is the only gate).
+            from omnigent.host.git_worktree import WorktreeError, validate_branch_name
+
+            try:
+                validate_branch_name(body.git.branch_name)
+            except WorktreeError as exc:
+                raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
+            from omnigent.server.routes._host_worktree import refresh_worktree_admission_fence
+
+            registry = getattr(request.app.state, "host_registry", None)
+            conn = registry.get(body.host_id) if registry is not None else None
+            if (
+                registry is not None
+                and conn is not None
+                and canonical_workspace is not None
+                and body.host_id is not None
+            ):
+                await refresh_worktree_admission_fence(
+                    host_registry=registry,
+                    host_conn=conn,
+                    conversation_store=conversation_store,
+                    host_id=body.host_id,
+                    workspace=canonical_workspace,
+                    branch=body.git.branch_name,
+                )
+            git_branch = body.git.branch_name
+        else:
+            # A worktree made from the entry is sourced from the project's
+            # checkout, not the entry itself.
+            source_repo = canonical_workspace
+            if (
+                project_resolution.worktree_entry is not None
+                and project_resolution.worktree_checkout is not None
+                and canonical_workspace is not None
+                and same_canonical_path(canonical_workspace, project_resolution.worktree_entry)
+            ):
+                source_repo = project_resolution.worktree_checkout
+                if not same_canonical_path(source_repo, canonical_workspace):
+                    # The checkout never passed the caller's workspace
+                    # validation; check it against the agent's boundary
+                    # before the host cuts from it.
+                    assert body.host_id is not None
+                    source_repo = await _validate_session_workspace(
+                        user_id=user_id,
+                        host_id=body.host_id,
+                        workspace=source_repo,
+                        agent=agent,
+                        agent_cache=agent_cache,
+                        request=request,
+                    )
+            # The owner's worktree location template rides the frame; an
+            # unset preference keeps the upstream sibling layout.
+            path_template = await asyncio.to_thread(
+                read_worktree_path_template,
+                getattr(request.app.state, "user_preferences_store", None),
+                user_id or RESERVED_USER_LOCAL,
+            )
+            # A new branch with no explicit base forks from the project's
+            # code repository when it has one; a child without its own
+            # project inherits the parent project's.
+            worktree_project = parent_project
+            if project_resolution.project_id is not None and project_store is not None:
+                worktree_project = await asyncio.to_thread(
+                    project_store.get,
+                    project_resolution.project_id,
+                    user_id=user_id,
+                )
+            created_worktree = await _create_session_worktree(
+                host_id=body.host_id,
+                source_repo=source_repo,
+                git=body.git,
+                request=request,
+                entry=project_resolution.worktree_entry,
+                path_template=path_template,
+                project=worktree_project,
+            )
+            # The host's path is canonicalised before any comparison or
+            # persistence; rollback keeps the raw path it returned.
+            created_worktree_path = created_worktree.worktree_path
+            try:
+                canonical_workspace = await _canonical_worktree_path(
+                    host_id=body.host_id,
+                    worktree_path=created_worktree.workspace or created_worktree_path,
+                    request=request,
+                )
+                # The recorded worktree is the canonical ROOT: the launch may
+                # relocate into a subdirectory of the new worktree, while
+                # delete cleanup, sharer checks and git readers key on the root.
+                # The host reports a workspace even for an unrelocated worktree;
+                # only a relocated one needs a second canonicalisation.
+                canonical_worktree_root = (
+                    await _canonical_worktree_path(
+                        host_id=body.host_id,
+                        worktree_path=created_worktree_path,
+                        request=request,
+                    )
+                    if created_worktree.workspace is not None
+                    and not same_canonical_path(created_worktree.workspace, created_worktree_path)
+                    else canonical_workspace
+                )
+                from omnigent.server.routes._host_worktree import refresh_worktree_admission_fence
+
+                registry = getattr(request.app.state, "host_registry", None)
+                conn = registry.get(body.host_id) if registry is not None else None
+                if registry is not None and conn is not None and body.host_id is not None:
+                    await refresh_worktree_admission_fence(
+                        host_registry=registry,
+                        host_conn=conn,
+                        conversation_store=conversation_store,
+                        host_id=body.host_id,
+                        workspace=canonical_worktree_root,
+                        branch=created_worktree.branch,
+                    )
+            except Exception:
+                # The host already created this worktree; a failure
+                # resolving its canonical path must not leak it. Same
+                # branch-preservation rule as the create_conversation
+                # rollback below: never -D a pre-existing branch.
+                if body.host_id is not None:
+                    await _remove_session_worktree_best_effort(
+                        host_id=body.host_id,
+                        worktree_path=created_worktree_path,
+                        branch=created_worktree.branch,
+                        delete_branch=body.git is None or not body.git.existing_branch,
+                        host_registry=getattr(request.app.state, "host_registry", None),
+                        reason="create-rollback",
+                    )
+                raise
+            git_branch = created_worktree.branch
+
+    # The launch directory and recorded worktree. A child created without
+    # an explicit workspace keeps its directory and takes the parent's
+    # worktree; everything else launches at the target.
+    inherit_parent: Conversation | None = None
+    if (
+        body.parent_session_id is not None
+        and "workspace" not in request_fields_set
+        and body.git is None
+        and parent_conv is not None
+    ):
+        inherit_parent = parent_conv
+
+    if body.git is None and inherit_parent is None and body.host_id is not None:
+        from omnigent.server.routes._host_worktree import (
+            existing_linked_worktree,
+            refresh_worktree_admission_fence,
+        )
+
+        registry = getattr(request.app.state, "host_registry", None)
+        bound = await existing_linked_worktree(
+            host_registry=registry, host_id=body.host_id, workspace=canonical_workspace
+        )
+        if bound is not None:
+            canonical_worktree_root, git_branch = bound
+            conn = registry.get(body.host_id) if registry is not None else None
+            if registry is not None and conn is not None:
+                await refresh_worktree_admission_fence(
+                    host_registry=registry,
+                    host_conn=conn,
+                    conversation_store=conversation_store,
+                    host_id=body.host_id,
+                    workspace=canonical_worktree_root,
+                    branch=git_branch,
+                )
+
+    workspace, worktree = _place_project_session(
+        target=canonical_workspace,
+        git_used=body.git is not None or git_branch is not None,
+        parent=inherit_parent,
+        worktree_root=canonical_worktree_root,
+    )
+    if canonical_worktree_root is not None:
+        from omnigent.server.routes._host_worktree import (
+            WORKTREE_ROOT_LABEL_KEY,
+            worktree_root_fingerprint,
+        )
+
+        initial_labels[WORKTREE_ROOT_LABEL_KEY] = worktree_root_fingerprint(
+            canonical_worktree_root
+        )
     resolved_permission_tier_source: Literal["explicit", "link", "host_default"] | None = None
     if choice_admission is not None:
         choice_link = choice_admission.choice.link
         if (
             choice_link is not None
             and choice_link.effort is None
-            and project_resolution.effort_source is not None
+            and effort_source is not None
             and reasoning_effort is not None
         ):
             choice_admission.choice = replace(
                 choice_admission.choice,
                 link=choice_link.model_copy(update={"effort": reasoning_effort}),
-                effort_source=project_resolution.effort_source,
+                effort_source=effort_source,
+            )
+        elif effort_source is not None and choice_admission.choice.effort_source is None:
+            choice_admission.choice = replace(
+                choice_admission.choice,
+                effort_source=effort_source,
             )
         if (
             choice_admission.permission_tier_source == "explicit"
@@ -22026,6 +22511,8 @@ async def _create_session_from_existing_agent_impl(
             if body.permission_tier is not None or explicit_permission_application is not None
             else "host_default"
         )
+    if effort_source is not None:
+        initial_labels[EFFORT_SOURCE_LABEL_KEY] = effort_source
 
     snapshot_kwargs: dict[str, Any] = (
         {"inference_snapshot": inference_snapshot} if inference_snapshot is not None else {}
@@ -22573,6 +23060,26 @@ def _create_session_from_bundle(
     )
     if seeded_effort != metadata.reasoning_effort:
         metadata = metadata.model_copy(update={"reasoning_effort": seeded_effort})
+    if EFFORT_SOURCE_LABEL_KEY not in (metadata.labels or {}):
+        bundle_effort_source: EffortSource | None = None
+        if seeded_effort is not None:
+            bundle_effort_source = (
+                "explicit" if "reasoning_effort" in metadata.model_fields_set else "agent_spec"
+            )
+        else:
+            raw_bundle_harness = preserve_acp_harness(harness, spec=spec)
+            bundle_effort_source = resolve_model_effort_support(
+                raw_bundle_harness, metadata.model_override or spec.executor.model
+            ).source_when_omitted
+        if bundle_effort_source is not None:
+            metadata = metadata.model_copy(
+                update={
+                    "labels": {
+                        **(metadata.labels or {}),
+                        EFFORT_SOURCE_LABEL_KEY: bundle_effort_source,
+                    }
+                }
+            )
 
     from omnigent.factory.role_launch import role_requires_approval
 
@@ -24457,6 +24964,11 @@ async def _get_session_snapshot(
     allow_host_fill: bool = True,
     agent: Agent | None = None,
     harness: str | _UnresolvedHarness | None = _UNRESOLVED_HARNESS,
+    *,
+    agent_template_id: str | _UnresolvedSnapshotField | None = _UNRESOLVED_SNAPSHOT_FIELD,
+    cold_after_settings: KeepWarmSettings | _UnresolvedSnapshotField | None = (
+        _UNRESOLVED_SNAPSHOT_FIELD
+    ),
 ) -> SessionResponse:
     """
     Read a full session snapshot from the store.
@@ -24510,6 +25022,9 @@ async def _get_session_snapshot(
     :param agent: The already-fetched bound agent row to reuse, skipping the
         ``agent_store.get`` read here and in the harness resolutions below.
         ``None`` reads it here as before.
+    :param agent_template_id: Preloaded template id, including ``None`` when absent.
+    :param cold_after_settings: Preloaded owner settings, including ``None`` for
+        the per-family rule. When omitted, use the sweeper if available.
     :returns: The fully populated :class:`SessionResponse`.
     :raises OmnigentError: 404 if no session exists, 500 if the
         underlying conversation has no agent binding
@@ -24863,18 +25378,25 @@ async def _get_session_snapshot(
         if status == "running" and _session_status_cache.get(session_id) == "waiting"
         else None
     )
-    # The sweeper owns the per-agent cold-after read (owner resolution +
-    # preferences). Without one — focused tests, or a request-free caller —
-    # the response keeps the per-family rule.
     cold_after_s: int | None = None
-    if request is not None:
-        sweeper = getattr(request.app.state, "child_keep_warm", None)
-        if sweeper is not None:
-            cold_after_s = await asyncio.to_thread(
-                sweeper.cold_after_for,
-                conv,
-                getattr(request.app.state, "user_preferences_store", None),
-            )
+    if isinstance(cold_after_settings, _UnresolvedSnapshotField):
+        if request is not None:
+            sweeper = getattr(request.app.state, "child_keep_warm", None)
+            if sweeper is not None:
+                cold_after_s = await asyncio.to_thread(
+                    sweeper.cold_after_for,
+                    conv,
+                    getattr(request.app.state, "user_preferences_store", None),
+                )
+    elif cold_after_settings is not None:
+        # Bundle resolution may need the agent row recovered by the retry above.
+        cold_after_by_session = await asyncio.to_thread(
+            ChildKeepWarmSweeper.cold_after_from_settings,
+            [conv],
+            {conv.id: cold_after_settings},
+            agents_by_id={agent.id: agent} if agent is not None else {},
+        )
+        cold_after_s = cold_after_by_session.get(conv.id)
     response = await asyncio.to_thread(
         _build_session_response,
         conv,
@@ -24898,6 +25420,7 @@ async def _get_session_snapshot(
         viewer_id=viewer_id,
         agent_store=agent_store,
         agent_cache=agent_cache,
+        agent_template_id=agent_template_id,
         conv_store=conv_store,
         cold_after_s=cold_after_s,
         harness=harness,

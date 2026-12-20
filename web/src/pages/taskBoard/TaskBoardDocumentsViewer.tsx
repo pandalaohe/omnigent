@@ -21,7 +21,6 @@ import {
   type useBinaryFilePreview,
   type useFileContent,
 } from "@/hooks/useFileContent";
-import { boardExitProps } from "@/lib/boardFrame";
 import { isAbsoluteComposerPath } from "@/lib/composerContext";
 import { Link } from "@/lib/routing";
 import { CodeViewer } from "@/shell/CodeViewer";
@@ -422,7 +421,6 @@ export function TaskBoardDocumentsViewer({
 
           {liveSession && canReadLive ? (
             <Link
-              {...boardExitProps()}
               to={`/c/${encodeURIComponent(liveSession.id)}?${new URLSearchParams({ file: liveReadPath })}`}
               className="tb-docs-btn tb-docs-btn--link"
             >

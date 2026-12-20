@@ -858,6 +858,7 @@ async def test_metadata_preparation_failures_retire_before_any_command(
     peer_input, parent_input = os.pipe()
     parent_output, peer_output = os.pipe()
     process = MagicMock(spec=subprocess.Popen)
+    process.pid = None  # The pipe-backed helper owns no OS process.
     process.stdin = os.fdopen(parent_input, "w", encoding="utf-8")
     process.stdout = os.fdopen(parent_output, "r", encoding="utf-8")
     process.stderr = io.StringIO()

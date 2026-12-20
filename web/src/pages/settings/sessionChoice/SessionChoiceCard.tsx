@@ -1,10 +1,11 @@
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { formatPoolQuotaRecoveryText, sanitizeRouterRefusalMessage } from "@/lib/poolRecoveryText";
+import { formatBlockedPoolMessage, sanitizeRouterRefusalMessage } from "@/lib/poolRecoveryText";
 
 interface ChoiceRecord {
   agent: string;
   model?: string;
   effort?: string;
+  effortSource?: string;
   permissionTier?: string;
   permissionTierSource?: string;
   tier?: number | null;
@@ -53,7 +54,7 @@ export function sessionChoiceRecord(
     const strings = (value: unknown) =>
       Array.isArray(value) && value.every((item) => typeof item === "string");
     if (
-      ["model", "effort", "meter", "pool", "poolLabel"].some(
+      ["model", "effort", "effortSource", "meter", "pool", "poolLabel"].some(
         (field) => record[field] != null && typeof record[field] !== "string",
       ) ||
       ["flags", "warnings"].some((field) => record[field] != null && !strings(record[field])) ||
@@ -126,10 +127,13 @@ export function SessionChoiceCard({
           <dd className="break-words">{agentName ?? record.agent}</dd>
           <dt className="text-muted-foreground">Model</dt>
           <dd className="break-words">{record.model ?? "Agent default"}</dd>
-          {record.effort && (
+          {(record.effort || record.effortSource) && (
             <>
               <dt className="text-muted-foreground">Effort</dt>
-              <dd>{record.effort}</dd>
+              <dd>
+                {record.effort ?? "Not used"}
+                {record.effortSource ? ` (${record.effortSource.replaceAll("_", " ")})` : ""}
+              </dd>
             </>
           )}
           {(record.permissionTier || record.permissionTierSource) && (
@@ -163,15 +167,17 @@ export function SessionChoiceCard({
           <div className="space-y-2 border-t border-border pt-2">
             <h4 className="text-xs font-medium">Skipped links</h4>
             {record.skipped.map((item, index) => {
-              const isQuotaSkip =
+              const isBlockedSummary =
                 item.why === "pool_unavailable" ||
                 item.clears_at != null ||
                 (item.message != null && (item.why === "exhausted" || item.why === "cooldown"));
-              const recoverySummary = isQuotaSkip
-                ? formatPoolQuotaRecoveryText({
+              const recoverySummary = isBlockedSummary
+                ? formatBlockedPoolMessage({
+                    reason: item.why,
                     pool: item.pool,
                     clearsAt: item.clears_at,
                     recoveryAccount: item.recoveryAccount,
+                    message: item.message,
                   })
                 : null;
               return (

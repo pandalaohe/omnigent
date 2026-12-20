@@ -51,11 +51,9 @@ from omnigent.host.frames import (
     CAP_WAIT_PROBE_V1,
     HarnessAdmission,
     HostAgentSettingsResultFrame,
-    HostContextInventoryV2ResultFrame,
     HostHelloFrame,
     HostMcpServersResultFrame,
     HostMcpToolsResultFrame,
-    HostOwnerInventoryResultFrame,
     HostPluginsResultFrame,
     HostProbeAccountsFrame,
     HostSetMcpServerEnabledResultFrame,
@@ -704,12 +702,6 @@ class HostConnection:
     pending_agent_settings: dict[str, asyncio.Future[HostAgentSettingsResultFrame]] = field(
         default_factory=dict,
     )
-    pending_owner_inventory: dict[str, asyncio.Future[HostOwnerInventoryResultFrame]] = field(
-        default_factory=dict,
-    )
-    pending_context_inventory: dict[str, asyncio.Future[HostContextInventoryV2ResultFrame]] = (
-        field(default_factory=dict)
-    )
     # Import streams one session per frame, so the tunnel pushes each onto a
     # per-request queue the /imports/local handler drains (vs a single future).
     # Each item is a ("session", dict) or ("done", dict) tuple.
@@ -920,8 +912,6 @@ class HostRegistry:
                 _fail_pending_skills(old)
                 _fail_pending_mcp_servers(old)
                 _fail_pending_inventory(old.pending_agent_settings, old.host_id)
-                _fail_pending_inventory(old.pending_owner_inventory, old.host_id)
-                _fail_pending_inventory(old.pending_context_inventory, old.host_id)
                 _fail_pending_folder_facts(old)
                 _fail_pending_worktrees(old)
                 _fail_pending_clones(old)
@@ -983,8 +973,6 @@ class HostRegistry:
         _fail_pending_skills(removed)
         _fail_pending_mcp_servers(removed)
         _fail_pending_inventory(removed.pending_agent_settings, removed.host_id)
-        _fail_pending_inventory(removed.pending_owner_inventory, removed.host_id)
-        _fail_pending_inventory(removed.pending_context_inventory, removed.host_id)
         _fail_pending_folder_facts(removed)
         _fail_pending_worktrees(removed)
         _fail_pending_clones(removed)

@@ -205,16 +205,55 @@ def _shell_statements(command: str) -> list[list[str]]:
         ``[["cd", "repo"], ["rm", "-rf", "build"]]``.
     """
     statements: list[list[str]] = []
-    for piece in re.split(r"&&|\|\||[;|\n]", command):
-        piece = piece.strip()
-        if not piece:
-            continue
-        try:
-            argv = shlex.split(piece)
-        except ValueError:
-            argv = piece.split()
-        if argv:
-            statements.append(argv)
+    # A heredoc can make the whole script inexact. Preserve quoted separators
+    # within each line so a push option like -o "a;b" cannot hide later flags.
+    lines = command.replace("\r\n", "\n").split("\n")
+    fragments: list[str] = []
+    quote = ""
+    at_word_start = True
+    for line_number, line in enumerate(lines):
+        start = 0
+        escaped = False
+        for index, char in enumerate(line + "\n"):
+            # Keep a malformed quote local to its line in a heredoc.
+            if char != "\n":
+                if escaped:
+                    escaped = False
+                    continue
+                if char == "\\" and quote != "'":
+                    # Only join a real continuation. A comment ends at the
+                    # physical newline, even when it ends in a backslash.
+                    if index == len(line) - 1 and line_number + 1 < len(lines):
+                        fragments.append(line[start:index])
+                        break
+                    at_word_start = False
+                    escaped = True
+                    continue
+                if quote:
+                    if char == quote:
+                        quote = ""
+                    continue
+                if char in "'\"":
+                    at_word_start = False
+                    quote = char
+                    continue
+                if char not in ";&|" and not (char == "#" and at_word_start):
+                    at_word_start = char in " \t"
+                    continue
+            fragments.append(line[start:index])
+            piece = "".join(fragments)
+            fragments.clear()
+            start = index + 1
+            quote = ""
+            at_word_start = True
+            try:
+                argv = shlex.split(piece)
+            except ValueError:
+                argv = piece.split()
+            if argv:
+                statements.append(argv)
+            if char == "#":
+                break
     return statements
 
 
@@ -225,7 +264,7 @@ def _parse_shell_statements(command: str) -> tuple[list[list[str]], bool]:
     Returns ``(statements, exact)`` where ``exact`` is ``True`` only when
     :func:`split_command_segments` and :func:`shlex.split` parsed every segment
     without encountering unsupported shell syntax or quoting errors. On any
-    parse failure, falls back to quote-blind :func:`_shell_statements` with
+    parse failure, falls back to line-wise :func:`_shell_statements` with
     ``exact=False`` so create-only lease exemptions are withheld.
 
     :param command: A shell command string.
@@ -237,7 +276,7 @@ def _parse_shell_statements(command: str) -> tuple[list[list[str]], bool]:
         statements = [shlex.split(seg) for seg in segments]
         return [argv for argv in statements if argv], True
     except (UnsupportedShellSyntax, ValueError):
-        return _shell_statements(re.sub(r"\\\r?\n", "", command)), False
+        return _shell_statements(command), False
 
 
 def _rm_target_is_catastrophic(target: str) -> bool:
@@ -511,7 +550,13 @@ def _push_severity(argv: list[str], *, allow_create_only_lease: bool = True) -> 
                     return "DENY"
                 create_only_leases.append(lease_ref)
                 continue
-            if tok.startswith("--force") or tok in ("--delete", "--mirror", "--prune"):
+            if (
+                (allow_create_only_lease and tok.startswith("--force"))
+                or tok in ("--force", "--force-if-includes", "--force-with-lease")
+                or tok.startswith("--force-with-lease=")
+            ):
+                return "DENY"
+            if tok in ("--delete", "--mirror", "--prune"):
                 return "DENY"
             name, equal, _attached = tok.partition("=")
             if name in _PUSH_LONG_VALUE_OPTS:
@@ -623,8 +668,6 @@ def blast_radius(
             _push_severity(stmt, allow_create_only_lease=exact) for stmt in statements
         ]
         severities = {*(_rm_severity(stmt) for stmt in statements), *push_severities}
-        if not exact and any(sev is not None for sev in push_severities) and "--force" in command:
-            severities.add("DENY")
         if "DENY" in severities or any(p.search(command) for p in _DENY_PATTERNS):
             return _decision("DENY", f"{deny_reason} (irreversible: {command!r})")
         if gate_pushes and ("ASK" in severities or any(p.search(command) for p in _ASK_PATTERNS)):

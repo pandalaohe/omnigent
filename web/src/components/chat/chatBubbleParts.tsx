@@ -226,9 +226,11 @@ function userMarkdownText(content: MessageContentBlock[], taggedSessions = false
 function SessionMessageOriginLine({
   sourceId,
   currentSessionId,
+  className,
 }: {
   sourceId: string;
   currentSessionId: string | null;
+  className?: string;
 }) {
   return (
     <SessionMessageLabel
@@ -236,6 +238,7 @@ function SessionMessageOriginLine({
       currentSessionId={currentSessionId}
       verb="From"
       icon={CornerDownRightIcon}
+      className={className}
       testId="message-origin"
     />
   );
@@ -267,9 +270,13 @@ function CollapsedSessionMessage({
     >
       <div
         data-testid="collapsed-session-message"
-        className="ml-auto flex w-fit max-w-full items-center gap-2 rounded-lg bg-muted px-3 py-1.5"
+        className="ml-auto flex w-fit min-w-0 max-w-full items-center gap-2 rounded-lg bg-muted px-3 py-1.5"
       >
-        <SessionMessageOriginLine sourceId={origin.sourceId} currentSessionId={currentSessionId} />
+        <SessionMessageOriginLine
+          sourceId={origin.sourceId}
+          currentSessionId={currentSessionId}
+          className="max-w-[min(16rem,65%)]"
+        />
         <button
           type="button"
           onClick={onExpand}
@@ -1572,7 +1579,7 @@ function UserBubble({
             }
           >
             {origin && (
-              <div className="mb-1 flex items-center justify-between gap-2">
+              <div className="mb-1 flex min-w-0 max-w-full items-center justify-between gap-2">
                 <SessionMessageOriginLine
                   sourceId={origin.sourceId}
                   currentSessionId={sessionId ?? null}
@@ -1584,7 +1591,7 @@ function UserBubble({
                     aria-expanded
                     aria-label="Collapse message"
                     data-testid="collapse-session-message"
-                    className="text-muted-foreground transition-colors hover:text-foreground"
+                    className="shrink-0 text-muted-foreground transition-colors hover:text-foreground"
                   >
                     <ChevronUpIcon className="size-3" />
                   </button>
@@ -1620,7 +1627,10 @@ function UserBubble({
                     clipped && !isShellCommand ? omitIncompleteLocalReviewComment(prefix) : prefix;
                   if (isShellCommand)
                     return (
-                      <pre key={key} className="whitespace-pre-wrap break-words font-mono text-sm">
+                      <pre
+                        key={key}
+                        className="max-w-full min-w-0 overflow-x-auto whitespace-pre-wrap break-words wrap-anywhere font-mono text-sm"
+                      >
                         <code>{visible}</code>
                       </pre>
                     );
@@ -1718,7 +1728,12 @@ function UserBubble({
               });
               return (
                 <>
-                  <div className={cn("relative", effectiveCollapsed && "max-h-64 overflow-hidden")}>
+                  <div
+                    className={cn(
+                      "relative min-w-0",
+                      effectiveCollapsed && "max-h-64 overflow-hidden",
+                    )}
+                  >
                     {blocks}
                     {/* Gradient fade at the bottom of collapsed prompts to signal
                         there is more content below. */}

@@ -172,7 +172,7 @@ async def test_async_creation_preserves_optional_binding(parent_id: str, child_i
         )
     expected = [("POST", "/v1/sessions")]
     if parent_id == "conv_parent":
-        expected.append(("GET", "/v1/sessions/conv_parent"))
+        expected.insert(0, ("GET", "/v1/sessions/conv_parent"))
         if child_id == "conv_child":
             expected.append(("PATCH", "/v1/sessions/conv_child"))
     if child_id == "conv_child":

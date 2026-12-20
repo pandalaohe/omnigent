@@ -6927,6 +6927,19 @@
             "default": null,
             "title": "Advice Update"
           },
+          "created_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Created At"
+          },
           "elicitation_id": {
             "description": "Unique correlation id for this request \u2014 appears in the consumer's approval event payload, e.g. `\"elicit_abc123\"`.",
             "title": "Elicitation Id",
@@ -15241,47 +15254,6 @@
         "title": "QuotaReportWindow",
         "type": "object"
       },
-      "QuotaSourceRejection": {
-        "properties": {
-          "last_valid_at": {
-            "anyOf": [
-              {
-                "anyOf": [
-                  {
-                    "format": "double",
-                    "type": "number"
-                  },
-                  {
-                    "format": "int64",
-                    "type": "integer"
-                  }
-                ],
-                "gt": 0
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Last Valid At"
-          },
-          "reason": {
-            "anyOf": [
-              {
-                "maxLength": 128,
-                "minLength": 1,
-                "pattern": "^[^\\x00-\\x1f\\x7f]+$",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Reason"
-          }
-        },
-        "title": "QuotaSourceRejection",
-        "type": "object"
-      },
       "ReadStatePutRequest": {
         "additionalProperties": false,
         "description": "Request body for `PUT /v1/sessions/{session_id}/read-state`.\n\nSets the *calling user's* read tracking for one session. Mirrors the\ntwo values the web client keeps per session: a \"last seen\" wall-clock\nbaseline (seconds since epoch) and an explicit \"marked unread\"\noverride. The unread dot shows when `updated_at > last_seen` and the\nsession is finished; `unread` separately pins the override so the\nthread the user is *viewing* (or a running one) still surfaces the dot\nwhere the automatic \"seen\" logic would otherwise suppress it.",
@@ -21996,6 +21968,29 @@
             "description": "Per-session reasoning-effort hint.",
             "title": "Reasoning Effort"
           },
+          "reasoning_effort_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "explicit",
+                  "link",
+                  "project_host",
+                  "master",
+                  "master_native",
+                  "agent_spec",
+                  "inherited",
+                  "allowlist",
+                  "none_supported",
+                  "unknown"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reasoning Effort Source"
+          },
           "reply_state": {
             "anyOf": [
               {
@@ -24449,6 +24444,29 @@
             ],
             "description": "Per-session reasoning-effort hint. Accepted metadata values are `\"none\"`, `\"minimal\"`, `\"low\"`, `\"medium\"`, `\"high\"`, `\"xhigh\"`, and `\"max\"`. Provider-specific support is validated when a turn executes. `None` means use the agent default.",
             "title": "Reasoning Effort"
+          },
+          "reasoning_effort_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "explicit",
+                  "link",
+                  "project_host",
+                  "master",
+                  "master_native",
+                  "agent_spec",
+                  "inherited",
+                  "allowlist",
+                  "none_supported",
+                  "unknown"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reasoning Effort Source"
           },
           "requested": {
             "anyOf": [
@@ -27850,6 +27868,50 @@
         "title": "TestEnvironmentView",
         "type": "object"
       },
+      "TestNoticesSettings": {
+        "additionalProperties": false,
+        "description": "The user's per-environment test notice policy, stored outside `settings.*`.",
+        "properties": {
+          "environments": {
+            "additionalProperties": {
+              "enum": [
+                "failures",
+                "all",
+                "off"
+              ],
+              "type": "string"
+            },
+            "title": "Environments",
+            "type": "object"
+          },
+          "v": {
+            "const": 1,
+            "default": 1,
+            "format": "int64",
+            "title": "V",
+            "type": "integer"
+          }
+        },
+        "title": "TestNoticesSettings",
+        "type": "object"
+      },
+      "TestResultsBody": {
+        "properties": {
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/_RunResultInput"
+            },
+            "maxItems": 32,
+            "title": "Results",
+            "type": "array"
+          }
+        },
+        "required": [
+          "results"
+        ],
+        "title": "TestResultsBody",
+        "type": "object"
+      },
       "TestRunLink": {
         "properties": {
           "label": {
@@ -29626,16 +29688,6 @@
               }
             ],
             "title": "Product"
-          },
-          "quota_source_rejection": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/QuotaSourceRejection"
-              },
-              {
-                "type": "null"
-              }
-            ]
           },
           "read_at": {
             "anyOf": [
@@ -31435,6 +31487,18 @@
       },
       "UsagePoolSpendView": {
         "properties": {
+          "board": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Board"
+          },
           "d30": {
             "$ref": "#/components/schemas/UsagePoolSpendAmount"
           },
@@ -32180,6 +32244,8 @@
                 "calling_last",
                 "session_collab",
                 "host_colors",
+                "host_badges",
+                "file_browser",
                 "task_board",
                 "attention",
                 "instruction_grid",
@@ -33454,13 +33520,309 @@
         "title": "_ProjectStandingApprovalPatch",
         "type": "object"
       },
+      "_RunResultInput": {
+        "properties": {
+          "conclusion": {
+            "enum": [
+              "passed",
+              "failed",
+              "incomplete",
+              "preexisting"
+            ],
+            "title": "Conclusion",
+            "type": "string"
+          },
+          "environment_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Environment Id",
+            "type": "string"
+          },
+          "environment_label": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Environment Label",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "failed_count": {
+            "format": "int64",
+            "minimum": 0.0,
+            "title": "Failed Count",
+            "type": "integer"
+          },
+          "failed_first": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 5,
+            "title": "Failed First",
+            "type": "array"
+          },
+          "finished_at": {
+            "format": "date-time",
+            "title": "Finished At",
+            "type": "string"
+          },
+          "label": {
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Label",
+            "type": "string"
+          },
+          "preexisting_count": {
+            "format": "int64",
+            "minimum": 0.0,
+            "title": "Preexisting Count",
+            "type": "integer"
+          },
+          "preexisting_first": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 5,
+            "title": "Preexisting First",
+            "type": "array"
+          },
+          "record": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Record"
+          },
+          "run": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Run",
+            "type": "string"
+          },
+          "session": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task"
+          },
+          "total": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total"
+          }
+        },
+        "required": [
+          "run",
+          "environment_id",
+          "environment_label",
+          "label",
+          "conclusion",
+          "failed_count",
+          "failed_first",
+          "preexisting_count",
+          "preexisting_first",
+          "finished_at",
+          "expires_at"
+        ],
+        "title": "_RunResultInput",
+        "type": "object"
+      },
+      "_SeatCreateInput": {
+        "properties": {
+          "agent_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          },
+          "harness_override": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Harness Override"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "model_override": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Override"
+          },
+          "permission_tier": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Permission Tier"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          },
+          "reasoning_effort": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reasoning Effort"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          },
+          "work_type": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Work Type"
+          },
+          "workspace": {
+            "anyOf": [
+              {
+                "maxLength": 4096,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workspace"
+          }
+        },
+        "title": "_SeatCreateInput",
+        "type": "object"
+      },
       "_SeatSpecInput": {
         "properties": {
+          "auto_source": {
+            "default": false,
+            "title": "Auto Source",
+            "type": "boolean"
+          },
+          "create": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/_SeatCreateInput"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "letter": {
-            "maxLength": 8,
-            "minLength": 1,
-            "title": "Letter",
-            "type": "string"
+            "anyOf": [
+              {
+                "maxLength": 8,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Letter"
           },
           "role": {
             "default": "member",
@@ -33472,16 +33834,19 @@
             "type": "string"
           },
           "session_id": {
-            "maxLength": 128,
-            "minLength": 1,
-            "title": "Session Id",
-            "type": "string"
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
           }
         },
-        "required": [
-          "letter",
-          "session_id"
-        ],
         "title": "_SeatSpecInput",
         "type": "object"
       },
@@ -38548,6 +38913,62 @@
         ]
       }
     },
+    "/v1/hosts/{host_id}/test-results": {
+      "post": {
+        "operationId": "post_test_results_v1_hosts__host_id__test_results_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestResultsBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "title": "Response Post Test Results V1 Hosts  Host Id  Test Results Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Test Results"
+      }
+    },
     "/v1/hosts/{host_id}/worktree-markers": {
       "get": {
         "description": "Check relative dependency markers on the owning host in one read.",
@@ -39594,6 +40015,8 @@
                         "calling_last",
                         "child_idle",
                         "context_indicator",
+                        "file_browser",
+                        "host_badges",
                         "host_colors",
                         "instruction_grid",
                         "keep_warm",
@@ -39776,6 +40199,8 @@
                 "calling_last",
                 "session_collab",
                 "host_colors",
+                "host_badges",
+                "file_browser",
                 "task_board",
                 "attention",
                 "instruction_grid",
@@ -44671,6 +45096,60 @@
         "summary": "Read Tree"
       }
     },
+    "/v1/me/test-notices": {
+      "get": {
+        "operationId": "get_test_notices_v1_me_test_notices_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestNoticesSettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Test Notices"
+      },
+      "put": {
+        "operationId": "put_test_notices_v1_me_test_notices_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestNoticesSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestNoticesSettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Test Notices"
+      }
+    },
     "/v1/me/usage": {
       "get": {
         "operationId": "read_usage_v1_me_usage_get",
@@ -46771,52 +47250,6 @@
                                   "published_at"
                                 ],
                                 "title": "QuotaLockoutRetirement",
-                                "type": "object"
-                              },
-                              {
-                                "type": "null"
-                              }
-                            ]
-                          },
-                          "quota_source_rejection": {
-                            "anyOf": [
-                              {
-                                "properties": {
-                                  "last_valid_at": {
-                                    "anyOf": [
-                                      {
-                                        "anyOf": [
-                                          {
-                                            "type": "number"
-                                          },
-                                          {
-                                            "type": "integer"
-                                          }
-                                        ],
-                                        "gt": 0
-                                      },
-                                      {
-                                        "type": "null"
-                                      }
-                                    ],
-                                    "title": "Last Valid At"
-                                  },
-                                  "reason": {
-                                    "anyOf": [
-                                      {
-                                        "maxLength": 128,
-                                        "minLength": 1,
-                                        "pattern": "^[^\\x00-\\x1f\\x7f]+$",
-                                        "type": "string"
-                                      },
-                                      {
-                                        "type": "null"
-                                      }
-                                    ],
-                                    "title": "Reason"
-                                  }
-                                },
-                                "title": "QuotaSourceRejection",
                                 "type": "object"
                               },
                               {
@@ -49231,52 +49664,6 @@
                           }
                         ]
                       },
-                      "quota_source_rejection": {
-                        "anyOf": [
-                          {
-                            "properties": {
-                              "last_valid_at": {
-                                "anyOf": [
-                                  {
-                                    "anyOf": [
-                                      {
-                                        "type": "number"
-                                      },
-                                      {
-                                        "type": "integer"
-                                      }
-                                    ],
-                                    "gt": 0
-                                  },
-                                  {
-                                    "type": "null"
-                                  }
-                                ],
-                                "title": "Last Valid At"
-                              },
-                              "reason": {
-                                "anyOf": [
-                                  {
-                                    "maxLength": 128,
-                                    "minLength": 1,
-                                    "pattern": "^[^\\x00-\\x1f\\x7f]+$",
-                                    "type": "string"
-                                  },
-                                  {
-                                    "type": "null"
-                                  }
-                                ],
-                                "title": "Reason"
-                              }
-                            },
-                            "title": "QuotaSourceRejection",
-                            "type": "object"
-                          },
-                          {
-                            "type": "null"
-                          }
-                        ]
-                      },
                       "renews_at": {
                         "anyOf": [
                           {
@@ -50014,6 +50401,40 @@
             "schema": {
               "default": "UTC",
               "title": "Tz",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "const": "board",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Include"
+            }
+          },
+          {
+            "in": "query",
+            "name": "money_range",
+            "required": false,
+            "schema": {
+              "default": "d7",
+              "enum": [
+                "today",
+                "h24",
+                "d7",
+                "d30",
+                "d90"
+              ],
+              "title": "Money Range",
               "type": "string"
             }
           }
@@ -61809,6 +62230,89 @@
         ]
       }
     },
+    "/v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem-upload/{relative_path}": {
+      "post": {
+        "operationId": "upload_environment_file_v1_sessions__session_id__resources_environments__environment_id__filesystem_upload__relative_path__post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "title": "Environment Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "relative_path",
+            "required": true,
+            "schema": {
+              "title": "Relative Path",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "on_conflict",
+            "required": false,
+            "schema": {
+              "default": "skip",
+              "title": "On Conflict",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "format": "binary",
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Upload Environment File V1 Sessions  Session Id  Resources Environments  Environment Id  Filesystem Upload  Relative Path  Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Upload Environment File",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
     "/v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem/{relative_path}": {
       "delete": {
         "description": "Delete a file or directory in an environment.\n\n**Returns:** Delete result.",
@@ -62154,6 +62658,132 @@
           }
         },
         "summary": "Write Environment File",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem:{operation}": {
+      "post": {
+        "operationId": "mutate_environment_path_v1_sessions__session_id__resources_environments__environment_id__filesystem__operation__post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "environment_id",
+            "required": true,
+            "schema": {
+              "title": "Environment Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "operation",
+            "required": true,
+            "schema": {
+              "enum": [
+                "mkdir",
+                "move",
+                "copy"
+              ],
+              "title": "Operation",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "parents": {
+                        "default": false,
+                        "title": "Parents",
+                        "type": "boolean"
+                      },
+                      "path": {
+                        "title": "Path",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "path"
+                    ],
+                    "title": "MkdirRequest",
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "destination": {
+                        "title": "Destination",
+                        "type": "string"
+                      },
+                      "on_conflict": {
+                        "default": "skip",
+                        "enum": [
+                          "skip",
+                          "keep_both",
+                          "replace"
+                        ],
+                        "title": "On Conflict",
+                        "type": "string"
+                      },
+                      "source": {
+                        "title": "Source",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "source",
+                      "destination"
+                    ],
+                    "title": "MoveCopyRequest",
+                    "type": "object"
+                  }
+                ]
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Mutate Environment Path V1 Sessions  Session Id  Resources Environments  Environment Id  Filesystem  Operation  Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mutate Environment Path",
         "tags": [
           "session_resources"
         ]
@@ -62795,6 +63425,161 @@
           }
         },
         "summary": "Copy Session Files",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/resources/files:transfer": {
+      "post": {
+        "operationId": "transfer_environment_files_v1_sessions__session_id__resources_files_transfer_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "destination": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "environment_id": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "title": "Environment Id"
+                      },
+                      "folder_id": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "title": "Folder Id"
+                      },
+                      "path": {
+                        "title": "Path",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "path"
+                    ],
+                    "title": "TransferLocation",
+                    "type": "object"
+                  },
+                  "on_conflict": {
+                    "default": "skip",
+                    "enum": [
+                      "skip",
+                      "keep_both",
+                      "replace"
+                    ],
+                    "title": "On Conflict",
+                    "type": "string"
+                  },
+                  "operation": {
+                    "enum": [
+                      "copy",
+                      "move"
+                    ],
+                    "title": "Operation",
+                    "type": "string"
+                  },
+                  "source": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "environment_id": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "title": "Environment Id"
+                      },
+                      "folder_id": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "title": "Folder Id"
+                      },
+                      "path": {
+                        "title": "Path",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "path"
+                    ],
+                    "title": "TransferLocation",
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "source",
+                  "destination",
+                  "operation"
+                ],
+                "title": "TransferRequest",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Response Transfer Environment Files V1 Sessions  Session Id  Resources Files Transfer Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Transfer Environment Files",
         "tags": [
           "session_resources"
         ]

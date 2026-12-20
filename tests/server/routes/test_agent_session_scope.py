@@ -299,7 +299,9 @@ async def test_with_factory_on_a_runner_token_call_without_a_source_header_is_sc
     )
     assert configured.status_code == 200, configured.text
     created = await client.post(
-        "/v1/sessions", headers=token_only, json={"agent_id": source.agent_id}
+        "/v1/sessions",
+        headers=token_only,
+        json={"reasoning_effort": "high", "agent_id": source.agent_id},
     )
     assert created.status_code == 201, created.text
     saved = store.get_conversation(created.json()["id"])

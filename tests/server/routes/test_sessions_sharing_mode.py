@@ -1563,6 +1563,7 @@ async def test_worktree_status_checks_a_child_moved_between_reads_on_its_own(
         "title": "Restricted session",
         "state": "unknown",
         "reason": "descendant access unavailable",
+        "active": False,
     }
 
 

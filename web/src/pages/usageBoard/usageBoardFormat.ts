@@ -1,20 +1,8 @@
 // Text and colour for the Usage board's readings. The server already decided
 // pace and state (``omnigent/quota_pace.py``); nothing here recomputes them.
 
-import type { UsageAccountView, UsageWindowView } from "./usageBoardData";
+import type { UsageWindowView } from "./usageBoardData";
 import { isChineseUi, t } from "./usageText";
-
-export function quotaSourceRejectionLabel(account: UsageAccountView): string | null {
-  const rejection = account.quota_source_rejection;
-  if (!rejection) return null;
-  const time = formatFullDate(rejection.last_valid_at);
-  return [
-    t("quotaSourceRejected"),
-    time ? t("quotaLastValidReading", { time }) : t("quotaNoValidReading"),
-  ]
-    .filter(Boolean)
-    .join(" · ");
-}
 
 /** The one colour reading a ring, a tile or a chip may take. */
 export type UsageTone = "ok" | "warn" | "crit" | "mute";
@@ -112,6 +100,14 @@ export function formatDay(epochMs: number | null | undefined): string {
   return `${MONTHS[date.getMonth()]} ${date.getDate()}`;
 }
 
+/** Compact `5/8` or `Nov 16` renewal date for board tiles. */
+export function formatShortMonthDay(epochMs: number | null | undefined): string {
+  if (epochMs === null || epochMs === undefined || !Number.isFinite(epochMs)) return "";
+  const date = new Date(epochMs);
+  if (isChineseUi()) return `${date.getMonth() + 1}/${date.getDate()}`;
+  return `${MONTHS[date.getMonth()]} ${date.getDate()}`;
+}
+
 /** `3 h`, `12 min`, `2 d` — how old a reading is. */
 export function formatAge(seconds: number | null | undefined): string {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds) || seconds < 0) {
@@ -199,6 +195,16 @@ export function formatPercentReading(value: number): string {
   if (value < 0.01) return "<0.01";
   const decimals = value >= 10 ? 1 : 2;
   return String(Number(value.toFixed(decimals)));
+}
+
+/** Whole integer percentage for rings and compact indicators, without false 100% rounding. */
+export function formatRingIntegerPercent(value: number | string): string {
+  const numeric = typeof value === "string" ? Number(value) : value;
+  if (!Number.isFinite(numeric)) return "—";
+  if (numeric >= 999.5) return ">999";
+  if (numeric < 100 && numeric >= 99.5) return "99";
+  if (numeric <= 0) return "0";
+  return String(Math.round(numeric));
 }
 
 /** Two decimals; server-rounded endpoints retain their sign and bounds, numeric readings their guards. */

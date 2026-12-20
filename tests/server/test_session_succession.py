@@ -351,6 +351,7 @@ def _question_event() -> dict[str, Any]:
     return {
         "type": "response.elicitation_request",
         "elicitation_id": QUESTION_ID,
+        "created_at": 1_700_000_000,
         "params": {
             "async_kind": "question",
             "message": "Which database?",
@@ -387,6 +388,7 @@ async def test_successor_preserves_explicit_child_cap(
         agent_id="a" * 32,
         runner_id=RUNNER_ID,
         harness_override=harness,
+        reasoning_effort="high",
         project_id=project.id,
         labels={
             **(
@@ -427,6 +429,7 @@ async def test_agy_handover_reparents_children_and_wakes_successor_once(
         agent_id="a" * 32,
         runner_id=RUNNER_ID,
         harness_override="antigravity-native",
+        reasoning_effort="high",
         labels={
             **ConfirmedPermissionState("plan", 3, "ready").labels("antigravity-native"),
             PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
@@ -484,7 +487,10 @@ async def test_claude_transfer_commits_before_forwarder_can_be_cancelled(
     stale_field: str,
 ) -> None:
     old = store.create_conversation(
-        agent_id="a" * 32, runner_id=RUNNER_ID, harness_override="claude-native"
+        agent_id="a" * 32,
+        runner_id=RUNNER_ID,
+        harness_override="claude-native",
+        reasoning_effort="high",
     ).id
     child = _create(store, parent=old, title="worker") if has_children else None
     note = await client.post(
@@ -604,7 +610,10 @@ async def _prepare_claude_transfer(
     agent_id: str = "a" * 32,
 ) -> tuple[str, str, str]:
     old = store.create_conversation(
-        agent_id=agent_id, runner_id=runner_id, harness_override="claude-native"
+        agent_id=agent_id,
+        runner_id=runner_id,
+        harness_override="claude-native",
+        reasoning_effort="high",
     ).id
     handover = await client.post(
         f"/v1/sessions/{old}/handover", json={"handover": "Continue.", "rotate": True}
@@ -1202,7 +1211,10 @@ async def test_committed_claude_handover_releases_child_and_delivers_saved_answe
     token = "example-runner-token"
     runner_id = token_bound_runner_id(token)
     old = store.create_conversation(
-        agent_id="a" * 32, runner_id=runner_id, harness_override="claude-native"
+        agent_id="a" * 32,
+        runner_id=runner_id,
+        harness_override="claude-native",
+        reasoning_effort="high",
     ).id
     child = _create(store, parent=old, title="worker", runner_id=runner_id)
     response = await client.post(
@@ -1351,6 +1363,7 @@ async def test_late_claude_clear_delivers_note_and_resets_rotation(
         agent_id="a" * 32,
         runner_id=RUNNER_ID,
         harness_override="claude-native",
+        reasoning_effort="high",
         labels={"omnigent.auto_rotation": "on"},
     ).id
     child = _create(store, parent=old, title="worker")
@@ -2358,6 +2371,7 @@ async def test_succession_retargets_owned_continuing_automations(
         runner_id=RUNNER_ID,
         agent_id=agent_id,
         harness_override="codex-native",
+        reasoning_effort="high",
         labels=automation_labels,
     ).id
     _create(store, parent=old, title="child")
@@ -2899,6 +2913,7 @@ async def test_successor_allowed_after_agent_blocked_on_project(
         project_id=project.id,
         runner_id=RUNNER_ID,
         harness_override="claude-native",
+        reasoning_effort="high",
     ).id
     note = await client.post(
         f"/v1/sessions/{old}/handover",
@@ -2931,6 +2946,7 @@ async def test_successor_host_admission(
         host_id=host_id,
         workspace="/opt/work/omnigent/fork/tree",
         harness_override="claude-native",
+        reasoning_effort="high",
     )
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.grant(member, source.id, LEVEL_EDIT)
@@ -3003,7 +3019,10 @@ async def test_successor_refusal_exposes_store_reason(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     source = store.create_conversation(
-        agent_id="a" * 32, runner_id=RUNNER_ID, harness_override="claude-native"
+        agent_id="a" * 32,
+        runner_id=RUNNER_ID,
+        harness_override="claude-native",
+        reasoning_effort="high",
     )
     store.update_conversation(source.id, archived=True)
     response = await client.post(f"/v1/sessions/{source.id}/successor")
@@ -3306,3 +3325,104 @@ async def test_extractive_handover_synthesizes_digest_and_preserves_explicit_not
         for item in opening_items
     )
     assert wake.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_successor_preserves_effort_source_and_rotates_unknown_after_catalog_sync(
+    succession_app: FastAPI,
+    client: httpx.AsyncClient,
+    store: SqlAlchemyConversationStore,
+    runner: _FakeRunnerClient,
+    db_uri: str,
+) -> None:
+    from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
+    from omnigent.util.reasoning_effort import EFFORT_SOURCE_LABEL_KEY
+
+    # 1. Successor preserves effort and records inherited source across native label reset.
+    src_ok = store.create_conversation(
+        agent_id="a" * 32,
+        runner_id=RUNNER_ID,
+        harness_override="codex-native",
+        model_override="gpt-5.4",
+        reasoning_effort="xhigh",
+    )
+    ok_resp = await client.post(f"/v1/sessions/{src_ok.id}/successor")
+    assert ok_resp.status_code == 200, ok_resp.text
+    succ_ok = store.get_conversation(ok_resp.json()["id"])
+    assert succ_ok is not None
+    assert succ_ok.reasoning_effort == "xhigh"
+    assert succ_ok.labels.get(EFFORT_SOURCE_LABEL_KEY) == "inherited"
+
+    # 2. Legacy effortless source (no EFFORT_SOURCE_LABEL_KEY) rotates cleanly without refusal.
+    src_legacy = store.create_conversation(
+        agent_id="a" * 32,
+        runner_id=RUNNER_ID,
+        harness_override="codex-native",
+        model_override="gpt-5.4",
+        reasoning_effort=None,
+    )
+    legacy_resp = await client.post(f"/v1/sessions/{src_legacy.id}/successor")
+    assert legacy_resp.status_code == 200, legacy_resp.text
+    succ_legacy = store.get_conversation(legacy_resp.json()["id"])
+    assert succ_legacy is not None
+    assert succ_legacy.reasoning_effort is None
+    assert EFFORT_SOURCE_LABEL_KEY not in succ_legacy.labels
+
+    # 3. Unknown-sourced pi session keeps rotating even after catalog syncs effort levels.
+    host_id = "b" * 32
+    HostStore(db_uri).upsert_on_connect(host_id, "test-host", RESERVED_USER_LOCAL)
+    src_pi = store.create_conversation(
+        agent_id="a" * 32,
+        host_id=host_id,
+        workspace="/opt/work/sample-app/tree",
+        runner_id=RUNNER_ID,
+        harness_override="pi",
+        model_override="custom-pi-model",
+        reasoning_effort=None,
+        labels={
+            **ConfirmedPermissionState("plan", 3, "ready").labels("pi"),
+            PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
+        },
+    )
+    pi_hop1 = await client.post(f"/v1/sessions/{src_pi.id}/successor")
+    assert pi_hop1.status_code == 200, pi_hop1.text
+    succ_pi1 = store.get_conversation(pi_hop1.json()["id"])
+    assert succ_pi1 is not None
+    assert succ_pi1.reasoning_effort is None
+    assert succ_pi1.labels.get(EFFORT_SOURCE_LABEL_KEY) == "unknown"
+
+    catalogs = HostModelCatalogCacheStore(db_uri)
+    catalogs.upsert(
+        host_id,
+        "pi",
+        [{"id": "custom-pi-model", "efforts": ["low", "high"]}],
+        int(time.time()),
+    )
+    succession_app.state.host_model_catalog_cache_store = catalogs
+    if succ_pi1.runner_id is None:
+        store.set_runner_id(succ_pi1.id, RUNNER_ID)
+    pi_hop2 = await client.post(f"/v1/sessions/{succ_pi1.id}/successor")
+    assert pi_hop2.status_code == 200, pi_hop2.text
+    succ_pi2 = store.get_conversation(pi_hop2.json()["id"])
+    assert succ_pi2 is not None
+    assert succ_pi2.reasoning_effort is None
+    assert succ_pi2.labels.get(EFFORT_SOURCE_LABEL_KEY) == "unknown"
+
+    # 4. AG O mode passes without reasoning_effort and records allowlist source.
+    src_ag_o = store.create_conversation(
+        agent_id="a" * 32,
+        runner_id=RUNNER_ID,
+        harness_override="antigravity-native",
+        model_override="gemini-pro-orchestrator-neon",
+        reasoning_effort=None,
+        labels={
+            **ConfirmedPermissionState("plan", 3, "ready").labels("antigravity-native"),
+            PERMISSION_CAPABILITY_LABEL_KEY: PERMISSION_CAPABILITY_VALUE,
+        },
+    )
+    ag_o_resp = await client.post(f"/v1/sessions/{src_ag_o.id}/successor")
+    assert ag_o_resp.status_code == 200, ag_o_resp.text
+    succ_ag_o = store.get_conversation(ag_o_resp.json()["id"])
+    assert succ_ag_o is not None
+    assert succ_ag_o.reasoning_effort is None
+    assert succ_ag_o.labels.get(EFFORT_SOURCE_LABEL_KEY) == "allowlist"

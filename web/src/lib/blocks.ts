@@ -2,6 +2,7 @@ import type { SentViewingSource } from "./activeViewingTarget";
 import type { AssistantMessagePhase, TerminalCommandSubmission } from "./conversationItems";
 import type { ComposerDraftPart } from "./composerContent";
 import type { McpAppResource } from "./mcpAppResource";
+import type { Summary } from "@/discussion/api";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 import type { PermissionReviewRecord } from "./permissionReview";
 import type { StoredReplyDraft } from "./replyDraft";
@@ -310,6 +311,12 @@ export interface NativeToolBlock {
   label: string;
   /** Raw provider data dict. */
   data: Record<string, unknown>;
+}
+
+export interface DiscussionSummaryBlock {
+  type: "discussion_summary";
+  ctx: BlockContext;
+  summary: Summary;
 }
 
 export interface McpAppBlock {
@@ -883,6 +890,7 @@ export interface ElicitationBlock {
   approvalClass?: ApprovalClassStamp | null;
   approvalAdvice?: ApprovalAdvice | null;
   approvalExpiry?: ApprovalExpiryStamp | null;
+  createdAtS?: number;
   approvalBlind?: boolean;
 }
 
@@ -894,6 +902,7 @@ export type AnyBlock =
   | ToolResultBlock
   | NativeToolBlock
   | McpAppBlock
+  | DiscussionSummaryBlock
   | SlashCommandBlock
   | RoutingDecisionBlock
   | TerminalCommandBlock

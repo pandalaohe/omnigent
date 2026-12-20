@@ -457,7 +457,7 @@ async def test_agent_create_held_without_notify_or_launch_and_first_inputs_pendi
     )
     app.state.runner_session_initializer.initialize = AsyncMock()
     headers = {"X-Omnigent-Create-Origin": "agent"}
-    body = {"agent_id": agent["id"], "parent_session_id": parent.id}
+    body = {"reasoning_effort": "high", "agent_id": agent["id"], "parent_session_id": parent.id}
     if placement in {"explicit", "cross"}:
         body.update(host_id=OTHER if placement == "cross" else HOST, workspace="/opt/work/project")
     if placement == "bundle":
@@ -602,7 +602,11 @@ async def test_human_unknown_and_queue_disabled_creates_are_not_held(
         )
         result = await client.post(
             "/v1/sessions",
-            json={"agent_id": agent["id"], "parent_session_id": parent.id},
+            json={
+                "reasoning_effort": "high",
+                "agent_id": agent["id"],
+                "parent_session_id": parent.id,
+            },
             headers={"X-Omnigent-Create-Origin": origin},
         )
         assert result.status_code == 201, result.text
@@ -1333,7 +1337,7 @@ async def test_pool_full_hold_releases_past_clears_at_and_delivers_first_message
     created = await client.post(
         "/v1/sessions",
         headers={"X-Omnigent-Create-Origin": "agent", "X-Omnigent-Session-Choice": "1"},
-        json={"parent_session_id": parent.id, "work_type": "work"},
+        json={"reasoning_effort": "high", "parent_session_id": parent.id, "work_type": "work"},
     )
     assert created.status_code == 201, created.text
     data = created.json()
@@ -1415,7 +1419,7 @@ async def test_pool_full_extended_cooldown_reschedules_until_new_clears_at(
     created = await client.post(
         "/v1/sessions",
         headers={"X-Omnigent-Create-Origin": "agent", "X-Omnigent-Session-Choice": "1"},
-        json={"parent_session_id": parent.id, "work_type": "work"},
+        json={"reasoning_effort": "high", "parent_session_id": parent.id, "work_type": "work"},
     )
     assert created.status_code == 201, created.text
     data = created.json()
@@ -1614,7 +1618,7 @@ async def test_release_captures_live_failure_deadline_from_release_choice(
         created = await client.post(
             "/v1/sessions",
             headers={"X-Omnigent-Create-Origin": "agent", "X-Omnigent-Session-Choice": "1"},
-            json={"parent_session_id": parent.id, "work_type": "work"},
+            json={"reasoning_effort": "high", "parent_session_id": parent.id, "work_type": "work"},
         )
         assert created.status_code == 201
         child_id = created.json()["id"]
@@ -1654,7 +1658,7 @@ async def test_release_timeout_preserves_releasing_marker_and_schedules_backoff_
         created = await client.post(
             "/v1/sessions",
             headers={"X-Omnigent-Create-Origin": "agent", "X-Omnigent-Session-Choice": "1"},
-            json={"parent_session_id": parent.id, "work_type": "work"},
+            json={"reasoning_effort": "high", "parent_session_id": parent.id, "work_type": "work"},
         )
         assert created.status_code == 201
         child_id = created.json()["id"]
@@ -1701,12 +1705,12 @@ async def test_dual_hold_schedules_timer_and_archive_or_subtree_cancel_clears_it
         resp_a = await client.post(
             "/v1/sessions",
             headers={"X-Omnigent-Create-Origin": "agent", "X-Omnigent-Session-Choice": "1"},
-            json={"parent_session_id": parent.id, "work_type": "work"},
+            json={"reasoning_effort": "high", "parent_session_id": parent.id, "work_type": "work"},
         )
         resp_b = await client.post(
             "/v1/sessions",
             headers={"X-Omnigent-Create-Origin": "agent", "X-Omnigent-Session-Choice": "1"},
-            json={"parent_session_id": parent.id, "work_type": "work"},
+            json={"reasoning_effort": "high", "parent_session_id": parent.id, "work_type": "work"},
         )
         assert resp_a.status_code == 201 and resp_b.status_code == 201
         id_a, id_b = resp_a.json()["id"], resp_b.json()["id"]

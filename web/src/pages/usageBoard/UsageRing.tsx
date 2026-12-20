@@ -12,11 +12,9 @@ import { t } from "./usageText";
 import type { UsageWindowView } from "./usageBoardData";
 import {
   figureEms,
-  formatPercentReading,
-  formatRingPercent,
+  formatRingIntegerPercent,
   isPercentWindow,
   ringFigureSize,
-  splitPercentReading,
   stateTone,
   TONE_STROKE,
   windowName,
@@ -25,22 +23,22 @@ import {
 import { UsageFigure } from "./UsageFigure";
 
 // Geometry in viewBox units (0–100): time arc outside, used arc inside.
-// The time dot (radius 3.4) still paints inside the ring's box.
+// The time dot (radius 3.0) stays strictly inside the 0–100 box.
 const TIME_RADIUS = 46.5;
-const TIME_STROKE = 3;
-const TIME_DOT = 3.4;
-const USAGE_RADIUS = 39;
-const USAGE_STROKE = 8.5;
+const TIME_STROKE = 2.4;
+const TIME_DOT = 3.0;
+const USAGE_RADIUS = 38.5;
+const USAGE_STROKE = 9;
 // A glyph (row-sized ring) draws one thick used arc and no time arc.
 const GLYPH_RADIUS = 36;
 const GLYPH_STROKE = 24;
 const GLYPH_MAX = 32;
 // Clear radius for text: the used arc's inner edge less a 3-unit margin.
 const CLEAR_RADIUS = USAGE_RADIUS - USAGE_STROKE / 2 - 3;
-// Inner stack, in percent of the ring: name, whole percent, decimals.
-const NAME_SIZE = 11.5;
-const WHOLE_SIZE = 28.5;
-const DECIMAL_SIZE = 12.2;
+// Inner stack, in percent of the ring: name, bold integer percent, unit %.
+const NAME_SIZE = 11.2;
+const WHOLE_SIZE = 29;
+const UNIT_SIZE = 13.5;
 const TAU = Math.PI * 2;
 
 function arc(radius: number, fraction: number, color: string, stroke: number, round: boolean) {
@@ -63,6 +61,9 @@ function arc(radius: number, fraction: number, color: string, stroke: number, ro
 
 /** Fraction of the window's time that has already passed. */
 function elapsedFraction(window: UsageWindowView): number {
+  if (typeof window.elapsed_pct === "number" && Number.isFinite(window.elapsed_pct)) {
+    return Math.max(0, Math.min(1, window.elapsed_pct / 100));
+  }
   const minutes = window.window_minutes;
   if (!minutes || window.time_left_s === null) return 0;
   return Math.max(0, Math.min(1, 1 - window.time_left_s / (minutes * 60)));
@@ -109,20 +110,16 @@ export function UsageRing({
   const glyph = size < GLYPH_MAX;
   const small = size < 64;
   const elapsed = window ? elapsedFraction(window) : 0;
-  const reading =
-    percent === null || glyph
-      ? ""
-      : small
-        ? formatPercentReading(percent)
-        : formatRingPercent(percent);
+  const reading = percent === null || glyph ? "" : formatRingIntegerPercent(percent);
   // A small ring holds either its name (the compact list) or a bare figure.
   const named = showName && Boolean(window) && !glyph;
   const figure = reading && !(small && named);
-  const [whole, decimals] = splitPercentReading(reading);
-  // The whole percent shrinks only when it would leave the clear circle.
   const wholeSize = small
-    ? ringFigureSize(figureEms(reading), 0, CLEAR_RADIUS, 30, 1000 / size)
-    : Math.min(WHOLE_SIZE, (2 * Math.sqrt(CLEAR_RADIUS ** 2 - 9 ** 2)) / figureEms(whole));
+    ? ringFigureSize(figureEms(`${reading}%`), 0, CLEAR_RADIUS, 29, 1000 / size)
+    : Math.max(
+        1000 / size,
+        ringFigureSize(figureEms(reading) + 0.6, 0, CLEAR_RADIUS, WHOLE_SIZE, 1000 / size),
+      );
   const nameTop = small ? 8 : 26;
   const nameWidth = 2 * Math.sqrt(Math.max(0, CLEAR_RADIUS ** 2 - nameTop ** 2));
   // The name shrinks to its clear width, down to 10 px; a small ring's name may grow to 24 %.
@@ -223,23 +220,23 @@ export function UsageRing({
                 <span
                   className="usage-ring-percent"
                   style={{ fontSize: `${wholeSize.toFixed(1)}cqi` }}
-                  data-usage-percent=""
+                  data-usage-percent="integer"
                 >
-                  {reading}
+                  {reading}%
                 </span>
               ) : (
-                <span className="usage-ring-percent" data-usage-percent="stack">
+                <span className="usage-ring-percent" data-usage-percent="integer">
                   <span
                     className="usage-ring-whole"
                     style={{ fontSize: `${wholeSize.toFixed(1)}cqi` }}
                   >
-                    {whole}
+                    {reading}
                   </span>
                   <span
-                    className="usage-ring-decimals"
-                    style={{ fontSize: `max(10px, ${DECIMAL_SIZE}cqi)` }}
+                    className="usage-ring-unit"
+                    style={{ fontSize: `max(10px, ${UNIT_SIZE}cqi)` }}
                   >
-                    {decimals}%
+                    %
                   </span>
                 </span>
               )

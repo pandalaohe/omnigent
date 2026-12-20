@@ -482,6 +482,12 @@ it("shows the task board entry only when deployment and user switches are on", (
   expect(screen.queryByTestId("task-board-nav")).toBeNull();
 });
 
+it("renders conversation rows whose payload omits labels", () => {
+  mockConversations([{ ...conv("Session without labels", "Agent"), labels: undefined as never }]);
+  renderSidebar();
+  expect(screen.getByText("Session without labels")).toBeInTheDocument();
+});
+
 it("replaces the phone board menu entry without doubling the router basename", () => {
   const previous = window.__OMNIGENT_BASE_PATH__;
   window.__OMNIGENT_BASE_PATH__ = "/mount";
@@ -1793,24 +1799,41 @@ describe("Sidebar session list", () => {
     expect(usage).toHaveClass("bg-[var(--sidebar-active)]");
   });
 
-  it.each(["/usage", "/usage/board", "/usage/board/example/models"])(
-    "offers both Usage destinations and highlights the right one at %s",
-    (route) => {
-      mockConversations(THREE_TYPE_CONVERSATIONS);
-      renderSidebar(true, route, undefined, {
-        ...FALLBACK_SERVER_INFO,
-        features: { usage_page: true },
-        usage_board_enabled: true,
-      });
-      const nav = within(screen.getByTestId("sidebar-primary-nav"));
-      const usage = nav.getByRole("link", { name: "Usage" });
-      const board = nav.getByRole("link", { name: "Usage board" });
-      expect(usage).toHaveAttribute("href", "/usage");
-      expect(board).toHaveAttribute("href", "/usage/board");
-      expect(route === "/usage" ? usage : board).toHaveAttribute("aria-current", "page");
-      expect(route === "/usage" ? board : usage).not.toHaveAttribute("aria-current");
-    },
-  );
+  it("defaults to Usage board when both board and upstream usage_page are enabled, restoring /usage on opt-in", () => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    const first = renderSidebar(true, "/usage/board", undefined, {
+      ...FALLBACK_SERVER_INFO,
+      features: { usage_page: true },
+      usage_board_enabled: true,
+    });
+    const nav = within(screen.getByTestId("sidebar-primary-nav"));
+    const boardOnly = nav.getByTestId("usage-settings-nav");
+    expect(boardOnly).toHaveAttribute("href", "/usage/board");
+    expect(boardOnly).toHaveAttribute("aria-current", "page");
+    expect(nav.queryByTestId("usage-nav")).toBeNull();
+    first.unmount();
+
+    patchUsageBoardPreferences({ showSessionUsagePage: true });
+    try {
+      for (const route of ["/usage", "/usage/board", "/usage/board/example/models"]) {
+        const view = renderSidebar(true, route, undefined, {
+          ...FALLBACK_SERVER_INFO,
+          features: { usage_page: true },
+          usage_board_enabled: true,
+        });
+        const scoped = within(screen.getByTestId("sidebar-primary-nav"));
+        const usage = scoped.getByRole("link", { name: "Usage" });
+        const board = scoped.getByRole("link", { name: "Usage board" });
+        expect(usage).toHaveAttribute("href", "/usage");
+        expect(board).toHaveAttribute("href", "/usage/board");
+        expect(route === "/usage" ? usage : board).toHaveAttribute("aria-current", "page");
+        expect(route === "/usage" ? board : usage).not.toHaveAttribute("aria-current");
+        view.unmount();
+      }
+    } finally {
+      window.localStorage.removeItem(USAGE_CONTEXT_STORAGE_KEY);
+    }
+  });
 
   it("leaves the settings sidebar in place on account settings routes", () => {
     mockConversations(THREE_TYPE_CONVERSATIONS);
@@ -1836,7 +1859,7 @@ describe("Sidebar session list", () => {
     expect(boardNav).toHaveTextContent("Usage");
     first.unmount();
 
-    patchUsageBoardPreferences({ enabled: false });
+    patchUsageBoardPreferences({ enabled: false, showSessionUsagePage: true });
     try {
       renderSidebar(true, "/usage/board", undefined, {
         ...FALLBACK_SERVER_INFO,

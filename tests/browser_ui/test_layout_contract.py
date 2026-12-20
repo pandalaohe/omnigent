@@ -168,6 +168,7 @@ def test_system_work_slots_layout(
     }
     browser_contract.json("/v1/system/history", {"points": []})
     browser_contract.json("/v1/system/settings", {"cpu_pct": 85, "cpu_sustain_min": 5})
+    browser_contract.json("/v1/test-environments", {"environments": []})
     browser_contract.json(
         "/v1/system/status",
         {
@@ -331,6 +332,7 @@ def test_system_cpu_capacity_layout(
         {"points": [{"t": now.timestamp() - 60, "cpu_avg": 55}]},
     )
     browser_contract.json("/v1/system/settings", {"cpu_pct": 85, "cpu_sustain_min": 5})
+    browser_contract.json("/v1/test-environments", {"environments": []})
     page.set_viewport_size({"width": width, "height": height})
     page.add_init_script("localStorage.setItem('omnigent:ui-language', 'en')")
     page.goto(appearance_url + "/system")
@@ -373,6 +375,212 @@ def test_system_cpu_capacity_layout(
         card.scroll_into_view_if_needed()
         assert_layout(card, f"cpu-capacity-{name}-{width}", shots)
         card.screenshot(path=shots / f"cpu-capacity-{name}-{width}.png", animations="disabled")
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_system_test_queue_popup_layout(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    now = datetime.now(UTC)
+
+    def started(minutes: float) -> str:
+        return (now - timedelta(minutes=minutes)).isoformat()
+
+    group_1 = {"id": "gate-2545", "label": "fn gate 2545 · related tests"}
+    group_2 = {"id": "gate-2546", "label": "fn gate 2546 · inner tests"}
+    group_3 = {"id": "gate-2547", "label": "fn gate 2547 · db lanes"}
+    group_hds = {"id": "rehearsal", "label": "Windows rehearsal"}
+
+    def run(
+        run_id: str,
+        status: str,
+        group: dict[str, str],
+        task: str,
+        *,
+        rank: int | None = None,
+        started_at: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "id": run_id,
+            "label": f"{task} · {run_id}",
+            "status": status,
+            "rank": rank,
+            "started_at": started_at,
+            "task": task,
+            "session": None,
+            "link": None,
+            "group": group,
+        }
+
+    fn_runs = [
+        *[
+            run(
+                f"g1-r{index}",
+                "running",
+                group_1,
+                "T-2041",
+                started_at=started(12 - index),
+            )
+            for index in range(8)
+        ],
+        *[run(f"g1-q{index}", "queued", group_1, "T-2041", rank=index + 1) for index in range(52)],
+        *[
+            run(
+                f"g2-r{index}",
+                "running",
+                group_2,
+                "T-2042",
+                started_at=started(4 - index / 4),
+            )
+            for index in range(4)
+        ],
+        *[
+            run(f"g2-q{index}", "queued", group_2, "T-2042", rank=index + 53)
+            for index in range(48)
+        ],
+        *[
+            run(f"g3-q{index}", "queued", group_3, "T-2043", rank=index + 101)
+            for index in range(40)
+        ],
+    ]
+    browser_contract.json(
+        "/v1/test-environments",
+        {
+            "environments": [
+                {
+                    "id": "fn",
+                    "label": "fn",
+                    "state": "live",
+                    "reported_at": now.isoformat(),
+                    "running": 12,
+                    "queued": 140,
+                    "runs": fn_runs,
+                },
+                {
+                    "id": "hds",
+                    "label": "hds",
+                    "state": "live",
+                    "reported_at": now.isoformat(),
+                    "running": 1,
+                    "queued": 0,
+                    "runs": [
+                        run(
+                            "hds-r0",
+                            "running",
+                            group_hds,
+                            "T-2038",
+                            started_at=started(1),
+                        )
+                    ],
+                },
+            ]
+        },
+    )
+    browser_contract.json("/v1/system/history", {"points": []})
+    browser_contract.json("/v1/system/settings", {"cpu_pct": 85, "cpu_sustain_min": 5})
+    browser_contract.json(
+        "/v1/system/status",
+        {
+            "revision": 1,
+            "level": "ok",
+            "findings": [],
+            "server": {
+                "state": "online",
+                "since": now.timestamp(),
+                "last_point": None,
+            },
+            "hosts": [
+                {
+                    "host_id": "builder",
+                    "name": "Builder",
+                    "state": "online",
+                    "since": now.timestamp(),
+                    "last_snapshot": None,
+                    "last_runner_count": 0,
+                }
+            ],
+            "monitor_overhead": {
+                "server": {"cpu_pct": 0, "mem_estimate_bytes": 0, "estimated": True},
+                "hosts": {},
+            },
+        },
+    )
+    page.set_viewport_size({"width": width, "height": height})
+    page.add_init_script("localStorage.setItem('omnigent:ui-language', 'en')")
+    page.goto(appearance_url + "/system")
+    expect(page.get_by_role("heading", name="System status", exact=True)).to_be_visible()
+    trigger = page.get_by_test_id("test-queue-trigger")
+    expect(trigger).to_be_visible()
+    expect(trigger).to_have_text("Test queue · 4 groups (153 shards)")
+    trigger.click()
+    dialog = page.locator('[data-slot="popover-content"]')
+    expect(dialog).to_be_visible()
+    expect(dialog.get_by_text("Test queue · 4 groups (153 shards)", exact=True)).to_be_visible()
+    header_counts = dialog.get_by_test_id("test-queue-header-counts")
+    expect(header_counts).to_contain_text("3 groups running")
+    expect(header_counts).to_contain_text("1 waiting")
+    rows = dialog.get_by_test_id("test-queue-group")
+    expect(rows).to_have_count(4)
+    expect(rows.nth(0).get_by_test_id("test-queue-group-label")).to_have_text(
+        "fn gate 2545 · related tests"
+    )
+    expect(rows.nth(1).get_by_test_id("test-queue-group-label")).to_have_text(
+        "fn gate 2546 · inner tests"
+    )
+    expect(rows.nth(2).get_by_test_id("test-queue-group-label")).to_have_text("Windows rehearsal")
+    expect(rows.nth(3).get_by_test_id("test-queue-group-label")).to_have_text(
+        "fn gate 2547 · db lanes"
+    )
+    expect(rows.nth(0).get_by_test_id("test-queue-group-counts")).to_have_text(
+        "8 running · 52 queued shards"
+    )
+    expect(rows.nth(1).get_by_test_id("test-queue-group-counts")).to_have_text(
+        "4 running · 48 queued shards"
+    )
+    expect(rows.nth(2).get_by_test_id("test-queue-group-counts")).to_have_text(
+        "1 running · 0 queued shards"
+    )
+    expect(rows.nth(3).get_by_test_id("test-queue-group-counts")).to_have_text(
+        "0 running · 40 queued shards"
+    )
+    expect(rows.nth(0).get_by_test_id("test-queue-group-oldest")).to_contain_text(
+        re.compile(r"oldest start \d{2}:\d{2} · 12 min")
+    )
+    expect(rows.nth(1).get_by_test_id("test-queue-group-oldest")).to_contain_text(
+        re.compile(r"oldest start \d{2}:\d{2} · 4 min")
+    )
+    expect(rows.nth(2).get_by_test_id("test-queue-group-oldest")).to_contain_text(
+        re.compile(r"oldest start \d{2}:\d{2} · 1 min")
+    )
+    expect(rows.nth(3).get_by_test_id("test-queue-group-first-rank")).to_have_text(
+        "first member #101"
+    )
+    for index in range(3):
+        expect(rows.nth(index).get_by_test_id("test-queue-group-resources")).to_have_text(
+            "Resources not reported"
+        )
+    expect(rows.nth(3).get_by_test_id("test-queue-group-resources")).to_have_count(0)
+    assert dialog.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    assert page.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1")
+    expect(dialog.get_by_role("button", name="Close", exact=True)).to_be_visible()
+    shots = Path(output_path)
+    assert_layout(dialog, f"test-queue-{width}", shots)
+    page.screenshot(path=shots / f"test-queue-open-{width}.png", animations="disabled")
+    rows.nth(0).locator("summary").click()
+    expect(rows.nth(0).get_by_test_id("test-queue-member")).to_have_count(20)
+    expect(rows.nth(0).get_by_test_id("test-queue-more")).to_have_text("+40 more")
+    page.screenshot(path=shots / f"test-queue-expanded-{width}.png", animations="disabled")
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden()
+    trigger.click()
+    expect(dialog).to_be_visible()
+    dialog.get_by_role("button", name="Close", exact=True).click()
+    expect(dialog).to_be_hidden()
 
 
 @pytest.mark.parametrize(("width", "height"), [(1440, 900), (390, 844)])
@@ -1207,7 +1415,7 @@ def test_task_board_status_and_detail_layout(
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
     page.clock.install()
     page.set_viewport_size({"width": width, "height": height})
-    page.goto(appearance_url + "/frame/task-board")
+    page.goto(appearance_url + "/task-board")
     overview_region = page.get_by_role("region", name="Overview", exact=True)
     expect(overview_region).to_be_visible()
     progress_panel = overview_region.get_by_test_id("overview-project-progress")
@@ -1502,10 +1710,8 @@ def test_task_board_status_and_detail_layout(
     reply_row = panel.get_by_role("listitem").filter(has=page.get_by_role("link", name=reply_name))
     reply = reply_row.get_by_role("link", name=reply_name)
     expect(reply).to_have_attribute("href", "/c/session-0")
-    expect(reply).to_have_attribute("target", "_blank")
-    resume = reply_row.get_by_role("link", name="Resume in a new session")
-    expect(resume).to_have_attribute("href", re.compile(r"^/\?prompt=Review\+the\+retry\+policy"))
-    expect(resume).to_have_attribute("target", "_blank")
+    resume = reply_row.get_by_role("button", name="Resume in a new session")
+    expect(resume).to_be_visible()
     expect(panel.get_by_text("Ready for your review", exact=True)).to_have_count(2)
     expect(panel.get_by_role("link", name=re.compile("Recovery 3"))).to_have_count(0)
     assert_layout(panel, f"task-board-reply-tiers-{width}", Path(output_path))
@@ -1883,7 +2089,7 @@ def test_task_board_sessions_and_hosts_layout(
     browser_contract.json("/v1/me", preferences)
     browser_contract.json("/v1/me/preferences", preferences)
     page.set_viewport_size({"width": width, "height": height})
-    page.goto(appearance_url + "/frame/task-board")
+    page.goto(appearance_url + "/task-board")
     region = page.get_by_role("region", name="Sessions", exact=True)
     expect(
         region.get_by_role("button", name="Session details: Sessions page worker")
@@ -2162,7 +2368,7 @@ def test_task_board_overview_rail_squeeze_and_account_order(
     browser_contract.json("/v1/me/preferences/task_board", save, method="PATCH")
 
     page.set_viewport_size({"width": width, "height": height})
-    page.goto(appearance_url + "/frame/task-board")
+    page.goto(appearance_url + "/task-board")
     rail = page.get_by_role("complementary", name="Hosts and usage", exact=True)
     hosts = rail.get_by_role("region", name="Hosts", exact=True)
     usage = rail.get_by_role("region", name="Usage", exact=True)
@@ -2409,7 +2615,7 @@ def test_task_board_quota_drag_reorder_desktop_and_phone(
 
     shots = Path(output_path)
     page.set_viewport_size({"width": width, "height": height})
-    page.goto(appearance_url + "/frame/task-board")
+    page.goto(appearance_url + "/task-board")
 
     def shoot(target: Any, filename: str) -> None:
         page.set_viewport_size({"width": width, "height": 2400})
@@ -2468,7 +2674,7 @@ def test_task_board_quota_drag_reorder_desktop_and_phone(
     assert stored.get("quotaOrder", [None])[0] == "account-2", stored
     page.reload()
     expect(order_list.get_by_role("listitem").first).to_contain_text("Gemini")
-    page.goto(appearance_url + "/frame/task-board")
+    page.goto(appearance_url + "/task-board")
     expect(usage.get_by_role("listitem").first).to_contain_text("Gemini")
 
 
@@ -2529,15 +2735,12 @@ def test_usage_pool_spend_layout(
     )
     page.set_viewport_size({"width": width, "height": height})
     page.add_init_script("localStorage.setItem('omnigent:ui-language', 'zh-CN')")
-    prefix = "/frame" if width == 390 else ""
-    page.goto(appearance_url + prefix + "/usage/board?theme=light")
+    page.goto(appearance_url + "/usage/board?theme=light")
     spend = page.get_by_test_id("usage-pool-spend")
     expect(spend.get_by_text("≥$3.16")).to_be_visible()
     links = spend.get_by_role("link")
     expect(links).to_have_count(4)
-    expect(links.nth(2)).to_have_attribute(
-        "href", prefix + "/usage/board/analysis?range=h24&theme=light"
-    )
+    expect(links.nth(2)).to_have_attribute("href", "/usage/board/analysis?range=h24&theme=light")
     rectangles = [link.bounding_box() for link in links.all()]
     assert all(rect is not None for rect in rectangles)
     first, second, third, fourth = rectangles
@@ -3492,7 +3695,10 @@ def test_session_approval_layout(
             "event": "response.elicitation_request",
             "data": {
                 "elicitation_id": "layout-approval",
+                "created_at": time.time() - 750,
                 "params": {
+                    "approval_class": "C2",
+                    "approval_expiry": {"window_label": "1h", "timeout_action": "deny"},
                     "mode": "form",
                     "message": "Approve this operation?",
                     "phase": "pre_tool_use",
@@ -3504,10 +3710,108 @@ def test_session_approval_layout(
     )
     card = page.get_by_test_id("approval-card")
     expect(card.get_by_role("button", name="Approve", exact=True)).to_be_visible()
+    age = card.locator("time")
+    expect(age).to_contain_text("12 minutes ago")
+    expect(card.get_by_test_id("approval-card-expiry-badge")).to_be_visible()
     assert_layout(card, "session-approval", Path(output_path))
     shot_dir = Path(output_path)
     shot_dir.mkdir(parents=True, exist_ok=True)
     page.screenshot(path=str(shot_dir / f"session-approval-{width}.png"))
+
+
+_LONG_SHELL_BLOCK = "\n".join(
+    [
+        "cd /opt/work/omnigent/fork/example && ssh -o StrictHostKeyChecking=accept-new "
+        "deploy@build.example.com 'install -d -m 700 ~/.ssh && cat >> ~/.ssh/authorized_keys'"
+        " < ~/.ssh/id_ed25519.pub",
+        *(f"echo step-{index} && test -f ~/.ssh/authorized_keys" for index in range(1, 9)),
+    ]
+)
+_LONG_SHELL_FENCE = f"```zsh\n{_LONG_SHELL_BLOCK}\n```"
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_async_question_card_code_block_actions_layout(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    chat = chat_session_contract
+    chat.update_session(permission_level=LEVEL_OWNER)
+    agent = {
+        "id": chat.agent_id,
+        "object": "agent",
+        "name": chat.agent_id,
+        "description": "Browser-contract chat agent",
+        "harness": chat.harness,
+        "mcp_servers": [],
+        "policies": [],
+        "terminals": ["zsh"],
+    }
+    chat.contract.json(f"/v1/sessions/{chat.session_id}/agent", agent)
+    open_live(page, chat, {"width": width, "height": height})
+    chat.emit(
+        {
+            "event": "response.elicitation_request",
+            "data": {
+                "elicitation_id": "layout-card-code",
+                "params": {
+                    "mode": "form",
+                    "message": "Push the key?",
+                    "phase": "async_question",
+                    "policy_name": "claude_async_question",
+                    "async_kind": "question",
+                    "ask_user_question": {
+                        "context": f"Run this on the build host:\n\n{_LONG_SHELL_FENCE}",
+                        "questions": [
+                            {
+                                "question": "Push the key?",
+                                "options": [{"label": "Pushed", "description": ""}],
+                            }
+                        ],
+                    },
+                },
+            },
+        }
+    )
+    card = page.get_by_test_id("approval-card")
+    context = card.get_by_test_id("ask-user-question-context")
+    names = [
+        "Send as message",
+        "Toggle word wrap",
+        "Open in a new shell",
+        "Copy Code",
+        "Download file",
+    ]
+    for name in names:
+        expect(context.get_by_role("button", name=name, exact=True)).to_be_visible()
+    expect(card.get_by_test_id("ask-user-question-submit")).to_be_visible()
+    # The action row sits inside the card and its buttons do not cover each other.
+    card_box = card.bounding_box()
+    assert card_box is not None
+    card_right = card_box["x"] + card_box["width"]
+    previous_right = card_box["x"]
+    for name in names:
+        box = context.get_by_role("button", name=name, exact=True).bounding_box()
+        assert box is not None
+        assert box["x"] >= previous_right - 1, name
+        previous_right = box["x"] + box["width"]
+        assert previous_right <= card_right + 1, name
+    assert card_right <= width + 1
+    assert_layout(card, "async-card-code-actions", Path(output_path))
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    card.scroll_into_view_if_needed()
+    page.screenshot(path=str(shot_dir / f"async-card-code-actions-{width}.png"))
+
+    # Unwrapped, the long line scrolls inside the block instead of widening the card.
+    context.get_by_role("button", name="Toggle word wrap", exact=True).click()
+    body = context.locator('.chat-code-block [data-streamdown="code-block-body"]').first
+    assert body.evaluate("el => el.scrollWidth > el.clientWidth + 1")
+    assert card.evaluate("el => el.getBoundingClientRect().right <= window.innerWidth + 1")
+    page.screenshot(path=str(shot_dir / f"async-card-code-actions-nowrap-{width}.png"))
 
 
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
@@ -3723,6 +4027,7 @@ def test_session_async_question_attachments_layout(
             "event": "response.elicitation_request",
             "data": {
                 "elicitation_id": "layout-async-question-files",
+                "created_at": time.time() - 750,
                 "params": {
                     "mode": "form",
                     "message": "Share your screenshots, recording, or spec.",
@@ -3745,6 +4050,7 @@ def test_session_async_question_attachments_layout(
     )
     card = page.get_by_test_id("approval-card")
     expect(card.get_by_role("button", name="Add file", exact=True)).to_be_visible()
+    expect(card.locator("time")).to_contain_text("12 minutes ago")
     png_1x1 = (
         b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
         b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
@@ -5879,7 +6185,7 @@ def test_task_board_documents_layout(
     _setup_documents_contract(browser_contract)
     shots = Path(output_path)
     page.set_viewport_size({"width": width, "height": height})
-    page.goto(appearance_url + "/frame/task-board#tab=documents")
+    page.goto(appearance_url + "/task-board#tab=documents")
 
     docs_root = page.get_by_test_id("task-board-documents")
     expect(docs_root).to_be_visible()
@@ -7552,7 +7858,7 @@ def test_task_board_side_panel_opaque_across_themes(
     page.set_viewport_size({"width": width, "height": height})
 
     # 1) Overview: verify dark/light theme application + clearance above `2 hosts` rail heading
-    page.goto(appearance_url + "/frame/task-board#tab=overview")
+    page.goto(appearance_url + "/task-board#tab=overview")
     layout = page.locator(".tb-side-panel-layout")
     if theme == "dark":
         expect(layout).to_have_class(re.compile(r"\bdark\b"))
@@ -7572,7 +7878,7 @@ def test_task_board_side_panel_opaque_across_themes(
     page.screenshot(path=str(shots / f"tb_overview_{theme}_{width}.png"), full_page=True)
 
     # 2) Sessions: open side panel over table header (`Agent · Host`) and verify opacity
-    page.goto(appearance_url + "/frame/task-board#tab=sessions")
+    page.goto(appearance_url + "/task-board#tab=sessions")
     sessions_region = page.get_by_role("region", name="Sessions", exact=True)
     if width >= 1101:
         expect(sessions_region.get_by_text("Agent · Host")).to_be_visible()
@@ -7596,7 +7902,7 @@ def test_task_board_side_panel_opaque_across_themes(
     side.get_by_role("button", name="Close details panel", exact=True).click()
 
     # 3) Routes (Tasks): open side panel over tasks tree and verify opacity + spacing
-    page.goto(appearance_url + "/frame/task-board#tab=routes")
+    page.goto(appearance_url + "/task-board#tab=routes")
     routes_region = page.get_by_role("region", name="Tasks", exact=True)
     task_trigger = routes_region.get_by_role(
         "button", name=re.compile("Opaque panel waiting approval details")
@@ -7618,7 +7924,7 @@ def test_task_board_side_panel_opaque_across_themes(
     side.get_by_role("button", name="Close details panel", exact=True).click()
 
     # 4) Timeline (#tab=tl): open side panel over timeline rows and verify opacity
-    page.goto(appearance_url + "/frame/task-board#tab=tl")
+    page.goto(appearance_url + "/task-board#tab=tl")
     tl_region = page.get_by_role("region", name=re.compile("Timeline", re.I))
     expect(tl_region).to_be_visible()
     header_box_t = page.locator(".tb-page-header").bounding_box()
@@ -7758,30 +8064,33 @@ def test_usage_board_vertical_spacing_layout(
     shots.mkdir(parents=True, exist_ok=True)
     page.set_viewport_size({"width": width, "height": height})
 
-    page.goto(appearance_url + "/frame/usage/board?theme=dark")
+    page.goto(appearance_url + "/usage/board?theme=dark")
     top_box = page.locator(".usage-top").bounding_box()
     pools_box = page.locator(".usage-pools").bounding_box()
     assert top_box and pools_box
     assert pools_box["y"] - (top_box["y"] + top_box["height"]) >= 10
     for account_id in ("pool-a", "pool-b"):
         tile = page.locator(f'[data-testid="usage-tile"][data-account="{account_id}"]')
-        pricing_link = tile.get_by_role("link", name="Set pricing")
-        expect(pricing_link).to_be_visible()
-        assert pricing_link.evaluate("el => el.getClientRects().length") == 1
-    pool_b_pricing = page.locator('[data-testid="usage-tile"][data-account="pool-b"]').get_by_role(
-        "link", name="Set pricing"
-    )
+        expect(tile.get_by_role("link", name="Set pricing")).to_have_count(0)
+    assert_layout(page.locator(".usage-surface"), f"usage-board-spacing-{width}", shots)
+    page.screenshot(path=str(shots / f"usage_board_dark_{width}.png"), full_page=True)
+    page.locator('[data-testid="usage-tile"][data-account="pool-b"]').get_by_role(
+        "button", name="Secondary Balance Pool"
+    ).click()
+    drawer = page.locator(".usage-drawer")
+    expect(drawer).to_be_visible()
+    assert _computed_bg_alpha(drawer) == pytest.approx(1.0)
+    pool_b_pricing = drawer.get_by_role("link", name="Set pricing")
+    expect(pool_b_pricing).to_be_visible()
+    assert pool_b_pricing.evaluate("el => el.getClientRects().length") == 1
     expect(pool_b_pricing).to_have_attribute(
         "href", re.compile(r"pool=pool-b.*poolView=settings.*#usage-pricing")
     )
-    assert_layout(page.locator(".usage-surface"), f"usage-board-spacing-{width}", shots)
-    page.screenshot(path=str(shots / f"usage_board_dark_{width}.png"), full_page=True)
     pool_b_pricing.click()
     expect(page).to_have_url(re.compile(r"pool=pool-b.*poolView=settings.*#usage-pricing"))
     expect(page.locator("#usage-pricing")).to_be_visible()
-    assert _computed_bg_alpha(page.locator(".usage-drawer")) == pytest.approx(1.0)
 
-    page.goto(appearance_url + "/frame/usage/board/issues?theme=dark")
+    page.goto(appearance_url + "/usage/board/issues?theme=dark")
     back_link = page.locator(".usage-surface a").filter(has_text="Back").first
     expect(back_link).to_be_visible()
     search_input = page.get_by_role("textbox").first
@@ -7800,3 +8109,422 @@ def test_usage_board_vertical_spacing_layout(
     assert list_box["y"] - (count_box["y"] + count_box["height"]) >= 6
     assert_layout(page.locator(".usage-surface"), f"usage-issues-spacing-{width}", shots)
     page.screenshot(path=str(shots / f"usage_issues_dark_{width}.png"), full_page=True)
+
+
+def test_files_location_dropdown_widths_and_phone(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+) -> None:
+    """Files location dropdown, badges, settings dialog, and phone drawer hold layout."""
+    chat = chat_session_contract
+    sid = chat.session_id
+    host_id = chat.host_id
+    other_host_id = "host-remote-box"
+    workspace_root = "/opt/work/sample-app"
+
+    chat.contract.json(
+        "/v1/info",
+        {
+            "accounts_enabled": True,
+            "single_user": True,
+            "login_url": "/login",
+            "enabled_connections": ["mcp", "github"],
+            "api_keys_available": True,
+            "sibling_sessions": True,
+            "session_archive_available": True,
+            "telemetry": {"enabled": False, "locked": False, "source": "default"},
+            "features": {"workspace_sidebar_v2": True},
+        },
+    )
+    chat.contract.json(
+        "/v1/hosts",
+        {
+            "hosts": [
+                {
+                    "host_id": host_id,
+                    "name": "studio-mac",
+                    "owner": "example",
+                    "status": "online",
+                    "platform": "darwin",
+                    "sandbox_provider": None,
+                    "configured_harnesses": {"codex-native": True},
+                },
+                {
+                    "host_id": other_host_id,
+                    "name": "workstation-win",
+                    "owner": "example",
+                    "status": "online",
+                    "platform": "linux",
+                    "sandbox_provider": None,
+                    "configured_harnesses": {"codex-native": True},
+                },
+            ]
+        },
+    )
+    chat.contract.json("/v1/agents", lambda _request: list_payload([chat._agent()]))
+    for ns in ("file_browser", "host_badges", "host_colors"):
+        chat.contract.json(
+            f"/v1/me/preferences/{ns}",
+            {"version": 1, "settings": {}},
+            method="PATCH",
+        )
+
+    chat.contract.json(
+        re.compile(r"/v1/server-folders(?:\?.*)?$"),
+        {
+            "object": "list",
+            "data": [
+                {
+                    "id": "sf_shared",
+                    "object": "server_folder",
+                    "alias": "Shared Exchange",
+                    "abilities": {"read": True, "write": False, "delete": False, "manage": True},
+                    "host_access": "read",
+                    "other_hosts": "none",
+                    "revision": 2,
+                },
+                {
+                    "id": "sf_locked",
+                    "object": "server_folder",
+                    "alias": "Ops Vault",
+                    "abilities": {"read": False, "write": False, "delete": False, "manage": False},
+                    "host_access": "none",
+                    "other_hosts": "none",
+                    "revision": 1,
+                },
+            ],
+        },
+    )
+
+    settings_state: dict[str, Any] = {
+        "object": "server_folder.settings",
+        "id": "sf_shared",
+        "alias": "Shared Exchange",
+        "hosts": {host_id: "read", other_host_id: "none"},
+        "other_hosts": "none",
+        "revision": 2,
+        "updated_at": None,
+        "updated_by": None,
+    }
+
+    def handle_server_folder_settings(route: Route) -> None:
+        if route.request.method == "PUT":
+            payload = json.loads(route.request.post_data or "{}")
+            settings_state.update(
+                {
+                    "alias": payload.get("alias", settings_state["alias"]),
+                    "hosts": payload.get("hosts", settings_state["hosts"]),
+                    "other_hosts": payload.get("other_hosts", settings_state["other_hosts"]),
+                    "revision": int(settings_state["revision"]) + 1,
+                }
+            )
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(settings_state))
+
+    chat.contract.route(
+        re.compile(r"/v1/server-folders/sf_shared/settings$"),
+        handle_server_folder_settings,
+    )
+    chat.contract.json(
+        re.compile(r"/v1/server-folders/sf_shared/entries(?:\?.*)?$"),
+        {
+            "object": "list",
+            "folder_id": "sf_shared",
+            "path": "",
+            "data": [
+                {
+                    "id": "guide.txt",
+                    "name": "guide.txt",
+                    "path": "guide.txt",
+                    "type": "file",
+                    "bytes": 68,
+                    "modified_at": 1704067200,
+                },
+                {
+                    "id": "docs",
+                    "name": "docs",
+                    "path": "docs",
+                    "type": "directory",
+                    "bytes": None,
+                    "modified_at": 1704067200,
+                },
+            ],
+            "first_id": "docs",
+            "last_id": "guide.txt",
+            "has_more": False,
+        },
+    )
+    guide_body = "Shared folder quickstart notes.\nRead-only viewer verification line.\n"
+    chat.contract.json(
+        re.compile(r"/v1/server-folders/sf_shared/content/guide\.txt(?:\?.*)?$"),
+        {
+            "object": "server_folder.file_content",
+            "path": "guide.txt",
+            "content_type": "text/plain",
+            "encoding": "utf-8",
+            "content": guide_body,
+            "bytes": len(guide_body),
+            "truncated": False,
+        },
+    )
+
+    chat.set_items(
+        [
+            message_item("u1", "user", "Check workspace and shared files.", response_id="r1"),
+            message_item("a1", "assistant", "Ready in the Files sidebar.", response_id="r2"),
+        ]
+    )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default",
+        {
+            "id": "default",
+            "available": True,
+            "root": workspace_root,
+            "metadata": {"root": workspace_root, "home": "/opt/work"},
+        },
+    )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default/changes", list_payload([])
+    )
+    chat.contract.json(
+        re.compile(
+            rf"/v1/sessions/{re.escape(sid)}/resources/environments/default/filesystem(?:\?.*)?$"
+        ),
+        {
+            "object": "list",
+            "data": [
+                {
+                    "id": "README.md",
+                    "name": "README.md",
+                    "path": "README.md",
+                    "type": "file",
+                    "bytes": 42,
+                    "modified_at": 1704067200,
+                },
+                {
+                    "id": "docs",
+                    "name": "docs",
+                    "path": "docs",
+                    "type": "directory",
+                    "bytes": None,
+                    "modified_at": 1704067200,
+                },
+            ],
+            "first_id": "docs",
+            "last_id": "README.md",
+            "has_more": False,
+        },
+    )
+    readme_body = "# Sample Application\n\nWorkspace overview.\n"
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default/filesystem/README.md",
+        {
+            "object": "session.environment.filesystem.file_content",
+            "path": "README.md",
+            "content_type": "text/markdown",
+            "encoding": "utf-8",
+            "content": readme_body,
+            "bytes": len(readme_body),
+            "truncated": False,
+        },
+    )
+    chat.contract.json(f"/v1/sessions/{sid}/comments", {"data": []})
+    chat.contract.json(f"/v1/sessions/{sid}/policies", list_payload([]))
+    chat.contract.json("/v1/policy-registry", list_payload([]))
+    chat.contract.json(f"/v1/sessions/{sid}/owner", {"owner": None})
+
+    _install_right_panel_seed(
+        page,
+        sid,
+        "files_location_dropdown_seeded",
+        {
+            "sidebarWidthPx": 240,
+            "inlinePanelWidthPx": 760,
+            "inlinePanelWideWidthPx": 760,
+            "inlinePanelKindWidthsPx": {},
+            "inlinePanelChatReserveWidthPx": 500,
+        },
+    )
+    seed_payload = {
+        "hostColors": {host_id: "blue", other_host_id: "orange"},
+        "hostBadges": {
+            host_id: {"pattern": "double", "label": "SM"},
+            other_host_id: {"pattern": "dashed", "label": "WW"},
+        },
+        "fileBrowser": {
+            "sendViewingMarker": "unchecked",
+            "favorites": [
+                {"hostId": host_id, "path": f"{workspace_root}/docs"},
+                {"hostId": other_host_id, "path": "/data/remote-workspace"},
+            ],
+            "aliases": {
+                f"host:{host_id}:{workspace_root}": (
+                    "Long Workspace Location Alias For Ellipsis Check"
+                )
+            },
+        },
+    }
+    page.add_init_script(
+        f"""(() => {{
+          if (sessionStorage.getItem("fil004_seeded")) return;
+          sessionStorage.setItem("fil004_seeded", "1");
+          const seed = {json.dumps(seed_payload)};
+          localStorage.setItem("omnigent:host-colors", JSON.stringify(seed.hostColors));
+          localStorage.setItem("omnigent:host-badges", JSON.stringify(seed.hostBadges));
+          localStorage.setItem("omnigent:file-browser", JSON.stringify(seed.fileBrowser));
+        }})();"""
+    )
+
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    open_live(page, chat, {"width": 1680, "height": 900})
+    page.goto(f"{chat.url}?file=README.md")
+
+    header = page.get_by_test_id("files-page-tree-header")
+    trigger = page.get_by_test_id("browse-location-menu-trigger")
+    expect(header).to_be_visible(timeout=15_000)
+    expect(trigger).to_be_visible(timeout=10_000)
+
+    def assert_tree_header_at(expected_min: int, expected_max: int, tag: str) -> None:
+        el = header.element_handle()
+        assert el is not None
+        page.wait_for_function(
+            "([node, lo, hi]) => { "
+            "const w = node.getBoundingClientRect().width; "
+            "return w >= lo && w <= hi; "
+            "}",
+            arg=[el, expected_min, expected_max],
+            timeout=5_000,
+        )
+        box = header.bounding_box()
+        assert box is not None and expected_min <= box["width"] <= expected_max, (
+            f"{tag}: header width {box}"
+        )
+        assert box["height"] <= 40, f"{tag}: header wrapped height {box['height']}"
+        tbox = trigger.bounding_box()
+        assert tbox is not None
+        assert tbox["x"] >= box["x"]
+        assert tbox["x"] + tbox["width"] <= box["x"] + box["width"] + 1
+        assert header.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        assert_layout(header, tag, shot_dir)
+        page.screenshot(path=str(shot_dir / f"{tag}.png"), animations="disabled")
+
+    sep = page.get_by_role("separator", name="Resize the file tree")
+    sep.focus()
+    sep.press("Home")
+    assert_tree_header_at(172, 192, "fil004_desktop_tree_180")
+
+    for _ in range(5):
+        sep.press("ArrowLeft")
+    assert_tree_header_at(248, 272, "fil004_desktop_tree_256")
+
+    for _ in range(6):
+        sep.press("ArrowLeft")
+    assert_tree_header_at(344, 372, "fil004_desktop_tree_360")
+
+    # Open dropdown and verify all 3 groups, disabled other-host/locked items, and capture PNG.
+    trigger.click()
+    dropdown = page.get_by_test_id("files-location-dropdown-content")
+    expect(dropdown).to_be_visible(timeout=10_000)
+    expect(dropdown.get_by_text("Current session")).to_be_visible()
+    expect(dropdown.get_by_test_id(f"favorites-host-{host_id}")).to_be_visible()
+    other_group = dropdown.get_by_test_id(f"favorites-host-{other_host_id}")
+    expect(other_group.locator("button").first).to_be_disabled()
+    expect(
+        dropdown.get_by_test_id("server-folder-row-sf_locked").locator("button").first
+    ).to_be_disabled()
+    assert_layout(dropdown, "fil004_desktop_dropdown", shot_dir)
+    page.screenshot(path=str(shot_dir / "fil004_desktop_dropdown.png"))
+
+    # Open server-folder settings dialog and inspect controls.
+    dropdown.get_by_role("button", name="Shared Exchange Sharing settings").click()
+    dialog = page.get_by_role("dialog")
+    expect(dialog).to_be_visible(timeout=10_000)
+    expect(dialog.get_by_label("Display alias")).to_have_value("Shared Exchange")
+    expect(dialog.get_by_role("group", name="All other hosts default")).to_be_visible()
+    assert_layout(dialog, "fil004_desktop_server_settings", shot_dir)
+    page.screenshot(path=str(shot_dir / "fil004_desktop_server_settings.png"))
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden(timeout=5_000)
+
+    # Switch to sf_shared, open read-only guide.txt, then return to workspace root.
+    trigger.click()
+    dropdown = page.get_by_test_id("files-location-dropdown-content")
+    expect(dropdown).to_be_visible()
+    dropdown.get_by_test_id("server-folder-row-sf_shared").locator("button").first.click()
+    expect(page.get_by_role("button", name="Back to working folder")).to_be_visible(timeout=10_000)
+    guide_item = page.get_by_role("treeitem", name="guide.txt", exact=True)
+    expect(guide_item).to_be_visible(timeout=10_000)
+    guide_item.click()
+    expect(page.get_by_text("Shared folder quickstart notes.")).to_be_visible(timeout=10_000)
+    expect(page.get_by_role("button", name="Show changes")).to_have_count(0)
+    page.screenshot(path=str(shot_dir / "fil004_desktop_server_file.png"))
+    page.get_by_role("button", name="Back to working folder").click()
+    expect(page.get_by_role("button", name="Back to working folder")).to_have_count(0)
+
+    # Verify /settings/appearance HostColorsSettings presets and capture PNG.
+    page.goto(f"{chat.contract.base_url}/settings/appearance")
+    host_settings = page.get_by_test_id("host-colors-settings")
+    expect(host_settings).to_be_visible(timeout=15_000)
+    host_settings.scroll_into_view_if_needed()
+    expect(
+        host_settings.get_by_role("button", name="studio-mac pattern: double")
+    ).to_have_attribute("aria-pressed", "true")
+    expect(host_settings.get_by_label("studio-mac badge label")).to_have_value("SM")
+    assert_layout(host_settings, "fil004_desktop_appearance_badges", shot_dir)
+    page.screenshot(path=str(shot_dir / "fil004_desktop_appearance_badges.png"))
+
+    # Phone 390x844: open Files drawer and verify zero horizontal overflow and bounded dropdown.
+    # Clear desktop file/tab persistence so the 390px reload starts on Chat without fileViewerOpen.
+    page.evaluate(
+        "() => { localStorage.removeItem('omnigent:session-workspace-state'); "
+        "localStorage.removeItem('omnigent:workspace-tabs'); }"
+    )
+    open_live(page, chat, {"width": 390, "height": 844})
+    shell = page.locator(".app-shell")
+    if shell.get_attribute("data-sidebar-open") == "true":
+        page.get_by_test_id("sidebar-scrim").click(
+            position={"x": 378, "y": 422},
+            timeout=5_000,
+        )
+        expect(shell).not_to_have_attribute("data-sidebar-open", "true")
+
+    menu_trigger = page.locator("header").first.get_by_test_id("header-conversation-actions")
+    expect(menu_trigger).to_be_visible(timeout=10_000)
+    menu_trigger.click()
+    menu = page.get_by_role("menu")
+    expect(menu).to_be_visible(timeout=10_000)
+    menu.get_by_role("menuitem", name="Files", exact=True).click()
+    drawer = page.get_by_test_id("workspace-tabs-drawer")
+    expect(drawer).to_have_attribute("data-state", "open", timeout=15_000)
+    expect(drawer).to_be_visible(timeout=15_000)
+    drawer_el = drawer.element_handle()
+    assert drawer_el is not None
+    page.wait_for_function(
+        "el => { const r = el.getBoundingClientRect(); "
+        "return Math.abs(r.x) <= 1 && r.right <= 391; }",
+        arg=drawer_el,
+        timeout=5_000,
+    )
+    phone_trigger = page.get_by_test_id("browse-location-menu-trigger")
+    show_tree_btn = drawer.get_by_role("button", name="Show Files Tree")
+    expect(phone_trigger.or_(show_tree_btn)).to_be_visible(timeout=10_000)
+    if show_tree_btn.is_visible():
+        show_tree_btn.click()
+    expect(phone_trigger).to_be_visible(timeout=10_000)
+    assert page.evaluate("() => document.documentElement.scrollWidth <= 390")
+    assert_layout(drawer, "fil004_phone_390_files", shot_dir)
+    page.screenshot(path=str(shot_dir / "fil004_phone_390_files.png"), animations="disabled")
+
+    phone_trigger.click()
+    phone_dropdown = page.get_by_test_id("files-location-dropdown-content")
+    expect(phone_dropdown).to_be_visible(timeout=10_000)
+    pbox = phone_dropdown.bounding_box()
+    assert pbox is not None and pbox["x"] >= 0 and pbox["x"] + pbox["width"] <= 391, (
+        f"Phone dropdown clipped outside 390px: {pbox}"
+    )
+    assert_layout(phone_dropdown, "fil004_phone_390_dropdown", shot_dir)
+    page.screenshot(
+        path=str(shot_dir / "fil004_phone_390_dropdown.png"),
+        animations="disabled",
+    )

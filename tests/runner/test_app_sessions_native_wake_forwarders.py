@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
-from dataclasses import FrozenInstanceError, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -690,53 +690,6 @@ async def test_teardown_all_opencode_native_servers_survives_a_failing_close() -
         await _drain_forwarder_runs(runs)
 
 
-def test_native_backend_inventory_keeps_owner_identity_without_tui_or_io(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from omnigent.runner.native import orchestration
-
-    backend = SimpleNamespace(
-        resident_incarnation_id=uuid.uuid4().hex,
-        exit_confirmed=False,
-        process_exit_confirmed=False,
-    )
-    replacement = SimpleNamespace(
-        resident_incarnation_id=uuid.uuid4().hex, exit_confirmed=True, process_exit_confirmed=True
-    )
-    codex_owners = {"parent": backend, "known-alias": backend}
-    monkeypatch.setattr(orchestration, "_AUTO_CODEX_APP_SERVERS", codex_owners)
-    monkeypatch.setattr(orchestration, "_AUTO_OPENCODE_SERVERS", {"other": replacement})
-    monkeypatch.setattr(orchestration, "_CLOSING_NATIVE_BACKENDS", {})
-
-    def unexpected(*_args, **_kwargs):
-        pytest.fail("inventory must not probe, spawn, connect, or clean up")
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", unexpected)
-    monkeypatch.setattr(orchestration, "_cancel_auto_forwarder_task", unexpected)
-    monkeypatch.setattr(orchestration, "_close_native_backend", unexpected)
-
-    snapshot = orchestration.native_backend_resident_inventory()
-    assert len(snapshot.owners) == 2
-    assert snapshot.owners[0].incarnation_id == backend.resident_incarnation_id
-    assert snapshot.owners[0].session_ids == ("known-alias", "parent")
-    assert snapshot.owners[0].registered and not snapshot.owners[0].closing
-    assert not snapshot.owners[0].exit_confirmed and not snapshot.owners[0].aliases_complete
-    assert snapshot.owners[1].harness == "opencode-native" and snapshot.owners[1].exit_confirmed
-    with pytest.raises(FrozenInstanceError):
-        snapshot.owners[0].closing = True  # type: ignore[misc]
-
-    # Auxiliary terminal replacement never changes these backend owner maps.
-    assert orchestration.native_backend_resident_inventory() == snapshot
-    codex_owners["parent"] = SimpleNamespace(
-        resident_incarnation_id=uuid.uuid4().hex,
-        exit_confirmed=False,
-        process_exit_confirmed=False,
-    )
-    after = orchestration.native_backend_resident_inventory()
-    assert after.owners[0].incarnation_id != snapshot.owners[0].incarnation_id
-    assert snapshot.owners[0].session_ids == ("known-alias", "parent")
-
-
 @pytest.mark.parametrize("harness", ["codex-native", "opencode-native"])
 async def test_native_backend_concurrent_start_preserves_the_live_incarnation(
     monkeypatch: pytest.MonkeyPatch, harness: str
@@ -788,7 +741,6 @@ async def test_native_backend_concurrent_start_preserves_the_live_incarnation(
     second = None
     try:
         await asyncio.wait_for(entered.wait(), timeout=1)
-        snapshot = orchestration.native_backend_resident_inventory()
         second = asyncio.create_task(backend.start())
         await asyncio.sleep(0)
         assert calls == 1
@@ -799,75 +751,6 @@ async def test_native_backend_concurrent_start_preserves_the_live_incarnation(
     with pytest.raises(RuntimeError, match="exit is not confirmed"):
         await second
     assert calls == 1
-    assert orchestration.native_backend_resident_inventory() == snapshot
-
-
-@pytest.mark.parametrize("harness", ["codex-native", "opencode-native"])
-@pytest.mark.parametrize("outcome", ["confirmed", "unconfirmed", "raises", "cancelled"])
-async def test_native_backend_inventory_records_unknown_exit_without_retaining_owners(
-    monkeypatch: pytest.MonkeyPatch, harness: str, outcome: str
-) -> None:
-    from omnigent.runner.native import orchestration
-
-    entered, resume = asyncio.Event(), asyncio.Event()
-
-    class _FakeServer:
-        resident_incarnation_id = uuid.uuid4().hex
-        exit_confirmed = False
-        process_exit_confirmed = False
-
-        async def close(self) -> None:
-            entered.set()
-            await resume.wait()
-            if outcome == "raises":
-                raise RuntimeError("close failed")
-            if outcome == "cancelled":
-                raise asyncio.CancelledError
-            self.exit_confirmed = outcome == "confirmed"
-
-    backend = _FakeServer()
-    codex_owners = {"owned": backend} if harness == "codex-native" else {}
-    opencode_owners = {"owned": backend} if harness == "opencode-native" else {}
-    monkeypatch.setattr(orchestration, "_AUTO_CODEX_APP_SERVERS", codex_owners)
-    monkeypatch.setattr(orchestration, "_AUTO_OPENCODE_SERVERS", opencode_owners)
-    monkeypatch.setattr(orchestration, "_CLOSING_NATIVE_BACKENDS", {})
-    before = orchestration.native_backend_resident_inventory()
-    teardown = (
-        orchestration.teardown_codex_native_app_server
-        if harness == "codex-native"
-        else orchestration.teardown_opencode_native_server
-    )
-    closing_task = asyncio.create_task(teardown("owned"))
-    try:
-        await asyncio.wait_for(entered.wait(), timeout=1)
-        during = orchestration.native_backend_resident_inventory()
-        assert len(during.owners) == 1
-        assert during.owners[0].incarnation_id == before.owners[0].incarnation_id
-        assert during.owners[0].closing
-        assert during.owners[0].registered is (harness == "codex-native")
-        assert not during.owners[0].exit_confirmed
-    finally:
-        resume.set()
-    if outcome == "cancelled":
-        with pytest.raises(asyncio.CancelledError):
-            await closing_task
-    else:
-        await closing_task
-
-    after = orchestration.native_backend_resident_inventory()
-    assert [owner.incarnation_id for owner in after.owners] == (
-        [] if outcome == "confirmed" else [backend.resident_incarnation_id]
-    )
-    assert not orchestration._CLOSING_NATIVE_BACKENDS
-    if outcome == "confirmed":
-        assert after.exit_coverage_complete
-    else:
-        assert not after.exit_coverage_complete
-        backend.exit_confirmed = True
-        outcome = "confirmed"
-        await orchestration._close_native_backend("owned", harness, backend)  # type: ignore[arg-type]
-        assert not orchestration.native_backend_resident_inventory().exit_coverage_complete
-        assert orchestration.native_backend_resident_inventory().owners == after.owners
 
 
 async def test_client_close_does_not_retarget_a_new_backend_incarnation(
@@ -906,16 +789,11 @@ async def test_client_close_does_not_retarget_a_new_backend_incarnation(
         backend.resident_incarnation_id = "new-incarnation"
         backend.exit_confirmed = True
         backend.process_exit_confirmed = True
-        snapshot = orchestration.native_backend_resident_inventory()
-        assert snapshot.owners[0].incarnation_id == "old-incarnation"
-        assert not snapshot.owners[0].exit_confirmed
-        assert not snapshot.owners[0].process_exit_confirmed
     finally:
         resume.set()
         await closing
     assert not closed
     assert not orchestration._CLOSING_NATIVE_BACKENDS
-    assert not orchestration.native_backend_resident_inventory().exit_coverage_complete
 
 
 async def test_overlapping_backend_close_keeps_each_inflight_owner(
@@ -949,9 +827,8 @@ async def test_overlapping_backend_close_keeps_each_inflight_owner(
             await asyncio.wait_for(event.wait(), timeout=1)
         resume[0].set()
         await tasks[0]
-        snapshot = orchestration.native_backend_resident_inventory()
-        assert len(snapshot.owners) == 1
-        assert snapshot.owners[0].closing
+        snapshot = orchestration._CLOSING_NATIVE_BACKENDS
+        assert len(snapshot) == 1
     finally:
         for event in resume:
             event.set()
@@ -1205,7 +1082,6 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
 ) -> None:
     """A lost TUI preserves a healthy backend; stale backends get one replacement."""
     import omnigent.harnesses.codex_native.app_server as codex_app_mod
-    from omnigent.runner.native import orchestration
 
     session_id = "a3f4361a350851cfb9eb3db2bf2b0380"
     thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
@@ -1531,6 +1407,8 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
         # Still running: a done survivor would leave the session unmirrored.
         assert not registered.done()
     finally:
+        from omnigent.runner.native import orchestration
+
         for registered_session_id in (session_id, rotated_session_id):
             runner_app_mod._AUTO_FORWARDER_TASKS.pop(registered_session_id, None)
             runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(registered_session_id, None)
@@ -1602,11 +1480,9 @@ async def test_forwarder_task_exit_paths_are_logged(
             runner_app_mod._AUTO_FORWARDER_TASKS.pop(sid, None)
 
 
-@pytest.mark.parametrize("overwrite", [False, True])
 async def test_auto_create_codex_terminal_refused_resume_closes_app_server(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    overwrite: bool,
 ) -> None:
     """
     A refused ``thread/resume`` must not leak the app-server it started.
@@ -1621,7 +1497,6 @@ async def test_auto_create_codex_terminal_refused_resume_closes_app_server(
     :param monkeypatch: Pytest monkeypatch fixture.
     """
     import omnigent.harnesses.codex_native.app_server as codex_app_mod
-    from omnigent.runner.native import orchestration
 
     monkeypatch.setattr(
         "omnigent.harnesses.codex_native.process_registry.reap_codex_native_processes_for_state_dir",
@@ -1681,24 +1556,7 @@ async def test_auto_create_codex_terminal_refused_resume_closes_app_server(
             self.config_overrides: list[str] = []
 
         async def start(self) -> None:
-            from omnigent.runner.native.orchestration import native_backend_resident_inventory
-
-            snapshot = native_backend_resident_inventory()
-            candidates = [owner for owner in snapshot.owners if session_id in owner.session_ids]
-            assert len(candidates) == 1
-            (owner,) = candidates
-            assert owner.incarnation_id == self.resident_incarnation_id
-            assert not owner.registered and not owner.closing and not owner.exit_confirmed
             self.resident_incarnation_id = uuid.uuid4().hex
-            (spawned,) = native_backend_resident_inventory().owners
-            assert spawned.incarnation_id == self.resident_incarnation_id
-            assert owner.incarnation_id != spawned.incarnation_id
-            if overwrite:
-                orchestration._AUTO_CODEX_APP_SERVERS[session_id] = SimpleNamespace(
-                    resident_incarnation_id=uuid.uuid4().hex,
-                    exit_confirmed=False,
-                    process_exit_confirmed=False,
-                )
 
         async def close(self) -> None:
             """Record the teardown the failure path owes."""
@@ -1756,15 +1614,6 @@ async def test_auto_create_codex_terminal_refused_resume_closes_app_server(
         :raises RuntimeError: Always, mirroring the app-server error.
         """
         del transport, terminal_launch_args
-        snapshot = orchestration.native_backend_resident_inventory()
-        (owner,) = [owner for owner in snapshot.owners if owner.registered]
-        assert owner.registered and not owner.closing
-        assert snapshot.exit_coverage_complete is (not overwrite)
-        assert len(snapshot.owners) == (2 if overwrite else 1)
-        if overwrite:
-            (retired,) = [owner for owner in snapshot.owners if not owner.registered]
-            assert retired.incarnation_id != owner.incarnation_id
-            assert retired.closing and not retired.exit_confirmed
         raise RuntimeError(f"thread {loaded_thread_id} already has an active writer")
 
     class _UnreachableResourceRegistry(SessionResourceRegistry):

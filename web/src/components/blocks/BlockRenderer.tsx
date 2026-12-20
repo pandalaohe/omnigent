@@ -40,6 +40,7 @@ import { OutboundSessionMessageCard } from "./SessionMessageCard";
 import { SlashCommandCard } from "./SlashCommandCard";
 import { SmartRoutingCard } from "./SmartRoutingCard";
 import { readTaskActivity, showsTaskActivity } from "@/lib/taskActivity";
+import { SummaryCard } from "@/discussion/SummaryCard";
 import { ActivityNotice } from "./TaskActivityMessage";
 import { TerminalCommandCard } from "./TerminalCommandCard";
 import {
@@ -822,7 +823,7 @@ function TurnWorkedFold({
       key="turn-worked-fold"
       open={shownOpen}
       onOpenChange={onShownOpenChange}
-      className="group/turn-fold not-prose w-full"
+      className="group/turn-fold not-prose w-full min-w-0 max-w-full"
       data-testid="turn-worked-fold"
     >
       <div
@@ -849,11 +850,13 @@ function TurnWorkedFold({
           height animation. */}
       <CollapsibleContent
         className={cn(
-          "turn-fold-content",
+          "turn-fold-content min-w-0 max-w-full",
           (userOpened || findRevealed) && "turn-fold-content-instant",
         )}
       >
-        <div className={cn("relative flex flex-col", inPlace ? "gap-1.5" : "gap-1 pt-2 pl-4")}>
+        <div
+          className={cn("relative flex min-w-0 flex-col", inPlace ? "gap-1.5" : "gap-1 pt-2 pl-4")}
+        >
           {!inPlace && (
             <span
               aria-hidden
@@ -927,7 +930,7 @@ const ADVISE_MODELS_NAMES = new Set(["sys_advise_models", "mcp__omnigent__sys_ad
 const SESSION_SEND_NAMES = new Set(["sys_session_send", "mcp__omnigent__sys_session_send"]);
 
 function isPersistentToolCard(item: RenderItem): boolean {
-  if (item.kind === "mcp_app") return true;
+  if (item.kind === "mcp_app" || item.kind === "discussion_summary") return true;
   return (
     item.kind === "tool" &&
     (ADVISE_MODELS_NAMES.has(item.execution.name) ||
@@ -1060,6 +1063,8 @@ function renderItem(
         />
       );
     }
+    case "discussion_summary":
+      return <SummaryCard key={key} summary={item.summary} />;
     case "mcp_app":
       return <McpAppCard key={key} {...item.app} />;
     case "native_tool":

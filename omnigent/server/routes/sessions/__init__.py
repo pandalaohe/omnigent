@@ -115,6 +115,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.admin_list import AdminList
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_MANAGE,
@@ -864,6 +865,7 @@ def create_sessions_router(
     register_startup_dispatch: Callable[..., None] | None = None,
     register_initial_file_upload: Callable[..., None] | None = None,
     register_session_create: Callable[..., None] | None = None,
+    admin_list: AdminList | None = None,
 ) -> APIRouter:
     """
     Factory that builds the sessions router.
@@ -1051,6 +1053,7 @@ def create_sessions_router(
         register_initial_file_upload=register_initial_file_upload,
         pull_request_refresher=pull_request_refresher,
         read_only_code_hosts=read_only_code_hosts,
+        admin_list=admin_list,
     )
 
     register_ui_routes(

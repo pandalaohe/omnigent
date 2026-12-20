@@ -5112,7 +5112,7 @@ def server(
         if title_instructions is not None:
             server_config.setdefault(SESSION_TITLE_INSTRUCTIONS_KEY, title_instructions)
         if resolve_config_path() is None:
-            for key in ("api_keys", "frame_ancestors", "telemetry"):
+            for key in ("api_keys", "telemetry"):
                 if key in global_cfg:
                     server_config.setdefault(key, global_cfg[key])
 
@@ -12624,14 +12624,16 @@ def host_admin_terminal() -> None:
 
 @host_admin_terminal.command("install")
 def host_admin_terminal_install() -> None:
-    """Create a passphrase-protected key and request UAC to install OpenSSH Server."""
+    """Create a passphrase-protected key and enroll fresh or attached OpenSSH."""
     from omnigent._platform import IS_WINDOWS
 
     if not IS_WINDOWS:
         raise _AdminTerminalError("admin-terminal install is available on Windows only")
     click.confirm(
-        "Install a loopback-only SSH service and a new admin key on this host? "
-        "You will choose a key passphrase and approve UAC. Existing SSH state is refused.",
+        "Enable Windows admin terminals with a new passphrase-protected admin key? "
+        "If an OpenSSH Server is already running, Omnigent attaches by appending one "
+        "restricted key line without modifying the service; otherwise it asks for UAC to "
+        r"install a loopback-only SSH service (refusing unmanaged ProgramData\ssh files).",
         default=False,
         abort=True,
     )
@@ -12646,23 +12648,38 @@ def host_admin_terminal_install() -> None:
 
 @host_admin_terminal.command("remove")
 def host_admin_terminal_remove() -> None:
-    """Stop admin sessions and remove this enrollment, its service and keys."""
+    """Stop or detach admin sessions and remove this Omnigent enrollment."""
     from omnigent._platform import IS_WINDOWS
 
     if not IS_WINDOWS:
         raise _AdminTerminalError("admin-terminal remove is available on Windows only")
-    click.confirm(
-        "Close admin SSH sessions and delete this host's enrolled service and keys?",
-        default=False,
-        abort=True,
+    from omnigent.host.admin_terminal import (
+        installed_enrollment_mode,
+        remove_windows_admin_terminal,
     )
-    from omnigent.host.admin_terminal import remove_windows_admin_terminal
+
+    mode = installed_enrollment_mode()
+    prompt = (
+        "Remove Omnigent's attached admin SSH key line, enrollment marker, and local keys? "
+        "Your existing OpenSSH service will not be modified."
+        if mode == "attached"
+        else "Close admin SSH sessions and delete this host's enrolled service and keys?"
+    )
+    click.confirm(prompt, default=False, abort=True)
 
     try:
         remove_windows_admin_terminal()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         raise _AdminTerminalError(str(exc)) from exc
-    click.echo("Admin terminals removed. Restart this host; Windows may also require a reboot.")
+    if mode == "attached":
+        click.echo(
+            "Admin terminal key removed; existing OpenSSH service left untouched. "
+            "Restart this host to clear the capability."
+        )
+    else:
+        click.echo(
+            "Admin terminals removed. Restart this host; Windows may also require a reboot."
+        )
 
 
 @host.command("enable")

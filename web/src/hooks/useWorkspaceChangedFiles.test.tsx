@@ -36,6 +36,7 @@ import {
   finderQueryPrefix,
   isRunnerNotConnected,
   isRunnerUnavailable503,
+  joinBrowseLocation,
   listingCutOff,
   looksLikeWorkspaceFilePath,
   readListingPages,
@@ -3123,5 +3124,46 @@ describe("useSessionActive status sources with grids on", () => {
     expect(fetchMock.mock.calls[2][0]).toBe(
       "/v1/sessions/grid-session/resources/environments/default/changes",
     );
+  });
+
+  it("lists server shared folders via /v1/server-folders and rebases relative paths", async () => {
+    expect(finderQueryPrefix("server:sf_shared")).toBe("");
+    expect(joinBrowseLocation("server:sf_shared", "reports/q1.md")).toBe(
+      "server:sf_shared/reports/q1.md",
+    );
+    expect(relativizeToWorkspace("server:sf_shared/reports", "/opt/work/project")).toBe(
+      "server:sf_shared/reports",
+    );
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          object: "list",
+          folder_id: "sf_shared",
+          path: "reports",
+          data: [
+            {
+              id: "reports/q1.md",
+              name: "q1.md",
+              path: "reports/q1.md",
+              type: "file",
+              bytes: 42,
+              modified_at: 1700000000,
+            },
+          ],
+          first_id: "reports/q1.md",
+          last_id: "reports/q1.md",
+          has_more: false,
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const listed = await fetchWorkspaceAllFiles("conv_hook", "server:sf_shared/reports");
+    expect(fetchMock.mock.calls.at(-1)?.[0]).toBe(
+      "/v1/server-folders/sf_shared/entries/reports?limit=1000&order=asc",
+    );
+    expect(listed.available).toBe(true);
+    expect(listed.data.map((item) => item.path)).toEqual(["q1.md"]);
   });
 });

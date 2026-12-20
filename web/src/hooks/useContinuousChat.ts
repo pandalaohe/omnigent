@@ -1,4 +1,4 @@
-import { createContext, useEffect, useRef, useState } from "react";
+import { createContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useSessionCollabPreferences } from "@/hooks/useSessionCollabPreferences";
 import { resolveLineage, type Lineage } from "@/lib/sessionLineage";
 import { isTempConvId } from "@/lib/tempConversationId";
@@ -36,6 +36,7 @@ export const OpenChatContext = createContext<OpenChat | null>(null);
 export function useContinuousChat(openedId: string | undefined) {
   const enabled = useSessionCollabPreferences().continuousChatAcrossRotation;
   const [resolved, setResolved] = useState<OpenChat | null>(null);
+  const [settledOpenedId, setSettledOpenedId] = useState<string | null>(null);
   const [redirect, setRedirect] = useState<string | null>(null);
   const target = useChatStore((s) => s.redirectToConversationId);
   const current = useChatStore((s) => s.conversationId);
@@ -46,19 +47,40 @@ export function useContinuousChat(openedId: string | undefined) {
   const latest = useRef(activeId);
   latest.current = activeId;
 
-  useEffect(() => {
-    if (!openedId || !activeId || openedId === activeId) return;
-    const route = { openedId, activeId };
-    useChatStore.setState({ continuousRoute: route });
+  useLayoutEffect(() => {
+    if (!eligible || !openedId) return;
+    if (settledOpenedId !== openedId) {
+      useChatStore.setState({ continuousRoutePendingId: openedId });
+      return;
+    }
+    const route = activeId && activeId !== openedId ? { openedId, activeId } : null;
+    useChatStore.setState((state) => ({
+      continuousRoute: route,
+      continuousRoutePendingId:
+        state.continuousRoutePendingId === openedId ? null : state.continuousRoutePendingId,
+    }));
+  }, [eligible, openedId, activeId, settledOpenedId]);
+
+  useLayoutEffect(() => {
+    if (!eligible || !openedId) return;
     return () => {
-      if (useChatStore.getState().continuousRoute === route)
-        useChatStore.setState({ continuousRoute: null });
+      useChatStore.setState((state) => {
+        const nextRoute =
+          state.continuousRoute?.openedId === openedId ? null : state.continuousRoute;
+        const nextPending =
+          state.continuousRoutePendingId === openedId ? null : state.continuousRoutePendingId;
+        if (nextRoute === state.continuousRoute && nextPending === state.continuousRoutePendingId) {
+          return state;
+        }
+        return { continuousRoute: nextRoute, continuousRoutePendingId: nextPending };
+      });
     };
-  }, [openedId, activeId]);
+  }, [eligible, openedId]);
 
   useEffect(() => {
     if (!eligible || !openedId) {
       setResolved(null);
+      setSettledOpenedId(null);
       return;
     }
     let request: AbortController | undefined;
@@ -73,7 +95,10 @@ export function useContinuousChat(openedId: string | undefined) {
         .then((page) => {
           if (controller.signal.aborted) return;
           const next = page.segments[0]?.id;
-          if (!next) return;
+          if (!next) {
+            setSettledOpenedId(openedId);
+            return;
+          }
           const anchor = next !== latest.current ? visibleAnchor(latest.current) : undefined;
           setResolved((previous) => {
             const updated = { ...page, openedId, activeId: next, anchor };
@@ -93,6 +118,7 @@ export function useContinuousChat(openedId: string | undefined) {
               ? previous
               : updated;
           });
+          setSettledOpenedId(openedId);
           if (!hint || useChatStore.getState().redirectToConversationId !== hint) return;
           // The final publish can reach us before the receipt commits. Never follow
           // a denied or in-flight successor as though it were a clear or rewind.
@@ -112,8 +138,10 @@ export function useContinuousChat(openedId: string | undefined) {
         .catch((error: unknown) => {
           if (controller.signal.aborted) return;
           // A transport error is not proof of a different write target.
-          if (error instanceof ApiError && [401, 403, 404].includes(error.status))
+          if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
             setResolved(null);
+            setSettledOpenedId(openedId);
+          }
           if (hint && retry < 3) timer = setTimeout(() => refresh(retry + 1), 500 * 2 ** retry);
         });
     }

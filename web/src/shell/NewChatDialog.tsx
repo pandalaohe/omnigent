@@ -8321,6 +8321,13 @@ function NewChatLandingContent({
         submittedModel
           ? submittedModel
           : null;
+      const concretePickerEffort =
+        pickedEffort ||
+        (pickerEffortOptions.length > 0 &&
+        pickerInheritedEffort &&
+        pickerEffortOptions.some((option) => option.value === pickerInheritedEffort)
+          ? pickerInheritedEffort
+          : "");
       const normalizedReasoningEffort =
         !smartRoutingHarnessSelected &&
         !routingOwnsModel &&
@@ -8332,8 +8339,8 @@ function NewChatLandingContent({
           nativeAgent?.harness === "antigravity-native" ||
           sdkHarness !== null ||
           genericModelHarness !== null) &&
-        pickedEffort
-          ? pickedEffort
+        concretePickerEffort
+          ? concretePickerEffort
           : null;
       // Resolved default (shown when nothing is pinned): the catalog's default
       // row's provider-facing model id, else its row id.

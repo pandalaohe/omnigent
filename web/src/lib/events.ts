@@ -1,5 +1,6 @@
 import type { AssistantMessagePhase, TerminalCommandSubmission } from "./conversationItems";
 import type { McpAppResource } from "./mcpAppResource";
+import type { Summary } from "@/discussion/api";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 import type { PermissionReviewRecord } from "./permissionReview";
 import type { TerminalAccessRequest } from "./terminalAccess";
@@ -351,6 +352,7 @@ export interface ElicitationRequest {
   approvalAdvice?: ApprovalAdvice | null;
   /** Expiry deadline and configured timeout behavior. */
   approvalExpiry?: ApprovalExpiryStamp | null;
+  createdAtS?: number;
   /** True when agent visibility is stripped for this card. */
   approvalBlind?: boolean;
   /** True on a follow-up live SSE update carrying refreshed advice. */
@@ -1213,6 +1215,12 @@ export type StreamEvent =
   | ToolOutputDelta
   | NativeToolCall
   | McpAppEvent
+  | {
+      type: "discussion_summary";
+      summary: Summary;
+      itemId: string;
+      responseId: string;
+    }
   | SlashCommand
   | RoutingDecision
   | TerminalCommandEvent

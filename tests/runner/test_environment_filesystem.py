@@ -31,6 +31,7 @@ from omnigent.entities.environment_filesystem import (
     PathUnreachable,
 )
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+from omnigent.inner.file_mutations import CHUNK_BYTES
 from omnigent.inner.os_env import create_os_environment
 from omnigent.inner.sandbox import SandboxPolicy
 from omnigent.runner import create_runner_app
@@ -93,6 +94,86 @@ async def client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
         base_url="http://runner",
     ) as c:
         yield c
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="requires no-follow directory descriptors")
+async def test_workspace_mutation_routes(client: httpx.AsyncClient, workspace: Path) -> None:
+    base = f"/v1/sessions/conv_test/resources/environments/{DEFAULT_ENVIRONMENT_ID}"
+    binary = bytes(range(256)) * (CHUNK_BYTES // 256 + 1)
+    created = await client.post(
+        f"{base}/filesystem:mkdir", json={"path": "nested/tree", "parents": True}
+    )
+    assert created.json() == {"status": "done", "path": "nested/tree"}
+
+    async def chunks() -> AsyncIterator[bytes]:
+        yield binary[:CHUNK_BYTES]
+        yield binary[CHUNK_BYTES:]
+
+    uploaded = await client.post(
+        f"{base}/filesystem-upload/nested/tree/bytes%20and%20%25.bin",
+        headers={"content-type": "application/octet-stream"},
+        content=chunks(),
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    assert uploaded.json()["bytes_written"] == len(binary)
+
+    copied = await client.post(
+        f"{base}/filesystem:copy", json={"source": "nested", "destination": "copy"}
+    )
+    assert copied.status_code == 200, copied.text
+    path = workspace / "copy" / "tree" / "bytes and %.bin"
+    assert path.read_bytes() == binary
+
+    (workspace / "existing.bin").write_bytes(b"existing")
+    move = {"source": "copy/tree/bytes and %.bin", "destination": "existing.bin"}
+    skipped = await client.post(f"{base}/filesystem:move", json=move)
+    assert skipped.status_code == 409, skipped.text
+    assert (workspace / "existing.bin").read_bytes() == b"existing"
+    assert path.read_bytes() == binary
+
+    moved = await client.post(f"{base}/filesystem:move", json={**move, "on_conflict": "keep_both"})
+    assert moved.json() == {"status": "done", "path": "existing (2).bin"}
+    assert (workspace / "existing (2).bin").read_bytes() == binary
+    assert not path.exists()
+    assert (workspace / "existing.bin").read_bytes() == b"existing"
+
+    replaced = await client.post(
+        f"{base}/filesystem:move",
+        json={
+            "source": "existing (2).bin",
+            "destination": "existing.bin",
+            "on_conflict": "replace",
+        },
+    )
+    assert replaced.json() == {"status": "done", "path": "existing.bin"}
+    assert (workspace / "existing.bin").read_bytes() == binary
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="requires no-follow directory descriptors")
+async def test_workspace_mutations_reject_symlinks_and_aliases(
+    client: httpx.AsyncClient, workspace: Path
+) -> None:
+    base = f"/v1/sessions/conv_test/resources/environments/{DEFAULT_ENVIRONMENT_ID}"
+    (workspace / "link").symlink_to(workspace / "src", target_is_directory=True)
+    (workspace / "alias.txt").hardlink_to(workspace / "hello.txt")
+    requests = [
+        ("copy", "hello.txt", "alias.txt"),
+        ("move", "hello.txt", "alias.txt"),
+        ("copy", "src", "src/child"),
+        ("copy", "link/main.py", "other.py"),
+        ("move", "hello.txt", "link/other.txt"),
+    ]
+    for action, source, destination in requests:
+        response = await client.post(
+            f"{base}/filesystem:{action}",
+            json={"source": source, "destination": destination, "on_conflict": "replace"},
+        )
+        assert response.status_code == 400, response.text
+    assert (workspace / "hello.txt").read_text() == "hello world"
+    assert (workspace / "src" / "main.py").read_text() == "print('hi')"
+    assert not (workspace / "src" / "other.txt").exists()
 
 
 @pytest.mark.asyncio
@@ -1516,6 +1597,89 @@ _SANDBOX_BACKENDS = [
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sandbox_type", _SANDBOX_BACKENDS)
+async def test_workspace_mutations_enforce_real_sandbox_write_grants(
+    tmp_path: Path, sandbox_type: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    writable = workspace / "writable"
+    restricted = workspace / "restricted"
+    writable.mkdir(parents=True)
+    restricted.mkdir()
+    (writable / "source.bin").write_bytes(b"\0\xff")
+    (restricted / "existing.bin").write_bytes(b"preserve")
+    environment = create_os_environment(
+        OSEnvSpec(
+            type="caller_process",
+            cwd=str(workspace),
+            sandbox=OSEnvSandboxSpec(
+                type=sandbox_type,
+                read_paths=[str(_REPO_ROOT)],
+                write_paths=[str(writable)],
+            ),
+        )
+    )
+    assert environment is not None and environment.sandbox.active
+    registry = SessionResourceRegistry()
+    registry._primary_envs["conv_test"] = environment
+    application = create_runner_app(
+        resource_registry=registry,
+        runner_workspace=workspace,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    base = f"/v1/sessions/conv_test/resources/environments/{DEFAULT_ENVIRONMENT_ID}"
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=application), base_url="http://runner"
+        ) as c:
+            for directory, expected in [("writable", 200), ("restricted", 403)]:
+                mkdir = await c.post(
+                    f"{base}/filesystem:mkdir", json={"path": f"{directory}/created"}
+                )
+                assert mkdir.status_code == expected, mkdir.text
+                copied = await c.post(
+                    f"{base}/filesystem:copy",
+                    json={
+                        "source": "writable/source.bin",
+                        "destination": f"{directory}/copy.bin",
+                    },
+                )
+                assert copied.status_code == expected, copied.text
+                uploaded = await c.post(
+                    f"{base}/filesystem-upload/{directory}/upload.bin",
+                    headers={"content-type": "application/octet-stream"},
+                    content=b"\xff\0",
+                )
+                assert uploaded.status_code == expected, uploaded.text
+            blocked_move = await c.post(
+                f"{base}/filesystem:move",
+                json={
+                    "source": "writable/source.bin",
+                    "destination": "restricted/existing.bin",
+                    "on_conflict": "replace",
+                },
+            )
+            assert blocked_move.status_code == 403, blocked_move.text
+            allowed_move = await c.post(
+                f"{base}/filesystem:move",
+                json={
+                    "source": "writable/source.bin",
+                    "destination": "writable/renamed.bin",
+                },
+            )
+            assert allowed_move.status_code == 200, allowed_move.text
+    finally:
+        environment.close()
+
+    assert (writable / "created").is_dir()
+    assert (writable / "renamed.bin").read_bytes() == b"\0\xff"
+    assert (writable / "copy.bin").read_bytes() == b"\0\xff"
+    assert (writable / "upload.bin").read_bytes() == b"\xff\0"
+    assert sorted(path.name for path in restricted.iterdir()) == ["existing.bin"]
+    assert (restricted / "existing.bin").read_bytes() == b"preserve"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sandbox_type", _SANDBOX_BACKENDS)
 async def test_download_under_real_sandbox_refuses_masked_file(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2258,7 +2422,7 @@ async def test_a_missing_environment_still_404s_while_the_default_one_scans(
     def held_first_status(
         argv: list[str], cwd: Path, timeout: float
     ) -> subprocess.CompletedProcess[bytes]:
-        if argv[0] == "status" and not status_started.is_set():
+        if "status" in argv and not status_started.is_set():
             status_started.set()
             release.wait(budget(10))
         return run_git(argv, cwd, timeout)
@@ -2299,7 +2463,7 @@ async def test_listings_sharing_a_failed_scan_each_report_it_and_the_next_listin
     def held_first_status(
         argv: list[str], cwd: Path, timeout: float
     ) -> subprocess.CompletedProcess[bytes]:
-        if argv[0] == "status" and not status_started.is_set():
+        if "status" in argv and not status_started.is_set():
             status_started.set()
             release.wait(budget(10))
         return run_git(argv, cwd, timeout)
@@ -2371,7 +2535,7 @@ async def test_a_listing_queued_behind_a_long_scan_gets_a_full_repository_budget
         argv: list[str], cwd: Path, timeout: float
     ) -> subprocess.CompletedProcess[bytes]:
         result = run_git(argv, cwd, timeout)
-        if argv[0] == "diff" and not diff_started.is_set():
+        if "diff" in argv and not diff_started.is_set():
             diff_started.set()
             release.wait(budget(10))
             # The first scan's last Git call outlasts any budget set while it ran.

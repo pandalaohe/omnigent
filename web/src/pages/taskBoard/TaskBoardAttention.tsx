@@ -4,7 +4,6 @@ import { CheckIcon, ChevronRightIcon } from "lucide-react";
 import { useProjects } from "@/hooks/useConversations";
 import type { SystemStatusView } from "@/hooks/useSystemStatus";
 import { Link } from "@/lib/routing";
-import { boardExitProps } from "@/lib/boardFrame";
 import { FixedPane } from "./BoardPane";
 import { boardSessionLink, TaskBoardActions, taskActions } from "./TaskBoardActions";
 import { taskIdentity } from "./taskBoardData";
@@ -171,11 +170,7 @@ export function TaskBoardAttention({
                       {content}
                     </button>
                   ) : sessionId ? (
-                    <Link
-                      {...boardExitProps()}
-                      to={boardSessionLink(sessionId, row.elicitationId)}
-                      title={row.text}
-                    >
+                    <Link to={boardSessionLink(sessionId, row.elicitationId)} title={row.text}>
                       {content}
                     </Link>
                   ) : (
@@ -184,7 +179,7 @@ export function TaskBoardAttention({
                   {(continuation || resumeTask) && (
                     <div className="tb-attention-actions">
                       {continuation && (
-                        <Link {...boardExitProps()} to={boardSessionLink(continuation.id)}>
+                        <Link to={boardSessionLink(continuation.id)}>
                           {t("sessions.open", {
                             title: continuation.title || continuation.id,
                           })}

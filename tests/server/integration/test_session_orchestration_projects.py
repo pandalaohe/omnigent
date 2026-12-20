@@ -107,6 +107,7 @@ async def _start_worker(
                     tool_name="sys_session_create",
                     arguments=json.dumps(
                         {
+                            "reasoning_effort": "high",
                             "agent_id": source["agent_id"],
                             "placement": "managed",
                             "message": "Go",
@@ -128,7 +129,12 @@ async def _start_worker(
             response = await auth_client.post(
                 "/v1/sessions/orchestrated",
                 headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
-                json={"agent_id": source["agent_id"], "host_type": "managed", **body},
+                json={
+                    "reasoning_effort": "high",
+                    "agent_id": source["agent_id"],
+                    "host_type": "managed",
+                    **body,
+                },
             )
             assert response.status_code == 201, response.text
             worker_id = response.json()["id"]
@@ -182,7 +188,11 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
         project_id = await _project(
             auth_client,
             "Triage",
-            {"agent_id": other_agent, **_DEFAULTS_THAT_WOULD_CHANGE_THE_WORKER},
+            {
+                "reasoning_effort": "high",
+                "agent_id": other_agent,
+                **_DEFAULTS_THAT_WOULD_CHANGE_THE_WORKER,
+            },
         )
         await _file(auth_client, db_uri, source["id"], project_id)
 
@@ -193,6 +203,7 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
         response = await auth_client.post(
             "/v1/sessions",
             json={
+                "reasoning_effort": "high",
                 "agent_id": source["agent_id"],
                 "parent_session_id": source["id"],
                 "project_id": None,
@@ -245,7 +256,12 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
             await execute_tool(
                 tool_name="sys_session_create",
                 arguments=json.dumps(
-                    {"agent_id": source["agent_id"], "placement": "same_host", "message": "Go"}
+                    {
+                        "reasoning_effort": "high",
+                        "agent_id": source["agent_id"],
+                        "placement": "same_host",
+                        "message": "Go",
+                    }
                 ),
                 server_client=auth_client,
                 conversation_id=sender["id"],
@@ -256,6 +272,7 @@ async def test_worker_is_filed_in_the_project_of_the_session_that_started_it(
             "/v1/sessions/orchestrated",
             headers={ORCHESTRATION_SOURCE_HEADER: sender["id"]},
             json={
+                "reasoning_effort": "high",
                 "agent_id": source["agent_id"],
                 "host_type": "external",
             },
@@ -310,7 +327,7 @@ async def test_worker_handles_unavailable_source_project(
     response = await auth_client.post(
         "/v1/sessions/orchestrated",
         headers={ORCHESTRATION_SOURCE_HEADER: source["id"]},
-        json={"agent_id": source["agent_id"], "host_type": "managed"},
+        json={"reasoning_effort": "high", "agent_id": source["agent_id"], "host_type": "managed"},
     )
     assert response.status_code == 404
     assert SqlAlchemyConversationStore(db_uri).get_conversation(source["id"]).family_id is None
@@ -498,6 +515,7 @@ async def test_same_host_worker_in_a_named_project_starts_no_worktree(
             tool_name="sys_session_create",
             arguments=json.dumps(
                 {
+                    "reasoning_effort": "high",
                     "agent_id": source["agent_id"],
                     "placement": "same_host",
                     "project_name": "Elsewhere",
@@ -693,8 +711,12 @@ async def test_project_update_refuses_a_source_shared_with_edit_access(auth_clie
 
 @_ONE_ENVIRONMENT
 async def test_organizing_tools_rename_pin_archive_and_manage_projects(
-    auth_client, peers, db_uri, monkeypatch
+    auth_client, auth_app, peers, db_uri, monkeypatch
 ):
+    flags = auth_app.state.feature_flags.enabled_features
+    monkeypatch.setattr(
+        auth_app.state, "feature_flags", FeatureFlags(flags | {Feature.SESSION_PEER_MESSAGING})
+    )
     source, target, _ = peers
     store = SqlAlchemyConversationStore(db_uri)
 
@@ -742,6 +764,7 @@ async def test_organizing_tools_rename_pin_archive_and_manage_projects(
         return True
 
     monkeypatch.setattr(sessions_module, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0)
+    monkeypatch.setattr(sessions_module, "_ARCHIVE_IDLE_MAX_WAIT_S", 0.05)
     monkeypatch.setattr(orchestration, "_stop_session_via_runner", record_stop)
     for session_id in running:
         monkeypatch.setitem(sessions_common._session_status_cache, session_id, "running")
@@ -760,8 +783,12 @@ async def test_organizing_tools_rename_pin_archive_and_manage_projects(
 
 @_ONE_ENVIRONMENT
 async def test_the_tool_archives_sub_agents_in_any_of_the_owners_trees(
-    auth_client, peers, db_uri, monkeypatch
+    auth_client, auth_app, peers, db_uri, monkeypatch
 ):
+    flags = auth_app.state.feature_flags.enabled_features
+    monkeypatch.setattr(
+        auth_app.state, "feature_flags", FeatureFlags(flags | {Feature.SESSION_PEER_MESSAGING})
+    )
     source, target, _ = peers
     store = SqlAlchemyConversationStore(db_uri)
     # One sub-agent in another tree, and one of the caller's own on its runner.
@@ -796,6 +823,7 @@ async def test_the_tool_archives_sub_agents_in_any_of_the_owners_trees(
         return True
 
     monkeypatch.setattr(sessions_module, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0)
+    monkeypatch.setattr(sessions_module, "_ARCHIVE_IDLE_MAX_WAIT_S", 0.05)
     monkeypatch.setattr(orchestration, "_stop_session_via_runner", record_stop)
     store.set_session_live_status(source["id"], "running")
     for session_id in (source["id"], target["id"], *(child.id for child in children)):
@@ -918,8 +946,12 @@ async def test_organizing_tools_refuse_a_source_shared_with_edit_access(
 @_ONE_ENVIRONMENT
 @pytest.mark.parametrize("parent_case", ["rebound-root", "sub-agent", "sub-agent-undo"])
 async def test_a_child_cannot_archive_its_parent(
-    auth_client, peers, db_uri, monkeypatch, parent_case
+    auth_client, auth_app, peers, db_uri, monkeypatch, parent_case
 ):
+    flags = auth_app.state.feature_flags.enabled_features
+    monkeypatch.setattr(
+        auth_app.state, "feature_flags", FeatureFlags(flags | {Feature.SESSION_PEER_MESSAGING})
+    )
     source, _, _ = peers
     store = SqlAlchemyConversationStore(db_uri)
     parent = store.get_conversation(source["id"])
@@ -959,9 +991,14 @@ async def test_a_child_cannot_archive_its_parent(
         ):
             await response.aread()
             assert response.json()["archived"] is True
-            restored = await auth_client.patch(
-                f"/v1/sessions/{parent.id}", json={"archived": False}
-            )
+            saved_tunnel = auth_client.headers.pop(RUNNER_TUNNEL_TOKEN_HEADER, None)
+            try:
+                restored = await auth_client.patch(
+                    f"/v1/sessions/{parent.id}", json={"archived": False}
+                )
+            finally:
+                if saved_tunnel is not None:
+                    auth_client.headers[RUNNER_TUNNEL_TOKEN_HEADER] = saved_tunnel
             assert restored.status_code == 200, restored.text
 
     with monkeypatch.context() as patch:

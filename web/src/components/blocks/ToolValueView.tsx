@@ -94,7 +94,7 @@ function FieldList({
     <>
       <dl
         className={cn(
-          "grid",
+          "grid min-w-0 max-w-full",
           subgrid ? "col-span-2 grid-cols-subgrid" : "grid-cols-[auto_minmax(0,1fr)]",
           framed ? "overflow-hidden rounded-md border" : "gap-x-4 gap-y-1",
         )}
@@ -128,7 +128,7 @@ function FieldRow({
   const term = (
     <dt
       className={cn(
-        "max-w-48 break-words text-muted-foreground",
+        "min-w-0 max-w-48 break-words wrap-anywhere text-muted-foreground",
         framed && "bg-muted/30 px-2.5 py-1",
       )}
       title={title}
@@ -136,7 +136,9 @@ function FieldRow({
       {label}
     </dt>
   );
-  const detail = <dd className={cn("min-w-0 break-words", framed && "px-2.5 py-1")}>{children}</dd>;
+  const detail = (
+    <dd className={cn("min-w-0 break-words wrap-anywhere", framed && "px-2.5 py-1")}>{children}</dd>
+  );
   if (!framed) {
     return (
       <>
@@ -159,7 +161,7 @@ function StringValue({ text, fieldKey }: { text: string; fieldKey?: string }) {
   if (text.includes("\n") || text.length > INLINE_STRING_MAX_CHARS) {
     if (isProseText(text, fieldKey)) return <ProseValue text={text} />;
     return (
-      <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-md border bg-muted/30 px-2.5 py-1.5 font-mono text-sm">
+      <pre className="max-h-60 max-w-full min-w-0 overflow-auto whitespace-pre-wrap break-words wrap-anywhere rounded-md border bg-muted/30 px-2.5 py-1.5 font-mono text-sm">
         {text}
       </pre>
     );
@@ -186,7 +188,7 @@ function StringValue({ text, fieldKey }: { text: string; fieldKey?: string }) {
   }
   // Ids, paths and other single tokens read better in the code face.
   const isToken = !/\s/.test(text) && /[\d/._:-]/.test(text);
-  return isToken ? <span className="font-mono">{text}</span> : text;
+  return isToken ? <span className="wrap-anywhere font-mono">{text}</span> : text;
 }
 
 /** Long text written for people, as markdown in the interface font. */
@@ -217,11 +219,15 @@ function ListValue({
     );
   if (isChipList) {
     return (
-      <span className="flex flex-wrap gap-1">
+      <span className="flex w-full min-w-0 max-w-full flex-wrap gap-1">
         {items.map((item, index) => (
           // Values can repeat and the list never reorders, so the index is the key.
-          // eslint-disable-next-line react/no-array-index-key
-          <Badge key={index} variant="outline" className="font-normal text-sm">
+          <Badge
+            // eslint-disable-next-line react/no-array-index-key
+            key={index}
+            variant="outline"
+            className="h-auto max-w-full min-w-0 shrink whitespace-normal wrap-anywhere font-normal text-sm"
+          >
             {String(item)}
           </Badge>
         ))}

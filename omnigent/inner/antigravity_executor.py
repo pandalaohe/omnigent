@@ -51,10 +51,8 @@ from dataclasses import dataclass, field
 from types import ModuleType
 from typing import Any, TypeAlias
 
-from omnigent.inner.sdk_context_inventory import SdkContextSource
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
 from omnigent.spec.types import RetryPolicy
-from omnigent.startup_protocol import ContextEvidenceV2, ContextKeyV2
 
 from .executor import (
     Executor,
@@ -310,7 +308,6 @@ class _AntigravitySessionState:
         consumer suppresses a trailing :class:`TurnComplete` after cancel.
     """
 
-    context_key: ContextKeyV2 | None = None
     retired: bool = False
     agent: SDKAgent = None
     conversation: SDKConversation = None
@@ -358,24 +355,12 @@ class AntigravityExecutor(Executor):
         self._location = location
         self._retry_policy = retry_policy if retry_policy is not None else RetryPolicy()
         self._session_states: dict[str, _AntigravitySessionState] = {}
-        self._context_source = SdkContextSource(
-            lambda: {
-                state.context_key
-                for state in self._session_states.values()
-                if state.context_key is not None and state.agent is not None
-            }
-        )
         # Set by the harness ExecutorAdapter when unset; the SDK tools route
         # invocations through this to reach Omnigent's tools under policy.
         self._tool_executor: ToolExecutor | None = None
 
     def supports_streaming(self) -> bool:
         return True
-
-    async def prepare_context_inventory_v2(
-        self, session_id: str, read_id: str, *, timeout_s: float = 5.0
-    ) -> Callable[[], ContextEvidenceV2]:
-        return await self._context_source.prepare(session_id, read_id, timeout_s=timeout_s)
 
     def supports_tool_calling(self) -> bool:
         return True
@@ -427,13 +412,8 @@ class AntigravityExecutor(Executor):
         state = self._session_states.pop(session_key, None)
         if state is not None:
             state.retired = True
-            key, state.context_key = state.context_key, None
-            self._context_source.mark(key, "closing")
-            try:
-                if state.agent is not None:
-                    await self._close_agent(state.agent)
-            finally:
-                self._context_source.mark(key, "unknown")
+            if state.agent is not None:
+                await self._close_agent(state.agent)
 
     async def close(self) -> None:
         """Close every live SDK agent and clear all session state."""
@@ -475,7 +455,6 @@ class AntigravityExecutor(Executor):
         if state is None or state.conversation is None:
             return False
         state.interrupt_requested = True
-        self._context_source.mark(state.context_key, "unknown")
         with contextlib.suppress(Exception):
             await state.conversation.cancel()
         # Drop the cached signature (not the agent itself — _ensure_agent needs
@@ -828,43 +807,26 @@ class AntigravityExecutor(Executor):
             return state, False
 
         if state.agent is not None:
-            old_key = state.context_key
-            self._context_source.mark(old_key, "closing")
-            try:
-                await self._close_agent(state.agent)
-            finally:
-                self._context_source.mark(old_key, "unknown")
-            if (
-                state.retired
-                or state.context_key != old_key
-                or (self._session_states.get(session_key) is not state)
-            ):
+            await self._close_agent(state.agent)
+            if state.retired or (self._session_states.get(session_key) is not state):
                 raise RuntimeError("Antigravity state retired during rebuild")
             state.agent = None
             state.conversation = None
 
-        key = self._context_source.begin((session_key,))
-        state.context_key = key
         agent = None
         try:
             agent = await self._open_agent(
                 state, model=model, system_prompt=system_prompt, tools=tools
             )
-            if (
-                state.retired
-                or state.context_key != key
-                or (self._session_states.get(session_key) is not state)
-            ):
+            if state.retired or (self._session_states.get(session_key) is not state):
                 raise RuntimeError("Antigravity state retired during startup")
             conversation = agent.conversation
         except BaseException:
-            self._context_source.mark(key, "closing")
             try:
                 if agent is not None:
                     await self._close_agent(agent)
             finally:
-                self._context_source.mark(key, "unknown")
-                if state.context_key == key and self._session_states.get(session_key) is state:
+                if not state.retired and self._session_states.get(session_key) is state:
                     state.agent = state.conversation = None
                     if registered_new:
                         self._session_states.pop(session_key)
@@ -872,7 +834,6 @@ class AntigravityExecutor(Executor):
         state.agent = agent
         state.conversation = conversation
         state.agent_signature = signature
-        self._context_source.mark(key, "live")
         return state, True
 
     async def _open_agent(

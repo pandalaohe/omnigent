@@ -5,7 +5,6 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { showToast } from "@/components/ui/toast";
-import { boardExitProps } from "@/lib/boardFrame";
 import { Link } from "@/lib/routing";
 import { boardSessionLink } from "./TaskBoardActions";
 import type { BoardTask } from "./taskBoardData";
@@ -663,7 +662,6 @@ export function TaskBoardProjectDigest({
                           )}
                           {card.status === "needs_you" && card.current_sessions[0] && (
                             <Link
-                              {...boardExitProps()}
                               className="tb-ov-btn"
                               to={boardSessionLink(card.current_sessions[0])}
                             >

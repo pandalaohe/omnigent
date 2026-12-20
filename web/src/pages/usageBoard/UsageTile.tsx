@@ -1,5 +1,3 @@
-import { StatusBadge, StatusDetails } from "@/components/StatusBlock";
-import { retryMetric } from "./UsageStatus";
 // One account on the board: its rings, the window name inside each, the
 // countdown under it, and the renewal in the footer. The whole tile is the way
 // into the account's detail page — on a phone a tap anywhere on it goes
@@ -14,7 +12,7 @@ import {
   ReceiptIcon,
   TriangleAlertIcon,
 } from "lucide-react";
-import { usageAccountDetailPath, useBoardPath } from "@/lib/boardFrame";
+import { usageAccountDetailPath, useBoardPath } from "./usageBoardLinks";
 import { Link } from "@/lib/routing";
 import type { ReactNode } from "react";
 
@@ -28,16 +26,17 @@ import {
   isStale,
   neverRead,
   pickGroups,
+  stitchedCardPoolSummary,
+  type MergedPoolEntry,
   type UsageWindowGroup,
 } from "./usageBoardSelect";
 import {
   formatAge,
-  formatFullDate,
-  formatRingPercent,
+  formatRingIntegerPercent,
+  formatShortMonthDay,
   formatTileAmount,
-  splitPercentReading,
   formatTimeLeft,
-  quotaSourceRejectionLabel,
+  formatUsageValue,
   windowName,
   stateTone,
 } from "./usageBoardFormat";
@@ -50,7 +49,8 @@ import { UsageBalances } from "./UsageBalances";
 import { t } from "./usageText";
 import { UsageName } from "./UsageName";
 import { UsageAccountMoney } from "./UsageAccountMoney";
-import { usePricingBaseline, accountCostClass } from "./usagePricingData";
+import type { AccountMoney } from "./usageAnalysisData";
+import { usePricingBaseline, accountCostClass, type CostClass } from "./usagePricingData";
 import { usePoolArrangementDrag } from "./usePoolArrangementDrag";
 
 /** Renewal urgency, as the footer colours it: late, or within three days. */
@@ -60,6 +60,9 @@ function renewalTone(days: number): "crit" | "warn" | undefined {
 
 interface UsageTileProps {
   account: UsageAccountView;
+  displayName?: string;
+  mergedPools?: MergedPoolEntry[] | null;
+  boardWindows?: Record<string, string>;
   pinnedWindowId: string | undefined;
   /** The renewal the footer counts down to; the provider's wins. */
   renewal: { at: number; official: boolean } | null;
@@ -68,30 +71,100 @@ interface UsageTileProps {
   arrangement?: { bandId: string; back: boolean; forward: boolean };
   selected?: boolean;
   onOpen: () => void;
+  onOpenAccount?: (accountId: string, group?: string) => void;
   onOpenGroup?: (group: string) => void;
   onMove?: (direction: -1 | 1) => void;
   shownModel?: string;
   floorControl?: ReactNode;
   amount?: UsageAmount;
   attention?: UsageAttention;
+  amountsMap?: Map<string, UsageAmount>;
+  attentionMap?: Map<string, UsageAttention>;
   tokens?: boolean;
+  boardAccountClasses?: Record<string, CostClass | null>;
+  boardAccountMoney?: Record<string, AccountMoney>;
+  boardSummaryPending?: boolean;
+  boardSummaryReady?: boolean;
+  boardMoneyReady?: boolean;
+  allAccountsById?: Map<string, UsageAccountView>;
+}
+
+function sumNullable(values: (number | null | undefined)[]): number | null {
+  const nums = values.filter(
+    (val): val is number => typeof val === "number" && Number.isFinite(val),
+  );
+  return nums.length > 0 ? nums.reduce((sum, val) => sum + val, 0) : null;
+}
+
+function combineMergedAmounts(items: UsageAmount[]): UsageAmount {
+  const first = items[0];
+  const lastAtValues = items
+    .map((item) => item.totals.last_at)
+    .filter((val): val is number => typeof val === "number" && Number.isFinite(val));
+  const countedFromValues = items.map((item) => item.span.counted_from);
+  return {
+    span: {
+      requested_from: Math.min(...items.map((item) => item.span.requested_from)),
+      counted_from: Math.min(...countedFromValues),
+      until: Math.max(...items.map((item) => item.span.until)),
+      approx: items.some((item) => item.span.approx),
+    },
+    mark: items.some((item) => item.mark === "~") ? "~" : first.mark,
+    totals: {
+      last_at: lastAtValues.length > 0 ? Math.max(...lastAtValues) : null,
+      partial_rows: items.reduce((sum, item) => sum + (item.totals.partial_rows ?? 0), 0),
+      cost_usd: sumNullable(items.map((item) => item.totals.cost_usd)),
+      counted_cost_usd: items.reduce((sum, item) => sum + item.totals.counted_cost_usd, 0),
+      tokens: sumNullable(items.map((item) => item.totals.tokens)),
+      unpriced: items.reduce((sum, item) => sum + item.totals.unpriced, 0),
+      per_million: null,
+      covered_cost_usd: items.reduce((sum, item) => sum + item.totals.covered_cost_usd, 0),
+      covered_tokens: items.reduce((sum, item) => sum + item.totals.covered_tokens, 0),
+      cost_coverage_pct: null,
+      tokens_complete: items.every((item) => item.totals.tokens_complete),
+      requests: sumNullable(items.map((item) => item.totals.requests)),
+      failed: sumNullable(items.map((item) => item.totals.failed)),
+      failure_pct: null,
+      reasons: {},
+    },
+    series: [],
+  };
+}
+
+function pickStrongestAttention(items: (UsageAttention | undefined)[]): UsageAttention | undefined {
+  return (
+    items.find((item) => item?.severity === "critical") ??
+    items.find((item) => item?.severity === "warning")
+  );
 }
 
 export function UsageTile({
   account,
+  displayName,
+  mergedPools,
+  boardWindows,
   pinnedWindowId,
   renewal,
   density,
   arrangement,
   selected,
   onOpen,
+  onOpenAccount,
   onOpenGroup,
   onMove,
   shownModel,
   floorControl,
   amount,
   attention,
+  amountsMap,
+  attentionMap,
   tokens = false,
+  boardAccountClasses,
+  boardAccountMoney,
+  boardSummaryPending = false,
+  boardSummaryReady = false,
+  boardMoneyReady = false,
+  allAccountsById,
 }: UsageTileProps) {
   const boardPath = useBoardPath();
   const arrange = arrangement !== undefined;
@@ -100,8 +173,18 @@ export function UsageTile({
     arrange,
   );
 
-  const pricing = usePricingBaseline();
-  const free = pricing.data ? accountCostClass(pricing.data, account.id) === "free" : false;
+  const pricing = usePricingBaseline(!boardSummaryPending && !boardSummaryReady);
+  const isAccountFree = (targetId: string) =>
+    boardSummaryReady
+      ? boardAccountClasses?.[targetId] === "free"
+      : pricing.data
+        ? accountCostClass(pricing.data, targetId) === "free"
+        : false;
+  const stitched = stitchedCardPoolSummary(account, allAccountsById);
+  const activePools = !stitched && mergedPools && mergedPools.length > 1 ? mergedPools : null;
+  const free = activePools
+    ? activePools.every((poolEntry) => isAccountFree(poolEntry.account.id))
+    : isAccountFree(account.id);
   const stale = isStale(account);
   const empty = neverRead(account);
   const stopped = Boolean(account.mark?.provider_refusal) && account.state === "stopped";
@@ -109,20 +192,131 @@ export function UsageTile({
   const picks = pickGroups(account, pinnedWindowId);
   const renewDays = renewal ? daysUntil(renewal.at) : null;
 
-  const name = account.display_name;
-  const plan = account.plan ?? "";
+  const effectiveAttention = activePools
+    ? (pickStrongestAttention(
+        activePools.map((poolEntry) => attentionMap?.get(poolEntry.account.id)),
+      ) ?? attention)
+    : attention;
+  const mergedAmounts = activePools
+    ? activePools
+        .map((poolEntry) => amountsMap?.get(poolEntry.account.id))
+        .filter((item): item is UsageAmount => item !== undefined)
+    : [];
+  const effectiveAmount = activePools
+    ? mergedAmounts.length === 0
+      ? amount
+      : mergedAmounts.length === 1
+        ? mergedAmounts[0]
+        : combineMergedAmounts(mergedAmounts)
+    : amount;
+
+  const readingAccount = activePools
+    ? (activePools.find((poolEntry) => poolEntry.stale)?.account ??
+      activePools.find((poolEntry) => poolEntry.empty)?.account ??
+      account)
+    : account;
+  const markAccount = activePools
+    ? (activePools.find((poolEntry) => poolEntry.account.mark)?.account ?? account)
+    : account;
+  const poolViews = activePools
+    ? activePools.map((poolEntry) => {
+        const poolPinnedId =
+          boardWindows?.[poolEntry.account.id] ??
+          (poolEntry.account.id === account.id ? pinnedWindowId : undefined);
+        const poolPick = pickGroups(poolEntry.account, poolPinnedId)[0] ?? {
+          group: { key: "", tag: null, windows: [] },
+          window: null,
+          pinned: false,
+        };
+        const poolMain = poolPick.pinned
+          ? poolPick.window
+          : (poolPick.group.windows.at(-1) ?? null);
+        const poolTone =
+          poolEntry.stale || poolEntry.empty || !poolMain ? "mute" : stateTone(poolMain.state);
+        const poolStopped =
+          Boolean(poolEntry.account.mark?.provider_refusal) &&
+          poolEntry.account.state === "stopped";
+        return {
+          entry: poolEntry,
+          poolPinnedId,
+          poolPick,
+          poolMain,
+          poolTone,
+          poolStopped,
+        };
+      })
+    : null;
+  const anyStopped = poolViews ? poolViews.some((poolView) => poolView.poolStopped) : stopped;
+  const mergedIdsAttr = activePools
+    ? activePools.map((poolEntry) => poolEntry.account.id).join(",")
+    : undefined;
+
+  const name = activePools ? (displayName ?? account.display_name) : account.display_name;
+  const plan = activePools
+    ? (activePools.find((poolEntry) => poolEntry.account.plan)?.account.plan ?? "")
+    : (account.plan ?? "");
+  const planDisplay =
+    stitched && stitched.extraCount > 0
+      ? plan
+        ? `${plan} +${stitched.extraCount}`
+        : `+${stitched.extraCount}`
+      : plan;
+  const attentionTone =
+    effectiveAttention?.severity === "critical"
+      ? "crit"
+      : effectiveAttention?.severity === "warning"
+        ? "warn"
+        : undefined;
 
   function activate() {
     onOpen();
   }
 
   if (density === "mini") {
+    const toneRank: Record<string, number> = { mute: 0, ok: 1, warn: 2, crit: 3 };
+    const worstPool = poolViews
+      ? poolViews.reduce((worst, candidate) => {
+          const worstRank = toneRank[worst.poolStopped ? "crit" : worst.poolTone] ?? 0;
+          const candRank = toneRank[candidate.poolStopped ? "crit" : candidate.poolTone] ?? 0;
+          if (candRank !== worstRank) return candRank > worstRank ? candidate : worst;
+          return (candidate.poolMain?.percent_used ?? -1) > (worst.poolMain?.percent_used ?? -1)
+            ? candidate
+            : worst;
+        })
+      : null;
     const first = picks[0];
+    const miniWindow = stitched
+      ? stitched.leadWindow
+      : worstPool
+        ? worstPool.poolMain
+        : (first?.window ?? null);
+    const miniStale = worstPool ? worstPool.entry.stale || worstPool.entry.empty : stale || empty;
+    const worstMergedRank = worstPool
+      ? (toneRank[worstPool.poolStopped ? "crit" : worstPool.poolTone] ?? 0)
+      : 0;
+    const miniTone = poolViews
+      ? anyStopped || attentionTone === "crit" || worstMergedRank === 3
+        ? "crit"
+        : attentionTone === "warn" || worstMergedRank === 2
+          ? "warn"
+          : undefined
+      : stopped || attentionTone === "crit" || tone === "crit"
+        ? "crit"
+        : attentionTone === "warn" || tone === "warn"
+          ? "warn"
+          : undefined;
+    const miniHasWindow = poolViews
+      ? poolViews.some((poolView) => poolView.poolMain !== null) ||
+        !poolViews.some((poolView) => poolView.entry.account.balances?.length)
+      : Boolean(account.windows.length || stitched || !account.balances?.length);
+    const miniAriaLabel = poolViews
+      ? mergedTileLabel(name, poolViews)
+      : tileLabel(account, picks, stale);
     return (
       <div
         role="link"
         tabIndex={0}
-        aria-label={tileLabel(account, picks, stale)}
+        aria-label={miniAriaLabel}
         onClick={(event) => {
           if (!(event.target as HTMLElement).closest("details")) activate();
         }}
@@ -136,74 +330,117 @@ export function UsageTile({
           }
         }}
         className="usage-mini flex flex-wrap min-h-[54px] min-w-0 cursor-pointer items-center gap-2"
-        data-tone={tone === "warn" || tone === "crit" ? tone : undefined}
+        data-tone={miniTone}
         data-testid="usage-tile"
         data-account={account.id}
+        data-merged-accounts={mergedIdsAttr}
       >
-        {!account.windows.length && account.balances?.length ? null : (
-          <UsageRing window={first?.window ?? null} stale={stale || empty} size={54} />
-        )}
+        {!miniHasWindow ? null : <UsageRing window={miniWindow} stale={miniStale} size={48} />}
         <div className="flex min-w-0 flex-1 flex-col gap-0.5 leading-tight">
           <UsageName className="usage-mini-name">{name}</UsageName>
-          {plan ? <UsageName className="usage-caption">{plan}</UsageName> : null}
+          {planDisplay ? <UsageName className="usage-caption">{planDisplay}</UsageName> : null}
           {shownModel && <UsageName className="usage-caption">{shownModel}</UsageName>}
+          {stitched ? (
+            <span className="usage-caption tabular-nums">
+              {t("stitchedCardTotalLeft", {
+                remaining: formatUsageValue(stitched.totalRemaining, stitched.unit),
+                limit: formatUsageValue(stitched.totalLimit, stitched.unit),
+              })}
+            </span>
+          ) : null}
           <UsageBalances account={account} compact />
-          {(amount?.totals.partial_rows ?? 0) > 0 ? (
+          {(effectiveAmount?.totals.partial_rows ?? 0) > 0 ? (
             <span className="usage-caption">{t("incomplete")}</span>
           ) : null}
         </div>
         {floorControl}
-        <UsageErrorMark account={account} />
+        <UsageErrorMark account={markAccount} />
         <div className="flex shrink-0 flex-col items-end leading-tight">
-          {amount &&
+          {effectiveAmount &&
           (tokens || !free) &&
           (tokens
-            ? amount.totals.tokens !== null
-            : amount.totals.cost_usd !== null || amount.totals.unpriced > 0) ? (
+            ? effectiveAmount.totals.tokens !== null
+            : effectiveAmount.totals.cost_usd !== null || effectiveAmount.totals.unpriced > 0) ? (
             <span className="usage-caption">
-              <UsageAmountFigure amount={amount} tokens={tokens} />
+              <UsageAmountFigure amount={effectiveAmount} tokens={tokens} />
             </span>
           ) : null}
-          {first?.window && first.window.percent_used !== null ? (
+          {miniWindow && miniWindow.percent_used !== null ? (
             <>
               <span
                 className="usage-mini-percent"
-                data-tone={stale || empty ? "mute" : stateTone(first.window.state)}
+                data-tone={
+                  stitched && stitched.usableCount === 0
+                    ? "crit"
+                    : miniStale
+                      ? "mute"
+                      : stateTone(miniWindow.state)
+                }
               >
-                {splitPercentReading(formatRingPercent(first.window.percent_used)).map(
-                  (part, index) =>
-                    index ? (
-                      <span key="decimals" className="usage-unit-mark">{`${part}%`}</span>
-                    ) : (
-                      part
-                    ),
-                )}
+                {formatRingIntegerPercent(miniWindow.percent_used)}
+                <span className="usage-unit-mark">%</span>
               </span>
-              <span className={cn("usage-countdown", stale && "text-muted-foreground")}>
-                {formatTimeLeft(first.window.time_left_s)}
+              <span className={cn("usage-countdown", miniStale && "text-muted-foreground")}>
+                {formatTimeLeft(miniWindow.time_left_s)}
               </span>
             </>
-          ) : first?.window?.used_value !== null && first?.window ? (
+          ) : miniWindow?.used_value !== null && miniWindow ? (
             <span className="usage-countdown">
-              {formatTileAmount(first.window.used_value, first.window.unit)}
+              {formatTileAmount(miniWindow.used_value, miniWindow.unit)}
             </span>
           ) : null}
         </div>
-        {stale || account.quota_source_rejection ? <ReadingButton account={account} /> : null}
+        {isStale(readingAccount) ? <ReadingButton account={readingAccount} /> : null}
       </div>
     );
   }
 
-  const balanceGroups = account.balances ?? [];
-  const wideBoxes = picks.length + balanceGroups.length > 1;
+  const balanceEntries = activePools
+    ? activePools.flatMap((poolEntry) =>
+        (poolEntry.account.balances ?? []).map((balance) => ({
+          account: poolEntry.account,
+          balance,
+        })),
+      )
+    : (account.balances ?? []).map((balance) => ({ account, balance }));
+  const unitGroups = poolViews ? poolViews.length : stitched ? 1 : picks.length;
+  const wideBoxes = unitGroups + balanceEntries.length > 1;
   const mainOf = (pick: (typeof picks)[number]) =>
     pick.pinned ? pick.window : (pick.group.windows.at(-1) ?? null);
-  const firstMain = picks[0] ? mainOf(picks[0]) : null;
+  const firstMain = stitched ? stitched.leadWindow : picks[0] ? mainOf(picks[0]) : null;
   const displayTone = (window: typeof firstMain) =>
     stale || empty || !window ? "mute" : stateTone(window.state);
-  const units = Math.max(1, picks.length + balanceGroups.length);
-  const tones = picks.map((pick) => displayTone(mainOf(pick)));
-  const alert = tones.includes("crit") ? "crit" : tones.includes("warn") ? "warn" : null;
+  const units = Math.max(1, unitGroups + balanceEntries.length);
+  const tones = poolViews
+    ? poolViews.map((poolView) => (poolView.poolStopped ? "crit" : poolView.poolTone))
+    : stitched
+      ? [displayTone(stitched.leadWindow)]
+      : picks.map((pick) => displayTone(mainOf(pick)));
+  const alert =
+    anyStopped || (stitched && stitched.usableCount === 0) || tones.includes("crit")
+      ? "crit"
+      : tones.includes("warn")
+        ? "warn"
+        : null;
+  const baseTileTone = anyStopped
+    ? "crit"
+    : stitched
+      ? stitched.usableCount === 0
+        ? "crit"
+        : displayTone(stitched.leadWindow)
+      : !wideBoxes
+        ? displayTone(firstMain)
+        : undefined;
+  const tileTone =
+    baseTileTone === "crit" || attentionTone === "crit"
+      ? "crit"
+      : baseTileTone === "warn" || attentionTone === "warn"
+        ? "warn"
+        : baseTileTone;
+  const moneyAccount = activePools
+    ? (activePools.find((poolEntry) => boardAccountMoney?.[poolEntry.account.id]?.cost_class)
+        ?.account ?? account)
+    : account;
   return (
     <article
       ref={drag.ref}
@@ -211,9 +448,10 @@ export function UsageTile({
       className={cn("usage-tile", wideBoxes && "usage-tile-wide")}
       data-drag-over={drag.over || undefined}
       data-span={Math.min(units, 2)}
-      data-tone={stopped ? "crit" : !wideBoxes ? displayTone(firstMain) : undefined}
+      data-tone={tileTone}
       data-testid="usage-tile"
       data-account={account.id}
+      data-merged-accounts={mergedIdsAttr}
       onClick={(event) => {
         if (!arrange && !(event.target as HTMLElement).closest("a, button, details")) activate();
       }}
@@ -236,105 +474,246 @@ export function UsageTile({
               aria-label={alert === "crit" ? t("tileAlertCrit") : t("tileAlertWarn")}
             />
           ) : null}
-          {!account.quota_source_rejection && <ReadingButton account={account} />}
-          <UsageErrorMark account={account} />
+          <ReadingButton account={readingAccount} />
+          <UsageErrorMark account={markAccount} />
         </span>
-        <UsageName className="usage-tile-plan">{plan || "\u00a0"}</UsageName>
+        <UsageName className="usage-tile-plan">{planDisplay || "\u00a0"}</UsageName>
       </div>
-      {account.quota_source_rejection && <ReadingButton account={account} />}
-      {attention?.reasons[0] ? (
-        <span className="usage-attention-label self-start" data-severity={attention.severity}>
-          {attentionLabel(attention.reasons[0])}
+      {effectiveAttention?.reasons[0] ? (
+        <span
+          className="usage-attention-label self-start"
+          data-severity={effectiveAttention.severity}
+        >
+          {attentionLabel(effectiveAttention.reasons[0])}
         </span>
       ) : null}
       <div className="usage-units">
-        {(picks.length
-          ? picks
-          : balanceGroups.length
-            ? []
-            : [{ group: { key: "", tag: null, windows: [] }, window: null, pinned: false }]
-        ).map(({ group, window, pinned }) => {
-          const main = mainOf({ group, window, pinned });
-          return (
-            <Link
-              key={group.key}
-              className={cn("usage-unit", wideBoxes && "usage-box")}
-              data-tone={wideBoxes ? displayTone(main) : undefined}
-              aria-label={`${name}${group.tag ? ` ${group.tag}` : ""}`}
-              aria-disabled={arrange || undefined}
-              tabIndex={arrange ? -1 : undefined}
-              to={boardPath(usageAccountDetailPath(account.id, group.key))}
-              onClick={(event) => {
-                if (arrange) return event.preventDefault();
-                if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-                event.preventDefault();
-                if (group.key && onOpenGroup) onOpenGroup(group.key);
-                else activate();
-              }}
-            >
-              {wideBoxes ? (
-                <UsageName className="usage-unit-tag">{group.tag || "\u00a0"}</UsageName>
-              ) : null}
-              <UsageTip
-                className="usage-ring-trigger"
-                model={
-                  main
-                    ? windowTip(account, main, group.tag, {
-                        pinned,
-                        stale: stale || empty,
-                        auto: !pinnedWindowId || pinnedWindowId === "auto",
-                      })
-                    : readingTip(account)
-                }
-              >
-                <UsageRing window={main} stale={stale || empty} size={96} />
-              </UsageTip>
-              <span className={cn("usage-countdown", stale && "text-muted-foreground")}>
-                {main ? formatTimeLeft(main.time_left_s) || "—" : t("notReported")}
-              </span>
-              {pinned ? (
-                <UsageName className="usage-tile-plan">
-                  {`${t("pinned")} ${main ? windowName(main) : ""}`}
-                </UsageName>
-              ) : null}
-              {!pinned ? (
-                <div className="usage-satellites">
-                  {group.windows
-                    .filter((item) => item !== main)
-                    .map((item) => (
-                      <div
-                        key={item.id}
-                        className="usage-satellite"
-                        data-stale={stale || empty || undefined}
-                      >
-                        <UsageRing
-                          window={item}
-                          stale={stale || empty}
-                          size={16}
-                          showName={false}
-                        />
-                        <UsageName>{windowName(item)}</UsageName>
-                        <span>{formatTimeLeft(item.time_left_s)}</span>
-                        <b data-tone={stale || empty ? undefined : stateTone(item.state)}>
-                          {item.percent_used === null ? (
-                            "—"
-                          ) : (
-                            <>
-                              {formatRingPercent(item.percent_used)}
-                              <span className="usage-unit-mark">%</span>
-                            </>
-                          )}
-                        </b>
-                      </div>
-                    ))}
-                </div>
-              ) : null}
-            </Link>
-          );
-        })}
-        {balanceGroups.map((balance) => (
+        {stitched ? (
           <Link
-            key={`balance:${balance.id}`}
+            className={cn("usage-unit usage-unit-stitched", wideBoxes && "usage-box")}
+            data-tone={
+              wideBoxes
+                ? stitched.usableCount === 0
+                  ? "crit"
+                  : displayTone(stitched.leadWindow)
+                : undefined
+            }
+            aria-label={name}
+            aria-disabled={arrange || undefined}
+            tabIndex={arrange ? -1 : undefined}
+            to={boardPath(usageAccountDetailPath(account.id))}
+            onClick={(event) => {
+              if (arrange) return event.preventDefault();
+              if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+              event.preventDefault();
+              activate();
+            }}
+          >
+            <UsageTip
+              className="usage-ring-trigger"
+              model={windowTip(account, stitched.leadWindow, null, {
+                pinned: false,
+                stale: stale || empty,
+                auto: true,
+              })}
+            >
+              <UsageRing window={stitched.leadWindow} stale={stale || empty} size={96} />
+            </UsageTip>
+            <span className={cn("usage-countdown", stale && "text-muted-foreground")}>
+              {formatTimeLeft(stitched.leadWindow.time_left_s) || "—"}
+            </span>
+            <div className="usage-stitched-cards" data-testid="usage-stitched-cards">
+              {stitched.cards.map((card) => (
+                <div
+                  key={card.id}
+                  className="usage-stitched-row"
+                  data-lead={card.isLead || undefined}
+                  data-exhausted={card.exhausted || undefined}
+                >
+                  <span className="usage-stitched-name" title={card.label}>
+                    {card.isLead ? `● ${card.label}` : card.label}
+                  </span>
+                  <span className="usage-stitched-rem tabular-nums">
+                    {formatUsageValue(card.remaining, card.unit)}
+                  </span>
+                </div>
+              ))}
+              <div className="usage-stitched-total tabular-nums">
+                {t("stitchedCardTotalLeft", {
+                  remaining: formatUsageValue(stitched.totalRemaining, stitched.unit),
+                  limit: formatUsageValue(stitched.totalLimit, stitched.unit),
+                })}
+              </div>
+            </div>
+          </Link>
+        ) : poolViews ? (
+          poolViews.map((poolView) => {
+            const sub = poolView.entry.account;
+            const subStale = poolView.entry.stale || poolView.entry.empty;
+            const subMain = poolView.poolMain;
+            const subGroup = poolView.poolPick.group;
+            return (
+              <Link
+                key={sub.id}
+                className={cn("usage-unit", wideBoxes && "usage-box")}
+                data-tone={poolView.poolStopped ? "crit" : poolView.poolTone}
+                data-pool-account={sub.id}
+                aria-label={`${name} ${poolView.entry.tag}`}
+                aria-disabled={arrange || undefined}
+                tabIndex={arrange ? -1 : undefined}
+                to={boardPath(usageAccountDetailPath(sub.id))}
+                onClick={(event) => {
+                  if (arrange) return event.preventDefault();
+                  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                  event.preventDefault();
+                  if (onOpenAccount) onOpenAccount(sub.id);
+                  else activate();
+                }}
+              >
+                <UsageName className="usage-unit-tag">{poolView.entry.tag}</UsageName>
+                <UsageTip
+                  className="usage-ring-trigger"
+                  model={
+                    subMain
+                      ? windowTip(sub, subMain, poolView.entry.tag, {
+                          pinned: poolView.poolPick.pinned,
+                          stale: subStale,
+                          auto: !poolView.poolPinnedId || poolView.poolPinnedId === "auto",
+                        })
+                      : readingTip(sub)
+                  }
+                >
+                  <UsageRing window={subMain} stale={subStale} size={96} />
+                </UsageTip>
+                <span
+                  className={cn("usage-countdown", poolView.entry.stale && "text-muted-foreground")}
+                >
+                  {subMain ? formatTimeLeft(subMain.time_left_s) || "—" : t("notReported")}
+                </span>
+                {poolView.poolPick.pinned ? (
+                  <UsageName className="usage-tile-plan">
+                    {`${t("pinned")} ${subMain ? windowName(subMain) : ""}`}
+                  </UsageName>
+                ) : null}
+                {!poolView.poolPick.pinned ? (
+                  <div className="usage-satellites">
+                    {subGroup.windows
+                      .filter((item) => item !== subMain)
+                      .map((item) => (
+                        <div
+                          key={item.id}
+                          className="usage-satellite"
+                          data-stale={subStale || undefined}
+                        >
+                          <UsageRing window={item} stale={subStale} size={16} showName={false} />
+                          <UsageName>{windowName(item)}</UsageName>
+                          <span>{formatTimeLeft(item.time_left_s)}</span>
+                          <b data-tone={subStale ? undefined : stateTone(item.state)}>
+                            {item.percent_used === null ? (
+                              "—"
+                            ) : (
+                              <>
+                                {formatRingIntegerPercent(item.percent_used)}
+                                <span className="usage-unit-mark">%</span>
+                              </>
+                            )}
+                          </b>
+                        </div>
+                      ))}
+                  </div>
+                ) : null}
+              </Link>
+            );
+          })
+        ) : (
+          (picks.length
+            ? picks
+            : balanceEntries.length
+              ? []
+              : [{ group: { key: "", tag: null, windows: [] }, window: null, pinned: false }]
+          ).map(({ group, window, pinned }) => {
+            const main = mainOf({ group, window, pinned });
+            return (
+              <Link
+                key={group.key}
+                className={cn("usage-unit", wideBoxes && "usage-box")}
+                data-tone={wideBoxes ? displayTone(main) : undefined}
+                aria-label={`${name}${group.tag ? ` ${group.tag}` : ""}`}
+                aria-disabled={arrange || undefined}
+                tabIndex={arrange ? -1 : undefined}
+                to={boardPath(usageAccountDetailPath(account.id, group.key))}
+                onClick={(event) => {
+                  if (arrange) return event.preventDefault();
+                  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                  event.preventDefault();
+                  if (group.key && onOpenGroup) onOpenGroup(group.key);
+                  else activate();
+                }}
+              >
+                {wideBoxes ? (
+                  <UsageName className="usage-unit-tag">{group.tag || "\u00a0"}</UsageName>
+                ) : null}
+                <UsageTip
+                  className="usage-ring-trigger"
+                  model={
+                    main
+                      ? windowTip(account, main, group.tag, {
+                          pinned,
+                          stale: stale || empty,
+                          auto: !pinnedWindowId || pinnedWindowId === "auto",
+                        })
+                      : readingTip(account)
+                  }
+                >
+                  <UsageRing window={main} stale={stale || empty} size={96} />
+                </UsageTip>
+                <span className={cn("usage-countdown", stale && "text-muted-foreground")}>
+                  {main ? formatTimeLeft(main.time_left_s) || "—" : t("notReported")}
+                </span>
+                {pinned ? (
+                  <UsageName className="usage-tile-plan">
+                    {`${t("pinned")} ${main ? windowName(main) : ""}`}
+                  </UsageName>
+                ) : null}
+                {!pinned ? (
+                  <div className="usage-satellites">
+                    {group.windows
+                      .filter((item) => item !== main)
+                      .map((item) => (
+                        <div
+                          key={item.id}
+                          className="usage-satellite"
+                          data-stale={stale || empty || undefined}
+                        >
+                          <UsageRing
+                            window={item}
+                            stale={stale || empty}
+                            size={16}
+                            showName={false}
+                          />
+                          <UsageName>{windowName(item)}</UsageName>
+                          <span>{formatTimeLeft(item.time_left_s)}</span>
+                          <b data-tone={stale || empty ? undefined : stateTone(item.state)}>
+                            {item.percent_used === null ? (
+                              "—"
+                            ) : (
+                              <>
+                                {formatRingIntegerPercent(item.percent_used)}
+                                <span className="usage-unit-mark">%</span>
+                              </>
+                            )}
+                          </b>
+                        </div>
+                      ))}
+                  </div>
+                ) : null}
+              </Link>
+            );
+          })
+        )}
+        {balanceEntries.map(({ account: balAccount, balance }) => (
+          <Link
+            key={`balance:${balAccount.id}:${balance.id}`}
             className={cn("usage-unit", wideBoxes && "usage-box")}
             aria-label={`${name} ${balance.label ?? balance.group ?? t("balance")}`}
             aria-disabled={arrange || undefined}
@@ -343,10 +722,12 @@ export function UsageTile({
               if (arrange) return event.preventDefault();
               if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
               event.preventDefault();
-              if (onOpenGroup) onOpenGroup(balance.group ?? balance.id);
+              if (onOpenAccount && activePools)
+                onOpenAccount(balAccount.id, balance.group ?? balance.id);
+              else if (onOpenGroup) onOpenGroup(balance.group ?? balance.id);
               else activate();
             }}
-            to={boardPath(usageAccountDetailPath(account.id, balance.group ?? balance.id))}
+            to={boardPath(usageAccountDetailPath(balAccount.id, balance.group ?? balance.id))}
           >
             {wideBoxes ? (
               <UsageName className="usage-unit-tag">{balance.group || "\u00a0"}</UsageName>
@@ -354,7 +735,7 @@ export function UsageTile({
             <UsageBalances
               tile
               account={{
-                ...account,
+                ...balAccount,
                 // The box's tag already names a balance whose label repeats it.
                 balances: [
                   wideBoxes && balance.label === balance.group
@@ -366,10 +747,19 @@ export function UsageTile({
           </Link>
         ))}
       </div>
-      {(amount?.totals.partial_rows ?? 0) > 0 ? (
+      {(effectiveAmount?.totals.partial_rows ?? 0) > 0 ? (
         <p className="usage-caption text-center">{t("incomplete")}</p>
       ) : null}
-      {!arrange ? <UsageAccountMoney accountId={account.id} compact /> : null}
+      {!arrange ? (
+        <UsageAccountMoney
+          accountId={moneyAccount.id}
+          compact
+          providedMoney={boardAccountMoney?.[moneyAccount.id] ?? null}
+          useProvided={boardMoneyReady}
+          skipFetch={boardSummaryPending}
+          hideUnconfigured
+        />
+      ) : null}
       {arrange ? (
         <div className="usage-tile-footer">
           <button
@@ -408,7 +798,7 @@ export function UsageTile({
             <UsageTip model={renewalTip(renewal.at, renewal.official)}>
               <span className="usage-renewal">
                 <CalendarClockIcon className="size-3.5" aria-hidden="true" />
-                <b data-tone={renewalTone(renewDays)}>{renewDays}d</b>
+                <b data-tone={renewalTone(renewDays)}>{formatShortMonthDay(renewal.at)}</b>
               </span>
             </UsageTip>
           ) : (
@@ -420,8 +810,8 @@ export function UsageTile({
             <span className="usage-period" aria-label={t("periodCost")} title={t("periodCost")}>
               <ReceiptIcon className="size-3.5" aria-hidden="true" />
               <b>
-                {amount && amount.totals.cost_usd !== null ? (
-                  <UsageAmountFigure amount={amount} tokens={false} />
+                {effectiveAmount && effectiveAmount.totals.cost_usd !== null ? (
+                  <UsageAmountFigure amount={effectiveAmount} tokens={false} />
                 ) : (
                   "—"
                 )}
@@ -436,36 +826,41 @@ export function UsageTile({
 
 /** The state of the reading: how old it is when it is not current. */
 function ReadingButton({ account }: { account: UsageAccountView }) {
-  const rejection = account.quota_source_rejection;
-  if (rejection) {
-    const time = formatFullDate(rejection.last_valid_at);
-    return (
-      <div className="grid min-w-0 basis-full gap-1 text-xs wrap-anywhere">
-        <StatusBadge state="warn">{t("quotaSourceRejected")}</StatusBadge>
-        <span>{time ? t("quotaLastValidReading", { time }) : t("quotaNoValidReading")}</span>
-        {rejection.reason && (
-          <>
-            {retryMetric(rejection.reason).map(([label, value]) => (
-              <span key={label}>
-                {label} · {value}
-              </span>
-            ))}
-            <StatusDetails>{rejection.reason}</StatusDetails>
-          </>
-        )}
-      </div>
-    );
-  }
   if (account.freshness === "fresh") return null;
   const label =
-    account.age_s === null
+    account.age_s == null
       ? t("tileNotRead")
       : t("tileLastReadAgo", { age: formatAge(account.age_s) });
   return (
     <UsageTipButton model={readingTip(account)} label={label} className="shrink-0">
-      {account.age_s === null ? t("tileNotRead") : formatAge(account.age_s)}
+      {account.age_s == null ? t("tileNotRead") : formatAge(account.age_s)}
     </UsageTipButton>
   );
+}
+
+function mergedTileLabel(
+  displayTitle: string,
+  poolViews: { entry: MergedPoolEntry; poolMain: UsageAccountView["windows"][number] | null }[],
+): string {
+  const parts = poolViews.map((poolView) => {
+    const win = poolView.poolMain;
+    if (!win) return `${poolView.entry.tag} ${t("tileNoReading")}`;
+    if (win.percent_used !== null) {
+      return `${poolView.entry.tag} ${t("tileWindowUsedPercentLeft", {
+        window: windowName(win),
+        percent: Math.round(win.percent_used),
+        left: formatTimeLeft(win.time_left_s),
+      })}`;
+    }
+    return `${poolView.entry.tag} ${windowName(win)} ${win.used_value ?? ""}`;
+  });
+  return [
+    displayTitle,
+    ...parts,
+    poolViews.some((poolView) => poolView.entry.stale) ? t("tileReadingIsOld") : "",
+  ]
+    .filter(Boolean)
+    .join(". ");
 }
 
 function tileLabel(
@@ -473,8 +868,6 @@ function tileLabel(
   picks: { group: UsageWindowGroup; window: UsageAccountView["windows"][number] | null }[],
   stale: boolean,
 ): string {
-  const rejection = quotaSourceRejectionLabel(account);
-  if (rejection) return `${account.display_name}. ${rejection}`;
   const parts = picks.map(({ window }) => {
     if (!window) return t("tileNoReading");
     if (window.percent_used !== null) {

@@ -10,7 +10,6 @@ import logging
 import mimetypes
 import os
 import re
-import time
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
 from functools import partial
@@ -40,6 +39,14 @@ from omnigent.entities.session_resources import (
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import native_terminal_name
+from omnigent.inner.file_mutations import conflict_choice, invalid
+from omnigent.inner.file_transfer import (
+    MkdirRequest,
+    MoveCopyRequest,
+    mutation_body,
+    stream_upload,
+    upload_size,
+)
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_agent_name,
     native_coding_agent_for_harness,
@@ -273,80 +280,8 @@ def register_resource_routes(
 
     The keyword arguments are the runner app's shared session state and helpers.
     """
+    del process_manager
     from omnigent.runtime.filesystem_registry import detect_git_root
-
-    @app.get("/v1/startup/owner-inventory")
-    async def read_owner_inventory(
-        read_id: str = Query(min_length=1, max_length=128),
-    ) -> JSONResponse:
-        from omnigent.runner.resident_inventory import owner_registration_snapshot
-
-        snapshot = await owner_registration_snapshot(resource_registry, process_manager)
-        return JSONResponse({"read_id": read_id, **dataclasses.asdict(snapshot)})
-
-    @app.get("/v2/startup/context-inventory")
-    async def read_context_inventory_v2(
-        request: Request,
-        read_id: str = Query(min_length=1, max_length=128),
-        session_id: str = Query(min_length=1, max_length=256),
-    ) -> JSONResponse:
-        from omnigent.runner.resident_inventory import session_context_evidence_v2
-        from omnigent.startup_protocol import (
-            CONTEXT_INVENTORY_CONTRACT_HEADER,
-            CONTEXT_INVENTORY_V2,
-        )
-
-        if len(request.query_params.getlist("read_id")) != 1:
-            raise HTTPException(status_code=422, detail="exactly one read_id is required")
-        evidence = await session_context_evidence_v2(
-            session_id, read_id, process_manager=process_manager, resources=resource_registry
-        )
-        return JSONResponse(
-            evidence.model_dump(mode="json"),
-            headers={CONTEXT_INVENTORY_CONTRACT_HEADER: CONTEXT_INVENTORY_V2},
-        )
-
-    @app.get("/v2/startup/context-work-inventory", include_in_schema=False)
-    async def read_context_work_inventory_v2(
-        request: Request,
-        read_id: str = Query(min_length=1, max_length=128),
-        session_id: str = Query(min_length=1, max_length=256),
-    ) -> Response:
-        """Provisional runner-auth observation; never a host recovery command."""
-        from omnigent.runner.resident_inventory import session_context_work_evidence_v2
-        from omnigent.startup_protocol import (
-            CONTEXT_INVENTORY_CONTRACT_HEADER,
-            CONTEXT_INVENTORY_MAX_BYTES,
-            CONTEXT_WORK_INVENTORY_V2,
-        )
-
-        if any(len(request.query_params.getlist(key)) != 1 for key in ("read_id", "session_id")):
-            raise HTTPException(
-                status_code=422, detail="exactly one read_id and session_id required"
-            )
-        started = time.monotonic()
-        try:
-            async with asyncio.timeout(5.0):
-                evidence = await session_context_work_evidence_v2(
-                    session_id,
-                    read_id,
-                    process_manager=process_manager,
-                    resources=resource_registry,
-                )
-        except TimeoutError as exc:
-            raise HTTPException(status_code=503, detail="context work read timed out") from exc
-        payload = evidence.model_dump_json().encode()
-        if len(payload) > CONTEXT_INVENTORY_MAX_BYTES:
-            raise HTTPException(
-                status_code=413, detail="context work evidence exceeds byte budget"
-            )
-        if time.monotonic() - started > 5.0:
-            raise HTTPException(status_code=503, detail="context work read timed out")
-        return Response(
-            payload,
-            media_type="application/json",
-            headers={CONTEXT_INVENTORY_CONTRACT_HEADER: CONTEXT_WORK_INVENTORY_V2},
-        )
 
     async def _resolve_conversation_id(response_id: str) -> str | None:
         return _resp_to_conv.get(response_id)
@@ -2461,6 +2396,73 @@ def register_resource_routes(
         await filesystem_registry.record_tracked_change(
             relative_path, operation, session_id, lambda: _read_editor_text(fs, relative_path)
         )
+
+    async def _mutation_filesystem(
+        session_id: str, environment_id: str
+    ) -> CallerProcessFilesystem:
+        from omnigent.runner.environment_filesystem import CallerProcessFilesystem
+
+        agent_spec = await _require_os_env(session_id)
+        try:
+            env = resource_registry.resolve_environment(session_id, environment_id, agent_spec)
+        except ValueError as exc:
+            raise OmnigentError("Environment not found", code=ErrorCode.NOT_FOUND) from exc
+        return CallerProcessFilesystem(env)
+
+    @app.post(
+        "/v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem:{operation}"
+    )
+    async def mutate_environment_path(
+        request: Request,
+        session_id: str,
+        environment_id: str,
+        operation: Literal["mkdir", "move", "copy"],
+    ) -> dict[str, Any]:
+        if operation == "mkdir":
+            body = await mutation_body(request, MkdirRequest)
+        else:
+            body = await mutation_body(request, MoveCopyRequest)
+        fs = await _mutation_filesystem(session_id, environment_id)
+        return await fs.mutate(
+            {**body.model_dump(), "action": "rename" if operation == "move" else operation}
+        )
+
+    @app.post(
+        "/v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem-upload/{relative_path:path}"
+    )
+    async def upload_environment_file(
+        request: Request,
+        session_id: str,
+        environment_id: str,
+        relative_path: str,
+        on_conflict: str = "skip",
+    ) -> dict[str, Any]:
+        from omnigent.server.server_config import filesystem_attachment_upload_limit
+
+        limit = filesystem_attachment_upload_limit()
+        expected_size = upload_size(request, limit)
+        fs = await _mutation_filesystem(session_id, environment_id)
+        return await stream_upload(
+            request,
+            fs.mutate,
+            relative_path,
+            on_conflict=conflict_choice(on_conflict),
+            limit=limit,
+            expected_size=expected_size,
+        )
+
+    @app.post(
+        "/v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem-transfer"
+    )
+    async def environment_transfer_step(
+        request: Request, session_id: str, environment_id: str
+    ) -> dict[str, Any]:
+        """Internal runner relay for uploads and transfers over the buffered tunnel."""
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise invalid("Invalid transfer request")
+        fs = await _mutation_filesystem(session_id, environment_id)
+        return await fs.mutate(body)
 
     @app.put(
         "/v1/sessions/{session_id}/resources/environments"

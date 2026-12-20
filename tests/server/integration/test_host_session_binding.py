@@ -3158,10 +3158,14 @@ async def test_attach_refused_while_a_sandbox_is_already_starting(
     sandbox is already starting, and nothing about it changes. A launch that
     settled with a failure doesn't block the next attempt.
     """
+    from omnigent.server import session_live_state
+
     env = managed_session_env
     session_id = await _hostless_session(env, agent_name="attach-in-flight-agent")
     tracker = env.app.state.managed_launches
     tracker.begin(session_id)
+    # Finish the creation-time liveness write before checking for changes from the refusal.
+    await asyncio.wrap_future(session_live_state.submit("drain_test_writes", lambda: None))
     before = env.conv_store.get_conversation(session_id)
 
     resp = await env.client.post(f"/v1/sessions/{session_id}/managed-host", json={})

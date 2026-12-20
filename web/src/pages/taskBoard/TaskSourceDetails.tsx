@@ -10,7 +10,6 @@ import { isBlankDetailValue } from "./taskBoardPresentation";
 import { TaskBoardFoldText } from "./TaskBoardFoldText";
 import { Input } from "@/components/ui/input";
 import { Link } from "@/lib/routing";
-import { boardExitProps } from "@/lib/boardFrame";
 import { hostLabel } from "./boardTags";
 import { fetchFileState, FileStateError, type FileState } from "./taskFileState";
 
@@ -350,10 +349,7 @@ function FileCheckResult({
       <>
         <span role="status">{t("file.present")}</span>
         {sessionId ? (
-          <Link
-            {...boardExitProps()}
-            to={`/c/${encodeURIComponent(sessionId)}?${new URLSearchParams({ file: path })}`}
-          >
+          <Link to={`/c/${encodeURIComponent(sessionId)}?${new URLSearchParams({ file: path })}`}>
             {t("detail.openFileInPanel")}
           </Link>
         ) : (

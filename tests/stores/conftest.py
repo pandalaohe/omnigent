@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -44,8 +45,10 @@ def split_db_conversation_store(tmp_path: Path) -> SqlAlchemyConversationStore:
     :returns: A SqlAlchemyConversationStore with two separate SQLite databases
         (Omnigent DB + AP/conversations DB) to exercise split-DB routing.
     """
-    omnigent_uri = f"sqlite:///{tmp_path}/omnigent.db"
-    conv_uri = f"sqlite:///{tmp_path}/conversations.db"
+    # A reused tmp_path must not select an engine cached by an earlier test.
+    suffix = uuid4().hex
+    omnigent_uri = f"sqlite:///{tmp_path}/omnigent-{suffix}.db"
+    conv_uri = f"sqlite:///{tmp_path}/conversations-{suffix}.db"
     return SqlAlchemyConversationStore(omnigent_uri, conv_uri)
 
 

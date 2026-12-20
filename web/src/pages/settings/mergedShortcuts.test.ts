@@ -39,6 +39,7 @@ const SHOWN_AVAILABILITY: SettingsAvailability = {
   taskBoardAttention: true,
   workspaceTabs: true,
   blindCredentials: true,
+  taskBoardTestNotices: true,
 };
 
 const MAC_ENV: ShortcutEnvironment = {

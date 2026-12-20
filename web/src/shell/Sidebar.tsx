@@ -1,4 +1,5 @@
 import { AgentBadge } from "@/components/AgentBadge";
+import { DiscussionRows } from "@/discussion/DiscussionLinks";
 import { WorktreeStatusMark } from "@/components/WorktreeStatusMark";
 import { WORKTREE_LIST_POLL_MS, worktreeStatusQueryKey } from "@/hooks/useWorktreeStatus";
 import { copyText } from "@/lib/clipboard";
@@ -1105,7 +1106,7 @@ function SidebarImpl({
   // Canvas and Usage: the same gates and destinations for the nav links and ⌘K.
   const navDestinations = useSidebarNavDestinations();
   useSidebarNavCommands(navDestinations);
-  const usagePageEnabled = navDestinations.usage.enabled;
+  const usagePageEnabled = navDestinations.usage.enabled && navDestinations.usage.to === "/usage";
   const usageBoardEnabledPref = useUsageContextPreferences().board.enabled;
   const usageBoardOn = usageBoardAvailable(serverInfo) && usageBoardEnabledPref;
   const workflowsPageEnabled = isFeatureEnabled(serverInfo, "workflows");
@@ -4088,7 +4089,7 @@ function ConversationList({
       );
       const project =
         projects.find((p) => p.id === destination.project_id)?.name ??
-        destination.labels[PROJECT_LABEL_KEY];
+        destination.labels?.[PROJECT_LABEL_KEY];
       if (project) expandProject(project);
     }
     moveToNest.mutate({ id, destination });
@@ -9843,7 +9844,7 @@ function ConversationRowImpl({
       <div className="flex w-full items-center gap-1.5">
         <AgentBadge
           agentId={
-            conversation.labels[AGENT_TEMPLATE_LABEL] ??
+            conversation.labels?.[AGENT_TEMPLATE_LABEL] ??
             conversation.agent_template_id ??
             conversation.agent_id ??
             null
@@ -10474,6 +10475,11 @@ function ConversationRowImpl({
         <SessionShortcutHint slot={shortcutSlot} overlayTop={overlayTop} />
       )}
       {actionDialogs}
+      {!selectionMode &&
+        !isTempConvId(conversation.id) &&
+        isFeatureEnabled(serverInfo, "discussions") && (
+          <DiscussionRows session={conversation.id} active={isActive} onNavigate={onClick} />
+        )}
       {worktreeDetailsOpen && (
         <WorktreeDetailsDialog
           sessionId={conversation.id}

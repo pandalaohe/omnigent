@@ -319,8 +319,15 @@ def test_route_hold_retention_and_owner_scope(db_uri) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure_text",
+    [
+        "Individual quota reached. Resets in 2h",
+        "⚠ Third-party quota reached. Resets in 2h",
+    ],
+)
 async def test_overlapping_success_keeps_late_older_failure_from_restoring_hold(
-    db_uri, monkeypatch: pytest.MonkeyPatch
+    db_uri, monkeypatch: pytest.MonkeyPatch, failure_text: str
 ) -> None:
     from omnigent.entities import Conversation
     from omnigent.server.auth import RESERVED_USER_LOCAL
@@ -365,9 +372,7 @@ async def test_overlapping_success_keeps_late_older_failure_from_restoring_hold(
     for index in (0, 2):
         await record_provider_recovery(app, sessions[index], **receipts[index])
         now[0] += 1
-    await record_quota_exhaustion(
-        app, sessions[1], "Individual quota reached. Resets in 2h", actor=None, **receipts[1]
-    )
+    await record_quota_exhaustion(app, sessions[1], failure_text, actor=None, **receipts[1])
     healthy = state_for(app).route_holds.get(owner, provider_route(host, agent, None))
     assert healthy is not None and healthy.status(now[0]) == "usable"
     assert healthy.last_success_at == now[0] - 3

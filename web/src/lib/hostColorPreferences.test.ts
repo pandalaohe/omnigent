@@ -34,15 +34,12 @@ describe("hostColorPreferences", () => {
     expect(normalizeHostColorPreferences(["purple"])).toEqual({});
   });
 
-  it("queues the full local map and mirrors it locally", () => {
+  it("queues only the edited host key and mirrors the full map locally", () => {
     patchHostColor("h1", "purple");
     expect(queuePatchMock).toHaveBeenLastCalledWith("host_colors", { h1: "purple" });
 
     patchHostColor("h2", "green");
-    expect(queuePatchMock).toHaveBeenLastCalledWith("host_colors", {
-      h1: "purple",
-      h2: "green",
-    });
+    expect(queuePatchMock).toHaveBeenLastCalledWith("host_colors", { h2: "green" });
     expect(JSON.parse(localStorage.getItem(HOST_COLORS_STORAGE_KEY) ?? "null")).toEqual({
       h1: "purple",
       h2: "green",

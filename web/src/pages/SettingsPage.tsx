@@ -328,6 +328,7 @@ import {
 } from "@/lib/capabilities";
 import { TaskBoardSettings, TaskBoardSourceSettings } from "@/pages/taskBoard/TaskBoardSettings";
 import { PersonalAttentionSettingsSection } from "@/pages/taskBoard/TaskAttentionSettings";
+import { TestNoticeSettings } from "@/pages/taskBoard/TestNoticeSettings";
 import { t as taskBoardText } from "@/pages/taskBoard/taskBoardText";
 import { t as usageText } from "@/pages/usageBoard/usageText";
 import { ParentSessionsSettings } from "@/components/ParentSessionsSettings";
@@ -3033,13 +3034,14 @@ function GeneralSection() {
               <TaskBoardSettings />
               <TaskBoardSourceSettings />
               <PersonalAttentionSettingsSection />
+              <TestNoticeSettings />
               {taskBoardDigestAvailable(info) && (
                 <SettingRow
                   label={taskBoardText("organizer.title")}
                   hint={taskBoardText("organizer.settingsLink")}
                 >
                   <Link
-                    to="/frame/task-board#tab=settings&section=organizer"
+                    to="/task-board#tab=settings&section=organizer"
                     className="inline-flex h-8 items-center rounded-md border border-border px-3 text-ui font-medium hover:bg-accent"
                   >
                     {taskBoardText("organizer.openSettings")}

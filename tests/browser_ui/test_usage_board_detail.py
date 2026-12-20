@@ -381,8 +381,8 @@ def test_account_detail_keyboard_ranges_and_return(
             expect(own.first).to_be_visible()
         name_views.append({"view": view, "width": width, "names": list(names)})
 
-    page.goto(appearance_url + "/frame/usage/board/plan-0?focus=Pool%20B")
-    expect(page).to_have_url(appearance_url + "/frame/usage/board?focus=Pool+B&pool=plan-0")
+    page.goto(appearance_url + "/usage/board/plan-0?focus=Pool%20B")
+    expect(page).to_have_url(appearance_url + "/usage/board?focus=Pool+B&pool=plan-0")
     expect(drawer.locator("[data-pool]").first).to_have_attribute("data-pool", "Pool B")
     assert_drawer_geometry(
         {
@@ -405,8 +405,8 @@ def test_account_detail_keyboard_ranges_and_return(
     expect(drawer.get_by_role("group", name="Cost time range")).not_to_contain_text("$12.34")
     visited = []
     for item in accounts:
-        page.goto(appearance_url + f"/frame/usage/board/{item['id']}")
-        expect(page).to_have_url(appearance_url + f"/frame/usage/board?pool={item['id']}")
+        page.goto(appearance_url + f"/usage/board/{item['id']}")
+        expect(page).to_have_url(appearance_url + f"/usage/board?pool={item['id']}")
         expect(page.get_by_role("heading", name=item["display_name"], exact=True)).to_be_visible()
         cells = drawer.get_by_role("group", name="Cost time range")
         expect(cells.get_by_text("$12.34", exact=True)).to_have_count(2)
@@ -439,9 +439,7 @@ def test_account_detail_keyboard_ranges_and_return(
                     const available = amount.parentElement.clientWidth;
                     return cap.trim() && range.getBoundingClientRect().width <= available + 1;
                   })""")
-            expect(
-                drawer.locator("[data-usage-percent]").filter(has_text="100.00%")
-            ).to_be_visible()
+            expect(drawer.locator("[data-usage-percent]").filter(has_text="100%")).to_be_visible()
             expect(
                 drawer.locator("[data-usage-amount]").filter(has_text="$1,234,567,890,123.45")
             ).to_have_count(balances)
@@ -542,9 +540,9 @@ def test_account_detail_keyboard_ranges_and_return(
                     + (["Pinned " + long_window] if selected_id else []),
                 )
         drawer.get_by_role("button", name="Account details").click()
-        expect(page).to_have_url(appearance_url + f"/frame/usage/board?pool={item['id']}")
+        expect(page).to_have_url(appearance_url + f"/usage/board?pool={item['id']}")
         expect(drawer.get_by_text("Usage tools", exact=True)).to_be_visible()
-    page.goto(appearance_url + "/frame/usage/board/plan-0/settings")
+    page.goto(appearance_url + "/usage/board/plan-0/settings")
     expect(page.get_by_role("link", name="Models", exact=True)).to_be_visible()
     expect(page.get_by_role("link", name="Issues", exact=True)).to_be_visible()
     expect(drawer.get_by_text("Connect a source", exact=True)).to_be_visible()
@@ -609,18 +607,18 @@ def test_account_detail_keyboard_ranges_and_return(
     expect(drawer.get_by_text("Pricing saved. History recalculated.")).to_be_visible()
     assert_drawer_geometry(settings_geometry)
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-    page.goto(appearance_url + "/frame/usage/board/plan-1/models")
+    page.goto(appearance_url + "/usage/board/plan-1/models")
     expect(page.get_by_role("table")).to_be_visible()
     names_in_view(
         "models", [LONG_NAMES[key] for key in ["account", "model", "host", "pool", "source"]]
     )
     assert_drawer_geometry({"table": 1})
-    page.goto(appearance_url + "/frame/usage/board/plan-1/issues?theme=dark")
+    page.goto(appearance_url + "/usage/board/plan-1/issues?theme=dark")
     expect(page.get_by_role("region", name="Failures", exact=True)).to_be_visible()
     names_in_view("issues", [LONG_NAMES[key] for key in ["account", "model"]])
     assert_drawer_geometry({".grid > section": 3})
     drawer.get_by_role("button", name="Account details").click()
-    expect(page).to_have_url(appearance_url + "/frame/usage/board?theme=dark&pool=plan-1")
+    expect(page).to_have_url(appearance_url + "/usage/board?theme=dark&pool=plan-1")
     scroll = page.locator(".usage-scroll")
     expect(scroll).to_have_class(re.compile(r"\bdark\b"))
     expect(page.locator("[data-usage-theme]")).to_have_count(0)

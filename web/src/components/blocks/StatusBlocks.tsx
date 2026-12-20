@@ -33,7 +33,12 @@ import { CodeBlock, CodeBlockHeader, CodeBlockTitle } from "@/components/ai-elem
 import { DatabricksIcon } from "@/components/icons/DatabricksIcon";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { ROUTER_QUOTA_EXHAUSTED_CODE, sanitizeRouterRefusalMessage } from "@/lib/poolRecoveryText";
+import {
+  ROUTER_QUOTA_EXHAUSTED_CODE,
+  ROUTER_REFUSED_CODE,
+  ROUTER_UPSTREAM_BUSY_CODE,
+  sanitizeRouterRefusalMessage,
+} from "@/lib/poolRecoveryText";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -117,6 +122,10 @@ const FAILURE_CODE_DESCRIPTIONS: Record<string, string> = {
     "The AI gateway refused this turn because a spending budget or usage limit is exhausted. Contact an admin to raise it, or use a different budget.",
   [ROUTER_QUOTA_EXHAUSTED_CODE]:
     "This pool's quota is used up. Wait for recovery or choose another pool or model.",
+  [ROUTER_UPSTREAM_BUSY_CODE]:
+    "The upstream route is temporarily busy or unhealthy. Wait for the retry window or choose another pool or model.",
+  [ROUTER_REFUSED_CODE]:
+    "The router refused this route. Fix the reported account or configuration issue, or choose another pool or model.",
   codex_compaction_model_failed:
     "Codex couldn't compact the conversation on the previous model, so this turn didn't run.",
   codex_provider_auth_failed:
@@ -136,6 +145,7 @@ const QUOTA_WAITING_CODE = "quota_reset_waiting";
 const NEUTRAL_TONE_CODES = new Set([
   "budget_exhausted",
   ROUTER_QUOTA_EXHAUSTED_CODE,
+  ROUTER_UPSTREAM_BUSY_CODE,
   COMPACTION_MODEL_FAILED_CODE,
   QUOTA_WAITING_CODE,
   "quota_reset_parent",
@@ -674,7 +684,7 @@ export function ErrorBanner({
                     code === "quota_reset_parent" ||
                     code === "quota_reset_attention" ||
                     sendRecovery
-                    ? "break-words whitespace-normal"
+                    ? "break-words wrap-anywhere whitespace-normal"
                     : "truncate whitespace-nowrap",
                   warning ? "text-warning" : neutral ? "text-foreground" : "text-destructive",
                 )}
@@ -1074,9 +1084,9 @@ export function RetryIndicator({
   delaySeconds,
 }: RetryIndicatorProps) {
   return (
-    <div className="flex items-center gap-2 text-muted-foreground text-sm">
-      <RotateCcwIcon className="size-3" />
-      <span>
+    <div className="flex min-w-0 max-w-full items-center gap-2 text-muted-foreground text-sm">
+      <RotateCcwIcon className="size-3 shrink-0" />
+      <span className="min-w-0 wrap-anywhere">
         Retrying {source} · attempt {attempt}/{maxAttempts}
         {delaySeconds > 0 ? ` · waiting ${delaySeconds.toFixed(1)}s` : ""}
       </span>
@@ -1140,11 +1150,11 @@ export function HandoverNote({
 export function ApprovalTimeoutNotice({ message }: { message: string }) {
   return (
     <div
-      className="flex items-center gap-2 text-muted-foreground text-sm italic"
+      className="flex min-w-0 max-w-full items-center gap-2 text-muted-foreground text-sm italic"
       data-testid="approval-timeout-notice"
     >
-      <ClockIcon className="size-3" />
-      <span>{message}</span>
+      <ClockIcon className="size-3 shrink-0" />
+      <span className="min-w-0 wrap-anywhere">{message}</span>
     </div>
   );
 }
@@ -1252,7 +1262,7 @@ export function RoutingDecisionCard({
       data-testid="routing-decision-card"
       data-applied={applied ? "true" : "false"}
     >
-      <div className="flex items-center gap-1.5 text-sm">
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-sm">
         <BrainCircuitIcon className="size-3.5 shrink-0 text-muted-foreground" />
         <span className="font-medium">Smart routing</span>
         {routerSource === "databricks-aigw" ? (
@@ -1266,14 +1276,22 @@ export function RoutingDecisionCard({
             <DatabricksIcon className="size-3 shrink-0" />
           </span>
         ) : null}
-        <span className="text-muted-foreground">{applied ? "· applied" : "· advisory"}</span>
+        <span className="min-w-0 wrap-anywhere text-muted-foreground">
+          {applied ? "· applied" : "· advisory"}
+        </span>
         {harnessLabel ? (
-          <span className="text-muted-foreground" data-testid="routing-decision-harness">
+          <span
+            className="min-w-0 wrap-anywhere text-muted-foreground"
+            data-testid="routing-decision-harness"
+          >
             · {harnessLabel}
           </span>
         ) : null}
         {scopeLabel ? (
-          <span className="text-muted-foreground" data-testid="routing-decision-scope">
+          <span
+            className="min-w-0 wrap-anywhere text-muted-foreground"
+            data-testid="routing-decision-scope"
+          >
             · {scopeLabel}
           </span>
         ) : null}
@@ -1285,7 +1303,7 @@ export function RoutingDecisionCard({
           <ChevronRightIcon className="size-3 transition-transform group-data-[state=open]:rotate-90" />
         </CollapsibleTrigger>
       </div>
-      <div className="flex items-center gap-2 text-sm">
+      <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
         {taskDescription ? (
           // Name the work even when sibling spawns share a type and rationale.
           <span
@@ -1302,7 +1320,7 @@ export function RoutingDecisionCard({
           // The spawn named its own model and the router picked another — the
           // substitution is the whole point of the row, so it shows at a glance.
           <span
-            className="ml-auto shrink-0 whitespace-nowrap font-mono text-sm text-muted-foreground line-through"
+            className="ml-auto min-w-0 max-w-full truncate font-mono text-sm text-muted-foreground line-through"
             data-testid="routing-decision-attempted-override"
             title="The spawn asked for this model; Smart Routing picked the one on the right."
           >
@@ -1314,7 +1332,7 @@ export function RoutingDecisionCard({
           // show what the router said next to what actually ran.
           <span
             className={cn(
-              "shrink-0 whitespace-nowrap font-mono text-sm text-muted-foreground",
+              "min-w-0 max-w-full truncate font-mono text-sm text-muted-foreground",
               !attemptedShort && "ml-auto",
             )}
             data-testid="routing-decision-raw-model"
@@ -1324,17 +1342,21 @@ export function RoutingDecisionCard({
         ) : null}
         <span
           className={cn(
-            "shrink-0 inline-flex items-center whitespace-nowrap rounded-full border border-border bg-muted px-1.5 py-0.5 font-mono text-sm font-medium leading-none text-foreground",
+            "min-w-0 max-w-full inline-flex items-center rounded-full border border-border bg-muted px-1.5 py-0.5 font-mono text-sm font-medium leading-none text-foreground",
             !rawShort && !attemptedShort && "ml-auto",
           )}
         >
-          {short}
+          <span className="min-w-0 truncate" title={short}>
+            {short}
+          </span>
         </span>
       </div>
       {rationale.length > 0 && (
-        <p className="text-sm leading-snug text-muted-foreground">{rationale}</p>
+        <p className="min-w-0 wrap-anywhere text-sm leading-snug text-muted-foreground">
+          {rationale}
+        </p>
       )}
-      <CollapsibleContent className="data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in">
+      <CollapsibleContent className="min-w-0 max-w-full data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in">
         <CodeBlock code={prettyOutput} language="json">
           <CodeBlockHeader>
             <CodeBlockTitle className="min-w-0">

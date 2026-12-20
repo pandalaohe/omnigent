@@ -6,11 +6,13 @@ import asyncio
 import contextlib
 import copy
 import dataclasses
+import errno
 import json
 import logging
 import ntpath
 import os
 import re
+import sys
 import threading
 import time
 import uuid
@@ -31,7 +33,12 @@ from omnigent.entities import DEFAULT_ENVIRONMENT_ID, Conversation, Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import HOST_CAPABILITIES, HostHelloFrame
 from omnigent.host.workspace_tokens import TOKEN_TTL_S, WorkspaceGrant, verify_token
+from omnigent.inner import file_mutations
+from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+from omnigent.inner.os_env import create_os_environment
 from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
+from omnigent.runner import create_runner_app
+from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.runtime import (
     _globals,
     session_stream,
@@ -57,6 +64,7 @@ from omnigent.server.routes._gzip_route import (
 )
 from omnigent.server.routes.sessions import _ancestor_session_ids, create_sessions_router
 from omnigent.server.schemas import SessionEventInput
+from omnigent.server.shared_folders import SharedFoldersService, folder_id_for_root
 from omnigent.server.standing_approval import StandingApprovalService
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -64,6 +72,7 @@ from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
+from tests.runner.helpers import NullServerClient
 from tests.server.routes.test_shell_permission_gate import _StubPermissionStore
 
 
@@ -4986,7 +4995,7 @@ async def test_native_failed_forward_restores_shell_note(monkeypatch: pytest.Mon
     conv = store.get_conversation(sid)
     assert conv is not None
     runner = _FakeRunnerClient(
-        exc_paths={f"/v1/sessions/{sid}/events": ConnectionError("refused")}
+        exc_paths={f"/v1/sessions/{sid}/events": httpx.ConnectError("refused")}
     )
     body = SessionEventInput(
         type="message", data={"role": "user", "content": [{"type": "input_text", "text": "hello"}]}
@@ -6463,6 +6472,485 @@ async def test_filesystem_write_proxies_to_runner(
             "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/environments/default/filesystem/new.txt",
         ),
     ]
+
+
+_MUTATION_SESSION = "79b22ebd2309e48fdeb450c65611d51b"
+_MUTATION_RESOURCES = f"/v1/sessions/{_MUTATION_SESSION}/resources"
+
+
+@pytest.fixture
+async def transfer_roots(app: FastAPI, tmp_path: Path) -> AsyncIterator[dict[str, Path]]:
+    roots = {name: tmp_path / name for name in ("workspace", "folder-a", "folder-b")}
+    for root in roots.values():
+        root.mkdir()
+    workspace = roots["workspace"]
+    env = create_os_environment(
+        OSEnvSpec(type="caller_process", cwd=str(workspace), sandbox=OSEnvSandboxSpec(type="none"))
+    )
+    assert env is not None
+    registry = SessionResourceRegistry()
+    registry._primary_envs[_MUTATION_SESSION] = env
+    runner = create_runner_app(
+        resource_registry=registry,
+        runner_workspace=workspace,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    folders = SharedFoldersService(list(roots.values()), data_dir=tmp_path / "server-data")
+    app.state.shared_folders = folders
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=runner), base_url="http://runner"
+        ) as runner_client:
+            set_runner_client(runner_client)
+            yield roots
+    finally:
+        folders.close()
+        env.close()
+
+
+def _transfer_location(root: Path, path: str) -> dict[str, str]:
+    if root.name == "workspace":
+        return {"environment_id": DEFAULT_ENVIRONMENT_ID, "path": path}
+    return {"folder_id": folder_id_for_root(root.resolve()), "path": path}
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="requires no-follow directory descriptors")
+@pytest.mark.parametrize(
+    ("source_name", "destination_name"),
+    [
+        ("workspace", "workspace"),
+        ("folder-a", "folder-a"),
+        ("workspace", "folder-a"),
+        ("folder-a", "workspace"),
+        ("folder-a", "folder-b"),
+    ],
+)
+async def test_file_transfer_moves_binary_tree_through_real_routes(
+    client: httpx.AsyncClient,
+    transfer_roots: dict[str, Path],
+    source_name: str,
+    destination_name: str,
+) -> None:
+    source = transfer_roots[source_name]
+    destination = transfer_roots[destination_name]
+    content = bytes(range(256)) * (file_mutations.CHUNK_BYTES // 256 + 1)
+    (source / "from" / "empty").mkdir(parents=True)
+    (source / "from").chmod(0o700)
+    (source / "from" / "empty").chmod(0o750)
+    executable = source / "from" / "payload.bin"
+    executable.write_bytes(content)
+    executable.chmod(0o755)
+    body = {
+        "source": _transfer_location(source, "from"),
+        "destination": _transfer_location(destination, "into"),
+        "operation": "move",
+    }
+    response = await client.post(f"{_MUTATION_RESOURCES}/files:transfer", json=body)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"status": "done", "path": "into"}
+    assert not (source / "from").exists()
+    assert (destination / "into" / "empty").is_dir()
+    assert (destination / "into").stat().st_mode & 0o777 == 0o700
+    assert (destination / "into" / "empty").stat().st_mode & 0o777 == 0o750
+    assert (destination / "into" / "payload.bin").read_bytes() == content
+    assert (destination / "into" / "payload.bin").stat().st_mode & 0o777 == 0o755
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="requires no-follow directory descriptors")
+@pytest.mark.parametrize(
+    "fault", ["write", "changed", "remove", "lost_reply", "lost_remove_reply"]
+)
+async def test_file_transfer_keeps_source_on_failure(
+    client: httpx.AsyncClient,
+    transfer_roots: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    source = transfer_roots["folder-a"]
+    destination = transfer_roots["folder-b"]
+    original = source / "original.bin"
+    data = bytes(range(256)) * (file_mutations.CHUNK_BYTES // 256 + 1)
+    original.write_bytes(data)
+    body = {
+        "source": _transfer_location(source, original.name),
+        "destination": _transfer_location(destination, "target.bin"),
+        "operation": "move",
+    }
+    if fault == "write":
+        original_frame = file_mutations._StagedTree.frame
+
+        def fail_after_partial_write(writer: Any, frame: dict[str, Any]) -> None:
+            if writer.bytes_written:
+                raise OSError(errno.ENOSPC, "test destination full")
+            original_frame(writer, frame)
+
+        monkeypatch.setattr(file_mutations._StagedTree, "frame", fail_after_partial_write)
+    elif fault == "remove":
+        original_rename = file_mutations.rename_no_replace
+
+        def fail_source_remove(src_fd: int, name: str, dst_fd: int, destination_name: str) -> None:
+            if name == original.name:
+                raise PermissionError(errno.EACCES, "test remove refusal")
+            original_rename(src_fd, name, dst_fd, destination_name)
+
+        monkeypatch.setattr(file_mutations, "rename_no_replace", fail_source_remove)
+    elif fault == "lost_remove_reply":
+        remove = file_mutations._remove_copied
+        attempts = 0
+
+        def drop_remove_reply(*args: Any) -> dict[str, Any]:
+            nonlocal attempts
+            attempts += 1
+            assert remove(*args) == {"removed": True}
+            raise HTTPException(status_code=502, detail="test removal reply dropped")
+
+        monkeypatch.setattr(file_mutations, "_remove_copied", drop_remove_reply)
+    else:
+        original_publish = file_mutations._StagedTree.publish
+
+        def change_after_publish(writer: Any) -> dict[str, Any]:
+            result = original_publish(writer)
+            if fault == "lost_reply":
+                raise HTTPException(status_code=502, detail="test publish reply dropped")
+            original.write_bytes(b"new source contents")
+            return result
+
+        monkeypatch.setattr(file_mutations._StagedTree, "publish", change_after_publish)
+
+    response = await client.post(f"{_MUTATION_RESOURCES}/files:transfer", json=body)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    if fault == "lost_remove_reply":
+        assert (result["status"], result["side"], result["path"]) == (
+            "failed",
+            "source",
+            "target.bin",
+        )
+        assert "outcome is unknown" in result["error"]
+        assert attempts == 1
+    elif fault in ("write", "lost_reply"):
+        assert (result["status"], result["side"]) == ("failed", "destination")
+    else:
+        assert (result["status"], result["side"], result["path"]) == (
+            "copied_source_kept",
+            "source",
+            "target.bin",
+        )
+    if fault == "write":
+        assert not (destination / "target.bin").exists()
+    else:
+        assert (destination / "target.bin").read_bytes() == data
+    if fault == "lost_remove_reply":
+        assert not original.exists()
+    else:
+        assert original.read_bytes() == (b"new source contents" if fault == "changed" else data)
+    for root in (source, destination):
+        assert not list(root.glob(".omnigent-tmp-staging/*"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="requires no-follow directory descriptors")
+@pytest.mark.parametrize(
+    "fault", ["late_edit", "late_addition", "cleanup_fault", "occupied_name", "mount"]
+)
+async def test_file_transfer_directory_cleanup_retains_unverified_entries(
+    client: httpx.AsyncClient,
+    transfer_roots: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    source, destination = transfer_roots["folder-a"], transfer_roots["folder-b"]
+    tree = source / "tree"
+    tree.mkdir()
+    (tree / "first.bin").write_bytes(b"first")
+    (tree / "last.bin").write_bytes(b"last")
+    remove = file_mutations._remove_verified
+
+    def change_during_cleanup(
+        root_fd: int, staging_fd: int, name: str, manifest: dict[tuple[str, ...], os.stat_result]
+    ) -> Iterator[None]:
+        with contextlib.closing(remove(root_fd, staging_fd, name, manifest)) as entries:
+            # The reverse manifest order removes last.bin before checking first.bin.
+            yield next(entries)
+            if fault == "cleanup_fault":
+                raise PermissionError(errno.EACCES, "test cleanup refused")
+            if fault == "occupied_name":
+                tree.mkdir()
+                (tree / "replacement.bin").write_bytes(b"replacement")
+            parent = os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=staging_fd)
+            try:
+                filename = "first.bin" if fault in ("late_edit", "occupied_name") else "added.bin"
+                fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600, dir_fd=parent)
+                with os.fdopen(fd, "wb") as output:
+                    output.write(b"new source data")
+            finally:
+                os.close(parent)
+            yield from entries
+
+    if fault == "mount":
+        mount_key = file_mutations.fd_mount_key
+        mounted_inode = (tree / "first.bin").stat().st_ino
+
+        def pretend_bind_mount(fd: int) -> tuple[int, int | None]:
+            device, mount_id = mount_key(fd)
+            return (
+                (device, (mount_id or 0) + 1)
+                if os.fstat(fd).st_ino == mounted_inode
+                else (device, mount_id)
+            )
+
+        monkeypatch.setattr(file_mutations, "fd_mount_key", pretend_bind_mount)
+    else:
+        monkeypatch.setattr(file_mutations, "_remove_verified", change_during_cleanup)
+
+    response = await client.post(
+        f"{_MUTATION_RESOURCES}/files:transfer",
+        json={
+            "source": _transfer_location(source, "tree"),
+            "destination": _transfer_location(destination, "published"),
+            "operation": "move",
+        },
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert (result["status"], result["side"]) == ("failed", "source")
+    if fault == "mount":
+        assert "mount" in result["error"]
+        assert (tree / "first.bin").read_bytes() == b"first"
+        assert (tree / "last.bin").read_bytes() == b"last"
+        assert not (destination / "published").exists()
+        return
+
+    assert result["path"] == "published"
+    assert (destination / "published" / "first.bin").read_bytes() == b"first"
+    assert (destination / "published" / "last.bin").read_bytes() == b"last"
+    if fault == "occupied_name":
+        assert (tree / "replacement.bin").read_bytes() == b"replacement"
+        (retained,) = (source / ".omnigent-tmp-staging").iterdir()
+        assert retained.name in result["error"]
+        assert (retained / "first.bin").read_bytes() == b"new source data"
+    else:
+        assert "restored" in result["error"]
+        remaining = "added.bin" if fault == "late_addition" else "first.bin"
+        assert (tree / remaining).read_bytes() == (
+            b"first" if fault == "cleanup_fault" else b"new source data"
+        )
+        assert not list((source / ".omnigent-tmp-staging").iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="requires no-follow directory descriptors")
+@pytest.mark.parametrize("domain", ["same", "different", "unknown"])
+async def test_file_transfer_only_compares_inode_identity_on_same_host(
+    client: httpx.AsyncClient,
+    transfer_roots: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    domain: str,
+) -> None:
+    source = transfer_roots["folder-a"]
+    destination = transfer_roots["folder-b" if domain == "same" else "workspace"]
+    original, target = source / "from.bin", destination / "into.bin"
+    original.write_bytes(b"source")
+    if domain == "same":
+        target.hardlink_to(original)
+    else:
+        target.write_bytes(b"old destination")
+        # Model a runner with a known boot identity even on test hosts that mask sysctl.
+        monkeypatch.setattr("omnigent.inner.os_env.filesystem_identity_domain", lambda: "a" * 64)
+        begin_read = file_mutations.MutationSession._begin_read
+
+        def with_colliding_identity(state: Any, path: object, handle: str) -> dict[str, Any]:
+            info = begin_read(state, path, handle)
+            observed = target.stat()
+            return {
+                **info,
+                "identity": [observed.st_dev, observed.st_ino],
+                "identity_domain": "f" * 64 if domain == "different" else None,
+            }
+
+        monkeypatch.setattr(file_mutations.MutationSession, "_begin_read", with_colliding_identity)
+
+    response = await client.post(
+        f"{_MUTATION_RESOURCES}/files:transfer",
+        json={
+            "source": _transfer_location(source, "from.bin"),
+            "destination": _transfer_location(destination, "into.bin"),
+            "operation": "copy",
+            "on_conflict": "replace",
+        },
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    if domain == "same":
+        assert (result["status"], result["side"]) == ("failed", "destination")
+        assert original.samefile(target)
+    elif domain == "unknown":
+        assert (result["status"], result["side"]) == ("failed", "destination")
+        assert original.read_bytes() == b"source"
+        assert target.read_bytes() == b"old destination"
+    else:
+        assert result == {"status": "done", "path": "into.bin"}
+        assert original.read_bytes() == target.read_bytes() == b"source"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="requires no-follow directory descriptors")
+async def test_workspace_to_folder_move_reports_confirmed_source_retention(
+    client: httpx.AsyncClient,
+    transfer_roots: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, destination = transfer_roots["workspace"], transfer_roots["folder-a"]
+    original = source / "original.bin"
+    original.write_bytes(b"copied bytes")
+    publish = file_mutations._StagedTree.publish
+
+    def change_source_after_publishing(writer: Any) -> dict[str, Any]:
+        result = publish(writer)
+        original.write_bytes(b"new source version")
+        return result
+
+    monkeypatch.setattr(file_mutations._StagedTree, "publish", change_source_after_publishing)
+    response = await client.post(
+        f"{_MUTATION_RESOURCES}/files:transfer",
+        json={
+            "source": _transfer_location(source, "original.bin"),
+            "destination": _transfer_location(destination, "copied.bin"),
+            "operation": "move",
+        },
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert (result["status"], result["side"], result["path"]) == (
+        "copied_source_kept",
+        "source",
+        "copied.bin",
+    )
+    assert "Source changed" in result["error"]
+    assert original.read_bytes() == b"new source version"
+    assert (destination / "copied.bin").read_bytes() == b"copied bytes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="requires no-follow directory descriptors")
+@pytest.mark.parametrize("entry", ["file", "directory"])
+@pytest.mark.parametrize("into_folder", [True, False])
+async def test_file_transfer_rejects_mixed_endpoint_aliases_on_one_host(
+    client: httpx.AsyncClient,
+    transfer_roots: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    entry: str,
+    into_folder: bool,
+) -> None:
+    workspace = transfer_roots["workspace"]
+    source = workspace / "original"
+    if entry == "file":
+        source.write_bytes(b"original bytes")
+        destination_path = "alias"
+        (workspace / destination_path).hardlink_to(source)
+    else:
+        source.mkdir()
+        (source / "existing.bin").write_bytes(b"original bytes")
+        destination_path = "original/descendant"
+    publish = file_mutations._StagedTree.publish
+    called = False
+
+    def edit_source_at_publish(writer: Any) -> dict[str, Any]:
+        nonlocal called
+        called = True
+        original_file = source if entry == "file" else source / "existing.bin"
+        original_file.write_bytes(b"concurrent edit")
+        return publish(writer)
+
+    monkeypatch.setattr(file_mutations._StagedTree, "publish", edit_source_at_publish)
+    workspace_end = {"environment_id": DEFAULT_ENVIRONMENT_ID}
+    folder_end = {"folder_id": folder_id_for_root(workspace.resolve())}
+    source_end, destination_end = (
+        (workspace_end, folder_end) if into_folder else (folder_end, workspace_end)
+    )
+    response = await client.post(
+        f"{_MUTATION_RESOURCES}/files:transfer",
+        json={
+            "source": {**source_end, "path": "original"},
+            "destination": {**destination_end, "path": destination_path},
+            "operation": "copy",
+            "on_conflict": "replace",
+        },
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert (result["status"], result["side"]) == ("failed", "destination"), result
+    assert not called
+    if entry == "file":
+        assert source.samefile(workspace / destination_path)
+        assert source.read_bytes() == b"original bytes"
+    else:
+        assert not (workspace / destination_path).exists()
+        assert (source / "existing.bin").read_bytes() == b"original bytes"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="requires no-follow directory descriptors")
+async def test_workspace_upload_limit_partial_body_and_conflict(
+    client: httpx.AsyncClient,
+    transfer_roots: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "omnigent.server.server_config.filesystem_attachment_upload_limit", lambda: 12
+    )
+    workspace = transfer_roots["workspace"]
+    base = f"{_MUTATION_RESOURCES}/environments/{DEFAULT_ENVIRONMENT_ID}/filesystem-upload"
+    headers = {"content-type": "application/octet-stream"}
+    existing = workspace / "existing.bin"
+    existing.write_bytes(b"original")
+
+    async def streamed(*chunks: bytes) -> AsyncIterator[bytes]:
+        for chunk in chunks:
+            yield chunk
+
+    declared = await client.post(f"{base}/too-big.bin", headers=headers, content=b"x" * 13)
+    assert declared.status_code == 413, declared.text
+    chunked = await client.post(
+        f"{base}/existing.bin?on_conflict=replace",
+        headers=headers,
+        content=streamed(b"partial", b"x" * 7),
+    )
+    assert chunked.status_code == 413, chunked.text
+    interrupted = await client.post(
+        f"{base}/existing.bin?on_conflict=replace",
+        headers={**headers, "content-length": "10"},
+        content=streamed(b"partial"),
+    )
+    assert interrupted.status_code == 400, interrupted.text
+    skipped = await client.post(f"{base}/existing.bin", headers=headers, content=b"replacement")
+    assert skipped.status_code == 409, skipped.text
+    assert existing.read_bytes() == b"original"
+    assert sorted(path.name for path in workspace.iterdir()) == ["existing.bin"]
+
+
+@pytest.mark.asyncio
+async def test_workspace_upload_uses_same_offline_error_as_save(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def offline(*args: Any, **kwargs: Any) -> None:
+        raise OmnigentError("runner is offline", code=ErrorCode.RUNNER_UNAVAILABLE)
+
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._get_runner_client_for_resource_access", offline
+    )
+    base = f"{_MUTATION_RESOURCES}/environments/{DEFAULT_ENVIRONMENT_ID}"
+    put = await client.put(f"{base}/filesystem/path.bin", json={"content": "data"})
+    upload = await client.post(
+        f"{base}/filesystem-upload/path.bin",
+        headers={"content-type": "application/octet-stream"},
+        content=b"data",
+    )
+    assert upload.status_code == put.status_code == 503
+    assert upload.json() == put.json()
 
 
 @pytest.mark.asyncio

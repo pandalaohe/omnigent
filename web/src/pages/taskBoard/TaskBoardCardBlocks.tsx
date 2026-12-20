@@ -18,7 +18,6 @@ import { authenticatedFetch } from "@/lib/identity";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { useBoardModal } from "./taskBoardLayers";
 import { Link } from "@/lib/routing";
-import { boardExitProps } from "@/lib/boardFrame";
 import { isOpenTask, taskIdentity, type BoardTask } from "./taskBoardData";
 import type { BoardSession } from "./taskBoardNative";
 import {
@@ -226,9 +225,7 @@ function SessionLine({
               {session.title}
             </button>
           ) : (
-            <Link {...boardExitProps()} to={boardSessionLink(session.id)}>
-              {session.title}
-            </Link>
+            <Link to={boardSessionLink(session.id)}>{session.title}</Link>
           )
         ) : (
           session.title
@@ -239,11 +236,7 @@ function SessionLine({
           </span>
         )}
         {session.archived && session.link && (
-          <Link
-            {...boardExitProps()}
-            to={boardSessionLink(session.id)}
-            className="ml-2 text-xs underline"
-          >
+          <Link to={boardSessionLink(session.id)} className="ml-2 text-xs underline">
             {t("card.viewTranscript")}
           </Link>
         )}

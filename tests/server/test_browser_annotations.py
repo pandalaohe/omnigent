@@ -29,7 +29,11 @@ from omnigent.db.db_models import (
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import OmnigentError
 from omnigent.server.annotation_batch import AnnotationBatch
-from omnigent.server.annotation_receiver_store import AnnotationReceiverStore, ReceiverConflict
+from omnigent.server.annotation_receiver_store import (
+    AnnotationReceiverStore,
+    InvalidTargetCursor,
+    ReceiverConflict,
+)
 from omnigent.server.device_grant_store import DeviceGrantStore
 from omnigent.server.routes.browser_annotations import _await_claimed_write
 from omnigent.server.routes.device_auth import create_device_auth_router
@@ -230,6 +234,9 @@ def test_picker_excludes_admin_only_sessions_and_pages_explicit_edits(db_uri: st
     assert [row["id"] for row in first_page["sessions"]] == [newer]
     assert first_page["receiving_session_id"] == older
     assert first_page["receiving_session"]["id"] == older
+    assert receiver.list_targets("admin", query="Project", limit=1, cursor="") == first_page
+    with pytest.raises(InvalidTargetCursor):
+        receiver.list_targets("admin", query="Project", limit=1, cursor=" ")
     second_page = receiver.list_targets(
         "admin", query="Project", limit=1, cursor=first_page["next_cursor"]
     )
@@ -333,6 +340,11 @@ def test_browser_picker_and_first_party_receiver_routes(
         assert preflight.status_code == 204
         assert preflight.headers["access-control-allow-methods"] == "GET, POST, OPTIONS"
         for method in ("GET", "POST"):
+            empty_cursor = client.request(
+                method, sessions_path, params={**list_params, "cursor": ""}, headers=bearer
+            )
+            assert empty_cursor.status_code == 200, empty_cursor.text
+            assert empty_cursor.json() == listed.json()
             assert (
                 client.request(
                     method, sessions_path, params={"query": "Absent"}, headers=bearer
@@ -348,6 +360,12 @@ def test_browser_picker_and_first_party_receiver_routes(
             assert (
                 client.request(
                     method, sessions_path, params={"cursor": "invalid"}, headers=bearer
+                ).status_code
+                == 400
+            )
+            assert (
+                client.request(
+                    method, sessions_path, params={"cursor": " "}, headers=bearer
                 ).status_code
                 == 400
             )

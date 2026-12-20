@@ -1,6 +1,7 @@
 import { memo } from "react";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { ArchiveLibraryRail } from "@/components/archive/ArchiveLibraryRail";
+import type { SessionLiveness } from "@/hooks/useSessionLiveness";
 import { isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
 import { ContentSearchPanel } from "./ContentSearchPanel";
 import { ExecutionLogsPanel } from "./ExecutionLogsPanel";
@@ -17,11 +18,14 @@ import { TerminalsPanel } from "./TerminalsPanel";
 
 export interface AppShellWorkspacePanelsProps {
   conversationId: string | undefined;
+  terminalSessionId?: string;
   terminalFirst: boolean;
   panelOpen: boolean;
   panelInitialKey: string | null;
   setPanelInitialKey: (key: string | null) => void;
   permissionLevel: number | null;
+  terminalPermissionLevel?: number | null;
+  terminalLiveness?: SessionLiveness;
   executionLogsOpen: boolean;
   executionLogsKey: string | null;
   setExecutionLogsKey: (key: string | null) => void;
@@ -61,11 +65,14 @@ export interface AppShellWorkspacePanelsProps {
  */
 export const AppShellWorkspacePanels = memo(function AppShellWorkspacePanels({
   conversationId,
+  terminalSessionId,
   terminalFirst,
   panelOpen,
   panelInitialKey,
   setPanelInitialKey,
   permissionLevel,
+  terminalPermissionLevel,
+  terminalLiveness,
   executionLogsOpen,
   executionLogsKey,
   setExecutionLogsKey,
@@ -97,22 +104,29 @@ export const AppShellWorkspacePanels = memo(function AppShellWorkspacePanels({
   openContentSearchResult,
   setMobileFileTarget,
 }: AppShellWorkspacePanelsProps) {
+  const terminalConvId = terminalSessionId ?? conversationId;
+  const terminalPermLevel =
+    terminalPermissionLevel === undefined ? permissionLevel : terminalPermissionLevel;
+  const canCreateShell = isEditorLevel(terminalPermLevel);
   return (
     <>
       {/* Push panels — flex siblings to main, animate width. Only one is open at a time.
           Terminal-first sessions render the terminal inline inside main
           (via MainTerminalView in ChatPage) and never mount the drawer. */}
-      {conversationId && !terminalFirst && (
+      {terminalConvId && !terminalFirst && (
         <TerminalsPanel
+          key={terminalConvId}
           open={panelOpen}
-          conversationId={conversationId}
+          conversationId={terminalConvId}
           initialTerminalKey={panelInitialKey}
           // No neighbor to resize against (chat is hidden, FilesPanel
           // owns its own width) — grow via flex-1.
           fluid={panelOpen}
           // Non-owners attach read-only: a shared PTY can't attribute
           // input per-user, so only the owner may type (server-enforced).
-          readOnly={!isOwnerLevel(permissionLevel)}
+          readOnly={!isOwnerLevel(terminalPermLevel)}
+          canCreate={canCreateShell}
+          liveness={terminalLiveness}
           onClose={() => setPanelInitialKey(null)}
         />
       )}
@@ -160,7 +174,7 @@ export const AppShellWorkspacePanels = memo(function AppShellWorkspacePanels({
           <ArchiveLibraryRail />
         </MobilePanelDrawer>
       )}
-      {conversationId && (
+      {terminalConvId && (
         <MobilePanelDrawer
           open={shellsPanelOpen}
           title="Shells"
@@ -168,9 +182,12 @@ export const AppShellWorkspacePanels = memo(function AppShellWorkspacePanels({
           testId="shells-panel-drawer"
         >
           <InlineTerminalsSection
-            conversationId={conversationId}
+            key={terminalConvId}
+            conversationId={terminalConvId}
             onExpand={openTerminalsPanel}
-            canClose={isEditorLevel(permissionLevel)}
+            canClose={canCreateShell}
+            canCreate={canCreateShell}
+            liveness={terminalLiveness}
             // Mobile has no tab strip "+" menu, so the drawer carries
             // the "+ New shell" create row.
             showNewShell

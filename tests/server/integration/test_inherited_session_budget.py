@@ -223,7 +223,11 @@ async def test_parent_tool_restriction_preserves_agent_scope(
         },
     )
     worker = parent if shared_bundle else await create_test_agent(client, name="worker")
-    child_body = {"agent_id": worker["id"], "parent_session_id": parent["_session_id"]}
+    child_body = {
+        "reasoning_effort": "high",
+        "agent_id": worker["id"],
+        "parent_session_id": parent["_session_id"],
+    }
     if shared_bundle:
         child_body["sub_agent_name"] = "worker"
     created = await client.post("/v1/sessions", json=child_body)

@@ -123,4 +123,56 @@ describe("ChoiceCandidateCheck pool quota recovery localization", () => {
     expect(zhStatus.textContent).toContain("恢复");
     expect(zhStatus.textContent).not.toContain("agrouter-exhausted");
   });
+
+  it("renders non-quota busy message verbatim instead of quota wording", async () => {
+    const clearsAt = Date.UTC(2026, 11, 18, 6, 9, 34) / 1000;
+    const baseProps = makeProps();
+    const previewResult: ChoiceCandidatePreview = {
+      mode: "candidate",
+      candidate: { agent_id: "agent-0", host_id: "host-0", model: "claude-opus-4-6" },
+      policyActive: true,
+      configuredInTiers: true,
+      admission: false,
+      savedRevision: "saved-0",
+      draftFingerprint: "draft-0",
+      effectiveLimits: {
+        maxRunning: {
+          defined: true,
+          value: 2,
+          runningCount: 0,
+          sourceRuleId: null,
+          specificity: 1,
+          scope: { agent: "agent-0" },
+          bindingRules: [],
+        },
+      },
+      legacyChecks: { pool: "codex", limits: null, linkMaxRunning: null },
+      check: {
+        state: "blocked",
+        reason: "pool_unavailable",
+        pool: "codex",
+        clearsAt,
+        recoveryAccount: "route-a",
+        message: "Upstream codex busy; retry at 2026-12-18 14:09 (2026-12-18T06:09:34Z, route-a).",
+      },
+    };
+    mockState.request.mockResolvedValue(previewResult);
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    mockState.language = "zh-CN";
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ChoiceCandidateCheck {...baseProps} />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByText("Check a combination"));
+    fireEvent.change(screen.getByRole("combobox", { name: "Preview agent" }), {
+      target: { value: "agent-0" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Check draft" }));
+    const status = await screen.findByText(/Upstream codex busy/);
+    expect(status.textContent).toContain("Upstream codex busy; retry at");
+    expect(status.textContent).not.toContain("额度已用完");
+    expect(status.textContent?.toLowerCase()).not.toContain("quota is used up");
+  });
 });

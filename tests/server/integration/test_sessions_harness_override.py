@@ -142,7 +142,11 @@ async def test_spec_permission_args_require_matching_effective_harness(
     )
     body: dict[str, Any] = {"agent_id": agent["id"], "harness_override": override}
     if named:
-        body.update(parent_session_id=agent["_session_id"], sub_agent_name="worker")
+        body.update(
+            parent_session_id=agent["_session_id"],
+            sub_agent_name="worker",
+            reasoning_effort="high",
+        )
     if permission_mode is not None:
         body["permission_mode"] = permission_mode
     created = await client.post("/v1/sessions", json=body)
@@ -421,9 +425,8 @@ async def test_patch_rebind_init_carries_harness_override(
     assert patch.status_code == 200, patch.text
     if override == "pi":
         snapshot_after = (await client.get(f"/v1/sessions/{sid}")).json()
-        assert snapshot_after["permission_tier_state"] == (
-            "ready" if permission_ack else "blocked"
-        )
+        assert snapshot_after["permission_tier_state"] == "ready"
+        assert snapshot_after["permission_tier_revision"] == 1
         assert snapshot_after["permission_tiers_capability"] is permission_ack
 
     init_posts = [body for path, body in captured.get("posts", []) if path == "/v1/sessions"]

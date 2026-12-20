@@ -50,8 +50,11 @@ async def test_stop_child_on_parent_runner_keeps_the_runner(
             )
             assert response.status_code == 202, response.text
             host_stop.assert_not_awaited()
-            # The runner stops the child's own harness; the runner keeps the session.
-            assert requests == [("POST", f"/v1/sessions/{child.id}/events")]
+            # Stop the child's harness and release its runner resources.
+            assert requests == [
+                ("POST", f"/v1/sessions/{child.id}/events"),
+                ("DELETE", f"/v1/sessions/{child.id}"),
+            ]
             saved_sibling = store.get_conversation(sibling.id)
             assert saved_sibling is not None and saved_sibling.live_status == "running"
             assert sessions._session_status_cache.get(sibling.id) == "running"

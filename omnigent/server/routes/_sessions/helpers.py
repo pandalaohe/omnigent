@@ -382,6 +382,7 @@ from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_metadata_logging import harness_attributes
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
 from omnigent.session_default_modes import CODEX_NATIVE_PERMISSION_DEFAULT_ARGS
+from omnigent.spec.tar_utils import ExtractionError
 from omnigent.spec.types import (
     AgentSpec,
     Phase,
@@ -2879,6 +2880,7 @@ def _resolve_llm_model(
         StatementError,
         # A corrupt/unparseable cached bundle (e.g. a spec-load race) must
         # degrade the same as a missing agent, not crash the caller.
+        ExtractionError,
         OmnigentError,
     ):
         # ``RuntimeError`` covers ``get_agent_cache()`` before the runtime is
@@ -2990,6 +2992,7 @@ def _resolve_harness_impl(
         StatementError,
         # A corrupt/unparseable cached bundle (e.g. a spec-load race) must
         # degrade the same as a missing agent, not crash the caller.
+        ExtractionError,
         OmnigentError,
     ):
         return None
@@ -4173,6 +4176,7 @@ async def _retry_agy_parent_notice(
         f"{' → '.join(state['m'])}{earlier}. Full changes are in the child history.]",
         conversation_store=conversation_store,
         runner_router=None,
+        hold_for_discussion=True,
     )
     if delivered:
         await asyncio.to_thread(
@@ -7924,7 +7928,7 @@ def _last_task_error_from_labels(labels: Mapping[str, str]) -> dict[str, str] | 
     raw_error_message = labels.get(_LAST_TASK_ERROR_MESSAGE_LABEL_KEY)
     if raw_error_code and raw_error_message:
         from omnigent.router_refusal import (
-            ROUTER_QUOTA_EXHAUSTED_CODE,
+            ROUTER_REFUSAL_ERROR_CODES,
             sanitize_router_error_fields,
         )
         from omnigent.runner.launch_failure import turn_error_display_message
@@ -7932,7 +7936,7 @@ def _last_task_error_from_labels(labels: Mapping[str, str]) -> dict[str, str] | 
         classified = classify_native_turn_error(raw_error_code, raw_error_message)
         message = (
             turn_error_display_message(classified, raw_error_message)
-            if classified == ROUTER_QUOTA_EXHAUSTED_CODE
+            if classified in ROUTER_REFUSAL_ERROR_CODES
             else raw_error_message
         )
         error: dict[str, str] = {
@@ -11424,6 +11428,7 @@ async def _dispatch_skill_slash_command_to_runner(
     legacy_skill_names: Mapping[str, str] | None = None,
     startup_input: StartupInputContext | None = None,
     allow_terminals: bool = True,
+    before_forward: Callable[[], Awaitable[None]] | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Persist a skill slash command and forward hidden skill context.
@@ -11476,7 +11481,51 @@ async def _dispatch_skill_slash_command_to_runner(
         )
     import uuid
 
+    from omnigent.entities.conversation import ResourceEventData
+    from omnigent.server.discussions.focus import slash_receipt_id
+
     skill_name, arguments = _parse_skill_slash_command(body)
+    raw_stable = body.data.get("stable_id")
+    corr_id = (
+        startup_input.input_id
+        if startup_input is not None
+        else (
+            raw_stable
+            if isinstance(raw_stable, str) and re.fullmatch(r"[0-9a-f]{32}", raw_stable)
+            else None
+        )
+    )
+    existing_vis: ConversationItem | None = None
+    if corr_id is not None and startup_input is None:
+        candidate_vis = await asyncio.to_thread(conversation_store.get_item, session_id, corr_id)
+        if candidate_vis is not None:
+            if candidate_vis.created_by != created_by:
+                raise OmnigentError(
+                    f"stable_id {corr_id!r} already names another author's item in this session",
+                    code=ErrorCode.CONFLICT,
+                )
+            same_command = (
+                candidate_vis.type == _SLASH_COMMAND_TYPE
+                and isinstance(candidate_vis.data, SlashCommandData)
+                and candidate_vis.data.agent == agent.name
+                and candidate_vis.data.kind == "skill"
+                and candidate_vis.data.name == skill_name
+                and candidate_vis.data.arguments == arguments
+            )
+            if same_command:
+                existing_vis = candidate_vis
+                existing_receipt = await asyncio.to_thread(
+                    conversation_store.get_item,
+                    session_id,
+                    slash_receipt_id(session_id, corr_id),
+                )
+                if existing_receipt is not None:
+                    return _SessionEventDispatchResult(item_id=existing_vis.id, pending_id=None)
+            else:
+                # Different command/draft from the same author under a reused stable_id:
+                # treat as a new message with a server-assigned id.
+                corr_id = None
+
     meta_text = await _resolve_skill_meta_text_via_runner(
         session_id,
         skill_name,
@@ -11490,37 +11539,64 @@ async def _dispatch_skill_slash_command_to_runner(
         )
     startup_input_id = startup_input.input_id if startup_input is not None else None
 
-    response_id = f"turn_{uuid.uuid4().hex}"
     meta_content = [{"type": "input_text", "text": meta_text}]
-    visible_item = NewConversationItem(
-        type=_SLASH_COMMAND_TYPE,
-        response_id=response_id,
-        data=SlashCommandData(
-            agent=agent.name,
-            kind="skill",
-            name=skill_name,
-            arguments=arguments,
-        ),
-        created_by=created_by,
-        stable_id=startup_input_id,
-        replaces_pending_id=startup_input_id,
-    )
-    meta_item = NewConversationItem(
-        type="message",
-        response_id=response_id,
-        data=MessageData(
-            role="user",
-            content=meta_content,
-            is_meta=True,
-            user_authored=True,
-        ),
-        created_by=created_by,
-    )
-    persisted_items = await asyncio.to_thread(
-        conversation_store.append,
-        session_id,
-        [visible_item, meta_item],
-    )
+    persisted_items: list[ConversationItem] | None = None
+    if corr_id is not None and startup_input is None and existing_vis is not None:
+        meta_id = uuid.uuid5(uuid.NAMESPACE_URL, f"omnigent:slash_meta:{session_id}:{corr_id}").hex
+        existing_meta = await asyncio.to_thread(conversation_store.get_item, session_id, meta_id)
+        if (
+            existing_meta is not None
+            and existing_meta.created_by == created_by
+            and isinstance(existing_meta.data, MessageData)
+            and [
+                b.model_dump(mode="json") if hasattr(b, "model_dump") else b
+                for b in existing_meta.data.content
+            ]
+            == meta_content
+        ):
+            persisted_items = [existing_vis, existing_meta]
+        else:
+            corr_id = None
+
+    if persisted_items is None:
+        if before_forward is not None:
+            await before_forward()
+        response_id = f"turn_{uuid.uuid4().hex}"
+        visible_item = NewConversationItem(
+            type=_SLASH_COMMAND_TYPE,
+            response_id=response_id,
+            data=SlashCommandData(
+                agent=agent.name,
+                kind="skill",
+                name=skill_name,
+                arguments=arguments,
+            ),
+            created_by=created_by,
+            stable_id=corr_id,
+            replaces_pending_id=startup_input_id,
+        )
+        meta_stable_id = (
+            uuid.uuid5(uuid.NAMESPACE_URL, f"omnigent:slash_meta:{session_id}:{corr_id}").hex
+            if corr_id is not None
+            else None
+        )
+        meta_item = NewConversationItem(
+            type="message",
+            response_id=response_id,
+            data=MessageData(
+                role="user",
+                content=meta_content,
+                is_meta=True,
+                user_authored=True,
+            ),
+            created_by=created_by,
+            stable_id=meta_stable_id,
+        )
+        persisted_items = await asyncio.to_thread(
+            conversation_store.append,
+            session_id,
+            [visible_item, meta_item],
+        )
     visible = persisted_items[0]
 
     # Mirror the plain-message path's title seeding: a session whose FIRST
@@ -11568,6 +11644,15 @@ async def _dispatch_skill_slash_command_to_runner(
         # Hand the runner that id so a cold-cache reload drops the
         # right persisted copy (see _forward_event_to_runner).
         "persisted_item_id": persisted_items[1].id,
+        **(
+            {
+                "stable_id": corr_id,
+                "input_stable_id": corr_id,
+                "pending_id": pending_inputs.make_pending_id(session_id, corr_id),
+            }
+            if corr_id is not None
+            else {}
+        ),
     }
     from omnigent.server.runner_session_init import (
         runner_archive_states_for_conversation,
@@ -11590,6 +11675,8 @@ async def _dispatch_skill_slash_command_to_runner(
     if conv.harness_override is not None and conv.harness_override != "auto":
         runner_body["harness_override"] = conv.harness_override
 
+    if before_forward is not None:
+        await before_forward()
     try:
         response = await runner_client.post(
             f"/v1/sessions/{session_id}/events",
@@ -11600,12 +11687,26 @@ async def _dispatch_skill_slash_command_to_runner(
             return _SessionEventDispatchResult(
                 item_id=visible.id, pending_id=None, forwarded=False
             )
+        if corr_id is not None:
+            receipt_item = NewConversationItem(
+                type="resource_event",
+                response_id=visible.response_id,
+                stable_id=slash_receipt_id(session_id, corr_id),
+                data=ResourceEventData(
+                    event_type="session.slash.accepted",
+                    resource_id=corr_id,
+                    resource_type="slash_command",
+                    resource={"item_id": visible.id},
+                ),
+            )
+            await asyncio.to_thread(conversation_store.append, session_id, [receipt_item])
         event = OutputItemDoneEvent(type="response.output_item.done", item=visible.to_api_dict())
         session_stream.publish(session_id, event.model_dump())
     except (httpx.HTTPError, ConnectionError) as exc:
-        _logger.exception(
-            "Forward of skill slash command failed for session=%s",
+        _logger.warning(
+            "Forward of skill slash command failed for session=%s err=%s",
             session_id,
+            type(exc).__name__,
             extra={"session_id": session_id},
         )
         _publish_status(session_id, "idle")
@@ -15131,12 +15232,14 @@ def _reject_server_reserved_label_seed(
     from omnigent.server.approval_card_policy import APPROVAL_CARD_MODE_LABEL_KEY
     from omnigent.server.restart_resume import RESTART_RESUME_LABEL
     from omnigent.stores.conversation_store import ACP_SESSION_ID_HISTORY_LABEL_KEY
+    from omnigent.util.reasoning_effort import EFFORT_SOURCE_LABEL_KEY
 
     for reserved in (
         ACP_SESSION_ID_LABEL_KEY,
         ACP_SESSION_ID_HISTORY_LABEL_KEY,
         APPROVAL_CARD_MODE_LABEL_KEY,
         AUTO_TITLE_DISABLED_LABEL_KEY,
+        EFFORT_SOURCE_LABEL_KEY,
         RESTART_RESUME_LABEL,
     ):
         if any(_may_collate_to(key, reserved, prefix=False) for key in labels):
@@ -15239,6 +15342,8 @@ def _reject_server_reserved_label_seed(
     from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
     from omnigent.stores.conversation_store import (
         CREATED_BY_SESSION_LABEL_KEY,
+        DISCUSSION_FOCUS_LABEL_KEY,
+        DISCUSSION_SEAT_LABEL_KEY,
         FAMILY_PIN_LABEL_PREFIX,
         FORK_SOURCE_LABEL_KEY,
         LOOP_TIMER_LABEL_PREFIX,
@@ -15303,6 +15408,17 @@ def _reject_server_reserved_label_seed(
         if key in labels:
             raise OmnigentError(
                 f"label {key!r} is server-internal and cannot be set by clients",
+                code=ErrorCode.INVALID_INPUT,
+            )
+
+    for reserved_disc_key in (DISCUSSION_SEAT_LABEL_KEY, DISCUSSION_FOCUS_LABEL_KEY):
+        if any(
+            _may_collate_to(key, reserved_disc_key, prefix=False)
+            or _may_collate_to(key, reserved_disc_key + ".", prefix=True)
+            for key in labels
+        ):
+            raise OmnigentError(
+                f"label {reserved_disc_key!r} is server-internal and cannot be set by clients",
                 code=ErrorCode.INVALID_INPUT,
             )
 

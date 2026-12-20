@@ -12,6 +12,7 @@ import { useInRouterContext } from "react-router-dom";
 
 import { HelpTip } from "@/components/HelpTip";
 import { Input } from "@/components/ui/input";
+import { interfaceText } from "@/lib/interfaceText";
 import { useLocation } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { parseSettingsHash } from "@/pages/settings/search/settingsControl";
@@ -111,7 +112,10 @@ export function SettingRow({
         <div className="flex items-center gap-1.5">
           <span className="text-ui font-normal text-foreground md:font-medium">{label}</span>
           {hint != null && (
-            <HelpTip label={`About ${label}`} className="size-11 md:size-4">
+            <HelpTip
+              label={interfaceText("settingsHelpAbout", { label })}
+              className="size-11 md:size-4"
+            >
               {hint}
             </HelpTip>
           )}

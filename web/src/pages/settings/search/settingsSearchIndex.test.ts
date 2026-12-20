@@ -68,6 +68,7 @@ const SHOWN: SettingsAvailability = {
   taskBoardAttention: true,
   workspaceTabs: true,
   blindCredentials: true,
+  taskBoardTestNotices: true,
 };
 const HIDDEN: SettingsAvailability = {
   globalShortcut: false,
@@ -88,6 +89,7 @@ const HIDDEN: SettingsAvailability = {
   taskBoardAttention: false,
   workspaceTabs: false,
   blindCredentials: false,
+  taskBoardTestNotices: false,
 };
 
 const targets = settingsSearchTargets(

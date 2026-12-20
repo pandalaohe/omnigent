@@ -168,11 +168,16 @@ def presentation(conv: Conversation) -> dict[str, Any] | None:
 
 
 async def decide_hold(
-    request: Any, parent_id: str | None, host_id: str | None, store: ConversationStore
+    request: Any,
+    parent_id: str | None,
+    host_id: str | None,
+    store: ConversationStore,
+    *,
+    discussion_seat: bool = False,
 ) -> HostLoadHold | None:
-    if (
-        parent_id is None
-        or request.headers.get("x-omnigent-create-origin", "").strip().lower() != "agent"
+    if parent_id is None or (
+        not discussion_seat
+        and request.headers.get("x-omnigent-create-origin", "").strip().lower() != "agent"
     ):
         return None
     hub = getattr(request.app.state, "system_status", None)
@@ -621,6 +626,9 @@ class HostLoadQueue:
                             releasing,
                             None,
                         )
+                        disc_coord = getattr(app.state, "discussion_coordinator", None)
+                        if disc_coord is not None:
+                            disc_coord.notify()
                     if choice_marker:
                         pool = (choice_record(conv) or {}).get("pool")
                         admitted_cas = await asyncio.to_thread(

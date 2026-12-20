@@ -751,6 +751,16 @@ def register_open_routes(
                 if created.permission_tier_source is not None
                 else {}
             ),
+            **(
+                {"reasoning_effort": created.reasoning_effort}
+                if created.reasoning_effort is not None
+                else {}
+            ),
+            **(
+                {"reasoning_effort_source": created.reasoning_effort_source}
+                if created.reasoning_effort_source is not None
+                else {}
+            ),
             **({"session_choice": selected} if selected is not None else {}),
             **_open_receipt_extras(
                 app_state,

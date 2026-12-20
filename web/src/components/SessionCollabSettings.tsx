@@ -1,15 +1,30 @@
+import { useEffect, useState } from "react";
+
+import { HostBadgeMark } from "@/components/AgentBadge";
 import { NumericField, SettingRow } from "@/components/SettingsFields";
 import { Switch } from "@/components/ui/switch";
+import { useHostBadgePreferences } from "@/hooks/useHostBadgePreferences";
 import { useHostColorPreferences } from "@/hooks/useHostColorPreferences";
 import { useHosts, type Host } from "@/hooks/useHosts";
 import { useSessionCollabPreferences } from "@/hooks/useSessionCollabPreferences";
 import {
+  AUTO_HOST_BADGE_PATTERN,
+  isHostBadgeCustomized,
+  patchHostBadge,
+  resetHostBadgeAndColor,
+  validateHostBadgeLabel,
+} from "@/lib/hostBadgePreferences";
+import {
+  AUTO_HOST_COLOR,
   HOST_COLORS,
   hostDisplayName,
-  AUTO_HOST_COLOR,
+  resolveHostBadge,
+  type HostBadgePattern,
+  type HostBadgePreferences,
   type HostColorPreferences,
 } from "@/lib/hostColors";
 import { patchHostColor } from "@/lib/hostColorPreferences";
+import { interfaceText } from "@/lib/interfaceText";
 import {
   SESSION_COLLAB_BOUNDS,
   writeSessionCollabPreferences,
@@ -38,48 +53,203 @@ const HINTS = {
  * One host's colour picker: eight palette swatches and a reset back to the
  * automatic hash colour. Rows with no pick read "Automatic".
  */
-function HostColorRow({ host, preferences }: { host: Host; preferences: HostColorPreferences }) {
-  const stored = preferences[host.host_id];
-  const selected = stored === undefined || stored === AUTO_HOST_COLOR ? null : stored;
+const PATTERN_LABELS: Record<HostBadgePattern | typeof AUTO_HOST_BADGE_PATTERN, string> = {
+  auto: interfaceText("hostBadgePatternAuto"),
+  solid: interfaceText("hostBadgePatternSolid"),
+  dashed: interfaceText("hostBadgePatternDashed"),
+  dotted: interfaceText("hostBadgePatternDotted"),
+  double: interfaceText("hostBadgePatternDouble"),
+};
+
+function patternButtonClass(active: boolean): string {
+  return cn(
+    "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+    active
+      ? "border-foreground bg-muted font-medium text-foreground"
+      : "border-border text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+  );
+}
+
+function PatternSwatch({ pattern }: { pattern: HostBadgePattern }) {
+  return (
+    <span
+      aria-hidden="true"
+      className={cn(
+        "inline-block size-2.5 rounded-full border-current",
+        pattern === "double" ? "border-[3px]" : "border-[1.5px]",
+      )}
+      style={{ borderStyle: pattern }}
+    />
+  );
+}
+
+/**
+ * One host's badge editor: palette swatches, border pattern, optional short
+ * label, live preview, and a reset back to automatic defaults.
+ */
+function HostColorRow({
+  host,
+  hosts,
+  preferences,
+  badgePreferences,
+}: {
+  host: Host;
+  hosts: readonly Host[];
+  preferences: HostColorPreferences;
+  badgePreferences: HostBadgePreferences;
+}) {
+  const storedColor = preferences[host.host_id];
+  const selectedColor =
+    storedColor === undefined || storedColor === AUTO_HOST_COLOR ? null : storedColor;
+  const storedPattern = badgePreferences[host.host_id]?.pattern;
+  const selectedPattern = storedPattern ?? AUTO_HOST_BADGE_PATTERN;
+  const storedLabel = badgePreferences[host.host_id]?.label ?? "";
+  const [draftLabel, setDraftLabel] = useState(storedLabel);
+  const [labelError, setLabelError] = useState<string | null>(null);
+  useEffect(() => {
+    setDraftLabel(storedLabel);
+    setLabelError(null);
+  }, [storedLabel]);
+
   const name = hostDisplayName(host.host_id, host);
+  const resolved = resolveHostBadge(host.host_id, name, hosts, preferences, badgePreferences);
+  const customized = isHostBadgeCustomized(host.host_id, preferences, badgePreferences);
+
+  const handleLabelChange = (value: string) => {
+    setDraftLabel(value);
+    const error = validateHostBadgeLabel(value);
+    setLabelError(error);
+    if (!error) {
+      patchHostBadge(host.host_id, { label: value });
+    }
+  };
+
   return (
     <div
-      className="flex items-center justify-between gap-4"
+      className="flex flex-col gap-2 rounded-lg border border-border/60 bg-background/40 p-2.5"
       data-testid="host-color-row"
       data-host-id={host.host_id}
       data-settings-region-row
     >
-      <span className="min-w-0 truncate text-sm text-foreground">{name}</span>
-      <div className="flex shrink-0 items-center gap-1.5">
-        {HOST_COLORS.map((entry) => (
-          <button
-            key={entry.key}
-            type="button"
-            aria-label={`${name} colour: ${entry.key}`}
-            data-settings-row-action={entry.key}
-            aria-pressed={selected === entry.key}
-            title={entry.key}
-            onClick={() => patchHostColor(host.host_id, entry.key)}
-            className={cn(
-              "size-4 rounded-[4px] border border-black/10 focus-visible:outline-none focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring",
-              selected === entry.key && "ring-2 ring-foreground ring-offset-1 ring-offset-card",
-            )}
-            style={{ backgroundColor: entry.hex }}
-          />
-        ))}
-        {selected === null ? (
-          <span className="ml-1 w-16 text-right text-xs text-muted-foreground">Automatic</span>
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <HostBadgeMark badge={resolved} data-testid="host-badge-preview" />
+          <span className="min-w-0 truncate text-sm font-medium text-foreground">{name}</span>
+        </div>
+        {!customized ? (
+          <span className="shrink-0 text-right text-xs text-muted-foreground">Automatic</span>
         ) : (
           <button
             type="button"
             data-settings-row-action="reset"
-            onClick={() => patchHostColor(host.host_id, null)}
-            className="ml-1 text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
+            onClick={() => resetHostBadgeAndColor(host.host_id)}
+            className="shrink-0 text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
           >
             Reset to automatic
           </button>
         )}
       </div>
+
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {HOST_COLORS.map((entry) => (
+            <button
+              key={entry.key}
+              type="button"
+              aria-label={`${name} colour: ${entry.key}`}
+              data-settings-row-action={entry.key}
+              aria-pressed={selectedColor === entry.key}
+              title={entry.key}
+              onClick={() => patchHostColor(host.host_id, entry.key)}
+              className={cn(
+                "size-4 rounded-[4px] border border-black/10 focus-visible:outline-none focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring",
+                selectedColor === entry.key &&
+                  "ring-2 ring-foreground ring-offset-1 ring-offset-card",
+              )}
+              style={{ backgroundColor: entry.hex }}
+            />
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1">
+          <button
+            type="button"
+            aria-label={`${name} pattern: auto`}
+            data-settings-row-action="pattern-auto"
+            aria-pressed={selectedPattern === "auto"}
+            onClick={() => patchHostBadge(host.host_id, { pattern: "auto" })}
+            className={patternButtonClass(selectedPattern === "auto")}
+          >
+            <span>{PATTERN_LABELS.auto}</span>
+          </button>
+          <button
+            type="button"
+            aria-label={`${name} pattern: solid`}
+            data-settings-row-action="pattern-solid"
+            aria-pressed={selectedPattern === "solid"}
+            onClick={() => patchHostBadge(host.host_id, { pattern: "solid" })}
+            className={patternButtonClass(selectedPattern === "solid")}
+          >
+            <PatternSwatch pattern="solid" />
+            <span>{PATTERN_LABELS.solid}</span>
+          </button>
+          <button
+            type="button"
+            aria-label={`${name} pattern: dashed`}
+            data-settings-row-action="pattern-dashed"
+            aria-pressed={selectedPattern === "dashed"}
+            onClick={() => patchHostBadge(host.host_id, { pattern: "dashed" })}
+            className={patternButtonClass(selectedPattern === "dashed")}
+          >
+            <PatternSwatch pattern="dashed" />
+            <span>{PATTERN_LABELS.dashed}</span>
+          </button>
+          <button
+            type="button"
+            aria-label={`${name} pattern: dotted`}
+            data-settings-row-action="pattern-dotted"
+            aria-pressed={selectedPattern === "dotted"}
+            onClick={() => patchHostBadge(host.host_id, { pattern: "dotted" })}
+            className={patternButtonClass(selectedPattern === "dotted")}
+          >
+            <PatternSwatch pattern="dotted" />
+            <span>{PATTERN_LABELS.dotted}</span>
+          </button>
+          <button
+            type="button"
+            aria-label={`${name} pattern: double`}
+            data-settings-row-action="pattern-double"
+            aria-pressed={selectedPattern === "double"}
+            onClick={() => patchHostBadge(host.host_id, { pattern: "double" })}
+            className={patternButtonClass(selectedPattern === "double")}
+          >
+            <PatternSwatch pattern="double" />
+            <span>{PATTERN_LABELS.double}</span>
+          </button>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <input
+            type="text"
+            value={draftLabel}
+            maxLength={8}
+            data-settings-row-field="label"
+            aria-label={`${name} badge label`}
+            placeholder={interfaceText("hostBadgeTextLabel")}
+            onChange={(event) => handleLabelChange(event.target.value)}
+            className={cn(
+              "h-6 w-16 rounded border bg-background px-1 text-center text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              labelError ? "border-destructive" : "border-border",
+            )}
+          />
+        </div>
+      </div>
+
+      {labelError && (
+        <p className="text-xs text-destructive" role="alert">
+          {labelError}
+        </p>
+      )}
     </div>
   );
 }
@@ -261,6 +431,7 @@ export function SessionCollabSettings() {
 export function HostColorsSettings() {
   const { data: hosts } = useHosts();
   const preferences = useHostColorPreferences();
+  const badgePreferences = useHostBadgePreferences();
   return (
     <div data-testid="host-colors-settings">
       <p className="mb-1 text-ui text-foreground">{HOST_COLORS_ENTRY.label}</p>
@@ -272,7 +443,13 @@ export function HostColorsSettings() {
           className="flex flex-col gap-3"
         >
           {hosts.map((host) => (
-            <HostColorRow key={host.host_id} host={host} preferences={preferences} />
+            <HostColorRow
+              key={host.host_id}
+              host={host}
+              hosts={hosts}
+              preferences={preferences}
+              badgePreferences={badgePreferences}
+            />
           ))}
         </SettingsDataRegion>
       ) : (

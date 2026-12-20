@@ -172,6 +172,7 @@ async def test_async_question_happy_path(
 
         event = await _next_elicitation(collector)
         assert event["elicitation_id"] == body["elicitation_id"]
+        assert event["created_at"] > 0
         params = event["params"]
         assert params["phase"] == "async_question"
         assert params["policy_name"] == "omnigent_async_question"

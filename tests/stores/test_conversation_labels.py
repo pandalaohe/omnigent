@@ -343,7 +343,7 @@ def test_generic_branch_refuses_nocase_collision_on_sqlite(
         session.execute(
             text(ddl.replace('"key" VARCHAR(128)', '"key" VARCHAR(128) COLLATE NOCASE'))
         )
-    monkeypatch.setattr(store._conv_engine.dialect, "name", "mysql")
+    monkeypatch.setattr(store._conv_engine.dialect, "name", "generic")
 
     upper = ARTIFACT_LINK_KEY_LABEL.upper()
 

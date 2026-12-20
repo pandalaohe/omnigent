@@ -6,7 +6,9 @@ import { XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
+import { useServerFolders } from "@/hooks/useServerFolders";
 import { joinBrowseLocation } from "@/hooks/useWorkspaceChangedFiles";
+import { parseServerFolderPath } from "@/lib/serverFolderPaths";
 import { useWorkspacePaths } from "@/shell/FileViewerContext";
 import { cn } from "@/lib/utils";
 import { CopyPathButton } from "./CopyPathButton";
@@ -46,7 +48,16 @@ export function FileBreadcrumbs({
   onOpenFile,
   canBrowseOutside = false,
 }: FileBreadcrumbsProps) {
-  const segments = breadcrumbSegments(path);
+  const serverPath = parseServerFolderPath(path);
+  const { data: serverFolders = [] } = useServerFolders(null, serverPath !== null);
+  const serverFolderAlias = serverPath
+    ? serverFolders.find((folder) => folder.id === serverPath.folderId)?.alias
+    : undefined;
+  const segments = breadcrumbSegments(path).map((segment, index) =>
+    index === 0 && serverPath && serverFolderAlias
+      ? { ...segment, label: serverFolderAlias }
+      : segment,
+  );
   const browsable = onOpenFile !== undefined && canBrowseBreadcrumbs(path);
   // The segment whose tree is open; another file or conversation closes it for good.
   const viewedFile = `${conversationId}\0${path}`;
@@ -77,7 +88,12 @@ export function FileBreadcrumbs({
   };
   const tree = (segment: BreadcrumbSegment) => {
     const folder = segmentFolder(segment);
-    const title = folderTitle(folder, workspaceName);
+    const segmentServer = parseServerFolderPath(folder);
+    const title = segmentServer
+      ? segmentServer.relativePath
+        ? `${serverFolderAlias ?? segmentServer.folderId}/${segmentServer.relativePath}`
+        : (serverFolderAlias ?? segmentServer.folderId)
+      : folderTitle(folder, workspaceName);
     return (
       <FolderTreeContent
         title={title}

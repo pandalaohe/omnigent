@@ -503,19 +503,19 @@ byId("connect-form").addEventListener("submit", (event) => {
 byId("search-form").addEventListener("submit", (event) => {
   event.preventDefault();
   if (event.isTrusted)
-    void command({ type: "list", query: byId<HTMLInputElement>("search").value, cursor: "" });
+    void command({ type: "list", query: byId<HTMLInputElement>("search").value });
 });
 byId("more").addEventListener("click", (event) => {
-  if (event.isTrusted)
+  if (event.isTrusted && view?.targets.next_cursor)
     void command({
       type: "list",
       query: byId<HTMLInputElement>("search").value,
-      cursor: view?.targets.next_cursor ?? "",
+      cursor: view.targets.next_cursor,
     });
 });
 byId("refresh").addEventListener("click", (event) => {
   if (event.isTrusted)
-    void command({ type: "list", query: byId<HTMLInputElement>("search").value, cursor: "" });
+    void command({ type: "list", query: byId<HTMLInputElement>("search").value });
 });
 byId("send").addEventListener("click", (event) => {
   if (event.isTrusted && !(event.currentTarget as HTMLButtonElement).disabled)

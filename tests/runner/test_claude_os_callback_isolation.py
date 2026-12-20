@@ -13,7 +13,7 @@ import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 
@@ -90,6 +90,9 @@ async def test_isolation_restarts_the_helper_only_when_the_credential_boundary_c
     assert environment is not None
     process = Mock()
     process.poll.return_value = None
+    cleanup = Mock()
+    monkeypatch.setattr(os_module._proc, "terminate_tree", cleanup.terminate_tree)
+    monkeypatch.setattr(os_module._proc, "kill_tree", cleanup.kill_tree)
     environment._helper._proc = process
     secret = tmp_path.parent / "private-callback-credential"
 
@@ -105,19 +108,19 @@ async def test_isolation_restarts_the_helper_only_when_the_credential_boundary_c
     )
     try:
         environment.isolate_model_credentials(access)
-        process.terminate.assert_called_once()
+        assert cleanup.mock_calls == [call.terminate_tree(process), call.kill_tree(process)]
         assert environment._helper._proc is None
         assert secret in environment.sandbox.credential_source_paths
         assert environment._helper._model_access is access
         assert await relay._credential_source.token_for_request() == "parent-only-first"
 
         # Each callback derives a new access object with a fresh placeholder.
-        process.reset_mock()
+        cleanup.reset_mock()
         environment._helper._proc = process
         rederived = session_access(token="parent-only-replacement")
         assert rederived.placeholder != access.placeholder
         environment.isolate_model_credentials(rederived)
-        process.terminate.assert_not_called()
+        assert not cleanup.mock_calls
         assert environment._helper._proc is process
         assert environment._helper._model_access is access
         assert environment._helper._model_access.placeholder == access.placeholder
@@ -153,14 +156,15 @@ async def test_isolation_restarts_the_helper_only_when_the_credential_boundary_c
         unavailable.return_value = "parent-only-next-callback"
         environment.isolate_model_credentials(access)
         assert await relay._credential_source.token_for_request() == "parent-only-next-callback"
-        process.terminate.assert_not_called()
+        assert not cleanup.mock_calls
         assert environment._helper._proc is process
 
         changed = session_access("https://other-model.test")
         with pytest.raises(ValueError, match="unchanged authority"):
             access._adopt_credential(changed)
         environment.isolate_model_credentials(changed)
-        process.terminate.assert_called_once()
+        assert cleanup.mock_calls == [call.terminate_tree(process), call.kill_tree(process)]
+        assert environment._helper._proc is None
         assert environment._helper._model_access is changed
     finally:
         environment.close()

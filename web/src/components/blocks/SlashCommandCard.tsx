@@ -67,7 +67,7 @@ export function SlashCommandCard({ kind, name, arguments: args, output }: SlashC
   const trigger = (
     <span
       title={tooltip}
-      className="flex w-full items-center gap-1.5 py-0.5 text-left text-muted-foreground text-sm transition-colors hover:text-foreground"
+      className="flex w-full min-w-0 items-center gap-1.5 py-0.5 text-left text-muted-foreground text-sm transition-colors hover:text-foreground"
       data-testid="slash-command-card"
       data-slash-kind={kind}
     >
@@ -90,13 +90,13 @@ export function SlashCommandCard({ kind, name, arguments: args, output }: SlashC
   // Static row when there's nothing to expand — a chevron-less row
   // that opens an empty panel is a UX papercut.
   if (!canExpand) {
-    return <div className="group not-prose w-full">{trigger}</div>;
+    return <div className="group not-prose w-full min-w-0 max-w-full">{trigger}</div>;
   }
 
   return (
-    <Collapsible defaultOpen={false} className="group not-prose w-full">
-      <CollapsibleTrigger className="w-full cursor-pointer">{trigger}</CollapsibleTrigger>
-      <CollapsibleContent className="mt-1 ml-2 space-y-2 border-l pl-3 py-1 data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in">
+    <Collapsible defaultOpen={false} className="group not-prose w-full min-w-0 max-w-full">
+      <CollapsibleTrigger className="w-full min-w-0 cursor-pointer">{trigger}</CollapsibleTrigger>
+      <CollapsibleContent className="mt-1 ml-2 min-w-0 max-w-full space-y-2 border-l pl-3 py-1 data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:animate-out data-[state=open]:animate-in">
         {hasArgs && <ArgsPanel args={args} />}
         {hasOutput && <OutputPanel output={output as string} />}
       </CollapsibleContent>

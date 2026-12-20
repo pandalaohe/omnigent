@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { Link, useSearchParams } from "@/lib/routing";
-import { useBoardPath } from "@/lib/boardFrame";
+import { useBoardPath } from "./usageBoardLinks";
 import { useQuery } from "@tanstack/react-query";
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import {
@@ -15,7 +15,6 @@ import { usageRangeQuery } from "./UsageRangeControl";
 import { usageJson } from "./usagePriceSourceData";
 import { t } from "./usageText";
 import type { UsageAccountView } from "./usageBoardData";
-import { UsageCostChart } from "./UsageCostChart";
 import { usageFigure } from "./usageAmountData";
 import {
   formatFullDate,
@@ -30,6 +29,10 @@ import { UsageAccountMoney } from "./UsageAccountMoney";
 import { usePricingBaseline, accountCostClass } from "./usagePricingData";
 import { analysisLink, filterFromQuery, type PageFilter } from "./usageAnalysisFilters";
 import { toDateInput } from "./usageBoardSelect";
+
+const UsageCostChart = lazy(() =>
+  import("./UsageCostChart").then((m) => ({ default: m.UsageCostChart })),
+);
 
 export function UsagePoolCost({ account }: { account: UsageAccountView }) {
   const [selected, setSelected] = useState(1);
@@ -140,7 +143,9 @@ export function UsagePoolCost({ account }: { account: UsageAccountView }) {
               {formatFullDate(own.span.counted_from)} – {formatFullDate(own.span.until)}
             </p>
             {own.chart ? (
-              <UsageCostChart tokens={tokens} projection={own.chart} />
+              <Suspense fallback={null}>
+                <UsageCostChart tokens={tokens} projection={own.chart} />
+              </Suspense>
             ) : (
               <p className="usage-caption">{t("usageChartUnavailable")}</p>
             )}
@@ -328,11 +333,13 @@ export function UsageAccountCost({
         ) : query.isPending ? (
           <p className="usage-caption">{t("overviewReading")}</p>
         ) : amount?.chart ? (
-          <UsageCostChart
-            tokens={tokens}
-            projection={amount.chart}
-            fee={own(query)?.chart_fee ?? undefined}
-          />
+          <Suspense fallback={null}>
+            <UsageCostChart
+              tokens={tokens}
+              projection={amount.chart}
+              fee={own(query)?.chart_fee ?? undefined}
+            />
+          </Suspense>
         ) : (
           <p className="usage-caption">{t("noUsageRecordedInRange")}</p>
         )}

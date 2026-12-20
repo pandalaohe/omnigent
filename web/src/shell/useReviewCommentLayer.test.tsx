@@ -362,4 +362,69 @@ describe("useReviewCommentLayer with actions only", () => {
       onAddComment,
     });
   });
+
+  it("blocks comment actions on server shared folder paths even when permissions allow editing", () => {
+    const serverPath = "server:sf_shared/doc.ts";
+    const context = actionsOnlyCommentContext({ canCommentOn: () => true, onAddComment: vi.fn() });
+    const serverLines = new Map<string, readonly string[]>([
+      ["a.ts", ["const a = 1;\n"]],
+      [serverPath, ["const s = 1;\n"]],
+    ]);
+
+    const onServerCurrent = renderHook(() =>
+      useReviewCommentLayer({
+        conversationId: "conv",
+        currentPath: serverPath,
+        context,
+        currentLines: serverLines,
+      }),
+    );
+    act(() =>
+      onServerCurrent.result.current.onTextEvent({
+        kind: "select",
+        path: serverPath,
+        start: 0,
+        end: 5,
+        position: { left: 10, top: 20 },
+      }),
+    );
+    expect(onServerCurrent.result.current.actions).toBeNull();
+    expect(paletteLabels()).not.toContain("Add comment");
+
+    const onServerSelection = renderHook(() =>
+      useReviewCommentLayer({
+        conversationId: "conv",
+        currentPath: "a.ts",
+        context,
+        currentLines: serverLines,
+      }),
+    );
+    act(() =>
+      onServerSelection.result.current.onTextEvent({
+        kind: "select",
+        path: serverPath,
+        start: 0,
+        end: 5,
+        position: { left: 10, top: 20 },
+      }),
+    );
+    expect(onServerSelection.result.current.actions).toBeNull();
+    expect(paletteLabels()).not.toContain("Add comment");
+  });
+
+  it("blocks comment actions when caller passes canEdit=false", () => {
+    const context = actionsOnlyCommentContext({ canCommentOn: () => true, onAddComment: vi.fn() });
+    const { result } = renderHook(() =>
+      useReviewCommentLayer({
+        conversationId: "conv",
+        currentPath: "a.ts",
+        context,
+        currentLines: lines,
+        canEdit: false,
+      }),
+    );
+    act(() => result.current.onTextEvent(selection));
+    expect(result.current.actions).toBeNull();
+    expect(paletteLabels()).not.toContain("Add comment");
+  });
 });

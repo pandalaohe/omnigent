@@ -65,10 +65,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias
 
-from omnigent.inner.sdk_context_inventory import SdkContextSource
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
-from omnigent.startup_protocol import ContextEvidenceV2, ContextKeyV2
 from omnigent.util.reasoning_effort import COPILOT_EFFORTS, validate_effort
 
 from .datamodel import OSEnvSpec
@@ -294,7 +292,6 @@ class _CopilotSession(Protocol):
 class _CopilotSessionState:
     """Per-Omnigent-conversation SDK session state."""
 
-    context_key: ContextKeyV2 | None = None
     retired: bool = False
     client: object | None = None
     session: _CopilotSession | None = None
@@ -353,13 +350,6 @@ class CopilotExecutor(Executor):
         self._agent_name = agent_name
         self._skills_filter = skills_filter
         self._session_states: dict[str, _CopilotSessionState] = {}
-        self._context_source = SdkContextSource(
-            lambda: {
-                state.context_key
-                for state in self._session_states.values()
-                if state.context_key is not None and state.session is not None
-            }
-        )
         # Installed by the runtime adapter; routes a bridged-tool call back into
         # Omnigent's session (policy gating, sub-agent dispatch, logging).
         self._tool_executor: ToolExecutor | None = None
@@ -376,11 +366,6 @@ class CopilotExecutor(Executor):
 
     def supports_streaming(self) -> bool:
         return True
-
-    async def prepare_context_inventory_v2(
-        self, session_id: str, read_id: str, *, timeout_s: float = 5.0
-    ) -> Callable[[], ContextEvidenceV2]:
-        return await self._context_source.prepare(session_id, read_id, timeout_s=timeout_s)
 
     def supports_tool_calling(self) -> bool:
         return True
@@ -571,14 +556,10 @@ class CopilotExecutor(Executor):
         execution_keys = tuple(
             k for k, current in self._session_states.items() if current is state
         )
-        key = self._context_source.begin(execution_keys)
-        state.context_key = key
 
         def current() -> bool:
-            return (
-                not state.retired
-                and state.context_key == key
-                and all(self._session_states.get(k) is state for k in execution_keys)
+            return not state.retired and all(
+                self._session_states.get(k) is state for k in execution_keys
             )
 
         client = None
@@ -616,18 +597,13 @@ class CopilotExecutor(Executor):
             if not current():
                 raise RuntimeError("Copilot state retired during startup")
         except BaseException:
-            self._context_source.mark(key, "closing")
-            try:
-                if session is not None:
-                    await _safe_stop(session)
-                if client is not None:
-                    await _safe_stop(client)
-            finally:
-                self._context_source.mark(key, "unknown")
+            if session is not None:
+                await _safe_stop(session)
+            if client is not None:
+                await _safe_stop(client)
             raise
         state.client = client
         state.session = session
-        self._context_source.mark(key, "live")
 
     async def run_turn(
         self,
@@ -877,12 +853,7 @@ class CopilotExecutor(Executor):
 
     async def _close_state(self, state: _CopilotSessionState) -> None:
         state.retired = True
-        key, state.context_key = state.context_key, None
-        self._context_source.mark(key, "closing")
-        try:
-            await self._close_state_unobserved(state)
-        finally:
-            self._context_source.mark(key, "unknown")
+        await self._close_state_unobserved(state)
 
     async def _close_state_unobserved(self, state: _CopilotSessionState) -> None:
         if state.session is not None:

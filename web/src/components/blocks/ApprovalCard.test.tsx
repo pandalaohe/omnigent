@@ -12,6 +12,7 @@ import {
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ENTER_KEY, ESC_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
+import { CodeBlockSendContext } from "@/components/ai-elements/message";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useApproveHotkey } from "@/hooks/useApproveHotkey";
 import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
@@ -48,6 +49,38 @@ function expectOneLinePrefixButton(button: HTMLElement, prefix: string) {
 
 afterEach(() => {
   cleanup();
+});
+
+describe("ApprovalCard — raise time", () => {
+  it("keeps the server time on reload and advances the age without receiving another event", () => {
+    vi.useFakeTimers();
+    try {
+      const created = new Date(2026, 0, 1, 15, 42, 0);
+      vi.setSystemTime(created.getTime() + 12 * 60_000);
+      const props = {
+        elicitationId: "test-age",
+        message: "Approve?",
+        phase: "pre_tool_use",
+        policyName: "permission",
+        contentPreview: "",
+        requestedSchema: {},
+        status: "pending" as const,
+        response: null,
+      };
+      const view = render(<ApprovalCard {...props} />);
+      expect(screen.queryByRole("time")).toBeNull();
+      view.rerender(<ApprovalCard {...props} createdAtS={created.getTime() / 1000} />);
+      const age = screen.getByRole("time");
+      expect(age).toHaveTextContent("15:42 · 12 minutes ago");
+      expect(age).toHaveAttribute("title", created.toLocaleString("en"));
+      act(() => vi.advanceTimersByTime(60_000));
+      expect(age).toHaveTextContent("13 minutes ago");
+      view.rerender(<ApprovalCard {...props} createdAtS={NaN} />);
+      expect(screen.queryByRole("time")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("ApprovalCard — binary approve/reject", () => {
@@ -823,6 +856,39 @@ describe("ApprovalCard — async card", () => {
     );
     expect(screen.getByTestId("approval-card")).toHaveAttribute("data-state", "responded");
     expect(screen.getByTestId("approval-card")).not.toHaveAttribute("data-async-kind");
+  });
+
+  it.each([
+    { name: "an async card in the chat", inChat: true, asyncKind: "question", sends: true },
+    { name: "an async card outside the chat", inChat: false, asyncKind: "question", sends: false },
+    { name: "a blocking card in the chat", inChat: true, asyncKind: null, sends: false },
+  ] as const)("gives context code blocks the send action on $name only", async (row) => {
+    const send = vi.fn(() => true);
+    render(
+      <CodeBlockSendContext.Provider value={send}>
+        <ApprovalCard
+          {...props}
+          inChat={row.inChat}
+          asyncKind={row.asyncKind}
+          context={"```zsh\nssh-add -l\n```"}
+          askUserQuestion={{
+            questions: [
+              {
+                question: "Push the key?",
+                header: "",
+                options: [{ label: "Yes" }],
+                multiSelect: false,
+              },
+            ],
+          }}
+        />
+      </CodeBlockSendContext.Provider>,
+    );
+    const region = within(screen.getByTestId("ask-user-question-context"));
+    await region.findByRole("button", { name: "Copy Code" });
+    expect(region.queryAllByRole("button", { name: "Send as message" })).toHaveLength(
+      row.sends ? 1 : 0,
+    );
   });
 });
 

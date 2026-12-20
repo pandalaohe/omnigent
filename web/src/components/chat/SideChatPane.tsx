@@ -587,7 +587,7 @@ export function SideChatPane({
         ref={paneRef}
         tabIndex={fullSession ? undefined : -1}
         className={cn(
-          "side-chat-backdrop flex h-full min-h-0 flex-col",
+          "side-chat-backdrop flex h-full min-h-0 min-w-0 flex-col overflow-x-clip",
           !fullSession && "outline-none",
         )}
         data-side-chat-pane=""
@@ -595,7 +595,7 @@ export function SideChatPane({
         {replaceDraftDialog}
         <div
           ref={transcriptRef}
-          className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3 py-4"
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overflow-x-clip overscroll-x-none px-3 py-4"
           style={
             transcriptTopInset ? { paddingTop: `calc(1rem + ${transcriptTopInset})` } : undefined
           }
@@ -653,7 +653,7 @@ export function SideChatPane({
               )}
             </div>
           ) : (
-            <div ref={listRef} className="flex flex-col gap-4">
+            <div ref={listRef} className="flex min-w-0 flex-col gap-4">
               <EditSentMessageContext.Provider
                 value={readOnly || starting ? null : editSentMessage}
               >

@@ -31,6 +31,7 @@ import { Button } from "@/components/ui/button";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
+import type { SessionLiveness } from "@/hooks/useSessionLiveness";
 import { terminalTabKey } from "@/hooks/useTerminals";
 import { cn } from "@/lib/utils";
 import { NewTerminalButton } from "./NewTerminalButton";
@@ -69,6 +70,8 @@ interface TerminalsPanelProps {
    * (owner / single-user).
    */
   readOnly?: boolean;
+  canCreate?: boolean;
+  liveness?: SessionLiveness;
 }
 
 export function TerminalsPanel({
@@ -78,6 +81,8 @@ export function TerminalsPanel({
   onClose,
   fluid = false,
   readOnly = false,
+  canCreate = true,
+  liveness,
 }: TerminalsPanelProps) {
   const [expanded, setExpanded] = useState(false);
   const ref = useRef<HTMLElement>(null);
@@ -203,6 +208,8 @@ export function TerminalsPanel({
           <NewTerminalButton
             conversationId={conversationId}
             onCreated={(key) => setActiveKey(key)}
+            canCreate={canCreate}
+            liveness={liveness}
           />
           <Button type="button" variant="ghost" size="icon-sm" aria-label="Close" onClick={onClose}>
             <XIcon className="size-4" />

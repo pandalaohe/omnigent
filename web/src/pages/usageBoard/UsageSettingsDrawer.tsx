@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { UsageDrawer } from "./UsageDrawer";
 import { Link } from "@/lib/routing";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -7,7 +8,7 @@ import { setUsagePoolShown } from "@/lib/usageContextPreferences";
 import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { useUsageOverview } from "./usageBoardData";
+import { archiveUsageAccount, useUsageOverview } from "./usageBoardData";
 import { formatFullDate } from "./usageBoardFormat";
 import { UsageName } from "./UsageName";
 import { UsageSourceConnect } from "./UsageSourceConnect";
@@ -30,6 +31,8 @@ export function UsageSettingsDrawer({ open, onOpenChange, theme }: UsageSettings
   const hidden = new Set(board.hidden);
   const needsCredentials = pushCredentialsRequired(info);
   const apiKeysAvailable = info !== "loading" && info.api_keys_available === true;
+  const [archivingId, setArchivingId] = useState<string | null>(null);
+  const [archiveError, setArchiveError] = useState<string | null>(null);
 
   return (
     <UsageDrawer
@@ -129,33 +132,74 @@ export function UsageSettingsDrawer({ open, onOpenChange, theme }: UsageSettings
         ) : accounts.length === 0 ? (
           <p className="text-xs text-muted-foreground">{t("settingsDisplayEmpty")}</p>
         ) : (
-          <ul className="divide-y divide-border rounded-lg border border-border">
-            {accounts.map((account) => {
-              const pushedAt =
-                account.source_at ?? account.read_at ?? account.balance_read_at ?? null;
-              const shown = !hidden.has(account.id);
-              return (
-                <li
-                  key={account.id}
-                  className="flex items-center justify-between gap-3 px-3 py-2.5"
-                >
-                  <div className="min-w-0 flex-1">
-                    <UsageName className="text-sm font-medium">{account.display_name}</UsageName>
-                    <p className="text-xs text-muted-foreground">
-                      {pushedAt != null
-                        ? t("settingsDisplayLastPush", { date: formatFullDate(pushedAt) })
-                        : t("settingsDisplayLastPushUnknown")}
-                    </p>
-                  </div>
-                  <Switch
-                    aria-label={t("settingsDisplayShow", { name: account.display_name })}
-                    checked={shown}
-                    onCheckedChange={(checked) => setUsagePoolShown(account.id, checked)}
-                  />
-                </li>
-              );
-            })}
-          </ul>
+          <>
+            {archiveError ? (
+              <p role="alert" className="text-xs text-destructive">
+                {archiveError}
+              </p>
+            ) : null}
+            <ul className="divide-y divide-border rounded-lg border border-border">
+              {accounts.map((account) => {
+                const pushedAt =
+                  account.source_at ?? account.read_at ?? account.balance_read_at ?? null;
+                const shown = !hidden.has(account.id);
+                const canArchive = account.kind === "account" && account.state !== "archived";
+                return (
+                  <li
+                    key={account.id}
+                    className="flex items-center justify-between gap-3 px-3 py-2.5"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <UsageName className="text-sm font-medium">
+                          {account.display_name}
+                        </UsageName>
+                        {account.member_of?.length ? (
+                          <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                            {t("memberOfPool", { pool: account.member_of.join(", ") })}
+                          </span>
+                        ) : null}
+                      </div>
+                      <p className="text-xs text-muted-foreground">
+                        {pushedAt != null
+                          ? t("settingsDisplayLastPush", { date: formatFullDate(pushedAt) })
+                          : t("settingsDisplayLastPushUnknown")}
+                      </p>
+                    </div>
+                    {canArchive ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        disabled={archivingId === account.id}
+                        onClick={async () => {
+                          setArchivingId(account.id);
+                          setArchiveError(null);
+                          try {
+                            await archiveUsageAccount(account.id, "drawer_archive");
+                            await overview.refetch();
+                          } catch (error) {
+                            setArchiveError(
+                              error instanceof Error ? error.message : t("archiveAccountError"),
+                            );
+                          } finally {
+                            setArchivingId(null);
+                          }
+                        }}
+                      >
+                        {archivingId === account.id ? t("archivingLabel") : t("archiveLabel")}
+                      </Button>
+                    ) : null}
+                    <Switch
+                      aria-label={t("settingsDisplayShow", { name: account.display_name })}
+                      checked={shown}
+                      onCheckedChange={(checked) => setUsagePoolShown(account.id, checked)}
+                    />
+                  </li>
+                );
+              })}
+            </ul>
+          </>
         )}
       </section>
 

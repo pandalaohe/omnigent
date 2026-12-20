@@ -2,7 +2,17 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PermissionReviewerSettings } from "./PermissionReviewerSettings";
+import { interfaceText } from "@/lib/interfaceText";
+import interfaceEnglish from "@/lib/locales/interface.en.json";
+import interfaceChinese from "@/lib/locales/interface.zh-CN.json";
 import * as reviewerApi from "@/lib/permissionReviewerApi";
+
+const ui = vi.hoisted(() => ({ language: "en" as "en" | "zh-CN" }));
+vi.mock("@/lib/uiLanguage", () => ({
+  get uiLanguage() {
+    return ui.language;
+  },
+}));
 
 vi.mock("@/lib/permissionReviewerApi", async () => {
   const actual = await vi.importActual<typeof reviewerApi>("@/lib/permissionReviewerApi");
@@ -76,6 +86,7 @@ function renderSettings(initialEntry = "/settings/general") {
 describe("PermissionReviewerSettings", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    ui.language = "en";
     vi.mocked(reviewerApi.getPermissionReviewerSettings).mockResolvedValue(makeResponse());
     vi.mocked(reviewerApi.savePermissionReviewerSettings).mockImplementation(async (settings) =>
       makeResponse({
@@ -129,6 +140,124 @@ describe("PermissionReviewerSettings", () => {
     expect(screen.getByLabelText("Review rules")).toHaveValue(
       "Block only severe out-of-scope destructive actions.",
     );
+  });
+
+  it("explains what the reviewer covers, the unconfigured consequence, the suggested model, and the toggle", async () => {
+    vi.mocked(reviewerApi.getPermissionReviewerSettings).mockResolvedValue(
+      makeResponse({
+        enabled: false,
+        connection: "",
+        row: "",
+        model: "",
+        status: "not_configured",
+        status_label: "未配置",
+        providers: [],
+      }),
+    );
+    renderSettings("/settings/general#auto-reviewer");
+
+    expect(await screen.findByTestId("permission-reviewer-intro")).toHaveTextContent(
+      "It applies only to Pi's Auto mode and Antigravity's Omni auto; Claude and Codex keep their official rules.",
+    );
+    expect(screen.getByTestId("permission-reviewer-unconfigured-consequence")).toHaveTextContent(
+      "Risky calls go straight to an approval card for you; nothing is auto-allowed.",
+    );
+    expect(screen.getByTestId("permission-reviewer-recommended-model")).toHaveTextContent(
+      "Recommended model: ark-seed-2.0-mini-nothink (offline bench: 20/20 correct, 0.93 s p50). A hint only; it is not preselected.",
+    );
+    expect(screen.getByText("Enable auto reviewer")).toBeVisible();
+    const toggle = screen.getByRole("switch");
+    expect(toggle).not.toBeChecked();
+    expect(screen.getByRole("link", { name: "Model providers" })).toBeVisible();
+
+    // The recommended model is only a hint: saving without a pick stays unconfigured.
+    await waitFor(() => {
+      expect(screen.getByTestId("permission-reviewer-test-result")).toHaveTextContent(
+        "Select a provider and model first.",
+      );
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save reviewer settings" }));
+    await waitFor(() => {
+      expect(reviewerApi.savePermissionReviewerSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ enabled: false, connection: "", row: "", model: "" }),
+      );
+    });
+  });
+
+  it("renders the reviewer section in Chinese without English copy", async () => {
+    ui.language = "zh-CN";
+    vi.resetModules();
+    const zhApi = await import("@/lib/permissionReviewerApi");
+    vi.mocked(zhApi.getPermissionReviewerSettings).mockResolvedValue(
+      makeResponse({
+        enabled: false,
+        connection: "",
+        row: "",
+        model: "",
+        status: "not_configured",
+        status_label: "未配置",
+        providers: [],
+      }),
+    );
+    const { MemoryRouter: ZhMemoryRouter } = await import("react-router-dom");
+    const { PermissionReviewerSettings: ZhPermissionReviewerSettings } =
+      await import("./PermissionReviewerSettings");
+    render(
+      <ZhMemoryRouter initialEntries={["/settings/general#auto-reviewer"]}>
+        <ZhPermissionReviewerSettings />
+      </ZhMemoryRouter>,
+    );
+
+    const section = await screen.findByTestId("permission-reviewer-settings");
+    await waitFor(() => {
+      expect(screen.getByTestId("permission-reviewer-test-result")).toHaveTextContent(
+        "请先选择提供商和模型。",
+      );
+    });
+    expect(screen.getByText("启用自动审查员")).toBeVisible();
+    expect(screen.getByRole("switch", { name: "启用自动审查员" })).toBeVisible();
+    expect(screen.getByTestId("permission-reviewer-intro")).toHaveTextContent(
+      "只用于 Pi 的「自动」档和 Antigravity 的 Omni auto；Claude、Codex 走各自的官方规则。",
+    );
+    expect(screen.getByTestId("permission-reviewer-unconfigured-consequence")).toHaveTextContent(
+      "危险操作会直接弹审批卡给你，不会自动放行。",
+    );
+    expect(screen.getByTestId("permission-reviewer-recommended-model")).toHaveTextContent(
+      "推荐模型：ark-seed-2.0-mini-nothink（离线基准 20 次全判对，p50 0.93 秒）。这只是提示，不会自动选中。",
+    );
+    expect(screen.getByRole("link", { name: "模型提供商" })).toBeVisible();
+    expect(screen.getByText(/请先在「模型提供商」中添加一个提供商。/)).toBeVisible();
+    expect(screen.queryByRole("switch", { name: "Enable auto reviewer" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Model providers" })).toBeNull();
+    expect(section).not.toHaveTextContent("Approvals & Questions");
+    expect(section).not.toHaveTextContent("Model providers");
+  });
+
+  it("localizes the Approvals & Questions group title", () => {
+    ui.language = "zh-CN";
+    expect(interfaceText("approvalsQuestionsTitle")).toBe("审批与提问");
+  });
+
+  it("keeps the zh-CN and en interface locale key sets aligned", () => {
+    expect(Object.keys(interfaceChinese).sort()).toEqual(Object.keys(interfaceEnglish).sort());
+    const localizedKeys: (keyof typeof interfaceEnglish)[] = [
+      "approvalsQuestionsTitle",
+      "reviewerIntro",
+      "reviewerUnconfiguredConsequence",
+      "reviewerModelRecommendedHint",
+      "reviewerEnableLabel",
+      "reviewerManageProviders",
+      "reviewerNoProvidersHint",
+      "approvalTimeoutLabel",
+      "approvalTimeoutEntryDescription",
+      "approvalTimeoutStopLabel",
+      "approvalTimeoutAsyncLabel",
+      "settingsHelpAbout",
+    ];
+    for (const key of localizedKeys) {
+      expect(interfaceChinese[key], key).toBeTruthy();
+      expect(interfaceChinese[key], key).not.toBe(interfaceEnglish[key]);
+    }
   });
 
   it("opens automatically when navigated to #auto-reviewer", async () => {

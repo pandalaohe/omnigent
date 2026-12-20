@@ -64,7 +64,6 @@ import {
   TaskBoardActions,
   taskActions,
 } from "./TaskBoardActions";
-import { boardExitProps } from "@/lib/boardFrame";
 import type { SystemStatusView } from "@/hooks/useSystemStatus";
 import { hostLabel, Tag } from "./boardTags";
 import { TaskAttentionBlocks } from "./TaskAttentionBlocks";
@@ -897,7 +896,7 @@ export function TaskBoardDetail({
                   {t(primaryStopped ? "card.openStoppedSession" : "card.openSession")}
                 </button>
               ) : (
-                <Link {...boardExitProps()} to={boardSessionLink(primary.session.id)}>
+                <Link to={boardSessionLink(primary.session.id)}>
                   {t("sessions.open", { title: primary.session.title })}
                 </Link>
               ))}

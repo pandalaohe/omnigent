@@ -46,6 +46,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
+import { isServerFolderPath } from "@/lib/serverFolderPaths";
 import { useChatStore } from "@/store/chatStore";
 import type { BundledLanguage, ThemedToken } from "shiki";
 import { highlightCode } from "@/components/ai-elements/code-block";
@@ -732,6 +733,8 @@ export interface CodeViewerProps {
   position?: FilePosition;
   conversationId: string;
   path: string;
+  /** Callers may narrow editability (for example server-folder read-only views). */
+  canEdit?: boolean;
   fileQuery: ReturnType<typeof useFileContent>;
   binaryQuery?: ReturnType<typeof useBinaryFilePreview>;
   /** Initial 32 KiB Range first screen and its required handoff/reload callbacks. */
@@ -835,6 +838,7 @@ export function CodeViewer({
   position,
   conversationId,
   path,
+  canEdit: canEditProp,
   fileQuery,
   binaryQuery,
   largeText,
@@ -869,7 +873,8 @@ export function CodeViewer({
   onContentFitWidth,
   contentFitBaselineOffsetPx = 0,
 }: CodeViewerProps) {
-  const canEdit = useCanEdit(conversationId);
+  const hookCanEdit = useCanEdit(conversationId);
+  const canEdit = !isServerFolderPath(path) && (canEditProp ?? hookCanEdit);
   const addCommentShortcut = useShortcutHint("addComment");
   const activeCommentId = activeSelection?.comment_id;
   const previewComments = useMemo(
@@ -1408,6 +1413,7 @@ export function CodeViewer({
               path={path}
               onAnnotateControlChange={onAnnotateControlChange}
               onAnnotationStacked={onAnnotationStacked}
+              canEdit={canEdit}
             />
           </Suspense>
         );
@@ -1547,6 +1553,7 @@ export function CodeViewer({
           path={path}
           onAnnotateControlChange={onAnnotateControlChange}
           onAnnotationStacked={onAnnotationStacked}
+          canEdit={canEdit}
         />
       </Suspense>
     );
@@ -1640,6 +1647,7 @@ export function CodeViewer({
         content={content}
         conversationId={conversationId}
         path={path}
+        canEdit={canEdit}
         // Cached content counts: a failed refresh must not leave the previous
         // file's editor mounted (and saving) under this path.
         isSettled={fileQuery.data !== undefined}
@@ -1678,6 +1686,7 @@ export function CodeViewer({
         onAnnotationStacked={onAnnotationStacked}
         onContentFitWidth={onContentFitWidth}
         contentFitBaselineOffsetPx={contentFitBaselineOffsetPx}
+        canEdit={canEdit}
       />
     );
   }
@@ -1713,7 +1722,7 @@ export function CodeViewer({
         onTocOpenChange={(open) => !open && onTocToggle?.()}
         deferOffscreen={markdownSourceFallback}
         commentHint={
-          !isNotebook && onRequestEditMode
+          !isNotebook && canEdit && onRequestEditMode
             ? { conversationId, onSwitchToEdit: onRequestEditMode }
             : undefined
         }
@@ -1735,6 +1744,7 @@ export function CodeViewer({
           content={content}
           conversationId={conversationId}
           path={path}
+          canEdit={canEdit}
           isSettled={fileQuery.data !== undefined}
           truncated={truncated}
           largeMarkdown={markdownSourceFallback}

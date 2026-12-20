@@ -281,7 +281,6 @@ class _SubagentDeliveryAck:
     delivered: bool
     delivered_now: bool
     reason: str
-    chain_id: str | None = None
 
 
 @dataclasses.dataclass(eq=False)
@@ -2462,7 +2461,7 @@ def _subagent_delivery_not_confirmed_response(
     :returns: A 503 JSON response when delivery is not confirmed, or ``None``
         when the status can be acknowledged.
     """
-    if ack.delivered or ack.reason in {"held", "superseded"}:
+    if ack.delivered or ack.reason == "superseded":
         return None
     if ack.reason == _SUBAGENT_DELIVERY_SUPERSEDED_DISPATCH:
         # A delayed op intentionally dropped because a newer send replaced the

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -21,6 +21,7 @@ from omnigent.calling_defaults import (
     CallingResolution,
     catalog_default_model,
     check_calling_defaults,
+    default_agent_for_host,
     load_master,
     resolve_calling,
 )
@@ -51,7 +52,10 @@ from omnigent.stores.project_store import ProjectStore
 from omnigent.util.reasoning_effort import (
     CODEX_PERSISTENT_EFFORT,
     EFFORT_VALUES,
+    EffortSource,
     codex_model_supports_effort,
+    missing_effort_error_message,
+    resolve_model_effort_support,
     validate_effort,
 )
 
@@ -704,8 +708,37 @@ async def resolve_project_session_create(
                 and "workspace" in body.__class__.model_fields
             ):
                 updates["workspace"] = config["workspace"]
+        named_host_id = updates.get("host_id", getattr(body, "host_id", None))
+        calling_host_id = named_host_id or parent_host_id
+        has_host_default_agent = (
+            apply_calling_defaults
+            and apply_project_calling_defaults
+            and default_agent_for_host(config, calling_host_id) is not None
+        )
+        # Validate non-string legacy config.agent_id only when it is the fallback.
+        if (
+            "agent_id" not in fields_set
+            and "agent_id" not in updates
+            and "agent_id" in config
+            and config["agent_id"] is not None
+            and "agent_id" in body.__class__.model_fields
+            and not has_host_default_agent
+            and (not isinstance(config["agent_id"], str) or not apply_calling_defaults)
+        ):
+            updates["agent_id"] = config["agent_id"]
     else:
         identity_id = None
+
+    if "agent_id" in updates and not isinstance(updates["agent_id"], str):
+        try:
+            body.__class__.model_validate({**body.model_dump(), **updates})
+        except ValidationError as exc:
+            first = exc.errors(include_context=False)[0]
+            field = ".".join(str(part) for part in first.get("loc", ())) or "configuration"
+            raise OmnigentError(
+                f"Invalid project config field {field!r}: {first['msg']}",
+                code=ErrorCode.INVALID_INPUT,
+            ) from exc
 
     speed = permission = None
     effort_source = None
@@ -987,6 +1020,7 @@ async def authorize_role_continuation(
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     )
+    from omnigent.util.reasoning_effort import EFFORT_SOURCE_LABEL_KEY
 
     source_id = body.labels.pop(ROLE_CONTINUATION_SOURCE_LABEL_KEY, None)
     if source_id is None:
@@ -1027,6 +1061,7 @@ async def authorize_role_continuation(
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
         CREATED_BY_SESSION_LABEL_KEY,
+        EFFORT_SOURCE_LABEL_KEY,
     ):
         if key in body.labels:
             if body.labels[key] != source.labels.get(key):
@@ -1163,6 +1198,100 @@ async def load_codex_native_catalog_rows(
     return []
 
 
+def preserve_acp_harness(
+    selected_harness: str | None,
+    *,
+    harness_override: str | None = None,
+    spec: Any | None = None,
+) -> str | None:
+    """Return *selected_harness*, preserving any ``acp:<slug>`` namespace."""
+    if isinstance(harness_override, str) and harness_override.startswith("acp:"):
+        return harness_override
+    executor = getattr(spec, "executor", None)
+    if executor is not None:
+        cfg = getattr(executor, "config", None)
+        raw = cfg.get("harness") if isinstance(cfg, Mapping) else None
+        if isinstance(raw, str) and raw.startswith("acp:"):
+            return raw
+        exec_type = getattr(executor, "type", None)
+        if isinstance(exec_type, str) and exec_type.startswith("acp:"):
+            return exec_type
+    return selected_harness
+
+
+async def load_effort_catalog(
+    *,
+    catalog_store: HostModelCatalogCacheStore | None,
+    host_id: str | None,
+    harness: str | None,
+) -> list[dict[str, Any]] | None:
+    """Return cached host catalog model entries matching *harness*, if available."""
+    if catalog_store is None or not host_id or not harness:
+        return None
+    from omnigent.harness_aliases import canonicalize_harness
+
+    target = harness.strip()
+    target_lower = target.lower()
+    target_stripped = target_lower[4:] if target_lower.startswith("acp:") else target_lower
+    canonical = canonicalize_harness(target)
+    records = await asyncio.to_thread(catalog_store.list, [host_id])
+    for row in records:
+        row_harness = row.get("harness")
+        if not isinstance(row_harness, str) or not row_harness.strip():
+            continue
+        row_lower = row_harness.strip().lower()
+        row_stripped = row_lower[4:] if row_lower.startswith("acp:") else row_lower
+        if (
+            row_lower == target_lower
+            or row_stripped == target_stripped
+            or (
+                not target_lower.startswith("acp:")
+                and not row_lower.startswith("acp:")
+                and canonical is not None
+                and canonicalize_harness(row_harness) == canonical
+            )
+        ):
+            models = row.get("models")
+            if isinstance(models, list):
+                return [item for item in models if isinstance(item, dict)]
+    return None
+
+
+def require_session_effort(
+    *,
+    agent_label: str | None,
+    harness: str | None,
+    model: str | None,
+    reasoning_effort: str | None,
+    effort_source: EffortSource | None,
+    catalog_models: object = None,
+    enforce: bool,
+    allow_codex_persistent: bool = False,
+) -> tuple[str | None, EffortSource | None]:
+    """Validate or record session reasoning effort & source for a launch target."""
+    if reasoning_effort is not None:
+        return reasoning_effort, effort_source or "explicit"
+    support = resolve_model_effort_support(
+        harness,
+        model,
+        catalog_models=catalog_models,
+        allow_codex_persistent=allow_codex_persistent,
+    )
+    if not support.requires_effort:
+        return None, support.source_when_omitted
+    if enforce:
+        raise OmnigentError(
+            missing_effort_error_message(
+                agent=agent_label,
+                harness=harness,
+                model=model,
+                supported_efforts=support.supported_efforts,
+            ),
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return None, None
+
+
 async def validate_codex_persistent_effort(
     *,
     effort: str | None,
@@ -1173,6 +1302,7 @@ async def validate_codex_persistent_effort(
     agent_default_model: str | None = None,
     request: Request | None = None,
     catalog_store: HostModelCatalogCacheStore | None = None,
+    catalog_rows: list[dict[str, Any]] | None = None,
 ) -> None:
     """Enforce that ``persistent`` is used only on codex-native with catalog support."""
     if effort != CODEX_PERSISTENT_EFFORT:
@@ -1186,12 +1316,14 @@ async def validate_codex_persistent_effort(
             "on models whose Codex catalog lists it",
             code=ErrorCode.INVALID_INPUT,
         )
-    rows = await load_codex_native_catalog_rows(
-        request=request,
-        host_id=host_id,
-        session_id=session_id,
-        catalog_store=catalog_store,
-    )
+    rows = catalog_rows
+    if rows is None:
+        rows = await load_codex_native_catalog_rows(
+            request=request,
+            host_id=host_id,
+            session_id=session_id,
+            catalog_store=catalog_store,
+        )
     if not rows:
         raise OmnigentError(
             "Cannot validate reasoning_effort 'persistent': the host's Codex model catalog "

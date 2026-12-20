@@ -5817,6 +5817,50 @@ describe("NewChatLandingScreen", () => {
     expect(screen.queryByTestId("new-chat-landing-agent-efforts")).toBeNull();
   });
 
+  it("sends concrete inherited catalog effort when unpicked and omits reasoning_effort when no effort options exist", async () => {
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    useHostModelOptionsMock.mockImplementation(
+      (_hostId, harness) =>
+        (harness === "codex-native"
+          ? {
+              ...CODEX_MODEL_OPTIONS_RESULT,
+              data: [
+                {
+                  id: "gpt-5.4",
+                  model: "gpt-5.4",
+                  displayName: "GPT 5.4",
+                  isDefault: true,
+                  defaultReasoningEffort: "high",
+                  supportedReasoningEfforts: [
+                    { reasoningEffort: "low" },
+                    { reasoningEffort: "high" },
+                  ],
+                },
+                {
+                  id: "no-effort-model",
+                  model: "no-effort-model",
+                  displayName: "No Effort",
+                  supportedReasoningEfforts: [],
+                },
+              ],
+            }
+          : CLAUDE_MODEL_OPTIONS_RESULT) as unknown as ReturnType<typeof useHostModelOptions>,
+    );
+    renderLanding();
+    selectAgent("a2");
+    const firstSubmit = await submitAndReadBody();
+    expect(firstSubmit.body.reasoning_effort).toBe("high");
+
+    openAgentModels("a2");
+    authenticatedFetchMock.mockClear();
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-model-no-effort-model"));
+    const secondSubmit = await submitAndReadBody();
+    expect(secondSubmit.body.reasoning_effort).toBeUndefined();
+  });
+
   it("sizes model names to content and compacts them only when space runs out", () => {
     vi.stubGlobal(
       "SpeechRecognition",

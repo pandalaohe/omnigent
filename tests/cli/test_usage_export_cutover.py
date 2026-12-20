@@ -249,7 +249,7 @@ def test_drain_records_each_domain_precondition(
     import omnigent.usage_export.cli as usage_cli
     from omnigent.usage_export.runtime import outbox
 
-    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / failure))
     monkeypatch.setattr(usage_cli, "_local_host_id", lambda: _HOST)
     if failure != "capture_off":
         outbox().mark_capture("session", "codex-native")

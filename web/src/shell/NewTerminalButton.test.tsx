@@ -1,7 +1,9 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DropdownMenu, DropdownMenuContent } from "@/components/ui/dropdown-menu";
 import { NewTerminalButton } from "./NewTerminalButton";
+import { ShellMenuEntry } from "./ShellMenuEntry";
 
 const state = vi.hoisted(() => ({
   shells: ["zsh", "bash"],
@@ -181,5 +183,77 @@ describe("unified shell entry", () => {
     expect(screen.getByText("Administrator access is required.")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Open shell" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("host unavailable");
+  });
+
+  it("hides the entry when canCreate is false", () => {
+    state.shells = ["zsh"];
+    render(<NewTerminalButton conversationId="session" canCreate={false} />);
+    expect(screen.queryByRole("button", { name: "New shell" })).toBeNull();
+  });
+
+  it.each([{ kind: "host_offline", isOwner: true }, { kind: "local_stranded" }] as const)(
+    "disables creation when session liveness is %s",
+    (liveness) => {
+      state.shells = ["zsh"];
+      render(<NewTerminalButton conversationId="session" liveness={liveness} />);
+      expect(screen.getByRole("button", { name: "New shell" })).toBeDisabled();
+    },
+  );
+
+  it.each([false, true] as const)(
+    "disables the Options trigger and closes open Options when disabled (phone=%s)",
+    async (phone) => {
+      state.phone = phone;
+      const entry = (disabled: boolean) => (
+        <DropdownMenu open>
+          <DropdownMenuContent>
+            <ShellMenuEntry conversationId="session" disabled={disabled} />
+          </DropdownMenuContent>
+        </DropdownMenu>
+      );
+      const { rerender } = render(entry(false));
+      const getTrigger = () =>
+        phone
+          ? screen.getByRole("button", { name: "Shell options" })
+          : screen.getByRole("menuitem", { name: "Options" });
+      if (phone) expect(getTrigger()).toBeEnabled();
+      else expect(getTrigger()).not.toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(getTrigger());
+      await screen.findByRole("button", { name: "Open shell" });
+
+      rerender(entry(true));
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Open shell" })).toBeNull());
+      if (phone) expect(getTrigger()).toBeDisabled();
+      else expect(getTrigger()).toHaveAttribute("aria-disabled", "true");
+    },
+  );
+
+  it("closes Options and drops late linked-terminal callbacks when conversationId rotates mid-submit", async () => {
+    let resolveLinked!: (terminal: { id: string }) => void;
+    state.linked.mockImplementation(
+      () =>
+        new Promise<{ id: string }>((resolve) => {
+          resolveLinked = resolve;
+        }),
+    );
+    const user = userEvent.setup();
+    const created = vi.fn();
+    const { rerender } = render(
+      <NewTerminalButton conversationId="conv_pred" onCreated={created} />,
+    );
+    await options();
+    const host = screen.getByRole("combobox", { name: "Host" });
+    await user.click(host);
+    await user.selectOptions(host, "host-b");
+    fireEvent.click(screen.getByRole("button", { name: "Open shell" }));
+    await waitFor(() => expect(state.linked).toHaveBeenCalledTimes(1));
+
+    rerender(<NewTerminalButton conversationId="conv_succ" onCreated={created} />);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Open shell" })).toBeNull());
+
+    await act(async () => {
+      resolveLinked({ id: "remote-pred" });
+    });
+    expect(created).not.toHaveBeenCalled();
   });
 });

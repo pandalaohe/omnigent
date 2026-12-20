@@ -435,3 +435,136 @@ async def test_existing_child_rejects_budget_and_effort_changes(
     assert "existing session" in output or "already exists" in output
     assert not any(method in {"POST", "PATCH"} for method, _path in requests)
     assert writes == []
+
+
+@pytest.mark.asyncio
+async def test_sys_session_send_and_async_include_agent_origin_and_effort_fields() -> None:
+    """Subagent send omits agent-origin header; sys_call_async gates inherited effort."""
+    seen_send_headers: list[dict[str, str]] = []
+    seen_send_bodies: list[dict[str, Any]] = []
+    long_detail = (
+        "Reasoning effort is required for agent 'worker' (model 'gpt-5.4'); "
+        "supported reasoning_effort values: low, medium, high, xhigh. " + ("detail " * 30)
+    )
+
+    def send_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET" and path == f"/v1/sessions/{_PARENT_SESSION}":
+            return httpx.Response(
+                200,
+                json={"id": _PARENT_SESSION, "agent_id": "ag_parent_constraints", "labels": {}},
+            )
+        if request.method == "GET" and path == f"/v1/sessions/{_PARENT_SESSION}/child_sessions":
+            return httpx.Response(200, json={"data": []})
+        if request.method == "GET" and path == f"/v1/sessions/{_PARENT_SESSION}/labels":
+            return httpx.Response(200, json={"labels": {}})
+        if request.method == "GET" and path == "/v1/calling-defaults/resolve":
+            return httpx.Response(200, json={})
+        if request.method == "POST" and path == "/v1/sessions":
+            seen_send_headers.append({k.lower(): v for k, v in request.headers.items()})
+            seen_send_bodies.append(json.loads(request.content))
+            return httpx.Response(
+                400, json={"error": {"code": "invalid_input", "message": long_detail}}
+            )
+        return httpx.Response(200, json={"children": []})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(send_handler),
+        base_url="http://server",
+    ) as client:
+        output = await execute_tool(
+            tool_name="sys_session_send",
+            arguments=json.dumps(
+                {"agent": "worker", "title": "new-child", "args": {"input": "run task"}}
+            ),
+            server_client=client,
+            conversation_id=_PARENT_SESSION,
+            agent_spec=_parent_spec(),
+            session_inbox=asyncio.Queue(),
+        )
+    assert seen_send_headers and "x-omnigent-create-origin" not in seen_send_headers[0]
+    assert seen_send_bodies and seen_send_bodies[0].get("sub_agent_name") == "worker"
+    assert long_detail in output
+
+    seen_async_posts: list[tuple[dict[str, Any], dict[str, str]]] = []
+    parent_effort = "high"
+    child_harness = "openai-agents"
+
+    def async_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{_PARENT_SESSION}":
+            return httpx.Response(
+                200,
+                json={
+                    "id": _PARENT_SESSION,
+                    "runner_id": "runner-1",
+                    "agent_id": "ag_parent",
+                    "reasoning_effort": parent_effort,
+                    "reasoning_effort_source": "link",
+                },
+            )
+        if request.method == "GET" and request.url.path == "/v1/agents/ag_target":
+            return httpx.Response(200, json={"id": "ag_target", "harness": child_harness})
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            seen_async_posts.append(
+                (json.loads(request.content), {k.lower(): v for k, v in request.headers.items()})
+            )
+            return httpx.Response(201, json={"id": _CHILD_SESSION})
+        return httpx.Response(200, json={"id": _CHILD_SESSION})
+
+    from omnigent.runner.tool_dispatch import _execute_rest_tool
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(async_handler),
+        base_url="http://server",
+    ) as client:
+        async_out = await _execute_rest_tool(
+            "sys_call_async",
+            {"prompt": "work"},
+            client,
+            agent_id="ag_target",
+            conversation_id=_PARENT_SESSION,
+        )
+        parent_effort = "max"
+        child_harness = "openai-agents"
+        async_incompatible = await _execute_rest_tool(
+            "sys_call_async",
+            {"prompt": "work max"},
+            client,
+            agent_id="ag_target",
+            conversation_id=_PARENT_SESSION,
+        )
+        parent_effort = "high"
+        child_harness = "cursor"
+        async_none_harness = await _execute_rest_tool(
+            "sys_call_async",
+            {"prompt": "work cursor"},
+            client,
+            agent_id="ag_target",
+            conversation_id=_PARENT_SESSION,
+        )
+        async_bad_type = await _execute_rest_tool(
+            "sys_call_async",
+            {"prompt": "work", "reasoning_effort": 123},
+            client,
+            agent_id="ag_target",
+            conversation_id=_PARENT_SESSION,
+        )
+        info_out = await execute_tool(
+            tool_name="sys_session_get_info",
+            arguments=json.dumps({"session_id": _PARENT_SESSION}),
+            server_client=client,
+            conversation_id=_PARENT_SESSION,
+            agent_id="ag_parent",
+            session_inbox=asyncio.Queue(),
+        )
+    assert "Error:" not in async_out
+    assert "Error:" not in async_incompatible
+    assert "Error:" not in async_none_harness
+    assert "must be a non-empty string" in async_bad_type
+    assert len(seen_async_posts) == 3
+    body_compat, hdrs = seen_async_posts[0]
+    assert hdrs.get("x-omnigent-create-origin") == "agent"
+    assert body_compat["reasoning_effort"] == "high"
+    assert "reasoning_effort" not in seen_async_posts[1][0]
+    assert "reasoning_effort" not in seen_async_posts[2][0]
+    assert json.loads(info_out)["reasoning_effort_source"] == "link"

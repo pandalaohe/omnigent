@@ -709,6 +709,11 @@ class LoopSessionSupersededError(Exception):
     """The source no longer accepts a new loop."""
 
 
+# Server-owned: marks the discussion a created seat belongs to, and whether
+# an existing seat session currently has a discussion focus projection.
+DISCUSSION_SEAT_LABEL_KEY = "omnigent.discussion_seat"
+DISCUSSION_FOCUS_LABEL_KEY = "omnigent.discussion_focus"
+
 # The run whose agent has appended real activity; copied history never sets it.
 SCHEDULED_TASK_ACTIVITY_LABEL_KEY = "omnigent.scheduled_task_activity"
 
@@ -830,6 +835,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     # Closing seals only that child (a stopped side chat, a closed sub-agent);
     # forking it is how the user continues it as a session of its own.
     CLOSED_LABEL_KEY,
+    DISCUSSION_FOCUS_LABEL_KEY,
+    DISCUSSION_SEAT_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     _SANDBOX_REPO_LABEL_KEY,
@@ -1708,6 +1715,7 @@ class ConversationStore(ABC):
             and not child.archived
             and child.sub_agent_name is None
             and child.labels.get(SCHEDULED_TASK_PLACEMENT_LABEL_KEY) != "under_lead"
+            and DISCUSSION_SEAT_LABEL_KEY not in child.labels
             for child in self.get_conversations(ids).values()
         )
 
@@ -4542,6 +4550,11 @@ class ConversationStore(ABC):
             ``False`` otherwise.
         """
         ...
+
+    def has_active_deletion_claim(self, conversation_id: str, *, stale_before: int) -> bool:
+        """Return whether *conversation_id* holds an unexpired deletion claim."""
+        del conversation_id, stale_before
+        return False
 
     def install_subtree_cancel(
         self,

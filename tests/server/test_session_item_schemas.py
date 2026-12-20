@@ -24,6 +24,8 @@ _FLAT_COMMON_REQUIRED = _FLAT_COMMON_FIELDS - {"created_by"}
 # Block lists are the only properties the API variants refine: the entity keeps
 # free-form dicts, the document types them as ``SessionContentBlock``.
 _TYPED_BLOCK_FIELDS = {"message": {"content"}, "reasoning": {"summary", "content"}}
+# Server-enriched read projection fields populated on SessionItem variants outside entities.
+_PROJECTION_EXTRA_FIELDS = {"function_call": {"permission_review"}}
 _BLOCK_ITEMS = {"$ref": "#/$defs/SessionContentBlock"}
 
 
@@ -61,7 +63,10 @@ def test_session_item_variant_mirrors_entity_fields(item_type: str) -> None:
     entity = data_cls.model_json_schema(mode="serialization")
     variant = _session_item_variants()[item_type]
     drift = f"SessionItem variant for {item_type!r} drifted from {data_cls.__name__}"
-    assert set(variant["properties"]) == set(entity["properties"]) | _FLAT_COMMON_FIELDS, drift
+    projection_extra = _PROJECTION_EXTRA_FIELDS.get(item_type, set())
+    assert set(variant["properties"]) == (
+        set(entity["properties"]) | _FLAT_COMMON_FIELDS | projection_extra
+    ), drift
     assert set(variant.get("required", [])) == (
         set(entity.get("required", [])) | _FLAT_COMMON_REQUIRED
     ), drift

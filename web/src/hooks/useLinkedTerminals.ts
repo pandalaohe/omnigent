@@ -88,6 +88,7 @@ export function useLinkedTerminals(sessionId: string | null) {
 export function useCreateLinkedTerminal(sessionId: string) {
   const client = useQueryClient();
   return useMutation({
+    mutationKey: ["linked-terminals", "create", sessionId],
     mutationFn: async (body: { host_id: string; elevated: boolean; agent_tier: AgentTier }) => {
       const res = await authenticatedFetch(linkedTerminalsPath(sessionId), {
         method: "POST",

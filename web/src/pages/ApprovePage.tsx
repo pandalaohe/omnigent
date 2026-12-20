@@ -53,6 +53,7 @@ interface ElicitationData {
   approval_class?: unknown;
   approval_advice?: unknown;
   approval_expiry?: unknown;
+  created_at?: number;
   approval_blind?: boolean;
 }
 
@@ -271,6 +272,7 @@ export function ApprovePage() {
           approvalClass={approvalClass}
           approvalAdvice={approvalAdvice}
           approvalExpiry={approvalExpiry}
+          createdAtS={state.data.created_at}
           approvalBlind={approvalBlind}
           message={state.data.message ?? ""}
           phase={state.data.phase ?? ""}

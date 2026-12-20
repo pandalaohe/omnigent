@@ -2929,6 +2929,8 @@ def test_input_file_zip_is_materialized_without_workspace(
     tmp_path: Path,
 ) -> None:
     """Attachment delivery does not depend on cwd being recorded in bridge state."""
+    import shutil
+
     _FakeCodexNativeClient.requests = []
     _FakeCodexNativeClient.created = []
     _FakeCodexNativeClient.next_turn = 1
@@ -2936,17 +2938,20 @@ def test_input_file_zip_is_materialized_without_workspace(
         "omnigent.harnesses.codex_native.app_server.CodexAppServerClient",
         _FakeCodexNativeClient,
     )
+    bridge_dir = tmp_path / "without-workspace"
+    bridge_dir.mkdir()
+    shutil.rmtree(attachment_cache_dir(bridge_dir), ignore_errors=True)
     write_bridge_state(
-        tmp_path,
+        bridge_dir,
         CodexNativeBridgeState(
             session_id="conv_123",
-            socket_path=str(tmp_path / "app-server.sock"),
+            socket_path=str(bridge_dir / "app-server.sock"),
             thread_id="thread_123",
-            codex_home=str(tmp_path / "codex-home"),
+            codex_home=str(bridge_dir / "codex-home"),
             active_turn_id=None,
         ),
     )
-    executor = CodexNativeExecutor(bridge_dir=tmp_path)
+    executor = CodexNativeExecutor(bridge_dir=bridge_dir)
     data_uri = "data:application/zip;base64," + base64.b64encode(b"PK\x03\x04").decode()
     block = {"type": "input_file", "file_data": data_uri, "filename": "bundle.zip"}
 
@@ -2959,7 +2964,7 @@ def test_input_file_zip_is_materialized_without_workspace(
 
     _method, params = _FakeCodexNativeClient.requests[-1]
     assert params["input"] == [
-        {"type": "text", "text": f"[Attached: {attachment_cache_dir(tmp_path) / 'bundle.zip'}]"}
+        {"type": "text", "text": f"[Attached: {attachment_cache_dir(bridge_dir) / 'bundle.zip'}]"}
     ]
 
 
@@ -4021,6 +4026,8 @@ def test_dispatch_uses_model_supported_effort(
 ) -> None:
     """Explicit and inherited efforts are checked before starting the next turn."""
     CatalogClient = _catalog_client(supported)
+    monkeypatch.setattr("omnigent.harnesses.codex_native.app_server._effort_catalog_cache", {})
+    monkeypatch.setattr("omnigent.harnesses.codex_native.app_server._effort_catalog_misses", {})
     monkeypatch.setattr(
         "omnigent.harnesses.codex_native.app_server.CodexAppServerClient", CatalogClient
     )
@@ -4077,6 +4084,8 @@ def test_dispatch_validates_an_effort_whose_config_write_failed(
     )
 
     CatalogClient = _catalog_client(["low", "medium", "high", "xhigh"])
+    monkeypatch.setattr("omnigent.harnesses.codex_native.app_server._effort_catalog_cache", {})
+    monkeypatch.setattr("omnigent.harnesses.codex_native.app_server._effort_catalog_misses", {})
     monkeypatch.setattr(
         "omnigent.harnesses.codex_native.app_server.CodexAppServerClient", CatalogClient
     )

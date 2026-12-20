@@ -2623,9 +2623,6 @@ def create_app(
             auth_provider.set_api_keys(api_keys)
         elif api_keys:
             _logger.warning("api_keys ignored without accounts authentication")
-    from omnigent.server.server_config import frame_ancestors_policy
-
-    framing_policy = frame_ancestors_policy(resolved_server_config)
     branding_snapshot = load_branding_snapshot(resolved_server_config)
     picker_curation = load_picker_curation(resolved_server_config)
     title_instructions = session_title_instructions(resolved_server_config)
@@ -2777,6 +2774,7 @@ def create_app(
     from omnigent.server.agent_quota import AgentQuotaService, UsageStorageUnavailableError
     from omnigent.server.routes.agent_quota import create_agent_quota_router
     from omnigent.server.routes.test_environments import create_test_environments_router
+    from omnigent.server.routes.test_results import create_test_results_router
     from omnigent.server.server_config import (
         attention_hub_enabled,
         task_board_enabled,
@@ -2852,6 +2850,8 @@ def create_app(
         agent_store=agent_store,
         agent_cache=agent_cache,
     )
+    usage_evidence_service.on_prices_changed = agent_quota_service.invalidate_read_cache
+    usage_price_source.on_prices_changed = lambda: agent_quota_service.invalidate_read_cache(None)
 
     def _host_login_kind(host_id: str, agent_key: str | None) -> str | None:
         """The login kind a live host reported for one agent, if any."""
@@ -3175,6 +3175,11 @@ def create_app(
         )
         usage_price_task: asyncio.Task[None] | None = None
         usage_evidence_task: asyncio.Task[None] | None = None
+        usage_prewarm_task: asyncio.Task[None] | None = None
+        usage_periodic_prewarm_task: asyncio.Task[None] | None = None
+        usage_rewarm_tasks: dict[tuple[int, str], asyncio.Task[None]] = {}
+        usage_rewarm_dirty: set[tuple[int, str]] = set()
+        usage_prewarm_lock = asyncio.Lock()
         if agent_quota_service.usage_enabled:
             await asyncio.to_thread(usage_evidence_service.import_report_logs)
             usage_evidence_task = asyncio.create_task(
@@ -3183,6 +3188,178 @@ def create_app(
             await asyncio.to_thread(usage_price_source.load)
             usage_price_task = asyncio.create_task(
                 usage_price_source.run(), name="usage-price-source"
+            )
+            running_loop = asyncio.get_running_loop()
+
+            async def _run_prewarm_pass() -> None:
+                from omnigent.usage.analysis_v2 import (
+                    discover_prewarm_scopes,
+                    prewarm_owner_usage_caches,
+                )
+
+                scopes = await asyncio.to_thread(
+                    discover_prewarm_scopes, agent_quota_service, usage_evidence_service
+                )
+                for ws_id, scope_owner in scopes:
+                    try:
+                        await asyncio.to_thread(
+                            prewarm_owner_usage_caches,
+                            agent_quota_service,
+                            scope_owner,
+                            evidence=usage_evidence_service,
+                            scheduled_task_store=scheduled_task_store,
+                            preferences_store=user_preferences_store,
+                            workspace_id=ws_id,
+                            include_board=True,
+                            include_analysis=False,
+                            yield_interval_s=0.01,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        _logger.warning(
+                            "Usage board cache prewarm failed for %s",
+                            scope_owner,
+                            exc_info=True,
+                        )
+                _logger.info("Usage board cache prewarmed (%d scope(s))", len(scopes))
+                await asyncio.sleep(0.5)
+                for ws_id, scope_owner in scopes:
+                    try:
+                        await asyncio.to_thread(
+                            prewarm_owner_usage_caches,
+                            agent_quota_service,
+                            scope_owner,
+                            evidence=usage_evidence_service,
+                            scheduled_task_store=scheduled_task_store,
+                            preferences_store=user_preferences_store,
+                            workspace_id=ws_id,
+                            include_board=False,
+                            include_analysis=True,
+                            yield_interval_s=0.01,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        _logger.warning(
+                            "Usage analysis cache prewarm failed for %s",
+                            scope_owner,
+                            exc_info=True,
+                        )
+                _logger.info("Usage analysis cache prewarmed (%d scope(s))", len(scopes))
+
+            async def _startup_prewarm() -> None:
+                try:
+                    async with usage_prewarm_lock:
+                        await _run_prewarm_pass()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    _logger.warning("Usage cache prewarm failed", exc_info=True)
+
+            async def _periodic_prewarm_loop() -> None:
+                while True:
+                    await asyncio.sleep(240.0)
+                    if usage_prewarm_lock.locked():
+                        continue
+                    try:
+                        async with usage_prewarm_lock:
+                            await _run_prewarm_pass()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        _logger.debug("Periodic usage cache prewarm failed", exc_info=True)
+
+            async def _debounced_rewarm(ws_id: int, scope_owner: str) -> None:
+                from omnigent.usage.analysis_v2 import prewarm_owner_usage_caches
+
+                key = (ws_id, scope_owner)
+                try:
+                    while True:
+                        usage_rewarm_dirty.discard(key)
+                        await asyncio.sleep(2.0)
+                        if key in usage_rewarm_dirty:
+                            continue
+                        try:
+                            async with usage_prewarm_lock:
+                                await asyncio.to_thread(
+                                    prewarm_owner_usage_caches,
+                                    agent_quota_service,
+                                    scope_owner,
+                                    evidence=usage_evidence_service,
+                                    scheduled_task_store=scheduled_task_store,
+                                    preferences_store=user_preferences_store,
+                                    workspace_id=ws_id,
+                                    include_board=True,
+                                    include_analysis=False,
+                                    yield_interval_s=0.01,
+                                )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            _logger.debug(
+                                "Usage board rewarm skipped for %s", scope_owner, exc_info=True
+                            )
+                        if key in usage_rewarm_dirty:
+                            continue
+                        await asyncio.sleep(0.5)
+                        if key in usage_rewarm_dirty:
+                            continue
+                        try:
+                            async with usage_prewarm_lock:
+                                await asyncio.to_thread(
+                                    prewarm_owner_usage_caches,
+                                    agent_quota_service,
+                                    scope_owner,
+                                    evidence=usage_evidence_service,
+                                    scheduled_task_store=scheduled_task_store,
+                                    preferences_store=user_preferences_store,
+                                    workspace_id=ws_id,
+                                    include_board=False,
+                                    include_analysis=True,
+                                    yield_interval_s=0.01,
+                                )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            _logger.debug(
+                                "Usage analysis rewarm skipped for %s",
+                                scope_owner,
+                                exc_info=True,
+                            )
+                        if key not in usage_rewarm_dirty:
+                            break
+                except asyncio.CancelledError:
+                    raise
+                finally:
+                    current = usage_rewarm_tasks.get(key)
+                    if current is asyncio.current_task():
+                        usage_rewarm_tasks.pop(key, None)
+                    usage_rewarm_dirty.discard(key)
+
+            def _schedule_rewarm(ws_id: int, scope_owner: str) -> None:
+                def start_task() -> None:
+                    if running_loop.is_closed():
+                        return
+                    key = (ws_id, scope_owner)
+                    usage_rewarm_dirty.add(key)
+                    existing = usage_rewarm_tasks.get(key)
+                    if existing is not None and not existing.done():
+                        return
+                    usage_rewarm_tasks[key] = running_loop.create_task(
+                        _debounced_rewarm(ws_id, scope_owner),
+                        name=f"usage-cache-rewarm-{scope_owner}",
+                    )
+
+                with suppress(RuntimeError):
+                    running_loop.call_soon_threadsafe(start_task)
+
+            agent_quota_service.read_cache.set_on_bump(_schedule_rewarm)
+            usage_prewarm_task = asyncio.create_task(
+                _startup_prewarm(), name="usage-cache-prewarm"
+            )
+            usage_periodic_prewarm_task = asyncio.create_task(
+                _periodic_prewarm_loop(), name="usage-cache-periodic-prewarm"
             )
 
         async def _usage_flush_loop() -> None:
@@ -3237,6 +3414,9 @@ def create_app(
                             await host_load_notices.tick(
                                 system_status_hub, app_inst, server_status_poll=server_status_poll
                             )
+                        test_run_notices = getattr(app_inst.state, "test_run_notices", None)
+                        if test_run_notices is not None:
+                            await test_run_notices.tick(app_inst)
                         linked_terminals = getattr(app_inst.state, "linked_host_terminals", None)
                         if linked_terminals is not None:
                             await linked_terminals.sweep()
@@ -3551,6 +3731,7 @@ def create_app(
         session_pull_requests.install_refresher(pull_request_refresher)
         install_background_title_coordinator(background_title_coordinator)
         discussion_coordinator = getattr(app_inst.state, "discussion_coordinator", None)
+        discussion_focus_manager = getattr(app_inst.state, "discussion_focus_manager", None)
         unregister_discussion_hooks = None
         discussion_worker = None
         if discussion_coordinator is not None:
@@ -3570,13 +3751,20 @@ def create_app(
                     try:
                         if app_inst.state.feature_flags.enabled(_DiscFeature.DISCUSSIONS):
                             await discussion_coordinator.run_once()
+                            if discussion_focus_manager is not None:
+                                await discussion_focus_manager.run_once()
                             await discussion_coordinator.wait_for_tick(1.0)
                         else:
                             (
                                 _adj,
                                 remaining,
                             ) = await discussion_coordinator.adjourn_on_feature_disabled_pass()
-                            if remaining <= 0:
+                            remaining_focus = (
+                                await discussion_focus_manager.run_once()
+                                if discussion_focus_manager is not None
+                                else 0
+                            )
+                            if remaining <= 0 and remaining_focus <= 0:
                                 return
                             await asyncio.sleep(2.0)
                     except asyncio.CancelledError:
@@ -3711,6 +3899,21 @@ def create_app(
                 await asyncio.to_thread(report_evaluator.shutdown)
             if auto_rotation_notices is not None:
                 await auto_rotation_notices.shutdown()
+            agent_quota_service.read_cache.set_on_bump(None)
+            if usage_prewarm_task is not None:
+                usage_prewarm_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await usage_prewarm_task
+            if usage_periodic_prewarm_task is not None:
+                usage_periodic_prewarm_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await usage_periodic_prewarm_task
+            for rewarm_task in list(usage_rewarm_tasks.values()):
+                rewarm_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await rewarm_task
+            usage_rewarm_tasks.clear()
+            usage_rewarm_dirty.clear()
             if usage_price_task is not None:
                 usage_price_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -3782,6 +3985,9 @@ def create_app(
             host_load_notices = getattr(app_inst.state, "host_load_notices", None)
             if host_load_notices is not None:
                 await host_load_notices.shutdown()
+            test_run_notices = getattr(app_inst.state, "test_run_notices", None)
+            if test_run_notices is not None:
+                await test_run_notices.shutdown()
             await app_inst.state.host_load_queue.shutdown()
             await host_registry.restarts.shutdown()
             if system_status_hub is not None:
@@ -4041,6 +4247,14 @@ def create_app(
         ),
         prefix="/v1",
     )
+    app.include_router(
+        create_test_results_router(
+            host_store,
+            auth_provider=auth_provider,
+            user_preferences_store=user_preferences_store,
+        ),
+        prefix="/v1",
+    )
     if isinstance(conversation_store, SqlAlchemyConversationStore):
         conversation_store.set_task_board_archive_hook(None)
         conversation_store.set_post_archive_hook(None)
@@ -4221,6 +4435,7 @@ def create_app(
     host_registry.route_launch_authorizer = _admit_ordinary_route
     app.state.agent_store = agent_store
     app.state.artifact_store = artifact_store
+    app.state.file_store = file_store
     app.state.conversation_store = conversation_store
     app.state.permission_store = permission_store
     app.state.sandbox_config = sandbox_config
@@ -6428,6 +6643,8 @@ def create_app(
 
         try:
             persisted = await asyncio.to_thread(write)
+            if namespace == "usage_context":
+                agent_quota_service.invalidate_read_cache(owner)
         except UsageStorageUnavailableError as exc:
             raise StarletteHTTPException(status_code=503, detail=str(exc)) from exc
         except UserPreferencesUserNotFoundError as exc:
@@ -6646,6 +6863,7 @@ def create_app(
         create_sessions_router(
             conversation_store,
             agent_store,
+            admin_list=admin_list,
             read_only_code_hosts=read_only_hosts,
             file_store=file_store,
             artifact_store=artifact_store,
@@ -7058,6 +7276,7 @@ def create_app(
             tags=["session_archive"],
         )
         from omnigent.server.discussions.coordinator import DiscussionCoordinator as _DiscCoord
+        from omnigent.server.discussions.focus import DiscussionFocusManager as _DiscFocus
         from omnigent.server.discussions.routes import create_discussions_router as _disc_router
         from omnigent.server.discussions.store import SqlAlchemyDiscussionStore as _DiscStore
         from omnigent.server.discussions.wakes import DiscussionWakeDispatcher as _DiscDispatcher
@@ -7076,9 +7295,17 @@ def create_app(
             conversation_store=conversation_store,
             dispatcher=_disc_dispatcher,
             permission_store=permission_store,
+            runner_router=runner_router,
+            app_state=app.state,
+        )
+        _disc_focus = _DiscFocus(
+            discussion_store=_disc_store,
+            conversation_store=conversation_store,
+            app=app,
         )
         app.state.discussion_store = _disc_store
         app.state.discussion_coordinator = _disc_coordinator
+        app.state.discussion_focus_manager = _disc_focus
         app.include_router(
             _disc_router(
                 store=_disc_store,
@@ -9218,7 +9445,6 @@ def create_app(
                     directory=web_ui_dist,
                     html=True,
                     base_path=resolved_base_path,
-                    framing_policy=framing_policy,
                 ),
                 minimum_size=_WEB_UI_GZIP_MINIMUM_SIZE,
             ),
@@ -9273,19 +9499,15 @@ class _SPAStaticFiles(StaticFiles):
     a content ``etag`` so ``If-None-Match`` revalidation still yields ``304``.
     """
 
-    def __init__(
-        self, *args: Any, base_path: str = "", framing_policy: str | None = None, **kwargs: Any
-    ) -> None:
+    def __init__(self, *args: Any, base_path: str = "", **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self._framing_policy = framing_policy
         self._index_html: bytes | None = None
         self._index_etag: str | None = None
         index_file = Path(self.directory) / "index.html"  # type: ignore[arg-type]
         if index_file.is_file():
             html = _rewrite_web_ui_index(index_file.read_text(encoding="utf-8"), base_path)
             self._index_html = html.encode("utf-8")
-            validator = self._index_html + b"\nframe-ancestors:" + (framing_policy or "-").encode()
-            self._index_etag = f'"{hashlib.md5(validator).hexdigest()}"'
+            self._index_etag = f'"{hashlib.md5(self._index_html).hexdigest()}"'
 
     def _shell_response(self, scope: Scope) -> Response:
         """Serve the rebased HTML shell from memory, honoring ``If-None-Match``."""
@@ -9295,8 +9517,6 @@ class _SPAStaticFiles(StaticFiles):
             None,
         )
         headers = {"etag": self._index_etag} if self._index_etag else {}
-        if self._framing_policy:
-            headers["Content-Security-Policy"] = self._framing_policy
         if self._index_etag is not None and if_none_match == self._index_etag:
             return Response(status_code=304, headers=headers)
         return Response(self._index_html, media_type="text/html", headers=headers)

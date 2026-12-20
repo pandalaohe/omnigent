@@ -28,9 +28,15 @@ from omnigent.llms.errors import (
 )
 from omnigent.router_refusal import (
     ROUTER_QUOTA_EXHAUSTED_CODE,
+    ROUTER_RECLASSIFIABLE_ERROR_CODES,
+    ROUTER_REFUSAL_ERROR_CODES,
+    ROUTER_REFUSED_CODE,
+    ROUTER_UPSTREAM_BUSY_CODE,
     format_pool_recovery_message,
+    format_router_refusal_info,
     format_router_refusal_message,
     parse_router_refusal,
+    refusal_reason_label,
 )
 from omnigent.usage.limit_errors import provider_limit_error as provider_limit_error
 
@@ -47,7 +53,7 @@ __all__ = [
     "diagnose_codex_provider_auth_failure",
     "diagnose_content_policy_refusal",
     "diagnose_model_unavailable",
-    "diagnose_router_quota_refusal",
+    "diagnose_router_refusal",
     "is_codex_provider_auth_failure",
 ]
 
@@ -386,8 +392,10 @@ _CAPACITY_ERROR_STATUSES = frozenset({"429", "529"})
 
 def capacity_refusal(message: str, *, _check_router: bool = True) -> bool:
     """Return whether a provider answer reports its pool is out of capacity now."""
-    if _check_router and parse_router_refusal(message) is not None:
-        return True
+    if _check_router and (refusal := parse_router_refusal(message)) is not None:
+        return refusal.source != "ag_third_party_quota" and (
+            refusal.is_quota or refusal.auto_resumable
+        )
     lowered = message.lower()
     if any(fragment in lowered for fragment in _CAPACITY_ERROR_FRAGMENTS):
         return True
@@ -497,17 +505,10 @@ def classify_native_turn_error(code: str, message: str) -> str:
     ) or _CLAUDE_BUDGET_REJECTION.search(message):
         return "budget_exhausted"
     if (
-        code
-        in {
-            "native_turn_error",
-            "codex_turn_error",
-            "executor_error",
-            "runner_error",
-            "codex_reauth_required",
-        }
-        and parse_router_refusal(message) is not None
+        code in (ROUTER_RECLASSIFIABLE_ERROR_CODES | ROUTER_REFUSAL_ERROR_CODES)
+        and (refusal := parse_router_refusal(message)) is not None
     ):
-        return ROUTER_QUOTA_EXHAUSTED_CODE
+        return refusal.error_code
     if code not in {"native_turn_error", "codex_turn_error"}:
         return code
     if is_model_endpoint_disabled_error(message):
@@ -537,7 +538,7 @@ def classify_native_turn_error(code: str, message: str) -> str:
     return code
 
 
-def turn_error_display_message(code: str, message: str) -> str:
+def turn_error_display_message(code: str, message: str, *, pool: str | None = None) -> str:
     """Return the text to show for a classified turn error.
 
     The limit-only gateway wording is replaced with the context-overflow guidance. The
@@ -545,6 +546,7 @@ def turn_error_display_message(code: str, message: str) -> str:
 
     :param code: Classified error code, e.g. ``"context_length_exceeded"``.
     :param message: Raw harness error text.
+    :param pool: Optional server-chosen pool name for refusals without a pool prefix.
     :returns: The guidance for a limit-only request-size rejection, else ``message``.
     """
     if (
@@ -555,32 +557,55 @@ def turn_error_display_message(code: str, message: str) -> str:
         return REQUEST_SIZE_OVERFLOW_GUIDANCE
     if code == "model_endpoint_disabled":
         return "The selected model endpoint is disabled because its configured rate limit is 0."
-    if code == ROUTER_QUOTA_EXHAUSTED_CODE:
-        return format_router_refusal_message(message) or format_pool_recovery_message()
+    if code in ROUTER_REFUSAL_ERROR_CODES:
+        formatted = format_router_refusal_message(message, pool=pool)
+        if formatted is not None:
+            return formatted
+        if code == ROUTER_QUOTA_EXHAUSTED_CODE:
+            return format_pool_recovery_message(pool=pool)
+        return message
     if (
-        code in {"native_turn_error", "codex_turn_error", "executor_error", "runner_error"}
-        and (formatted := format_router_refusal_message(message)) is not None
+        code in ROUTER_RECLASSIFIABLE_ERROR_CODES
+        and (formatted := format_router_refusal_message(message, pool=pool)) is not None
     ):
         return formatted
     return message
 
 
-def diagnose_router_quota_refusal(message: str) -> FailureDiagnosis | None:
-    """Explain a router quota refusal using its pool, account, and recovery time."""
-    info = parse_router_refusal(message)
+def diagnose_router_refusal(
+    message: str, *, pool: str | None = None, now: float | None = None
+) -> FailureDiagnosis | None:
+    """Explain a router or third-party quota refusal using its reason and recovery time."""
+    info = parse_router_refusal(message, now=now)
     if info is None:
         return None
-    title = f"Pool {info.pool} quota is used up" if info.pool else "Pool quota is used up"
-    cause = format_pool_recovery_message(
-        pool=info.pool,
-        clears_at=info.clears_at,
-        earliest_candidate=info.earliest_candidate,
-        quota_windows=info.quota_windows,
-    )
+    shown_pool = info.pool or pool
+    cause = format_router_refusal_info(info, pool=pool)
+    if info.is_quota:
+        title = f"Pool {shown_pool} quota is used up" if shown_pool else "Pool quota is used up"
+        remediation = "Wait for quota recovery, or choose another pool or model."
+    elif info.is_busy:
+        title = f"Upstream {shown_pool} busy" if shown_pool else "Upstream busy"
+        remediation = "Wait for the upstream route to clear, or choose another pool or model."
+    elif info.auto_resumable:
+        label = refusal_reason_label(info)
+        title = f"Upstream {shown_pool}: {label}" if shown_pool else f"Upstream: {label}"
+        remediation = "Wait for the cooldown window to clear, or choose another pool or model."
+    else:
+        label = refusal_reason_label(info)
+        title = f"Pool {shown_pool} refused: {label}" if shown_pool else f"Router refused: {label}"
+        if info.reason in {"auth", "login", "account_disabled"}:
+            remediation = (
+                "Re-authenticate or enable the affected account, or choose another pool or model."
+            )
+        else:
+            remediation = (
+                "Check the pool, route, or model configuration, or choose another pool or model."
+            )
     return FailureDiagnosis(
         title=title,
         cause=cause,
-        remediation="Wait for quota recovery, or choose another pool or model.",
+        remediation=remediation,
         category=ErrorCategory.UPSTREAM,
     )
 
@@ -897,6 +922,14 @@ _FAILURE_CODE_DESCRIPTIONS: dict[str, str] = {
     ),
     ROUTER_QUOTA_EXHAUSTED_CODE: (
         "This pool's quota is used up. Wait for recovery or choose another pool or model."
+    ),
+    ROUTER_UPSTREAM_BUSY_CODE: (
+        "The upstream route is temporarily busy or unhealthy. "
+        "Wait for the retry window or choose another pool or model."
+    ),
+    ROUTER_REFUSED_CODE: (
+        "The router refused this route. Fix the reported account or configuration issue, "
+        "or choose another pool or model."
     ),
     "client_update_required": (
         "The agent CLI on the host is too old for the selected model. Update it on the "

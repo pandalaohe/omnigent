@@ -24,6 +24,7 @@ import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import type { PullRequest, PullRequestAssociation } from "@/hooks/usePullRequests";
 import type * as PanesViewGateModule from "../panesViewGate";
+import type * as UseShellLauncherModule from "../workspaceCommands/useShellLauncher";
 import {
   appPaneTabActions,
   useAppPaneTitles,
@@ -67,6 +68,7 @@ import {
   usePaletteCommandsStore,
 } from "@/store/paletteCommands";
 import { usePullRequestListCounts } from "@/store/pullRequestListCounts";
+import { useChatStore } from "@/store/chatStore";
 import { useOwnsPaneCommands } from "@/store/PaletteCommandScope";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
 
@@ -186,6 +188,23 @@ vi.mock("../useFloatingPanes", () => ({
   useFloatingPanes: () => floatingPanes.on,
   useFloatingPanesShown: () => floatingPanes.on && floatingPanes.wide,
 }));
+
+const shellLauncherSpy = vi.hoisted(() => ({
+  lastCall: null as { conversationId: string | null; canEdit?: boolean } | null,
+}));
+vi.mock("../workspaceCommands/useShellLauncher", async (importOriginal) => {
+  const actual = await importOriginal<typeof UseShellLauncherModule>();
+  return {
+    ...actual,
+    useShellLauncher: (
+      conversationId: string | null,
+      options: Parameters<typeof actual.useShellLauncher>[1],
+    ) => {
+      shellLauncherSpy.lastCall = { conversationId, canEdit: options.canEdit };
+      return actual.useShellLauncher(conversationId, options);
+    },
+  };
+});
 
 // How many strip entries the strip shares its width among, as the panel last said.
 const stripWidthCounts = vi.hoisted(() => ({ latest: -1 }));
@@ -1459,6 +1478,90 @@ describe("a shell's tab", () => {
       await act(async () => {});
       expect(endShell).not.toHaveBeenCalled();
       expect(store.tabs()).toHaveLength(3);
+    });
+
+    it("cancels remaining split teardown when the terminal session rotates during a deferred DELETE", async () => {
+      let resolveFirstDelete!: (ended: boolean) => void;
+      const endedCalls: { session: string; key: string }[] = [];
+      let activeSession = "s-group-rotate-pred";
+      const makeEndShell = (owner: string) =>
+        vi.fn((key: string) => {
+          endedCalls.push({ session: owner, key });
+          if (owner === "s-group-rotate-pred" && key === "terminal:term_a") {
+            return new Promise<boolean>((resolve) => {
+              resolveFirstDelete = resolve;
+            });
+          }
+          return Promise.resolve(true);
+        });
+      const confirmCloseShells = vi.fn(async () => true);
+      const { view, panels, store, select } = await splitAB("s-group-rotate", {
+        terminalSessionId: "s-group-rotate-pred",
+        confirmCloseShells,
+        endShell: makeEndShell("s-group-rotate-pred"),
+      });
+      const splitSpec: TerminalGroup[] = [
+        {
+          id: "g_ab",
+          split: {
+            layout: {
+              axis: "columns",
+              ratio: 0.5,
+              children: ["terminal:term_a", "terminal:term_b"],
+            },
+            focusedKey: "terminal:term_a",
+          },
+        },
+      ];
+      act(() => {
+        updateTerminalGroups("s-group-rotate-pred", () => splitSpec);
+        updateTerminalGroups("s-group-rotate-succ", () => splitSpec);
+      });
+      select("term_a");
+      const failed = vi.spyOn(toast, "error").mockImplementation(() => "");
+
+      await userEvent.click(await screen.findByRole("button", { name: "Close term_a:s +1" }));
+      await waitFor(() =>
+        expect(endedCalls).toEqual([{ session: "s-group-rotate-pred", key: "terminal:term_a" }]),
+      );
+
+      // Rotate while term_a's DELETE is still in flight; successor carries identical terminal keys.
+      activeSession = "s-group-rotate-succ";
+      view.rerender(
+        panels.map((current) => ({
+          ...current,
+          terminalSessionId: activeSession,
+          endShell: makeEndShell(activeSession),
+        })),
+      );
+
+      await act(async () => {
+        resolveFirstDelete(true);
+      });
+      await act(async () => {});
+
+      expect(endedCalls).toEqual([{ session: "s-group-rotate-pred", key: "terminal:term_a" }]);
+      expect(
+        store
+          .tabs()
+          .some(
+            (t) =>
+              "binding" in t &&
+              t.binding?.kind === "terminal" &&
+              t.binding.key === "terminal:term_a",
+          ),
+      ).toBe(true);
+      expect(
+        store
+          .tabs()
+          .some(
+            (t) =>
+              "binding" in t &&
+              t.binding?.kind === "terminal" &&
+              t.binding.key === "terminal:term_b",
+          ),
+      ).toBe(true);
+      expect(failed).not.toHaveBeenCalled();
     });
 
     it("moves a split's tabs together with ⌥⇧→, and a tab past them whole", async () => {
@@ -3307,5 +3410,150 @@ describe("a tab shown as a pane", () => {
     act(() => void openTabAsPane(conversationId, filesId!, { agentKey: AGENT_KEY }));
     act(() => appPaneTabActions(conversationId)!.close(filesId!));
     await waitFor(() => expect(session.store.findTab(filesId!)).toBeUndefined());
+  });
+
+  it("preserves saved successor shell tabs across reload while continuous-chat lineage resolves", async () => {
+    const predId = "conv-rot-reload-pred";
+    const succId = "conv-rot-reload-succ";
+    const savedTab = {
+      id: "tab-saved-shell",
+      place: { kind: "terminal" as const, key: "terminal:terminal_zsh_succ" },
+      binding: { kind: "terminal" as const, key: "terminal:terminal_zsh_succ" },
+      openedBy: "user" as const,
+    };
+    saveWorkspaceTabsSession(predId, {
+      tabs: [savedTab],
+      selectedTabId: savedTab.id,
+      closed: [],
+      timeline: [{ tabId: savedTab.id, place: savedTab.place }],
+      cursor: 0,
+    });
+    const { useTerminals } = await import("@/hooks/useTerminals");
+    const useTerminalsMock = vi.mocked(useTerminals);
+    const prevImpl = useTerminalsMock.getMockImplementation();
+    onTestFinished(() => {
+      useTerminalsMock.mockImplementation(
+        prevImpl ?? (() => ({ terminals: [], isLoading: false, error: null })),
+      );
+    });
+    useTerminalsMock.mockImplementation(
+      (sessionId: string | null) =>
+        ({
+          terminals:
+            sessionId === succId
+              ? [{ id: "terminal_zsh_succ", name: "zsh", session: "succ", running: true }]
+              : [],
+          isLoading: false,
+          isFetching: false,
+          error: null,
+          listCompleteAt: sessionId ? 100 : 0,
+        }) as unknown as ReturnType<typeof UseTerminalsModule.useTerminals>,
+    );
+
+    const view = renderPanels([
+      {
+        conversationId: predId,
+        terminalSessionId: predId,
+        terminalInventoryPending: true,
+        terminalKeys: [],
+      },
+    ]);
+    // Predecessor inventory is empty while lineage is pending; saved successor shell tab survives.
+    const { store } = workspaceTabsSession(predId);
+    expect(store.findTab(savedTab.id)).toBeDefined();
+    expect(store.resourceState(savedTab.id)).toBe("unknown");
+
+    view.rerender([
+      {
+        conversationId: predId,
+        terminalSessionId: succId,
+        terminalInventoryPending: false,
+        terminalKeys: ["terminal:terminal_zsh_succ"],
+      },
+    ]);
+    expect(store.findTab(savedTab.id)).toBeDefined();
+    expect(store.resourceState(savedTab.id)).toBe("live");
+  });
+
+  it("keeps saved successor shell tabs through transient lineage errors until continuousRoute settles", async () => {
+    const predId = "conv-rot-transient-pred";
+    const succId = "conv-rot-transient-succ";
+    const savedTab = {
+      id: "tab-saved-transient",
+      place: { kind: "terminal" as const, key: "terminal:terminal_zsh_succ" },
+      binding: { kind: "terminal" as const, key: "terminal:terminal_zsh_succ" },
+      openedBy: "user" as const,
+    };
+    saveWorkspaceTabsSession(predId, {
+      tabs: [savedTab],
+      selectedTabId: savedTab.id,
+      closed: [],
+      timeline: [{ tabId: savedTab.id, place: savedTab.place }],
+      cursor: 0,
+    });
+    const { useTerminals } = await import("@/hooks/useTerminals");
+    const useTerminalsMock = vi.mocked(useTerminals);
+    const prevImpl = useTerminalsMock.getMockImplementation();
+    onTestFinished(() => {
+      useTerminalsMock.mockImplementation(
+        prevImpl ?? (() => ({ terminals: [], isLoading: false, error: null })),
+      );
+      useChatStore.setState({ continuousRoutePendingId: null, continuousRoute: null });
+    });
+    useTerminalsMock.mockImplementation(
+      (sessionId: string | null) =>
+        ({
+          terminals:
+            sessionId === succId
+              ? [{ id: "terminal_zsh_succ", name: "zsh", session: "succ", running: true }]
+              : [],
+          isLoading: false,
+          isFetching: false,
+          error: null,
+          listCompleteAt: sessionId ? 100 : 0,
+        }) as unknown as ReturnType<typeof UseTerminalsModule.useTerminals>,
+    );
+
+    useChatStore.setState({ continuousRoutePendingId: predId });
+    const view = renderPanels([
+      {
+        conversationId: predId,
+        terminalSessionId: predId,
+        terminalInventoryPending: true,
+        terminalKeys: [],
+      },
+    ]);
+    const { store } = workspaceTabsSession(predId);
+    expect(store.findTab(savedTab.id)).toBeDefined();
+    expect(store.resourceState(savedTab.id)).toBe("unknown");
+    expect(shellLauncherSpy.lastCall).toMatchObject({ conversationId: predId, canEdit: false });
+
+    // Transient failure keeps continuousRoutePendingId active: saved tab must not be pruned
+    // and shell launcher stays read-only even if prop defaults.
+    view.rerender([
+      {
+        conversationId: predId,
+        terminalSessionId: predId,
+        terminalInventoryPending: false,
+        terminalKeys: [],
+      },
+    ]);
+    expect(shellLauncherSpy.lastCall).toMatchObject({ conversationId: predId, canEdit: false });
+
+    useChatStore.setState({
+      continuousRoutePendingId: null,
+      continuousRoute: { openedId: predId, activeId: succId },
+    });
+    view.rerender([
+      {
+        conversationId: predId,
+        terminalSessionId: succId,
+        terminalInventoryPending: false,
+        terminalKeys: ["terminal:terminal_zsh_succ"],
+      },
+    ]);
+    expect(store.findTab(savedTab.id)).toBeDefined();
+    expect(store.resourceState(savedTab.id)).toBe("live");
+    expect(shellLauncherSpy.lastCall).toMatchObject({ conversationId: succId, canEdit: true });
   });
 });

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ReactNode, Ref } from "react";
 import { TerminalIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -28,11 +28,13 @@ const tierLabels = { off: "Off", read: "Read", read_write: "Read & write" } as c
 function ShellOptions({
   conversationId,
   hostSelectRef,
+  localOffline = false,
   onCreated,
   onDone,
 }: {
   conversationId: string;
   hostSelectRef?: Ref<HTMLSelectElement>;
+  localOffline?: boolean;
   onCreated?: (key: string) => void;
   onDone: () => void;
 }) {
@@ -42,6 +44,13 @@ function ShellOptions({
   const isAdmin = useIsAdmin();
   const local = useCreateTerminal(conversationId);
   const linked = useCreateLinkedTerminal(conversationId);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const shells = agent?.terminals ?? [];
   const [hostId, setHostId] = useState(session?.hostId ?? "");
   const [shell, setShell] = useState(resolveDefaultShell(shells, readPreferredShell()) ?? "");
@@ -50,6 +59,7 @@ function ShellOptions({
   const [error, setError] = useState<string | null>(null);
   const host = hosts.find((h) => h.host_id === hostId);
   const isLocal = hostId === (session?.hostId ?? "");
+  const localDisabled = isLocal && localOffline;
   const reason =
     !host || host.status !== "online"
       ? "This host is offline."
@@ -61,15 +71,18 @@ function ShellOptions({
   const linkSupported = isLocal || host?.capabilities?.includes("host_terminal_links_v1");
   const pending = local.isPending || linked.isPending;
   const open = async () => {
+    if (localDisabled) return;
     setError(null);
     try {
       const terminal = isLocal
         ? await local.mutateAsync({ terminal: shell, elevated: admin, agentTier: tier })
         : await linked.mutateAsync({ host_id: hostId, elevated: admin, agent_tier: tier });
+      if (!mountedRef.current) return;
       if (isLocal) writePreferredShell(shell);
       onCreated?.(terminalTabKey(terminal));
       onDone();
     } catch (failure) {
+      if (!mountedRef.current) return;
       setError(failure instanceof Error ? failure.message : "Couldn't open the shell.");
     }
   };
@@ -171,6 +184,7 @@ function ShellOptions({
         className="w-full"
         disabled={
           pending ||
+          localDisabled ||
           !linkSupported ||
           host?.status === "offline" ||
           (admin && Boolean(reason)) ||
@@ -205,12 +219,19 @@ export function ShellMenuEntry({
   const isPhone = useIsPhone();
   const { data: agent } = useSessionAgent(conversationId);
   const create = useCreateTerminal(conversationId);
+  const entryDisabled = Boolean(disabled) || create.isPending;
+  useEffect(() => {
+    setOptions(false);
+  }, [conversationId]);
+  useEffect(() => {
+    if (disabled) setOptions(false);
+  }, [disabled]);
   const shell = resolveDefaultShell(agent?.terminals ?? [], readPreferredShell());
   if (!shell) return null;
   return (
     <div className="flex items-center rounded-sm">
       <DropdownMenuItem
-        disabled={disabled || create.isPending}
+        disabled={entryDisabled}
         className="min-w-0 flex-1 cursor-pointer"
         onSelect={() => {
           if (onDefaultOpen) onDefaultOpen(shell);
@@ -231,7 +252,7 @@ export function ShellMenuEntry({
       {isPhone ? (
         <Dialog open={options} onOpenChange={setOptions}>
           <DialogTrigger asChild>
-            <Button size="sm" variant="ghost" aria-label="Shell options">
+            <Button size="sm" variant="ghost" aria-label="Shell options" disabled={entryDisabled}>
               Options ›
             </Button>
           </DialogTrigger>
@@ -244,7 +265,9 @@ export function ShellMenuEntry({
               Choose where to open a shell and how the agent can use it.
             </DialogDescription>
             <ShellOptions
+              key={conversationId}
               conversationId={conversationId}
+              localOffline={Boolean(disabled)}
               onCreated={onCreated}
               onDone={() => setOptions(false)}
             />
@@ -252,7 +275,11 @@ export function ShellMenuEntry({
         </Dialog>
       ) : (
         <Popover open={options} onOpenChange={setOptions}>
-          <DropdownMenuItem asChild onSelect={(event) => event.preventDefault()}>
+          <DropdownMenuItem
+            asChild
+            disabled={entryDisabled}
+            onSelect={(event) => event.preventDefault()}
+          >
             <PopoverTrigger asChild>
               <Button
                 ref={optionsTriggerRef}
@@ -260,6 +287,7 @@ export function ShellMenuEntry({
                 variant="ghost"
                 aria-label="Options"
                 aria-description="Choose where and how to open a shell"
+                disabled={entryDisabled}
                 className="shrink-0 text-muted-foreground"
                 onClick={(event) => {
                   if (options) {
@@ -289,8 +317,10 @@ export function ShellMenuEntry({
           >
             {options && (
               <ShellOptions
+                key={conversationId}
                 conversationId={conversationId}
                 hostSelectRef={hostSelectRef}
+                localOffline={Boolean(disabled)}
                 onCreated={onCreated}
                 onDone={() => setOptions(false)}
               />

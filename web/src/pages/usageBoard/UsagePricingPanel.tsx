@@ -2,7 +2,7 @@ import { nanoid } from "nanoid";
 import { cloneElement, useId, useState, type ReactElement } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation } from "@/lib/routing";
-import { useBoardPath } from "@/lib/boardFrame";
+import { useBoardPath } from "./usageBoardLinks";
 import { Button } from "@/components/ui/button";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
 import { Input } from "@/components/ui/input";

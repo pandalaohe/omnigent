@@ -1606,6 +1606,52 @@ async def test_requests_transition_without_local_rows(service, monkeypatch, scen
 
 
 @pytest.mark.asyncio
+async def test_requests_local_store_falls_back_to_empty_when_proxy_unavailable(
+    service, monkeypatch
+) -> None:
+    monkeypatch.setattr("omnigent.server.routes.agent_quota.time.time", lambda: NOW)
+    monkeypatch.delenv("TEST_MISSING_USAGE_REQ_CRED", raising=False)
+    service.report_account(
+        OWNER, "acct-alpha", UsageReportV2(schema_version=2, observed_at=NOW), now=NOW
+    )
+    gateway = _FakeGateway(_sample_rows(2))
+    try:
+        missing_cred_app = _make_intake_app(
+            service,
+            request_source=_bound_source(
+                gateway.base_url, credential_env="TEST_MISSING_USAGE_REQ_CRED"
+            ),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=missing_cred_app), base_url="http://test"
+        ) as client:
+            missing_cred = await client.get(
+                "/v1/me/usage/requests", params={"hour": HOUR, "account": "acct-alpha"}
+            )
+            assert missing_cred.status_code == 200
+            assert missing_cred.json()["rows"] == []
+            assert missing_cred.json()["state"] == "ok"
+            assert gateway.requests == []
+
+        gateway.status_override = (503, {"error": "upstream-unavailable"})
+        upstream_503_app = _make_intake_app(
+            service, request_source=_bound_source(gateway.base_url)
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=upstream_503_app), base_url="http://test"
+        ) as client:
+            upstream_down = await client.get(
+                "/v1/me/usage/requests", params={"hour": HOUR, "account": "acct-alpha"}
+            )
+            assert upstream_down.status_code == 200
+            assert upstream_down.json()["rows"] == []
+            assert upstream_down.json()["state"] == "ok"
+            assert len(gateway.requests) == 1
+    finally:
+        gateway.close()
+
+
+@pytest.mark.asyncio
 async def test_request_only_account_delete_keeps_committed_progress_after_retry(
     service, monkeypatch
 ) -> None:

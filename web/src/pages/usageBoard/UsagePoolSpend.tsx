@@ -1,11 +1,14 @@
 import { useQuery } from "@tanstack/react-query";
-import { ArrowRightIcon, CircleHelpIcon } from "lucide-react";
-import { useBoardPath } from "@/lib/boardFrame";
+import { ArrowRightIcon, CircleHelpIcon, TriangleAlertIcon } from "lucide-react";
+import { useBoardPath } from "./usageBoardLinks";
 import { Link, useSearchParams } from "@/lib/routing";
 import { UsageTipButton } from "./UsageTip";
-import { analysisValueText, type AnalysisValue } from "./usageAnalysisData";
+import type { UsageAccountActivity } from "./usageActivityData";
+import { analysisValueText, type AccountMoney, type AnalysisValue } from "./usageAnalysisData";
 import { analysisLink } from "./usageAnalysisFilters";
 import { USAGE_BOARD_POLL_MS } from "./usageBoardData";
+import type { CostClass } from "./usagePricingData";
+import type { UsageRange } from "./UsageRangeControl";
 import { usageJson } from "./usagePriceSourceData";
 import { t } from "./usageText";
 
@@ -19,19 +22,68 @@ const periods = [
 type Period = (typeof periods)[number][0];
 type Spend = Pick<AnalysisValue, "state" | "currency" | "formatted">;
 
-export function UsagePoolSpend({ accountIds }: { accountIds: string[] }) {
-  const boardPath = useBoardPath();
-  const [search] = useSearchParams();
+export interface UsageBoardBundle {
+  account_classes?: Record<string, CostClass | null>;
+  account_money?: Record<string, AccountMoney>;
+  period_accounts?: UsageAccountActivity[];
+}
+
+export type UsagePoolSpendResponse = Record<Period, Spend> & {
+  board?: UsageBoardBundle;
+};
+
+const BOARD_MONEY_RANGES = new Set<UsageRange["key"]>(["today", "h24", "d7", "d30", "d90"]);
+
+export function isBoardMoneyRange(range?: UsageRange): boolean {
+  return !!range && BOARD_MONEY_RANGES.has(range.key);
+}
+
+export function useUsageBoardSpend(
+  accountIds: string[],
+  moneyRange?: UsageRange,
+  enabled = true,
+  includeBoard = true,
+) {
   const params = new URLSearchParams({ tz: Intl.DateTimeFormat().resolvedOptions().timeZone });
   for (const id of [...accountIds].sort()) params.append("board_account", id);
-  const query = useQuery({
+  if (includeBoard) {
+    params.set("include", "board");
+    if (isBoardMoneyRange(moneyRange)) {
+      params.set("money_range", moneyRange!.key);
+    }
+  }
+  return useQuery({
     queryKey: ["usageBoard", "poolSpend", params.toString()],
-    queryFn: () => usageJson<Record<Period, Spend>>(`activity/spend?${params}`),
+    queryFn: ({ signal }) =>
+      usageJson<UsagePoolSpendResponse>(`activity/spend?${params}`, { signal }),
+    enabled: enabled && accountIds.length > 0,
     retry: false,
+    staleTime: 15_000,
     refetchInterval: () => (document.visibilityState === "visible" ? USAGE_BOARD_POLL_MS : false),
     refetchOnWindowFocus: true,
   });
-  const loading = query.isPending;
+}
+
+export function UsagePoolSpend({
+  accountIds,
+  summary,
+  unpricedCount = 0,
+  onOpenPricing,
+}: {
+  accountIds: string[];
+  summary?: {
+    data?: UsagePoolSpendResponse;
+    isPending: boolean;
+    isError: boolean;
+  };
+  unpricedCount?: number;
+  onOpenPricing?: () => void;
+}) {
+  const boardPath = useBoardPath();
+  const [search] = useSearchParams();
+  const ownQuery = useUsageBoardSpend(accountIds, undefined, summary === undefined);
+  const resolved = summary ?? ownQuery;
+  const loading = resolved.isPending;
   return (
     <section
       className="usage-pool-spend"
@@ -40,7 +92,7 @@ export function UsagePoolSpend({ accountIds }: { accountIds: string[] }) {
       aria-busy={loading}
     >
       {periods.map(([range, label]) => {
-        const amount = query.data?.[range];
+        const amount = resolved.data?.[range];
         return (
           <div key={range} className="usage-card usage-pool-spend-card">
             <Link
@@ -62,6 +114,18 @@ export function UsagePoolSpend({ accountIds }: { accountIds: string[] }) {
                 )}
               </strong>
             </Link>
+            {range === "d30" && unpricedCount > 0 && onOpenPricing ? (
+              <button
+                type="button"
+                className="usage-pool-spend-warn"
+                data-testid="usage-unpriced-warning"
+                title={t("unpricedWarning", { count: unpricedCount })}
+                aria-label={t("unpricedWarning", { count: unpricedCount })}
+                onClick={onOpenPricing}
+              >
+                <TriangleAlertIcon aria-hidden="true" className="size-3.5" />
+              </button>
+            ) : null}
             {range === "d30" || range === "d7" ? (
               <UsageTipButton
                 label={t(range === "d30" ? "poolSpendDefinition" : "poolSpendCalendar")}
@@ -78,7 +142,7 @@ export function UsagePoolSpend({ accountIds }: { accountIds: string[] }) {
           </div>
         );
       })}
-      {query.isError ? (
+      {resolved.isError ? (
         <p className="usage-caption col-span-full" role="status">
           {t("readErrorTitle")}
         </p>

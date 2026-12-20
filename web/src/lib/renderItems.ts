@@ -1,5 +1,6 @@
 import type { SentViewingSource } from "./activeViewingTarget";
 import type { McpAppResource } from "./mcpAppResource";
+import type { Summary } from "@/discussion/api";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 import type { PermissionReviewRecord } from "./permissionReview";
 import type { TerminalAccessRequest } from "./terminalAccess";
@@ -140,6 +141,11 @@ export type RenderItem =
     }
   | { kind: "mcp_app"; itemId: string | null; app: McpAppResource }
   | {
+      kind: "discussion_summary";
+      itemId: string | null;
+      summary: Summary;
+    }
+  | {
       kind: "slash_command";
       itemId: string | null;
       /** `"skill"` for Skills, `"command"` for surfaced CLI built-ins. */
@@ -219,6 +225,7 @@ export type RenderItem =
       approvalClass?: ApprovalClassStamp | null;
       approvalAdvice?: ApprovalAdvice | null;
       approvalExpiry?: ApprovalExpiryStamp | null;
+      createdAtS?: number;
       approvalBlind?: boolean;
     };
 
@@ -2049,6 +2056,11 @@ function buildAssistantItems(
       continue;
     }
 
+    if (b.type === "discussion_summary") {
+      items.push({ kind: "discussion_summary", itemId: b.ctx.itemId, summary: b.summary });
+      i += 1;
+      continue;
+    }
     if (b.type === "mcp_app") {
       items.push({ kind: "mcp_app", itemId: b.ctx.itemId, app: b.app });
       i += 1;
@@ -2160,6 +2172,7 @@ function buildAssistantItems(
         ...(b.approvalClass !== undefined ? { approvalClass: b.approvalClass } : {}),
         ...(b.approvalAdvice !== undefined ? { approvalAdvice: b.approvalAdvice } : {}),
         ...(b.approvalExpiry !== undefined ? { approvalExpiry: b.approvalExpiry } : {}),
+        ...(b.createdAtS !== undefined ? { createdAtS: b.createdAtS } : {}),
         ...(b.approvalBlind ? { approvalBlind: true } : {}),
       });
       i += 1;

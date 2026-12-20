@@ -179,7 +179,7 @@ async def test_telemetry_reconstructs_workflow_usage_cohorts_without_retry_or_pl
         )
         assert associated.status_code == 200, associated.text
 
-    events = [row for row in rows if row["event_name"].startswith("workflow_")]
+    events = [row for row in rows if (row["event_name"] or "").startswith("workflow_")]
     plan_events = [row for row in events if row["event_name"] == "workflow_plan_written"]
     status_events = [row for row in events if row["event_name"] == "workflow_step_status_written"]
     assert len(plan_events) == 7 and len(status_events) == 10

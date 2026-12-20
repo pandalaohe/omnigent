@@ -173,6 +173,8 @@ class _LoopbackCodex:
                     ],
                     "nextCursor": None,
                 }
+            elif method == "config/read":
+                result = {"config": {"model": bridge.read_codex_config_model(self.bridge_dir)}}
             elif method == "thread/settings/update":
                 thread_id = params["threadId"]
                 if thread_id not in self.loaded_threads:

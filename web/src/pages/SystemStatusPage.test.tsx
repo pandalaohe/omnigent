@@ -27,6 +27,14 @@ const mocks = vi.hoisted(() => ({
   settings: { current: { data: null } as { data: unknown } },
   update: { mutate: vi.fn(), isPending: false },
   hosts: { current: [] as Host[] },
+  testEnvironments: {
+    current: { environments: [], isLoading: false, error: null, updatedAt: null } as {
+      environments: unknown[];
+      isLoading: boolean;
+      error: Error | null;
+      updatedAt: number | null;
+    },
+  },
 }));
 
 vi.mock("@/hooks/useSystemStatus", async (importOriginal) => ({
@@ -42,6 +50,9 @@ vi.mock("@/hooks/useSystemStatus", async (importOriginal) => ({
   useUpdateSystemStatusSettings: () => mocks.update,
 }));
 
+vi.mock("@/hooks/useTestEnvironments", () => ({
+  useTestEnvironments: () => mocks.testEnvironments.current,
+}));
 vi.mock("@/hooks/useIsAdmin", () => ({ useIsAdmin: () => mocks.isAdmin.current }));
 vi.mock("@/hooks/useHosts", async (importOriginal) => ({
   ...(await importOriginal<typeof HostsModule>()),
@@ -259,6 +270,12 @@ beforeEach(() => {
   mocks.healthCheck.current = { start: vi.fn(), pending: false, notice: null };
   mocks.settings.current = { data: null };
   mocks.update.mutate = vi.fn();
+  mocks.testEnvironments.current = {
+    environments: [],
+    isLoading: false,
+    error: null,
+    updatedAt: null,
+  };
 });
 
 afterEach(() => {
@@ -267,6 +284,46 @@ afterEach(() => {
 });
 
 describe("SystemStatusPage", () => {
+  it("shows the test queue button in the system status header for a member", () => {
+    mocks.isAdmin.current = false;
+    mocks.status.current = {
+      data: makeView({ server: false }),
+      isLoading: false,
+      isError: false,
+    };
+    mocks.testEnvironments.current = {
+      environments: [
+        {
+          id: "fn",
+          label: "fn",
+          state: "live",
+          reported_at: "2026-12-18T10:45:00Z",
+          running: 0,
+          queued: 1,
+          runs: [
+            {
+              id: "q1",
+              label: "pytest shard",
+              status: "queued",
+              rank: 1,
+              started_at: null,
+              task: "T-1",
+              session: null,
+              link: null,
+              group: null,
+            },
+          ],
+        },
+      ],
+      isLoading: false,
+      error: null,
+      updatedAt: Date.parse("2026-12-18T10:45:00Z"),
+    };
+    renderPage(false);
+    expect(screen.getByTestId("test-queue-trigger")).toHaveTextContent(
+      "Test queue · 1 groups (1 shards)",
+    );
+  });
   it.each(["online", "offline", "unsupported"] as const)(
     "offers Terminal only on the owned online capable card: %s",
     (state) => {

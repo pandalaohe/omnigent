@@ -67,9 +67,6 @@ def _resolve_venv_python() -> Path:
         current = current.parent
 
 
-_OMNIGENT_VENV_PYTHON = _resolve_venv_python()
-
-
 @pytest.fixture(scope="session")
 def omnigent_python() -> Path:
     """
@@ -83,20 +80,24 @@ def omnigent_python() -> Path:
     omnigent as an omnigent dep (omnigent is not
     distributed as a package yet).
 
+    Resolved when first requested so e2e fixtures that only mock
+    processes or HTTP do not require a ``.venv`` to exist.
+
     :returns: Absolute path to the Omnigent ``.venv`` Python
         interpreter, e.g.
         ``"/path/to/omnigent/.venv/bin/python"``.
-    :raises RuntimeError: If the interpreter is not present at
-        the expected path — indicates the Omnigent checkout is
-        missing or its .venv hasn't been created.
+    :raises RuntimeError: If no ``.venv/bin/python`` is found —
+        indicates the Omnigent checkout is missing or its .venv
+        hasn't been created.
     """
-    if not _OMNIGENT_VENV_PYTHON.is_file():
+    python = _resolve_venv_python()
+    if not python.is_file():
         raise RuntimeError(
-            f"Omnigent venv python not found at {_OMNIGENT_VENV_PYTHON}. "
+            f"Omnigent venv python not found at {python}. "
             f"These e2e tests require the sibling checkout at "
             f"{_OMNIGENT_REPO} with .venv set up."
         )
-    return _OMNIGENT_VENV_PYTHON
+    return python
 
 
 @pytest.fixture(scope="session")

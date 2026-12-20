@@ -1363,7 +1363,14 @@ async def test_runner_owned_select_answer_through_tool(tree, monkeypatch, decisi
         transport=httpx.MockTransport(receive), base_url="http://runner"
     ) as runner:
         monkeypatch.setattr(helpers, "_get_runner_client", AsyncMock(return_value=runner))
-        await _publish(tree, to_elicitation_params(request))
+        event = await _publish(tree, to_elicitation_params(request))
+        # Offer dispatch and the parent mirror run independently.
+        await poll_until_async(
+            lambda: pending_elicitations.lookup(
+                event["elicitation_id"], conversation_id=tree.root_id
+            ),
+            timeout_s=5,
+        )
         assert pending_elicitations.count_for(tree.child_id) == 1
         assert pending_elicitations.display_count(tree.child_id, 1) == 0
         assert pending_elicitations.display_count(tree.root_id, 1) == 0
@@ -1707,24 +1714,18 @@ async def test_off_and_later_enabled_root_never_acquire_an_old_card(tree):
 async def test_repark_adopts_same_offer_but_changed_call_returns_to_user(tree):
     original = await _publish(tree, _claude_params())
     first_triage = dict(_pending(tree)["triage"])
-    await approvals.publish_request(
-        tree.child_id,
-        {
-            **original,
-            "params": _claude_params().model_dump(),
-        },
-        tree.store,
-    )
+    retry = {**original, "created_at": None, "params": _claude_params().model_dump()}
+    await approvals.publish_request(tree.child_id, retry, tree.store)
+    assert retry["created_at"] == original["created_at"]
     assert _pending(tree)["triage"] == first_triage
     tree.offer.assert_awaited_once()
-    await approvals.publish_request(
-        tree.child_id,
-        {
-            **original,
-            "params": _claude_params("echo different").model_dump(),
-        },
-        tree.store,
-    )
+    changed = {
+        **original,
+        "created_at": None,
+        "params": _claude_params("echo different").model_dump(),
+    }
+    await approvals.publish_request(tree.child_id, changed, tree.store)
+    assert changed["created_at"] != original["created_at"]
     assert _pending(tree)["triage"]["state"] == "unanswered"
     assert await _answer(tree) == {"status": "already_resolved"}
 

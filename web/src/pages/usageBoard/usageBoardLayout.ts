@@ -10,6 +10,16 @@ import { t } from "./usageText";
 
 export const IMPLICIT_BAND_ID = "all";
 
+const ARCHIVE_BAND_PATTERN = /归档|停止|已停用|archiv|disabl|stop/i;
+
+export function isStoppedOrArchived(account: UsageAccountView): boolean {
+  return account.state === "disabled" || account.state === "archived";
+}
+
+function isArchiveBandName(name: string): boolean {
+  return ARCHIVE_BAND_PATTERN.test(name.trim());
+}
+
 export interface RenderedBand {
   id: string;
   name: string;
@@ -67,15 +77,15 @@ export function splitBoardAccounts(
   return { main, quiet };
 }
 
-/** The stored bands, or the implicit one a fresh board renders. */
+/** The stored bands, or the implicit/server-banded groups a fresh board renders. */
 export function boardBands(
   board: UsageBoardPreferences,
   accounts: UsageAccountView[],
   disabledOpen = false,
 ): RenderedBand[] {
   const visible = onBoardAccounts(board, accounts);
-  const live = visible.filter((account) => account.state !== "disabled");
-  const disabled = visible.filter((account) => account.state === "disabled");
+  const live = visible.filter((account) => !isStoppedOrArchived(account));
+  const disabled = visible.filter((account) => isStoppedOrArchived(account));
   const disabledBand: RenderedBand[] = disabled.length
     ? [
         {
@@ -88,10 +98,40 @@ export function boardBands(
       ]
     : [];
   if (board.bands.length === 0) {
-    return [
-      { id: IMPLICIT_BAND_ID, name: t("poolDefaultGroup"), open: true, accounts: live },
-      ...disabledBand,
-    ];
+    const hasExplicitBands = live.some((account) => Boolean(account.band?.trim()));
+    if (!hasExplicitBands) {
+      return [
+        { id: IMPLICIT_BAND_ID, name: t("poolDefaultGroup"), open: true, accounts: live },
+        ...disabledBand,
+      ];
+    }
+    const grouped = new Map<string, UsageAccountView[]>();
+    const unbanded: UsageAccountView[] = [];
+    for (const account of live) {
+      const bandName = account.band?.trim();
+      if (!bandName) {
+        unbanded.push(account);
+        continue;
+      }
+      const list = grouped.get(bandName);
+      if (list) list.push(account);
+      else grouped.set(bandName, [account]);
+    }
+    const bands: RenderedBand[] = [...grouped.entries()].map(([name, groupAccounts]) => ({
+      id: `band:${name}`,
+      name,
+      open: !isArchiveBandName(name),
+      accounts: groupAccounts,
+    }));
+    if (unbanded.length > 0) {
+      bands.push({
+        id: IMPLICIT_BAND_ID,
+        name: t("poolOtherGroup"),
+        open: true,
+        accounts: unbanded,
+      });
+    }
+    return [...bands, ...disabledBand];
   }
   const byId = new Map(live.map((account) => [account.id, account]));
   const placed = new Set<string>();
@@ -124,17 +164,17 @@ export function seedBands(
   const placed = new Set<string>();
   for (const band of board.bands) for (const id of band.accounts) placed.add(id);
   const unplaced = onBoardAccounts(board, accounts).filter(
-    (account) => account.state !== "disabled" && !placed.has(account.id),
+    (account) => !isStoppedOrArchived(account) && !placed.has(account.id),
   );
   if (board.bands.length === 0) {
-    return [
-      {
-        id: IMPLICIT_BAND_ID,
-        name: t("poolDefaultGroup"),
-        accounts: unplaced.map((account) => account.id),
-        open: true,
-      },
-    ];
+    return boardBands(board, accounts)
+      .filter((band) => !band.automatic)
+      .map((band) => ({
+        id: band.id,
+        name: band.name,
+        accounts: band.accounts.map((account) => account.id),
+        open: band.open,
+      }));
   }
   if (unplaced.length === 0) return board.bands;
   return board.bands.map((band, index) =>
@@ -210,7 +250,7 @@ export function moveTile(
   if (index === -1) return seeded;
   const visible = new Set(
     onBoardAccounts(board, accounts)
-      .filter((account) => account.state !== "disabled")
+      .filter((account) => !isStoppedOrArchived(account))
       .map((account) => account.id),
   );
   const band = seeded[index];

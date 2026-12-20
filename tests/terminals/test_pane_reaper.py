@@ -665,6 +665,9 @@ async def test_runner_busy_check_spares_a_pane_with_live_work(
     elif live_work == "background_agent":
         agent_sessions.add("conv_parked")
     else:
+        # Start on a whole second so subtraction at the exact deadline is precise.
+        now = float(int(time.monotonic()) + 1)
+        monkeypatch.setattr(time, "monotonic", lambda: now)
         assert resources._session_background_publisher is not None
         resources._session_background_publisher("conv_parked", True)
         # Claude reports ``shell`` (idle) while a background command outlives the turn.
@@ -677,14 +680,15 @@ async def test_runner_busy_check_spares_a_pane_with_live_work(
     if live_work == "background_shell":
         # A shell alone holds the pane for a bounded time, so a forgotten server
         # cannot pin it forever; other work and each new shell re-arm that hold.
-        hold_since = app.state.background_shell_pane_hold_since
-        hold_since["conv_parked"] -= pane_reaper.BACKGROUND_SHELL_PANE_HOLD_S
+        now += BACKGROUND_SHELL_PANE_HOLD_S - 1
+        assert await reaper._is_busy(pane)
+        now += 1
         assert not await reaper._is_busy(pane)
         agent_sessions.add("conv_parked")
         assert await reaper._is_busy(pane)
         agent_sessions.discard("conv_parked")
         assert await reaper._is_busy(pane)
-        hold_since["conv_parked"] -= pane_reaper.BACKGROUND_SHELL_PANE_HOLD_S
+        now += BACKGROUND_SHELL_PANE_HOLD_S
         background_shell("conv_parked", False)
         assert not await reaper._is_busy(pane)
         background_shell("conv_parked", True)
@@ -986,9 +990,7 @@ async def test_claude_watcher_reconnect_idle_replay_preserves_idle_clock(
     instance = make_test_terminal_instance("claude", "main", tmp_path)
     terminals._by_conversation[conv] = {("claude", "main"): instance}
     monkeypatch.setattr(instance, "pane_pid_sync", lambda: 123)
-    monkeypatch.setattr(instance, "_pane_probe_can_wait", lambda *_args: False, raising=False)
-    monkeypatch.setattr(instance, "_capture_pane_for_idle_or_none", lambda: "ready")
-    monkeypatch.setattr(instance, "_pane_is_dead", lambda: False)
+    monkeypatch.setattr(instance, "_capture_pane_state_or_none", lambda: (False, "ready"))
     resources = SessionResourceRegistry(terminal_registry=terminals)
     app = create_runner_app(
         terminal_registry=terminals,

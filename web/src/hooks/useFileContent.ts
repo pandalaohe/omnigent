@@ -11,6 +11,11 @@ import { replaceEqualDeep, useQuery, useQueryClient } from "@tanstack/react-quer
 import { withBasePath } from "@/lib/basePath";
 import { isDatabricksWorkspace, isHostRoutingEnabled, resolveMediaUrl } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
+import {
+  isServerFolderPath,
+  parseServerFolderPath,
+  serverFolderContentUrl,
+} from "@/lib/serverFolderPaths";
 import { getSessionHost, isHostKeyless } from "@/lib/sessionHost";
 import { readVideoResponse } from "@/lib/videoFetch";
 import { readFileViaWorkspaceApi } from "@/lib/workspaceApi";
@@ -62,7 +67,7 @@ import { useChatStore } from "@/store/chatStore";
 const DEFAULT_ENVIRONMENT_ID = "default";
 
 export interface FileContentResponse {
-  object: "session.environment.filesystem.file_content";
+  object: "session.environment.filesystem.file_content" | "server_folder.file_content";
   path: string;
   content_type: string | null;
   encoding: "utf-8" | "base64";
@@ -72,23 +77,23 @@ export interface FileContentResponse {
 }
 
 /**
- * Build the filesystem URL for a workspace file.
+ * Build the filesystem or server-folder URL for a file.
  *
- * Reuses the shared browse-location wire form: a per-segment-encoded path with
- * literal slashes and, for an absolute path (a file opened while browsing
- * outside the workspace), the base named by `?base=host`. Keeping this on the
- * shared helpers means the slash-merge-safe contract lives in one place (see
- * `browseLocationSegment`).
- *
- * :param conversationId: The session/conversation ID, e.g. ``"sess_abc123"``.
- * :param path: Workspace-relative or host-absolute file path.
- * :param query: Extra query parameters, e.g. ``{ download: "true" }``.
+ * Workspace files reuse the shared browse-location wire form (`browseLocationSegment`,
+ * with `?base=host` for outside paths); `server:` locations route directly to
+ * `/v1/server-folders/{id}/content/{rel}`.
  */
-function workspaceFileUrl(
+export function fileEndpointUrl(
   conversationId: string,
   path: string,
   query: Record<string, string> = {},
 ): string {
+  const serverPath = parseServerFolderPath(path);
+  if (serverPath) {
+    return serverFolderContentUrl(serverPath.folderId, serverPath.relativePath, {
+      download: query.download === "true",
+    });
+  }
   const base = browseLocationBase(path);
   const params = new URLSearchParams(base ? { ...query, base } : query).toString();
   return (
@@ -96,6 +101,14 @@ function workspaceFileUrl(
     `/resources/environments/${DEFAULT_ENVIRONMENT_ID}/filesystem/${browseLocationSegment(path)}` +
     (params ? `?${params}` : "")
   );
+}
+
+function workspaceFileUrl(
+  conversationId: string,
+  path: string,
+  query: Record<string, string> = {},
+): string {
+  return fileEndpointUrl(conversationId, path, query);
 }
 
 /**
@@ -109,9 +122,12 @@ function workspaceFileUrl(
  * from a wrong-replica miss.
  *
  * :param conversationId: The session/conversation ID, e.g. ``"sess_abc123"``.
- * :param path: Workspace-relative or host-absolute file path.
+ * :param path: Workspace-relative, host-absolute, or `server:` file path.
  */
 export function workspaceFileMediaUrl(conversationId: string, path: string): string | null {
+  if (isServerFolderPath(path)) {
+    return resolveMediaUrl(workspaceFileUrl(conversationId, path, { download: "true" }));
+  }
   const query: Record<string, string> = { download: "true" };
   const hostId = getSessionHost(conversationId);
   if (isHostRoutingEnabled() && hostId === null) return null;
@@ -587,7 +603,11 @@ async function fetchFileContentConditional(
     headers ? { signal, headers } : { signal },
   );
   if (res.status === 304 && cached !== undefined) {
-    if (query.scope && res.headers.get("X-Omnigent-File-Scope") !== query.scope) {
+    if (
+      !isServerFolderPath(path) &&
+      query.scope &&
+      res.headers.get("X-Omnigent-File-Scope") !== query.scope
+    ) {
       throw new Error("Workspace-constrained file reads are unavailable");
     }
     recordResponseEtag(cached, res);
@@ -595,7 +615,11 @@ async function fetchFileContentConditional(
   }
   if (!res.ok) throw httpStatusError(res);
   // Older servers ignore scope; automatic previews must fail closed there.
-  if (query.scope && res.headers.get("X-Omnigent-File-Scope") !== query.scope) {
+  if (
+    !isServerFolderPath(path) &&
+    query.scope &&
+    res.headers.get("X-Omnigent-File-Scope") !== query.scope
+  ) {
     throw new Error("Workspace-constrained file reads are unavailable");
   }
   const data = (await res.json()) as FileContentResponse;
@@ -617,7 +641,7 @@ export async function fetchFileContent(
 ): Promise<FileContentResponse> {
   const { sshTarget, ...query } = options;
   // The workspace API reads only inside the workspace, so it serves either scope.
-  if (!browseLocationBase(path)) {
+  if (!browseLocationBase(path) && !isServerFolderPath(path)) {
     const viaApi = await readFileViaWorkspaceApi(conversationId, path, signal, sshTarget);
     if (viaApi) return viaApi;
   }
@@ -932,10 +956,12 @@ export function useFileContent(
   // Serveable when the runner is online OR (runner offline but) the host can
   // read the workspace from disk — keeps the viewer live while the agent is
   // asleep. `false` only when neither source can answer.
+  const isServerFolder = isServerFolderPath(path);
   const serveable = useWorkspaceServeable(serverId);
+  const effectiveServeable = isServerFolder || serveable !== false;
   const authPaused = useAuthPollingRecovery(
     ["file-content", serverId, path],
-    !!serverId && !!path && serveable !== false,
+    !!serverId && !!path && effectiveServeable,
   );
   const queryClient = useQueryClient();
   const targetKey = serverId && path ? `${serverId}\0${path}` : null;
@@ -961,7 +987,7 @@ export function useFileContent(
       await fileWritesSettled(serverId!, path!);
       // Cancelled while waiting (a newer write started): don't send the read.
       signal.throwIfAborted();
-      if (!browseLocationBase(path!)) {
+      if (!browseLocationBase(path!) && !isServerFolder) {
         const viaApi = await readFileViaWorkspaceApi(serverId!, path!, signal, options.sshTarget);
         if (viaApi) return viaApi;
       }
@@ -973,7 +999,7 @@ export function useFileContent(
       const cached = state?.status === "success" ? state.data : undefined;
       return fetchFileContentConditional(serverId!, path!, { signal, cached });
     },
-    enabled: !!serverId && !!path && serveable !== false && !gonePaused,
+    enabled: !!serverId && !!path && effectiveServeable && !gonePaused,
     refetchInterval:
       visible && !authPaused
         ? (q) => {
@@ -1035,14 +1061,14 @@ export function useFileContent(
       if (isFileGoneError(stateError)) {
         if (!justShown) return;
         setGoneKey(null);
-        if (serveable !== false) void refetchRef.current();
+        if (effectiveServeable) void refetchRef.current();
         return;
       }
       void queryClient.invalidateQueries({
         queryKey: ["file-content", serverId, path],
       });
     }
-  }, [serverId, path, sessionActive, visible, serveable, queryClient]);
+  }, [serverId, path, sessionActive, visible, effectiveServeable, queryClient]);
 
   return query;
 }
@@ -1071,11 +1097,13 @@ export function useBinaryFilePreview(
     !!serverId &&
     serverId === focusedId &&
     (sessionStatus === "running" || sessionStatus === "waiting");
+  const isServerFolder = isServerFolderPath(path);
   const runnerOnline = useSessionRunnerOnline(serverId);
   const serveable = useWorkspaceServeable(serverId);
+  const effectiveServeable = isServerFolder || serveable !== false;
   const authPaused = useAuthPollingRecovery(
     ["file-binary-preview", serverId, path],
-    !!serverId && !!path && serveable !== false,
+    !!serverId && !!path && effectiveServeable,
   );
   const queryClient = useQueryClient();
   const targetKey = serverId && path ? `${serverId}\0${path}` : null;
@@ -1143,7 +1171,7 @@ export function useBinaryFilePreview(
         path,
       ]);
       const cached = state?.status === "success" ? state.data : undefined;
-      if (runnerOnline === false) {
+      if (runnerOnline === false && !isServerFolder) {
         // Runner is asleep; use host-backed JSON fallback without waking it.
         return fetchJsonFallback(signal, cached);
       }
@@ -1158,7 +1186,7 @@ export function useBinaryFilePreview(
         throw error;
       }
     },
-    enabled: !!serverId && !!path && serveable !== false && !gonePaused,
+    enabled: !!serverId && !!path && effectiveServeable && !gonePaused,
     staleTime: 5_000,
     gcTime: BINARY_PREVIEW_GC_MS,
     refetchInterval:
@@ -1533,6 +1561,7 @@ export function useLargeTextPreview(
   path: string | null,
   options: { visible?: boolean } = {},
 ) {
+  const isServerFolder = isServerFolderPath(path);
   const serverId = isTempConvId(conversationId) ? undefined : conversationId;
   const runnerOnline = useSessionRunnerOnline(serverId);
   const serveable = useWorkspaceServeable(serverId);
@@ -1549,7 +1578,10 @@ export function useLargeTextPreview(
     cachedFileContent.bytes <= largeTextThresholdForPath(path!);
 
   const enabled =
-    !!serverId && !!path && serveable !== false && runnerOnline !== false && !hasCachedFileContent;
+    !!serverId &&
+    !!path &&
+    (isServerFolder || (serveable !== false && runnerOnline !== false)) &&
+    !hasCachedFileContent;
 
   return useQuery<TextRangeProbeResult>({
     queryKey: ["file-large-text-probe", serverId, path],

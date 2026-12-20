@@ -48,11 +48,11 @@ function CurrentUrl() {
   );
 }
 
-function mount(query = "", prefix = "") {
+function mount(query = "") {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter initialEntries={[`${prefix}/usage/board/analysis${query}`]}>
+      <MemoryRouter initialEntries={[`/usage/board/analysis${query}`]}>
         <UsageCostPage />
         <CurrentUrl />
       </MemoryRouter>
@@ -103,59 +103,56 @@ it("sends the selected model set and renders the returned model share", async ()
   ).toBe(true);
 });
 
-it.each(["", "/frame"])(
-  "shows evidence bounds and the split share in the %s shell",
-  async (prefix) => {
-    const respond = fetchMock.getMockImplementation()!;
-    fetchMock.mockImplementation((path: string, init?: RequestInit) => {
-      const url = new URL(path, "https://app.example.test");
-      if (!url.pathname.endsWith("/analysis")) return respond(path, init);
-      const data = usageAnalysisV2Fixture(url.searchParams);
-      const host = url.searchParams.get("host");
-      data.cache_savings = {
-        amount:
-          host === "west"
-            ? null
-            : {
-                state: "range",
-                low: "1.001",
-                high: "1.002",
-                currency: "USD",
-                reason: null,
-                formatted: { low: "1.00", high: "1.01" },
-              },
-        unknown_tokens: host === "east" ? 70 : host === "west" ? 50 : 0,
-        split_keys: host ? 1 : 0,
-        split_tokens: host === "east" ? 70 : host === "west" ? 50 : 0,
-        unbounded_keys: 0,
-      };
-      return Response.json(data);
-    });
-    mount("?group=host", prefix);
-    const fold = (await screen.findByText("Cache savings", { selector: "summary" })).closest(
-      "details",
-    )!;
-    fold.open = true;
-    fireEvent(fold, new Event("toggle"));
-    expect(await within(fold).findByText("$1.00–$1.01")).toBeVisible();
-    expect(within(fold).queryByText(/cannot be split/)).toBeNull();
+it("shows evidence bounds and the split share", async () => {
+  const respond = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation((path: string, init?: RequestInit) => {
+    const url = new URL(path, "https://app.example.test");
+    if (!url.pathname.endsWith("/analysis")) return respond(path, init);
+    const data = usageAnalysisV2Fixture(url.searchParams);
+    const host = url.searchParams.get("host");
+    data.cache_savings = {
+      amount:
+        host === "west"
+          ? null
+          : {
+              state: "range",
+              low: "1.001",
+              high: "1.002",
+              currency: "USD",
+              reason: null,
+              formatted: { low: "1.00", high: "1.01" },
+            },
+      unknown_tokens: host === "east" ? 70 : host === "west" ? 50 : 0,
+      split_keys: host ? 1 : 0,
+      split_tokens: host === "east" ? 70 : host === "west" ? 50 : 0,
+      unbounded_keys: 0,
+    };
+    return Response.json(data);
+  });
+  mount("?group=host");
+  const fold = (await screen.findByText("Cache savings", { selector: "summary" })).closest(
+    "details",
+  )!;
+  fold.open = true;
+  fireEvent(fold, new Event("toggle"));
+  expect(await within(fold).findByText("$1.00–$1.01")).toBeVisible();
+  expect(within(fold).queryByText(/cannot be split/)).toBeNull();
 
-    const table = within(await screen.findByRole("table", { name: "Each item" }));
-    const east = table.getByRole("button", { name: "East" });
-    fireEvent.click(east);
-    expect(
-      await within(fold).findByText("70 cache-read tokens cannot be split by Host / Agent."),
-    ).toBeVisible();
-    expect(within(fold).getByText("$1.00–$1.01")).toBeVisible();
+  const table = within(await screen.findByRole("table", { name: "Each item" }));
+  const east = table.getByRole("button", { name: "East" });
+  fireEvent.click(east);
+  expect(
+    await within(fold).findByText("70 cache-read tokens cannot be split by Host / Agent."),
+  ).toBeVisible();
+  expect(within(fold).getByText("$1.00–$1.01")).toBeVisible();
 
-    fireEvent.click(east);
-    fireEvent.click(table.getByRole("button", { name: "West" }));
-    expect(await within(fold).findByText("Unknown")).toBeVisible();
-    expect(
-      within(fold).getByText("50 cache-read tokens cannot be split by Host / Agent."),
-    ).toBeVisible();
-  },
-);
+  fireEvent.click(east);
+  fireEvent.click(table.getByRole("button", { name: "West" }));
+  expect(await within(fold).findByText("Unknown")).toBeVisible();
+  expect(
+    within(fold).getByText("50 cache-read tokens cannot be split by Host / Agent."),
+  ).toBeVisible();
+});
 
 function row(overrides: Partial<AnalysisRow> = {}): AnalysisRow {
   return {
@@ -389,4 +386,76 @@ it("aborts the analysis read when the view leaves", async () => {
   await waitFor(() => expect(signal?.aborted).toBe(false));
   view.unmount();
   expect(signal?.aborted).toBe(true);
+});
+
+it("renders inline spend previews, syncs sort controls, and switches cumulative compare/table views", async () => {
+  const respond = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation(async (path: string, init?: RequestInit) => {
+    const url = new URL(path, "https://app.example.test");
+    if (url.pathname.endsWith("/activity/spend")) {
+      return Response.json({
+        today: { currency: "USD", state: "exact", formatted: { low: "1.20", high: "1.20" } },
+        h24: { currency: "USD", state: "exact", formatted: { low: "2.40", high: "2.40" } },
+        d7: { currency: "USD", state: "exact", formatted: { low: "9.50", high: "9.50" } },
+        d30: { currency: "USD", state: "exact", formatted: { low: "28.00", high: "28.00" } },
+      });
+    }
+    if (url.pathname.endsWith("/analysis")) {
+      const data = usageAnalysisV2Fixture(url.searchParams);
+      data.cumulative = [
+        { index: 0, at: "2026-11-18", bucket: 4, current: 4, previous: 2 },
+        { index: 1, at: "2026-11-19", bucket: 6, current: 10, previous: 5 },
+      ];
+      data.groups = data.groups.map((groupRow, idx) => ({
+        ...groupRow,
+        trend: [
+          {
+            at: "2026-11-18",
+            tokens: (idx + 1) * 100,
+            requests: 1,
+            failed: 0,
+            last_at: null,
+            coverage: "complete",
+          },
+          {
+            at: "2026-11-19",
+            tokens: (idx + 1) * 200,
+            requests: 2,
+            failed: 0,
+            last_at: null,
+            coverage: "complete",
+          },
+        ],
+      }));
+      return Response.json(data);
+    }
+    return respond(path, init);
+  });
+
+  mount("?range=d30");
+  await screen.findByTestId("analysis-results");
+  expect(await screen.findByText("$1.20")).toBeVisible();
+
+  const sortGroup = screen.getByRole("group", { name: "Sort" });
+  fireEvent.click(within(sortGroup).getByRole("button", { name: "Token" }));
+  const itemsTable = screen.getByRole("table", { name: "Each item" });
+  expect(within(itemsTable).getByRole("columnheader", { name: "Token" })).toHaveAttribute(
+    "aria-sort",
+    "descending",
+  );
+
+  const cumulativeSection = document.getElementById("analysis-cumulative")!;
+  fireEvent.click(within(cumulativeSection).getByRole("button", { name: "Side-by-side" }));
+  expect(within(cumulativeSection).getByText("Cumulative tokens by top groups")).toBeVisible();
+
+  fireEvent.click(within(cumulativeSection).getByRole("button", { name: "Table" }));
+  const cumulativeTable = within(cumulativeSection).getByRole("table", {
+    name: "Cumulative",
+  });
+  expect(cumulativeTable).toHaveTextContent("2026-11-18");
+  expect(cumulativeTable).toHaveTextContent("600");
+
+  // Applying a subfilter must clear previously retained unfiltered range spend previews.
+  fireEvent.click(within(itemsTable.querySelector("tbody")!).getAllByRole("button")[0]);
+  await waitFor(() => expect(screen.queryByText("$1.20")).toBeNull());
 });

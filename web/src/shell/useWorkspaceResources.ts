@@ -17,12 +17,14 @@ const NO_CHANGED_FILES: readonly WorkspaceChangedFile[] = [];
 /** Shared discovery for the full-session shell and grid workspaces. */
 export function useWorkspaceResources({
   sessionId,
+  terminalSessionId,
   permissionLevel,
   shareWorkspaceFiles,
   terminalFirst = false,
   terminalPending = false,
 }: {
   sessionId: string | undefined;
+  terminalSessionId?: string | undefined;
   permissionLevel: number | null;
   shareWorkspaceFiles?: boolean;
   terminalFirst?: boolean;
@@ -37,7 +39,9 @@ export function useWorkspaceResources({
     [changedFiles.data],
   );
   const isChangedPath = useCallback((path: string) => changedPaths.has(path), [changedPaths]);
-  const { terminals } = useTerminals(sessionId ?? null, { reconcileWhilePending: terminalPending });
+  const { terminals } = useTerminals(terminalSessionId ?? sessionId ?? null, {
+    reconcileWhilePending: terminalPending,
+  });
   const agentTerminal = useMemo(() => findAgentTerminal(terminals), [terminals]);
   // Hide the agent terminal from shells only when it has its own Terminal view.
   const openTerminals = useMemo(

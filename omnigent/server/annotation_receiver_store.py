@@ -82,7 +82,7 @@ def _editable_session(session: Session, user_id: str, session_id: str) -> int | 
 
 
 def _decode_cursor(cursor: str | None, query: str) -> tuple[int, str] | None:
-    if cursor is None:
+    if not cursor:
         return None
     try:
         payload = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))

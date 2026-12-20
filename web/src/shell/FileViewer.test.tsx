@@ -5239,6 +5239,19 @@ describe("FileViewer comments follow the preview frame", () => {
       }),
     );
   });
+
+  it("withholds comment queries and ignores add comment on server shared folder paths", async () => {
+    useCommentsMock.mockClear();
+    addCommentMutateAsync.mockClear();
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    renderViewer({ open: true, path: "server:sf_shared/guide.md" });
+
+    expect(useCommentsMock).toHaveBeenCalledWith(undefined, "server:sf_shared/guide.md");
+    fireEvent.click(screen.getByRole("button", { name: "select text" }));
+    fireEvent.click(screen.getByRole("button", { name: "add comment" }));
+    await act(async () => {});
+    expect(addCommentMutateAsync).not.toHaveBeenCalled();
+  });
 });
 
 describe("large Markdown file routing", () => {

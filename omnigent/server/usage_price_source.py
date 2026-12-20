@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import time
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Literal, Self
@@ -139,7 +140,12 @@ async def fetch_prices(selection: PriceSourceSelection) -> tuple[PriceMap, str |
 
 class UsagePriceSource:
     def __init__(
-        self, snapshots: UsageSnapshotStore, hours: UsageHoursStore, cache_dir: Path
+        self,
+        snapshots: UsageSnapshotStore,
+        hours: UsageHoursStore,
+        cache_dir: Path,
+        *,
+        on_prices_changed: Callable[[], None] | None = None,
     ) -> None:
         self.snapshots = snapshots
         self.hours = hours
@@ -151,7 +157,12 @@ class UsagePriceSource:
         self.last_attempt_at: float | None = None
         self.error: str | None = None
         self.failures: list[dict[str, Any]] = []
+        self.on_prices_changed = on_prices_changed
         self._lock = asyncio.Lock()
+
+    def _notify_prices_changed(self) -> None:
+        if self.on_prices_changed is not None:
+            self.on_prices_changed()
 
     def load(self) -> None:
         """Restore a matching cache before the refresh task needs the network."""
@@ -282,6 +293,7 @@ class UsagePriceSource:
             self.last_attempt_at, self.error = now, None
             install_price_map(prices, self.version, self.fetched_at)
             await self._fill()
+            self._notify_prices_changed()
             return self.status()
 
     async def _note_failure(self, message: str, at: float) -> None:
@@ -329,6 +341,7 @@ class UsagePriceSource:
             self.version = version
             install_price_map(prices, self.version, self.fetched_at)
             await self._fill()
+            self._notify_prices_changed()
 
     async def run(self) -> None:
         while True:

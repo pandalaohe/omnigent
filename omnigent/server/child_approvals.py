@@ -2869,6 +2869,23 @@ class OfferTicket:
             )
 
 
+def _request_content(params: dict[str, Any]) -> dict[str, Any]:
+    """Identify the operation independently of its mutable approval stamps."""
+    excluded_keys = {
+        "triage",
+        "reviewer_reason",
+        "approval_class",
+        "approval_advice",
+        "approval_expiry",
+        "approval_blind",
+        "approval_mother_first",
+        "approval_policy_degree",
+        "approval_advice_source",
+        "advice_update",
+    }
+    return {key: value for key, value in params.items() if key not in excluded_keys}
+
+
 async def prepare_offer(
     session_id: str, elicitation_id: str, params: dict[str, Any], store: ConversationStore
 ) -> OfferTicket | None:
@@ -2887,21 +2904,7 @@ async def prepare_offer(
     old_triage = entry[1].get("params", {}).get("triage") if entry is not None else None
     if entry is not None and isinstance(old_triage, dict):
         old_params = entry[1]["params"]
-        excluded_keys = {
-            "triage",
-            "reviewer_reason",
-            "approval_class",
-            "approval_advice",
-            "approval_expiry",
-            "approval_blind",
-            "approval_mother_first",
-            "approval_policy_degree",
-            "approval_advice_source",
-            "advice_update",
-        }
-        if {k: v for k, v in old_params.items() if k not in excluded_keys} == {
-            k: v for k, v in params.items() if k not in excluded_keys
-        }:
+        if _request_content(old_params) == _request_content(params):
             params["triage"] = old_triage
             if not params.get("reviewer_reason") and old_params.get("reviewer_reason"):
                 params["reviewer_reason"] = old_params["reviewer_reason"]
@@ -2994,6 +2997,12 @@ async def publish_request_locked(
         if isinstance(params, dict)
         else None
     )
+    if prior is not None and event.get("created_at") is None and isinstance(params, dict):
+        prior_params = prior[1].get("params")
+        if isinstance(prior_params, dict) and _request_content(prior_params) == _request_content(
+            params
+        ):
+            event["created_at"] = prior[1].get("created_at")
     changed_offer_id = (
         prior_triage.get("offer_id")
         if isinstance(prior_triage, dict)

@@ -261,6 +261,7 @@ async def test_nested_child_uses_its_own_harness_and_provider(
     middle = await client.post(
         "/v1/sessions",
         json={
+            "reasoning_effort": "high",
             "agent_id": agent["id"],
             "parent_session_id": root_id,
             "sub_agent_name": "middle",
@@ -271,6 +272,7 @@ async def test_nested_child_uses_its_own_harness_and_provider(
     created = await client.post(
         "/v1/sessions",
         json={
+            "reasoning_effort": "high",
             "agent_id": agent["id"],
             "parent_session_id": middle.json()["id"],
             "sub_agent_name": "worker",

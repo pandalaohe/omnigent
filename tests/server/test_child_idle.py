@@ -1838,7 +1838,8 @@ async def test_installed_acp_slug_exception_reaches_sweep_and_resume_callback(
     monkeypatch.setattr("omnigent.runtime._globals._agent_store", agent_store)
     executor = SimpleNamespace(type="omnigent", config={"harness": "acp:example"})
     cache = SimpleNamespace(
-        load=lambda *_args, **_kwargs: SimpleNamespace(spec=SimpleNamespace(executor=executor))
+        load=lambda *_args, **_kwargs: SimpleNamespace(spec=SimpleNamespace(executor=executor)),
+        load_spec=lambda *_args, **_kwargs: SimpleNamespace(executor=executor),
     )
     monkeypatch.setattr("omnigent.runtime.get_agent_cache", lambda: cache)
 

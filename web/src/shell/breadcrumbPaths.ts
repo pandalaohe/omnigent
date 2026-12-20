@@ -3,6 +3,12 @@
 
 import type { WorkspaceFile } from "@/hooks/useWorkspaceChangedFiles";
 import { isAbsoluteComposerPath } from "@/lib/composerContext";
+import {
+  formatServerFolderPath,
+  isServerFolderPath,
+  parseServerFolderPath,
+  serverFolderParent,
+} from "@/lib/serverFolderPaths";
 
 /** One clickable piece of the path, e.g. the `agents` in `.github/agents/config.yaml`. */
 export interface BreadcrumbSegment {
@@ -17,6 +23,22 @@ export interface BreadcrumbSegment {
  * Windows separators split too; segment paths always use forward slashes.
  */
 export function breadcrumbSegments(filePath: string): BreadcrumbSegment[] {
+  const serverPath = parseServerFolderPath(filePath);
+  if (serverPath) {
+    const rootPath = formatServerFolderPath(serverPath.folderId);
+    if (!serverPath.relativePath) {
+      return [{ label: serverPath.folderId, path: rootPath, isFile: true }];
+    }
+    const parts = serverPath.relativePath.split("/").filter(Boolean);
+    return [
+      { label: serverPath.folderId, path: rootPath, isFile: false },
+      ...parts.map((label, index) => ({
+        label,
+        path: formatServerFolderPath(serverPath.folderId, parts.slice(0, index + 1).join("/")),
+        isFile: index === parts.length - 1,
+      })),
+    ];
+  }
   const absolute = filePath.startsWith("/");
   const labels = filePath.split(/[\\/]/).filter(Boolean);
   let current = absolute ? "/" : "";
@@ -27,15 +49,21 @@ export function breadcrumbSegments(filePath: string): BreadcrumbSegment[] {
 }
 
 /**
- * Whether the breadcrumbs can list a path's folders: a workspace-relative or POSIX
- * absolute path. A Windows drive or UNC path shows its segments without folder lists.
+ * Whether the breadcrumbs can list a path's folders: a workspace-relative, POSIX
+ * absolute, or server shared folder path. A Windows drive or UNC path shows its
+ * segments without folder lists.
  */
 export function canBrowseBreadcrumbs(filePath: string): boolean {
+  if (isServerFolderPath(filePath)) return parseServerFolderPath(filePath) !== null;
   return filePath.startsWith("/") || !isAbsoluteComposerPath(filePath);
 }
 
 /** The folder holding `path`: `""` for the workspace root, `"/"` for the host root. */
 export function parentFolder(path: string): string {
+  const serverPath = parseServerFolderPath(path);
+  if (serverPath) {
+    return serverFolderParent(path) ?? formatServerFolderPath(serverPath.folderId);
+  }
   const separator = path.lastIndexOf("/");
   if (separator < 0) return "";
   return separator === 0 ? "/" : path.slice(0, separator);
@@ -49,6 +77,11 @@ export function segmentFolder(segment: BreadcrumbSegment): string {
 /** `path` relative to `folder`, which must contain it. */
 export function pathWithinFolder(path: string, folder: string): string {
   if (folder === "") return path;
+  if (isServerFolderPath(folder)) {
+    if (path === folder) return "";
+    const prefix = `${folder}/`;
+    return path.startsWith(prefix) ? path.slice(prefix.length) : path;
+  }
   const prefix = folder === "/" ? "/" : `${folder}/`;
   return path.startsWith(prefix) ? path.slice(prefix.length) : path;
 }

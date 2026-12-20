@@ -45,9 +45,6 @@ class _RecordingServerClient:
 class _FakeOpenCodeClient:
     """Fake v2 OpenCode client recording replies and serving history."""
 
-    def observe_forwarder(self, active: bool) -> None:
-        pass
-
     def __init__(self) -> None:
         self.messages: list[dict[str, Any]] = []
         self.after_ids: list[str | None] = []

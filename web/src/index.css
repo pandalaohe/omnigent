@@ -2967,6 +2967,31 @@ body {
   max-width: var(--chat-prose-width, 80ch);
 }
 
+/* Keep code blocks and non-Streamdown tables scrolling inside themselves
+ * rather than widening the chat transcript or alert cards. Exclude
+ * Streamdown and Shiki code-block bodies so their own outer scrollers
+ * keep owning horizontal scroll when word-wrap is turned off. */
+.chat-conversation-content [data-streamdown="code-block"],
+.chat-conversation-content [data-streamdown="code-block-body"],
+[data-side-chat-pane] [data-streamdown="code-block"],
+[data-side-chat-pane] [data-streamdown="code-block-body"] {
+  max-width: 100%;
+  min-width: 0;
+}
+
+:is(.chat-conversation-content, [data-side-chat-pane], [data-slot="alert"])
+  pre:not([data-streamdown="code-block-body"] pre):not([data-code-highlighted] > pre) {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+:is(.chat-conversation-content, [data-side-chat-pane], [data-slot="alert"])
+  table:not([data-streamdown="table"]) {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
 /* Streamdown puts list markers inside the text, so a wrapped line starts under the
    marker. Chat messages and step descriptions hang their items instead. */
 :is(.chat-markdown, .step-description) :is(ul, ol) {

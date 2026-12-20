@@ -1,5 +1,5 @@
 import { Segmented } from "@/components/ui/segmented";
-import { usageAccountSubpagePath, useBoardPath } from "@/lib/boardFrame";
+import { usageAccountSubpagePath, useBoardPath } from "./usageBoardLinks";
 import { Link } from "@/lib/routing";
 import {
   ArrowDownRightIcon,

@@ -40,7 +40,8 @@ export function fileEditorLink(
   target: FileCommandTarget,
   environment: Pick<FileCommandEnvironment, "local" | "sshTarget">,
 ): string | null {
-  if (!target.absolutePath || (!environment.local && !environment.sshTarget)) return null;
+  if (target.serverFolder || !target.absolutePath || (!environment.local && !environment.sshTarget))
+    return null;
   return editorLink(
     editor,
     target.absolutePath,
@@ -78,9 +79,13 @@ export function fileCommandFacts(
     newTabOpenable,
     rootable,
     linkable: environment.linkable,
-    shareOffered: shareable,
+    shareOffered: target.serverFolder ? false : shareable,
     share: environment.share,
-    revealable: environment.local && environment.revealSupported && target.absolutePath !== null,
+    revealable:
+      !target.serverFolder &&
+      environment.local &&
+      environment.revealSupported &&
+      target.absolutePath !== null,
     fileManager: environment.fileManager,
     editors: CODE_EDITORS.flatMap(({ id }) =>
       fileEditorLink(id, target, environment) ? [id] : [],

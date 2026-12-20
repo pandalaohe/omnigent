@@ -466,7 +466,7 @@ def _session_skills(
         resolved_dir = None
         if skill.skill_dir is not None:
             try:
-                resolved_dir = skill.skill_dir.resolve()
+                resolved_dir = skill.skill_dir.resolve(strict=True)
             except FileNotFoundError:
                 _log.warning("Skipping host skill whose directory disappeared during discovery")
                 continue
@@ -838,7 +838,10 @@ def _declared_command_paths(key: str, install_path: Path, declared: object) -> l
             continue
         path = install_path / entry
         try:
-            inside = path.resolve().is_relative_to(root)
+            inside = path.resolve(strict=True).is_relative_to(root)
+        except FileNotFoundError:
+            _log.warning("Plugin %r: declared command path %s is missing or not .md", key, path)
+            continue
         except (OSError, RuntimeError, ValueError) as exc:  # 3.12: RuntimeError on a link loop
             _log.warning("Plugin %r: command path %r is unusable: %s", key, entry, exc)
             continue

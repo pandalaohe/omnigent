@@ -123,10 +123,6 @@ def _hermetic_omnigent_env(
     monkeypatch.setattr("omnigent.onboarding.detected.detect_providers", list)
     monkeypatch.setattr("omnigent.runner.native.orchestration._CLOSING_NATIVE_BACKENDS", {})
     monkeypatch.setattr("omnigent.runner.native.orchestration._STARTING_NATIVE_BACKENDS", {})
-    monkeypatch.setattr("omnigent.runner.native.orchestration._RETIRED_NATIVE_OWNERS", {})
-    monkeypatch.setattr(
-        "omnigent.runner.native.orchestration._native_backend_exit_coverage_complete", True
-    )
 
 
 @pytest.fixture(autouse=True)

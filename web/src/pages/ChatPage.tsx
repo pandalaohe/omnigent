@@ -2357,7 +2357,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
           {/* The scrolling transcript column owns every streaming-hot store
           subscription and the bubble pipeline, so an SSE frame re-renders it
           alone — this surface's composer and chrome below bail out. */}
-          <CodeBlockSendContext.Provider value={sendCodeBlock}>
+          <CodeBlockSendContext.Provider value={composerReadOnly ? null : sendCodeBlock}>
             <EditSentMessageContext.Provider value={composerReadOnly ? null : editSentMessage}>
               <Transcript
                 setConversationEl={setConversationEl}

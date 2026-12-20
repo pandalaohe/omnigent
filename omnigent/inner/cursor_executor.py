@@ -60,10 +60,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, TypeAlias, TypedDict
 
-from omnigent.inner.sdk_context_inventory import SdkContextSource
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
 from omnigent.shell_timeouts import shell_dispatch_timeout
-from omnigent.startup_protocol import ContextEvidenceV2, ContextKeyV2
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 from ._subprocess_lifecycle import await_cleanup_task
@@ -664,7 +662,6 @@ class _CursorPolicyGate:
 class _CursorSessionState:
     """Per-Omnigent-conversation SDK session state."""
 
-    context_key: ContextKeyV2 | None = None
     retired: bool = False
     client: object | None = None  # cursor_sdk.AsyncClient
     agent: _CursorAgent | None = None  # cursor_sdk.AsyncAgent
@@ -721,13 +718,6 @@ class CursorExecutor(Executor):
         self._skills_filter = skills_filter
         self._permission_mode = permission_mode or "auto"
         self._session_states: dict[str, _CursorSessionState] = {}
-        self._context_source = SdkContextSource(
-            lambda: {
-                state.context_key
-                for state in self._session_states.values()
-                if state.context_key is not None and state.agent is not None
-            }
-        )
         # Installed by the runtime adapter; routes a bridged-tool call back into
         # Omnigent's session (policy gating, sub-agent dispatch, logging).
         self._tool_executor: ToolExecutor | None = None
@@ -743,11 +733,6 @@ class CursorExecutor(Executor):
 
     def supports_streaming(self) -> bool:
         return True
-
-    async def prepare_context_inventory_v2(
-        self, session_id: str, read_id: str, *, timeout_s: float = 5.0
-    ) -> Callable[[], ContextEvidenceV2]:
-        return await self._context_source.prepare(session_id, read_id, timeout_s=timeout_s)
 
     def supports_tool_calling(self) -> bool:
         return True
@@ -1186,14 +1171,10 @@ class CursorExecutor(Executor):
         execution_keys = tuple(
             k for k, current in self._session_states.items() if current is state
         )
-        key = self._context_source.begin(execution_keys)
-        state.context_key = key
 
         def require_current() -> None:
-            if (
-                state.retired
-                or state.context_key != key
-                or any(self._session_states.get(k) is not state for k in execution_keys)
+            if state.retired or any(
+                self._session_states.get(k) is not state for k in execution_keys
             ):
                 raise RuntimeError("Cursor state retired during startup")
 
@@ -1249,11 +1230,9 @@ class CursorExecutor(Executor):
             )
             require_current()
         except BaseException:
-            self._context_source.mark(key, "closing")
 
             async def close_unpublished() -> None:
                 async with contextlib.AsyncExitStack() as resources:
-                    resources.callback(self._context_source.mark, key, "unknown")
                     if gate is not None:
                         resources.push_async_callback(gate.close)
                     resources.push_async_callback(_safe_close, client)
@@ -1272,7 +1251,6 @@ class CursorExecutor(Executor):
         state.agent = agent
         state.model = model
         state.policy_gate = gate
-        self._context_source.mark(key, "live")
 
     async def run_turn(
         self,
@@ -1490,12 +1468,7 @@ class CursorExecutor(Executor):
 
     async def _close_state(self, state: _CursorSessionState) -> None:
         state.retired = True
-        key, state.context_key = state.context_key, None
-        self._context_source.mark(key, "closing")
-        try:
-            await self._close_state_unobserved(state)
-        finally:
-            self._context_source.mark(key, "unknown")
+        await self._close_state_unobserved(state)
 
     async def _close_state_unobserved(self, state: _CursorSessionState) -> None:
         if state.agent is not None:

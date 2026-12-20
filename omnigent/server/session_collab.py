@@ -16,6 +16,7 @@ import logging
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Literal
 
+from omnigent.db.utils import rollback_shared_reads
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
@@ -191,6 +192,7 @@ def collab_owners_for(
                 fetched = conversation_store.get_conversations(missing)
                 rows.update({sid: fetched.get(sid) for sid in missing})
             except Exception:
+                rollback_shared_reads()
                 _logger.warning(
                     "Collaboration ancestor batch read failed; falling back to individual reads",
                     exc_info=True,
@@ -199,6 +201,7 @@ def collab_owners_for(
                     try:
                         rows[sid] = conversation_store.get_conversation(sid)
                     except Exception:
+                        rollback_shared_reads()
                         rows[sid] = None
                         failed_rows.add(sid)
                         _logger.warning(
@@ -231,6 +234,7 @@ def collab_owners_for(
                 for root_id in root_ids
             }
         except Exception:
+            rollback_shared_reads()
             _logger.warning(
                 "Collaboration owner batch read failed; falling back to individual reads",
                 exc_info=True,
@@ -246,6 +250,7 @@ def collab_owners_for(
                     get_session_owner_id(top.id, permission_store) or RESERVED_USER_LOCAL
                 )
             except Exception:
+                rollback_shared_reads()
                 owner_by_root[top.id] = None
                 _logger.warning("Collaboration owner read failed for %s", top.id, exc_info=True)
         owners[sid] = owner_by_root[top.id]

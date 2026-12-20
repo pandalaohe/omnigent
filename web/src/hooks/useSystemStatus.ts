@@ -488,7 +488,7 @@ function subscribeDocumentVisibility(onChange: () => void): () => void {
 }
 
 /** Whether the tab is visible; re-renders on `visibilitychange`. */
-function useDocumentVisible(): boolean {
+export function useDocumentVisible(): boolean {
   return useSyncExternalStore(subscribeDocumentVisibility, isDocumentVisible, () => true);
 }
 

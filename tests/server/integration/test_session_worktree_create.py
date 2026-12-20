@@ -1604,6 +1604,7 @@ async def test_named_sub_agent_child_sends_no_entry(
     resp = await client.post(
         "/v1/sessions",
         json={
+            "reasoning_effort": "high",
             "agent_id": parent_agent.json()["id"],
             "parent_session_id": parent_id,
             "sub_agent_name": "worker",
@@ -1630,7 +1631,15 @@ def _calling_config(workspace: str, model: str, effort: str) -> dict[str, object
         "host_id": _HOST_ID,
         "workspace": workspace,
         "calling_defaults": {
-            _HOST_ID: {"harnesses": {"claude-sdk": {"model": model, "effort": effort}}}
+            _HOST_ID: {
+                "harnesses": {
+                    "claude-sdk": {
+                        "model": model,
+                        "effort": effort,
+                        "harness_wide": ["model", "effort"],
+                    }
+                }
+            }
         },
     }
 
@@ -1790,3 +1799,26 @@ async def test_registry_create_persists_overrides_and_worktree_atomically(
     assert initial["labels"] == stored.labels
     assert stored.labels["omnigent.mcp_service.tracker"] == "1"
     assert stored.labels[WORKTREE_ROOT_LABEL_KEY] == worktree_root_fingerprint(workspace)
+
+
+async def test_rejected_permission_tier_creates_no_worktree(
+    register_worktree_host: RegisterHost,
+    client: httpx.AsyncClient,
+) -> None:
+    """An invalid Pi permission_tier rejects the create before cutting any worktree."""
+    cap = register_worktree_host()
+    agent = await create_test_agent(client, name="wt-bad-tier-agent")
+
+    response = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_id": _HOST_ID,
+            "workspace": _SOURCE_REPO,
+            "harness_override": "pi",
+            "permission_tier": "nonexistent-tier",
+            "git": {"branch_name": "feature/bad-tier"},
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert cap.create == []

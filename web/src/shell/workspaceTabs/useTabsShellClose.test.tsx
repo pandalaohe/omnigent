@@ -203,4 +203,40 @@ describe("useTabsShellClose with the runner's reading", () => {
     await expect(closing).resolves.toBe(false);
     expect(result.current.question).toBeNull();
   });
+
+  it("dismisses an open busy confirmation when the session rotates", async () => {
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    fetchMock.mockResolvedValue(
+      shellState({ state: "busy", foreground: "vim", background_jobs: 0 }),
+    );
+    const deleteTerminal = vi.fn(async () => undefined);
+    const { result, rerender } = renderHook(
+      ({ sessionId, terminals }) => useTabsShellClose({ sessionId, terminals, deleteTerminal }),
+      { initialProps: { sessionId: "conv_a", terminals: [shell("t1", "zsh")] } },
+    );
+    let closing!: Promise<boolean>;
+    act(() => {
+      closing = result.current.confirmCloseShell("terminal:t1");
+    });
+    await vi.waitFor(() => expect(result.current.question?.label).toBe("zsh · s1"));
+
+    // Rotate to successor carrying an identical terminal id ("t1"): the stale dialog closes.
+    rerender({ sessionId: "conv_b", terminals: [shell("t1", "zsh")] });
+    await expect(closing).resolves.toBe(false);
+    expect(result.current.question).toBeNull();
+    expect(deleteTerminal).not.toHaveBeenCalled();
+  });
+
+  it("refuses endShell when called from a stale session closure after rotation", async () => {
+    const deleteTerminal = vi.fn(async () => undefined);
+    const { result, rerender } = renderHook(
+      ({ sessionId, terminals }) => useTabsShellClose({ sessionId, terminals, deleteTerminal }),
+      { initialProps: { sessionId: "conv_a", terminals: [shell("t1", "zsh")] } },
+    );
+    const staleEndShell = result.current.endShell;
+    rerender({ sessionId: "conv_b", terminals: [shell("t1", "zsh")] });
+
+    await expect(staleEndShell("terminal:t1")).resolves.toBe(false);
+    expect(deleteTerminal).not.toHaveBeenCalled();
+  });
 });

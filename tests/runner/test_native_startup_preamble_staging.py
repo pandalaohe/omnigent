@@ -26,7 +26,10 @@ from omnigent.runner.native import (
     _launch_kiro,
     _launch_qwen,
 )
-from omnigent.runtime.prompt import EMBEDDED_BROWSER_PRIORITY_INSTRUCTION
+from omnigent.runtime.prompt import (
+    EMBEDDED_BROWSER_PRIORITY_INSTRUCTION,
+    WORKSPACE_IMAGE_INSTRUCTION,
+)
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 
 _SESSION_ID = "47f049b9d13df4db397c7f46859b825f"
@@ -173,17 +176,21 @@ async def test_launch_stages_startup_preamble(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("harness", _HARNESSES)
-async def test_launch_without_spec_or_global_text_stages_nothing(
+async def test_launch_without_spec_or_global_text_stages_only_image_guidance(
     harness: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Nothing is staged when there is neither a spec nor a global text."""
+    """A missing spec still delivers image guidance through the startup channel."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     bridge_dir = _stub_launch(harness, tmp_path, monkeypatch)
 
     with pytest.raises(_StopAfterStaging):
         await _LAUNCHERS[harness](_context(harness, None, None))
 
-    assert read_agent_instructions_preamble(bridge_dir) is None
+    preamble = read_agent_instructions_preamble(bridge_dir)
     if harness == "antigravity":
         from omnigent.harnesses.antigravity_native.bridge import agy_gemini_dir
 
-        assert not (agy_gemini_dir(bridge_dir) / "AGENTS.md").exists()
+        assert preamble is None
+        preamble = (agy_gemini_dir(bridge_dir) / "AGENTS.md").read_text()
+    assert preamble == WORKSPACE_IMAGE_INSTRUCTION

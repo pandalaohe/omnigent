@@ -2147,6 +2147,7 @@ async def test_native_subagent_session_stamps_terminal_ui_labels(
             "parent_session_id": parent["session_id"],
             "title": "impl:task-1",
             "sub_agent_name": "impl",
+            "reasoning_effort": "high",
         },
     )
     assert resp.status_code == 201, resp.text
@@ -2211,6 +2212,7 @@ async def test_native_subagent_yolo_args_derived_from_trusted_spec(
             "parent_session_id": parent["session_id"],
             "title": "impl:task-yolo",
             "sub_agent_name": "impl",
+            "reasoning_effort": "high",
         },
     )
     assert resp.status_code == 201, resp.text
@@ -2249,6 +2251,7 @@ async def test_native_subagent_yolo_args_reject_overlong_spec_value(
             "parent_session_id": parent["session_id"],
             "title": "impl:task-yolo",
             "sub_agent_name": "impl",
+            "reasoning_effort": "high",
         },
     )
     assert resp.status_code == 400, resp.text
@@ -2335,6 +2338,7 @@ async def test_subagent_create_ignores_caller_supplied_launch_args(
             "parent_session_id": parent["session_id"],
             "title": "impl:task-inject",
             "sub_agent_name": "impl",
+            "reasoning_effort": "high",
             # Smuggled flags a caller should not be able to apply.
             "terminal_launch_args": ["--dangerously-skip-permissions", "--evil"],
         },
@@ -2392,6 +2396,7 @@ async def test_native_subagent_message_uses_native_terminal_forward(
             "parent_session_id": parent["session_id"],
             "title": "impl:task-2",
             "sub_agent_name": "impl",
+            "reasoning_effort": "high",
         },
     )
     assert child_resp.status_code == 201, child_resp.text
@@ -2528,6 +2533,7 @@ async def test_non_native_subagent_session_has_no_terminal_ui_labels(
             "parent_session_id": parent["session_id"],
             "title": "reviewer:task-1",
             "sub_agent_name": "reviewer",
+            "reasoning_effort": "high",
         },
     )
     assert resp.status_code == 201, resp.text
@@ -2559,7 +2565,11 @@ async def test_multipart_create_with_parent_links_child(
     the runner builds the orchestrator's handle from them.
     """
     parent = await _create_parent_session(client, agent_name="bundle-parent")
-    metadata: dict[str, Any] = {"parent_session_id": parent["id"], "title": "bundled helper"}
+    metadata: dict[str, Any] = {
+        "parent_session_id": parent["id"],
+        "title": "bundled helper",
+        "reasoning_effort": "high",
+    }
     capture = None
     if unsafe_worktree:
         capture = register_worktree_host()
@@ -2677,7 +2687,9 @@ async def test_multipart_child_init_notify_carries_global_instructions(
     child_bundle = build_agent_bundle(name="bundle-init-child")
     resp = await client.post(
         "/v1/sessions",
-        data={"metadata": json.dumps({"parent_session_id": parent["id"]})},
+        data={
+            "metadata": json.dumps({"parent_session_id": parent["id"], "reasoning_effort": "high"})
+        },
         files={"bundle": ("agent.tar.gz", child_bundle, "application/gzip")},
     )
     assert resp.status_code == 201, resp.text
@@ -2725,7 +2737,9 @@ async def test_multipart_child_derives_native_bypass_args_from_uploaded_spec(
 
     resp = await client.post(
         "/v1/sessions",
-        data={"metadata": json.dumps({"parent_session_id": parent["id"]})},
+        data={
+            "metadata": json.dumps({"parent_session_id": parent["id"], "reasoning_effort": "high"})
+        },
         files={"bundle": ("agent.tar.gz", child_bundle, "application/gzip")},
     )
 
@@ -2755,6 +2769,38 @@ async def test_multipart_create_with_unknown_parent_404s(
     assert resp.status_code == 404, resp.text
 
 
+async def test_multipart_create_gate_matches_json_origin_and_keeps_unknown_parent_404(
+    client: httpx.AsyncClient,
+) -> None:
+    """User multipart with parent_session_id skips effort gate; agent multipart enforces."""
+    parent = await _create_parent_session(client, agent_name="bundle-gate-parent")
+    bundle = build_agent_bundle(name="bundle-gate-child")
+
+    user_resp = await client.post(
+        "/v1/sessions",
+        data={"metadata": json.dumps({"parent_session_id": parent["id"]})},
+        files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+    )
+    assert user_resp.status_code == 201, user_resp.text
+
+    agent_refused = await client.post(
+        "/v1/sessions",
+        headers={"X-Omnigent-Create-Origin": "agent"},
+        data={"metadata": json.dumps({"parent_session_id": parent["id"]})},
+        files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+    )
+    assert agent_refused.status_code == 400, agent_refused.text
+    assert agent_refused.json()["error"]["code"] == "invalid_input"
+
+    agent_missing_parent = await client.post(
+        "/v1/sessions",
+        headers={"X-Omnigent-Create-Origin": "agent"},
+        data={"metadata": json.dumps({"parent_session_id": "5eca720dc2bc6cdc3a99028d7bd0f917"})},
+        files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
+    )
+    assert agent_missing_parent.status_code == 404, agent_missing_parent.text
+
+
 async def _create_native_child(client: httpx.AsyncClient, name: str) -> dict[str, Any]:
     """
     Create a claude-native sub-agent child under a fresh parent.
@@ -2775,6 +2821,7 @@ async def _create_native_child(client: httpx.AsyncClient, name: str) -> dict[str
             "parent_session_id": parent["session_id"],
             "title": "impl:task-1",
             "sub_agent_name": "impl",
+            "reasoning_effort": "high",
         },
     )
     assert child_resp.status_code == 201, child_resp.text
@@ -3483,6 +3530,7 @@ async def test_sdk_subagent_recovery_skips_session_init(
             "parent_session_id": parent["session_id"],
             "title": "impl:task-sdk",
             "sub_agent_name": "impl",
+            "reasoning_effort": "high",
         },
     )
     assert child_resp.status_code == 201, child_resp.text

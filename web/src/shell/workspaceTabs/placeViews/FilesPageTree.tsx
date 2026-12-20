@@ -13,17 +13,12 @@ import {
 } from "react";
 
 import { Button } from "@/components/ui/button";
-import {
-  ContextMenu,
-  ContextMenuContent,
-  ContextMenuItem,
-  ContextMenuTrigger,
-} from "@/components/ui/context-menu";
+import { ContextMenuContent, ContextMenuItem } from "@/components/ui/context-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { ChangedSort } from "@/lib/changedSort";
 import { isOwnerLevel } from "@/lib/permissionsApi";
+import { isServerFolderPath } from "@/lib/serverFolderPaths";
 import { shortcutAriaKeys, shortcutKeys } from "@/lib/shortcuts/registry";
-import { cn } from "@/lib/utils";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
 import { useSession } from "@/hooks/useSession";
 import {
@@ -42,7 +37,6 @@ import {
 } from "@/hooks/useWorkspaceChangedFiles";
 import { requestFileFinder, useFileFinderAvailable } from "@/store/fileFinder";
 import { usePaletteCommands } from "@/store/paletteCommands";
-import { breadcrumbSegments, workspaceFolderName } from "@/shell/breadcrumbPaths";
 import { useRememberedBrowseLocation } from "@/shell/filesPane/browseLocations";
 import { type TreeFilterValues, treeFilterSummary } from "@/shell/filesPane/treeFilterSummary";
 import { useTreeFilters } from "@/shell/filesPane/useTreeFilters";
@@ -55,6 +49,7 @@ import {
   visibleEntries,
 } from "@/shell/fileTree/filesTreeListings";
 import { FilesTree } from "@/shell/fileTree/FilesTree";
+import { FilesLocationDropdown } from "@/shell/fileTree/FilesLocationDropdown";
 import { FilesTreeMatches } from "@/shell/fileTree/FilesTreeMatches";
 import { REVEAL_ACTIVE_FILE_LABEL } from "@/shell/fileTree/revealActiveFile";
 import { GO_TO_FILE_LABEL, GO_TO_FILE_UNAVAILABLE } from "@/shell/goToFile/goToFileCommands";
@@ -214,10 +209,6 @@ export function FilesPageTree({
     onShowIgnored,
   });
   const away = planWorkingFolderReturn({ browsed, workspaceRoot }).availability.available;
-  const folderName =
-    browsed === null
-      ? workspaceFolderName(workspaceRoot)
-      : (breadcrumbSegments(browsed).at(-1)?.label ?? browsed);
   const folder = browsed ?? workspaceRoot;
 
   // The filter, remembered per session so a popover closing after a pick keeps it.
@@ -336,11 +327,13 @@ export function FilesPageTree({
   const listing = files.data?.available ? files.data.data : null;
   const folderChanges = useMemo(
     () =>
-      changesWithinFolder(
-        changes.data?.available ? changes.data.data : [],
-        location,
-        workspaceRoot,
-      ),
+      isServerFolderPath(location)
+        ? []
+        : changesWithinFolder(
+            changes.data?.available ? changes.data.data : [],
+            location,
+            workspaceRoot,
+          ),
     [changes.data, location, workspaceRoot],
   );
   const allHidden = listing !== null && visibleEntries(listing, showHidden).length === 0;
@@ -377,32 +370,32 @@ export function FilesPageTree({
 
   const header = (
     <div
-      className="flex h-8 shrink-0 items-center gap-0.5 border-b border-border pr-1 pl-3"
+      className="flex h-8 shrink-0 items-center gap-0.5 border-b border-border pr-1 pl-2"
       data-testid="files-page-tree-header"
     >
-      {/* A right-click on the folder's name offers the same folder actions as the ⋯. */}
-      <ContextMenu>
-        <ContextMenuTrigger asChild>
-          <span
-            className={cn(
-              "min-w-0 flex-1 truncate text-ui",
-              away ? "text-foreground" : "text-muted-foreground",
-            )}
-            title={folder ?? undefined}
-            data-testid="browse-location-menu-trigger"
-          >
-            {folderName}
-          </span>
-        </ContextMenuTrigger>
-        <ContextMenuContent>
-          {folderActions.map((action) => (
-            <ContextMenuItem key={action.key} disabled={action.disabled} onSelect={action.onSelect}>
-              {action.icon}
-              {action.label}
-            </ContextMenuItem>
-          ))}
-        </ContextMenuContent>
-      </ContextMenu>
+      {/* Left-click opens the location dropdown; right-click opens the folder's actions menu. */}
+      <FilesLocationDropdown
+        variant="tree"
+        currentHostId={session?.hostId ?? null}
+        workspaceRoot={workspaceRoot}
+        browsed={browsed}
+        canBrowseOutside={canBrowseOutside}
+        onSelectLocation={(next) => showTreeRoot(conversationId, next)}
+        contextMenuContent={
+          <ContextMenuContent>
+            {folderActions.map((action) => (
+              <ContextMenuItem
+                key={action.key}
+                disabled={action.disabled}
+                onSelect={action.onSelect}
+              >
+                {action.icon}
+                {action.label}
+              </ContextMenuItem>
+            ))}
+          </ContextMenuContent>
+        }
+      />
       {away ? (
         <HeaderButton
           label={BACK_TO_WORKING_FOLDER_LABEL}

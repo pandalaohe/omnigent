@@ -283,8 +283,12 @@ async def _create_session_as(
     """
     import json as _json
 
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
+
     bundle = build_agent_bundle(name="test-agent")
     metadata: dict[str, Any] = {}
+    if RUNNER_TUNNEL_TOKEN_HEADER in client.headers:
+        metadata["reasoning_effort"] = "high"
     if title is not None:
         metadata["title"] = title
     headers = {"X-Forwarded-Email": user} if user is not None else {}

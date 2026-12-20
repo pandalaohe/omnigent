@@ -3,7 +3,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { PlayIcon, SquareIcon } from "lucide-react";
 import { toast } from "sonner";
 import { Link } from "@/lib/routing";
-import { boardExitProps } from "@/lib/boardFrame";
 import { sendUserMessage } from "@/lib/sessionsApi";
 import { isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
 import { useArchiveConversation } from "@/hooks/useConversations";
@@ -130,11 +129,7 @@ export function useBoardSessionActions(sessions: ReadonlyMap<string, BoardSessio
     try {
       const next = await handOverStoppedSession(id);
       toast.success(t(next.pending ? "stopped.handoverPending" : "stopped.handoverDone"), {
-        description: (
-          <Link {...boardExitProps()} to={boardSessionLink(next.id)}>
-            {t("stopped.open")}
-          </Link>
-        ),
+        description: <Link to={boardSessionLink(next.id)}>{t("stopped.open")}</Link>,
       });
     } catch (error) {
       toast.error(t("stopped.handoverFailed"), {
@@ -250,7 +245,7 @@ function StoppedRow({
         {meta && <p className="tb-stopped-meta">{meta}</p>}
       </div>
       <div className="tb-stopped-actions">
-        <Link {...boardExitProps()} className="tb-ov-btn" to={boardSessionLink(row.id)}>
+        <Link className="tb-ov-btn" to={boardSessionLink(row.id)}>
           {t("stopped.open")}
         </Link>
         <StoppedSessionActions row={row} actions={actions} primary />

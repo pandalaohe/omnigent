@@ -286,12 +286,11 @@ ANTIGRAVITY_XHIGH_MODELS = StaticModelFallback(
     model_ids=(
         "gemini-4-neon",
         "gemini-4-hydrogen",
+        "gemini-helium",
     ),
     owner="Antigravity reasoning effort (omnigent.util.reasoning_effort)",
-    provenance="Probed `agy models` catalog: Gemini 4 Neon and Hydrogen advertise xhigh",
-    discovery_gap=(
-        "the host launch catalog may omit Neon/Hydrogen or be unavailable at launch/control time"
-    ),
+    provenance="`agy models` xhigh variants for Gemini 4 Neon, Hydrogen and Gemini Helium",
+    discovery_gap="the host catalog may omit a model or be unavailable at launch/control time",
 )
 
 ANTIGRAVITY_MEDIUM_CAP_MODELS = StaticModelFallback(

@@ -657,6 +657,13 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
       return;
     }
 
+    case "discussion_summary":
+      yield {
+        type: "discussion_summary",
+        ctx: ctx(state, event.itemId, event.responseId),
+        summary: event.summary,
+      };
+      return;
     case "mcp_app":
       yield {
         type: "mcp_app",
@@ -998,6 +1005,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
         ...(event.approvalClass !== undefined ? { approvalClass: event.approvalClass } : {}),
         ...(event.approvalAdvice !== undefined ? { approvalAdvice: event.approvalAdvice } : {}),
         ...(event.approvalExpiry !== undefined ? { approvalExpiry: event.approvalExpiry } : {}),
+        ...(event.createdAtS !== undefined ? { createdAtS: event.createdAtS } : {}),
         ...(event.approvalBlind ? { approvalBlind: true } : {}),
       } satisfies ElicitationBlock;
       return;

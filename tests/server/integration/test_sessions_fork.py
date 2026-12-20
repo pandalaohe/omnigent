@@ -200,13 +200,12 @@ async def test_fork_preserves_labels(
         f"Fork title should be 'My Fork' (explicitly set), got {fork['title']!r}."
     )
 
-    # Labels should be inherited from source — fork_conversation
-    # copies labels in its transaction.
-    assert fork["labels"] == {"env": "prod", "team": "ml", "omnigent.client_surface": "cli"}, (
-        f"Fork labels should match source labels, "
-        f"got {fork['labels']!r}. If empty, fork_conversation is "
-        "not copying labels from the source."
-    )
+    assert fork["labels"] == {
+        "env": "prod",
+        "team": "ml",
+        "omnigent.client_surface": "cli",
+        "omnigent.fork.same_agent": "1",
+    }
 
 
 async def test_fork_coding_session_stamps_fork_source_label(

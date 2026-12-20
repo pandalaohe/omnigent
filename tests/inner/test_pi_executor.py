@@ -535,35 +535,6 @@ async def test_permission_bootstrap_logs_end_before_failed_launch_cleanup(
     assert "private" not in " ".join(lifecycle)
 
 
-async def test_context_v2_pi_primary_reuse_replacement_and_close(context_v2_pi):
-    executor, spawn, _, processes = context_v2_pi
-    read = await executor.prepare_context_inventory_v2("outer", "read")
-    rpc = await executor._ensure_rpc("sdk-key", "system", None, [])
-    (starting,) = read().sources[0].contexts
-    assert starting.key.context_incarnation == rpc.context_incarnation
-    assert starting.lifecycle == "starting" and starting.vendor_id is None
-    assert starting.execution_keys == ("sdk-key",) and starting.operation.action == "create"
-    processes[0].stdout.feed_data(b'{"type":"agent_start"}\n')
-    await rpc.read_line(timeout=1)
-    assert read().sources[0].contexts[0].lifecycle == "live"
-    assert await executor._ensure_rpc("sdk-key", "system", None, []) is rpc
-    spawn.assert_awaited_once()
-    replacement = await executor._ensure_rpc("sdk-key", "changed", None, [])
-    old, new = read().sources[0].contexts
-    assert old.key == starting.key and old.lifecycle == "unknown"
-    assert new.key.context_incarnation == replacement.context_incarnation and new.key != old.key
-    assert new.execution_keys == old.execution_keys and new.vendor_id is None
-    await executor.close_session("sdk-key")
-    source = read().sources[0]
-    assert all(
-        row.lifecycle == "unknown" and row.stop_proof is row.continuity_proof is None
-        for row in source.contexts
-    )
-    assert source.coverage == "partial" and source.revision_authority == "observation_only"
-    assert "pi_vendor_session_unconfirmed" in {r.reason for r in source.unresolved}
-    assert all(process.stdin.data == [] for process in processes)
-
-
 async def test_pi_reported_context_window_follows_rpc_model(context_v2_pi, monkeypatch):
     executor, _, _, processes = context_v2_pi
     monkeypatch.setattr(
@@ -613,123 +584,18 @@ async def test_pi_reported_context_window_follows_rpc_model(context_v2_pi, monke
         assert completed.usage.get("context_model") == (model if expected is not None else None)
 
 
-@pytest.mark.parametrize("outcome", ["success", "failed", "cancel", "owner-removed"])
-async def test_context_v2_pi_start_is_visible_before_await_and_cannot_rebind(
-    context_v2_pi, outcome
-):
-    executor, spawn, create, _ = context_v2_pi
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def pending(*args, **kwargs):
-        entered.set()
-        await release.wait()
-        if outcome == "failed":
-            raise OSError("spawn failed")
-        return await create(*args, **kwargs)
-
-    spawn.side_effect = pending
-    read = await executor.prepare_context_inventory_v2("outer", "read")
-    task = asyncio.create_task(executor._ensure_rpc("sdk-key", "system", None, []))
-    closing = None
-    try:
-        await asyncio.wait_for(entered.wait(), 2)
-        (before,) = read().sources[0].contexts
-        assert before.lifecycle == "starting" and before.vendor_id is None
-        if outcome == "owner-removed":
-            closing = asyncio.create_task(executor.close_session("sdk-key"))
-            await asyncio.sleep(0)
-            assert not closing.done()
-        if outcome == "cancel":
-            task.cancel()
-        release.set()
-        if outcome == "success":
-            await task
-        else:
-            with pytest.raises(
-                {
-                    "failed": OSError,
-                    "cancel": asyncio.CancelledError,
-                    "owner-removed": RuntimeError,
-                }[outcome]
-            ):
-                await task
-            assert read().sources[0].contexts[0].lifecycle == "unknown"
-        assert read().sources[0].contexts[0].key == before.key
-        if closing is not None:
-            await asyncio.wait_for(closing, 2)
-    finally:
-        release.set()
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        if closing is not None:
-            await asyncio.gather(closing, return_exceptions=True)
-
-
-@pytest.mark.parametrize("evict", [False, True])
-async def test_context_v2_pi_close_and_eviction_retain_occupied_metadata(
-    context_v2_pi, monkeypatch, evict
-):
-    executor, _, _, _ = context_v2_pi
-    rpc = await executor._ensure_rpc("sdk-key", "system", None, [])
-    read = await executor.prepare_context_inventory_v2("outer", "read")
-    entered, release = asyncio.Event(), asyncio.Event()
-    close = rpc._close_unobserved
-
-    async def pending():
-        entered.set()
-        await release.wait()
-        await close()
-
-    monkeypatch.setattr(rpc, "_close_unobserved", pending)
-    task = asyncio.create_task(
-        executor._evict_rpc("sdk-key", rpc) if evict else executor.close_session("sdk-key")
-    )
-    try:
-        await asyncio.wait_for(entered.wait(), 2)
-        (record,) = read().sources[0].contexts
-        assert record.lifecycle == "closing"
-    finally:
-        release.set()
-        await task
-    assert executor._session_states == {}
-    rpc._context_observer(1, "live")
-    assert read().sources[0].contexts[0].lifecycle == "unknown"
-    assert read().sources[0].contexts[0].key == record.key
-
-
-async def test_context_v2_pi_eof_detach_and_history_budget_are_unknown(context_v2_pi):
-    from omnigent.inner.pi_executor import _PiSessionState
-
-    executor, _, _, processes = context_v2_pi
-    rpc = await executor._ensure_rpc("sdk-key", "system", None, [])
-    read = await executor.prepare_context_inventory_v2("outer", "read")
-    processes[0].stdout.feed_data(b'{"type":"agent_start"}\n')
-    await rpc.read_line(timeout=1)
-    state = executor._session_states.pop("sdk-key")
-    assert read().sources[0].contexts[0].lifecycle == "unknown"
-    executor._session_states["sdk-key"] = state
-    processes[0].stdout.feed_eof()
-    await rpc._read_task
-    assert read().sources[0].contexts[0].lifecycle == "unknown"
-    for _ in range(1000):
-        executor._register_rpc_context("another", _PiSessionState(), _PiRpcSession())
-    source = read().sources[0]
-    assert source.contexts == () and source.coverage == "partial"
-    assert source.unresolved[0].reason == "context_history_budget"
-
-
 async def test_ensure_rpc_waits_until_existing_rpc_finishes_closing(context_v2_pi, monkeypatch):
     executor, spawn, _, _ = context_v2_pi
     old = await executor._ensure_rpc("closing", "system", None, [])
     entered, release = asyncio.Event(), asyncio.Event()
-    close = old._close_unobserved
+    close = old.close
 
     async def slow_close():
         entered.set()
         await release.wait()
         await close()
 
-    monkeypatch.setattr(old, "_close_unobserved", slow_close)
+    monkeypatch.setattr(old, "close", slow_close)
     closing = asyncio.create_task(executor.close_session("closing"))
     replacement = None
     try:
@@ -764,7 +630,7 @@ async def test_finished_pi_sessions_release_startup_locks(context_v2_pi):
     assert len(executor._session_startup_locks) == 0
 
 
-async def test_context_v2_pi_late_start_preserves_replacement_identity_and_usage_token(
+async def test_pi_late_start_preserves_replacement_identity_and_usage_token(
     context_v2_pi, monkeypatch
 ):
     executor, spawn, create, _ = context_v2_pi
@@ -782,13 +648,11 @@ async def test_context_v2_pi_late_start_preserves_replacement_identity_and_usage
         return await create(*args, **kwargs)
 
     spawn.side_effect = pending
-    read = await executor.prepare_context_inventory_v2("outer", "read")
     old = asyncio.create_task(executor._ensure_rpc("same-key", "system", None, []))
     closing = None
     replacement_task = None
     try:
         await asyncio.wait_for(entered.wait(), 2)
-        old_key = read().sources[0].contexts[0].key
         closing = asyncio.create_task(executor.close_session("same-key"))
         await asyncio.sleep(0)
         assert not closing.done(), "close must settle the pending startup before returning"
@@ -804,13 +668,8 @@ async def test_context_v2_pi_late_start_preserves_replacement_identity_and_usage
         await asyncio.wait_for(closing, 2)
         replacement = await asyncio.wait_for(replacement_task, 2)
         token = executor._tool_server._pi_usage_tokens["same-key"]
-        source = read().sources[0]
-        assert source.contexts[0].key == old_key and source.contexts[0].lifecycle == "unknown"
-        assert source.contexts[1].key != old_key
-        assert "pi_rpc_owner_unregistered" in {u.reason for u in source.unresolved}
         assert executor._session_states["same-key"].rpc is replacement
         assert executor._tool_server._pi_usage_token_ok("same-key", token)
-        assert read().sources[0].contexts[0].lifecycle == "unknown"
     finally:
         release.set()
         old.cancel()
@@ -959,6 +818,7 @@ def test_windows_sandboxed_permission_launcher_preserves_interpreters(monkeypatc
         allow_network=False,
     )
     monkeypatch.setattr(pi_cli, "IS_WINDOWS", True)
+    monkeypatch.setattr(pi_executor, "validate_harness_sandbox", lambda *_, **__: None)
     monkeypatch.setattr(sandbox, "resolve_sandbox", lambda *_: policy)
     monkeypatch.setattr("omnigent.harnesses.pi_native.main.pi_version", lambda *_, **__: (1, 3, 0))
     # Exercise the Windows launcher template without changing pathlib's host semantics.
@@ -1000,7 +860,7 @@ def test_windows_sandboxed_permission_launcher_preserves_interpreters(monkeypatc
         monkeypatch.setattr(
             sandbox.subprocess,
             "run",
-            lambda argv: target_calls.append(argv) or SimpleNamespace(returncode=0),
+            lambda argv, **_kwargs: target_calls.append(argv) or SimpleNamespace(returncode=0),
         )
         # Run the actual generated Python wrapper up to the OS spawn boundary.
         launcher = executor._pi_launch_path
@@ -2115,7 +1975,9 @@ async def test_rpc_reader_captures_warm_usage_before_and_during_close(
     from omnigent.usage_export.runtime import outbox
 
     monkeypatch.setenv("OMNIGENT_USAGE_EXPORT_CAPTURE", "1")
-    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "runtime"))
+    # Keep the cached outbox distinct even when pytest reuses a temporary path.
+    runtime_dir = "runtime-close" if emit_on_close else "runtime-before"
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / runtime_dir))
     marker = tmp_path / "emitted"
     entries = [
         {

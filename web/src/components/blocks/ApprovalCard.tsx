@@ -46,8 +46,11 @@ import {
 import { QueryClientContext, type QueryClient } from "@tanstack/react-query";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { isSingleUserWithoutBrowserApproval } from "@/lib/capabilities";
+import { isFeatureEnabled, isSingleUserWithoutBrowserApproval } from "@/lib/capabilities";
+import { DiscussionAsk, schemaOptions } from "@/discussion/DiscussionAsk";
+import { useNowSelector } from "@/hooks/useNow";
 import { interfaceText } from "@/lib/interfaceText";
+import { uiLanguage } from "@/lib/uiLanguage";
 import {
   isHostRestartPolicyName,
   isTerminalAccessPolicyName,
@@ -286,19 +289,23 @@ function ElicitationSourceLine({
   return (
     <p
       data-testid="approval-card-source"
-      className="flex flex-wrap items-baseline gap-x-1.5 text-sm text-muted-foreground"
+      className="flex min-w-0 max-w-full flex-wrap items-baseline gap-x-1.5 text-sm text-muted-foreground wrap-anywhere"
     >
-      <span>From child session {source.label}</span>
+      <span className="min-w-0 max-w-full">From child session {source.label}</span>
       {provenance.map((part) => (
-        <span key={part} title={fullName ? `${source.agent ?? ""} @ ${fullName}` : undefined}>
+        <span
+          key={part}
+          className="min-w-0 max-w-full"
+          title={fullName ? `${source.agent ?? ""} @ ${fullName}` : undefined}
+        >
           · {part}
           {fullName && <span className="sr-only"> (host {fullName})</span>}
         </span>
       ))}
       {source.cwd && (
-        <span>
+        <span className="min-w-0 max-w-full">
           ·{" "}
-          <code className="font-mono" title={source.cwd}>
+          <code className="font-mono wrap-anywhere" title={source.cwd}>
             {source.cwd}
           </code>
         </span>
@@ -442,18 +449,23 @@ function SubagentRequesterLine({ sessionId, ancestorSessionId }: SubagentRequest
     </Link>
   );
   return (
-    <span data-testid="approval-card-requester" className="text-sm">
+    <span
+      data-testid="approval-card-requester"
+      className="min-w-0 max-w-full wrap-anywhere text-sm"
+    >
       {label ? <>Requested by sub-agent {link}</> : <>Requested by a {link}</>}
     </span>
   );
 }
 
 interface ApprovalCardProps {
+  discussionSeat?: { letter: string; title: string };
   triage?: ApprovalTriage;
   reviewerReason?: string | null;
   approvalClass?: ApprovalClassStamp | null;
   approvalAdvice?: ApprovalAdvice | null;
   approvalExpiry?: ApprovalExpiryStamp | null;
+  createdAtS?: number;
   approvalBlind?: boolean;
   terminalAccess?: TerminalAccessRequest | null;
   /** Shown in the open chat, where Esc declines it; not its copy in Inbox. */
@@ -645,12 +657,44 @@ function TerminalAccessActions({
   );
 }
 
+function CardAge({ created }: { created: Date }) {
+  const minutes = useNowSelector(
+    (now) => Math.max(0, Math.floor((now.getTime() - created.getTime()) / 60_000)),
+    { enabled: true },
+  );
+  const format = new Intl.RelativeTimeFormat(uiLanguage, { numeric: "auto" });
+  const age =
+    minutes === 0
+      ? format.format(0, "second")
+      : minutes < 60
+        ? format.format(-minutes, "minute")
+        : minutes < 1440
+          ? format.format(-Math.floor(minutes / 60), "hour")
+          : format.format(-Math.floor(minutes / 1440), "day");
+  return (
+    <time
+      dateTime={created.toISOString()}
+      title={created.toLocaleString(uiLanguage)}
+      className="ml-auto shrink-0 whitespace-nowrap text-xs tabular-nums text-muted-foreground"
+    >
+      {created.toLocaleTimeString(uiLanguage, {
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      })}{" "}
+      · {age}
+    </time>
+  );
+}
+
 export function ApprovalCard({
+  discussionSeat,
   triage,
   reviewerReason,
   approvalClass,
   approvalAdvice,
   approvalExpiry,
+  createdAtS,
   approvalBlind = false,
   terminalAccess,
   inChat = false,
@@ -687,6 +731,7 @@ export function ApprovalCard({
   className,
 }: ApprovalCardProps) {
   const serverInfo = useServerInfo();
+  const discussionAsk = phase === "discussion_ask" && isFeatureEnabled(serverInfo, "discussions");
   const isTerminalAccess = Boolean(terminalAccess) || isTerminalAccessPolicyName(policyName);
   const isHostRestart = isHostRestartPolicyName(policyName);
   const browserApprovalBlocked =
@@ -710,7 +755,7 @@ export function ApprovalCard({
   const scopedConversationId = useContext(ConversationScopeContext);
   // Mirrored child cards carry a source stamp; show it only when the card
   // is actually a mirror (targetSessionId set), never on a top-level card.
-  const showSource = Boolean(targetSessionId && source);
+  const showSource = Boolean(!discussionSeat && targetSessionId && source);
   // The mirrored card is read in the session whose view carries it: that
   // session's cached children are the only rows that may corroborate its host.
   const sourceAncestorId = requester?.ancestorSessionId ?? scopedConversationId ?? null;
@@ -866,7 +911,7 @@ export function ApprovalCard({
   // Native prompts also stamp a constant, internal-sounding phase
   // ("pre_tool_use", "codex_command_approval", ...). It carries no
   // information the card doesn't already show, so hide it for them.
-  const showPhase = phase !== "" && !isNativePolicy;
+  const showPhase = phase !== "" && !isNativePolicy && !discussionAsk;
   const structuredQuestionAgentName =
     nativeCodingAgentForPolicyName(policyName)?.displayName ??
     sdkAgentNameForPolicyName(policyName) ??
@@ -983,7 +1028,9 @@ export function ApprovalCard({
           componentId="approval.approve_session"
         >
           <CheckIcon className="mr-1 size-3.5" />
-          Approve for this session
+          {discussionSeat
+            ? `Approve for Seat ${discussionSeat.letter}’s session`
+            : "Approve for this session"}
         </Button>
       )}
       {codexPersistModes.includes("always") && (
@@ -1020,7 +1067,9 @@ export function ApprovalCard({
           componentId="approval.approve_auto_mode"
         >
           <CheckIcon className="mr-1 size-3.5" />
-          Approve &amp; switch to auto mode
+          {discussionSeat
+            ? `Approve & switch Seat ${discussionSeat.letter} to auto mode`
+            : "Approve & switch to auto mode"}
         </Button>
       )}
       {!hasPermissionDirectories && allowAllEdits && (
@@ -1039,7 +1088,10 @@ export function ApprovalCard({
         <Button
           size="sm"
           variant="outline"
-          className={MOBILE_CHOICE_CLASS}
+          className={cn(
+            "max-w-full whitespace-normal wrap-anywhere text-left",
+            MOBILE_CHOICE_CLASS,
+          )}
           onClick={submitRemember}
           title={rememberTitle}
           data-testid="approval-card-remember"
@@ -1126,9 +1178,11 @@ export function ApprovalCard({
         data-state={nativeDelivery.state}
         className={cn("flex flex-col gap-2", className)}
       >
-        <AlertTitle className="flex items-center gap-2 text-ui max-md:flex-wrap max-md:gap-y-0.5">
+        <AlertTitle className="flex min-w-0 flex-wrap items-center gap-2 gap-y-0.5 text-ui [&>svg]:shrink-0">
           <ClockIcon className="size-4 text-muted-foreground" />
-          {unconfirmed ? "Approval delivery unconfirmed" : "Waiting for Kiro to confirm"}
+          <span className="min-w-0 wrap-anywhere">
+            {unconfirmed ? "Approval delivery unconfirmed" : "Waiting for Kiro to confirm"}
+          </span>
         </AlertTitle>
         <AlertDescription className="flex flex-col gap-2 text-sm">
           {requesterLine}
@@ -1138,7 +1192,7 @@ export function ApprovalCard({
               : "This request stays pending until Kiro confirms your decision."}
           </span>
           {formattedPreview && (
-            <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words">
+            <pre className="max-h-64 max-w-full min-w-0 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words wrap-anywhere">
               {formattedPreview}
             </pre>
           )}
@@ -1227,6 +1281,9 @@ export function ApprovalCard({
         </Tooltip>
       );
       label = nativeDelivery ? "Resolved in Kiro" : "Resolved elsewhere";
+    } else if (discussionAsk && !accepted) {
+      icon = <ClockIcon className="size-4 text-muted-foreground" />;
+      label = "稍后决定 · 可在讨论中回答";
     } else if (response.action === "cancel") {
       icon = <InfoIcon className="size-4 text-muted-foreground" />;
       label = response["_meta"]?.interrupt === true ? "Interrupted" : "Cancelled";
@@ -1301,10 +1358,14 @@ export function ApprovalCard({
         data-state="responded"
         className={cn("flex flex-col gap-1 border-muted", className)}
       >
-        <AlertTitle className="flex items-center gap-2 text-ui max-md:flex-wrap max-md:gap-y-0.5">
+        <AlertTitle className="flex min-w-0 flex-wrap items-center gap-2 gap-y-0.5 text-ui [&>svg]:shrink-0">
           {icon}
-          {label}
-          {policyLabel && <span className="text-muted-foreground text-sm">· {policyLabel}</span>}
+          <span className="min-w-0 wrap-anywhere">{label}</span>
+          {policyLabel && (
+            <span className="min-w-0 wrap-anywhere text-muted-foreground text-sm">
+              · {policyLabel}
+            </span>
+          )}
         </AlertTitle>
         {answerer?.reason && (
           <p className="break-words whitespace-pre-wrap text-sm">{answerer.reason}</p>
@@ -1318,13 +1379,13 @@ export function ApprovalCard({
             {isCodexCommandApproval ? (
               <>
                 {codexCommand.reason && <span>{codexCommand.reason}</span>}
-                <pre className="max-h-64 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap">
+                <pre className="max-h-64 max-w-full min-w-0 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap wrap-anywhere">
                   {codexCommand.command}
                 </pre>
                 {codexCommand.cwd && (
-                  <span>
+                  <span className="min-w-0 wrap-anywhere">
                     <span className="text-muted-foreground">cwd: </span>
-                    <code className="rounded bg-muted px-1 py-0.5 font-mono text-sm">
+                    <code className="rounded bg-muted px-1 py-0.5 font-mono text-sm wrap-anywhere">
                       {codexCommand.cwd}
                     </code>
                   </span>
@@ -1443,6 +1504,10 @@ export function ApprovalCard({
         ? interfaceText("approvalAdviceSourceModel")
         : interfaceText("approvalAdviceSourceSelf");
 
+  const created =
+    typeof createdAtS === "number" && createdAtS > 0 ? new Date(createdAtS * 1000) : null;
+  const showAge = created && Number.isFinite(created.getTime());
+
   // Pending state.
   const card = (
     <Alert
@@ -1451,9 +1516,19 @@ export function ApprovalCard({
       data-async-kind={asyncKind ?? undefined}
       className={cn("flex flex-col gap-2 py-3 px-4", className)}
     >
-      {(approvalClass || approvalExpiry) && (
+      {discussionSeat && (
+        <div className="space-y-1 text-xs [overflow-wrap:anywhere]">
+          <strong className="text-amber-700 dark:text-amber-300">
+            Seat {discussionSeat.letter} · {discussionSeat.title}
+          </strong>
+          <p className="text-muted-foreground">
+            等待批准也计时。会话级授权将更改席位 {discussionSeat.letter} 的会话权限。
+          </p>
+        </div>
+      )}
+      {(approvalClass || approvalExpiry || showAge) && (
         <div
-          className="flex flex-wrap items-center gap-1.5"
+          className="@container flex flex-wrap items-center gap-1.5"
           data-testid="approval-card-policy-stamps"
         >
           {approvalClass && (
@@ -1470,7 +1545,7 @@ export function ApprovalCard({
           {approvalExpiry && (
             <span
               data-testid="approval-card-expiry-badge"
-              className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-xs text-muted-foreground"
+              className="order-last @lg:order-none inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-xs text-muted-foreground"
             >
               <ClockIcon className="size-3" aria-hidden="true" />
               <span>
@@ -1480,6 +1555,7 @@ export function ApprovalCard({
               </span>
             </span>
           )}
+          {showAge && <CardAge created={created} />}
         </div>
       )}
       {approvalBlind && (
@@ -1589,7 +1665,7 @@ export function ApprovalCard({
           <span className="break-words whitespace-pre-wrap">{reviewerReason}</span>
         </div>
       )}
-      <AlertTitle className="flex items-center gap-2 text-ui max-md:flex-wrap max-md:gap-y-0.5">
+      <AlertTitle className="flex min-w-0 flex-wrap items-center gap-2 gap-y-0.5 text-ui [&>svg]:shrink-0">
         {isCodexCommandApproval ? (
           <TerminalIcon className="size-4 text-yellow-600 dark:text-yellow-400" />
         ) : isExitPlanMode ? (
@@ -1597,22 +1673,26 @@ export function ApprovalCard({
         ) : (
           <MessageCircleQuestionMark className="size-4 text-yellow-600 dark:text-yellow-400" />
         )}
-        {isTerminalAccess
-          ? "Root terminal access"
-          : isCodexCommandApproval
-            ? "Command approval"
-            : isExitPlanMode
-              ? "Plan review"
-              : isAskUserQuestion
-                ? askUserQuestionTitle
-                : isMultiChoice
-                  ? "Choose an option"
-                  : "Approval required"}
+        <span className="min-w-0 wrap-anywhere">
+          {isTerminalAccess
+            ? "Root terminal access"
+            : isCodexCommandApproval
+              ? "Command approval"
+              : isExitPlanMode
+                ? "Plan review"
+                : isAskUserQuestion
+                  ? askUserQuestionTitle
+                  : isMultiChoice
+                    ? "Choose an option"
+                    : "Approval required"}
+        </span>
         {policyLabel && !isAskUserQuestion && !isExitPlanMode && (
-          <span className="text-muted-foreground text-sm">· {policyLabel}</span>
+          <span className="min-w-0 wrap-anywhere text-muted-foreground text-sm">
+            · {policyLabel}
+          </span>
         )}
         {showPhase && !isMultiChoice && !isAskUserQuestion && !isExitPlanMode && (
-          <span className="text-muted-foreground text-sm">({phase})</span>
+          <span className="min-w-0 wrap-anywhere text-muted-foreground text-sm">({phase})</span>
         )}
         {asyncKind && (
           <span
@@ -1662,19 +1742,22 @@ export function ApprovalCard({
                   }
                 : undefined
             }
+            codeBlockActions={inChat && asyncKind === "question"}
             keyboardActive={keyboardActive}
           />
         ) : isCodexCommandApproval ? (
           <>
             <span>Codex wants to run this command.</span>
             {codexCommand.reason && <span className="text-foreground">{codexCommand.reason}</span>}
-            <pre className="max-h-64 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap">
+            <pre className="max-h-64 max-w-full min-w-0 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap wrap-anywhere">
               {codexCommand.command}
             </pre>
             {codexCommand.cwd && (
-              <span className="text-sm">
+              <span className="min-w-0 text-sm wrap-anywhere">
                 cwd:{" "}
-                <code className="rounded bg-muted px-1 py-0.5 font-mono">{codexCommand.cwd}</code>
+                <code className="rounded bg-muted px-1 py-0.5 font-mono wrap-anywhere">
+                  {codexCommand.cwd}
+                </code>
               </span>
             )}
             {codexCommandButtons}
@@ -1684,7 +1767,7 @@ export function ApprovalCard({
             <ElicitationMessage message={message} className="whitespace-pre-line" />
             {terminalAccess && (
               <dl
-                className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm"
+                className="grid min-w-0 max-w-full grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-sm"
                 data-testid="terminal-access-details"
               >
                 <dt>Host</dt>
@@ -1715,7 +1798,7 @@ export function ApprovalCard({
               </span>
             )}
             {formattedPreview && (
-              <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words">
+              <pre className="max-h-64 max-w-full min-w-0 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words wrap-anywhere">
                 {formattedPreview}
               </pre>
             )}
@@ -1743,6 +1826,13 @@ export function ApprovalCard({
                   </a>
                 </Button>
               </div>
+            ) : discussionAsk && isSchemaForm ? (
+              <DiscussionAsk
+                key={elicitationId}
+                options={schemaOptions(requestedSchema)}
+                onAnswer={(answer) => submitSchemaAnswers({ ...answer })}
+                onDismiss={() => submitBinary("decline")}
+              />
             ) : isSchemaForm ? (
               <ElicitationSchemaForm
                 fields={schemaFormFields}
@@ -1759,7 +1849,10 @@ export function ApprovalCard({
                     key={optLabel}
                     size="sm"
                     variant="outline"
-                    className={MOBILE_CHOICE_CLASS}
+                    className={cn(
+                      "max-w-full whitespace-normal wrap-anywhere text-left",
+                      MOBILE_CHOICE_CLASS,
+                    )}
                     onClick={() => submitOption(optLabel)}
                   >
                     {optLabel}
@@ -1822,6 +1915,7 @@ export function ElicitationCard({
       approvalClass={item.approvalClass}
       approvalAdvice={item.approvalAdvice}
       approvalExpiry={item.approvalExpiry}
+      createdAtS={item.createdAtS}
       approvalBlind={item.approvalBlind}
       targetSessionId={item.targetSessionId}
       nativeDelivery={item.nativeDelivery}

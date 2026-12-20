@@ -1046,6 +1046,24 @@ describe("PdfViewer virtualization and range streaming", () => {
     }
   });
 
+  it("withholds box annotation when caller-narrowed canEdit={false}", async () => {
+    pdfjsSpy.numPagesToReport = 200;
+    const blob = new Blob(["%PDF-1.4"], { type: "application/pdf" });
+    const onAnnotateControlChange = vi.fn();
+    render(
+      <PdfViewer
+        blob={blob}
+        conversationId="conv_1"
+        path="docs/report.pdf"
+        canEdit={false}
+        onSetActiveSelection={vi.fn()}
+        onAnnotateControlChange={onAnnotateControlChange}
+      />,
+    );
+    await waitFor(() => expect(screen.getByText("200 pages")).toBeInTheDocument());
+    expect(onAnnotateControlChange.mock.calls.filter(([control]) => control !== null)).toEqual([]);
+  });
+
   it("reports page-1 natural width (points * 96/72 + 48) via onContentFitWidth", async () => {
     const onContentFitWidth = vi.fn();
     pdfjsSpy.pageViewportByNumber.set(1, { width: 612, height: 792 });

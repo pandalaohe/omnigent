@@ -704,7 +704,7 @@ function TranscriptImpl({
       <div
         ref={setConversationEl}
         className={cn(
-          "session-chat-transcript @container/chat relative flex min-h-0 flex-1 overflow-hidden",
+          "session-chat-transcript @container/chat relative flex min-h-0 min-w-0 flex-1 overflow-clip",
           hasPinnedBanner && "chat-transcript-pinned",
         )}
       >
@@ -1960,7 +1960,7 @@ export function VirtualBubbleList({
     }
     const divider = dividers?.get(bubble);
     return (
-      <div data-history-origin={origin}>
+      <div data-history-origin={origin} className="min-w-0">
         <ConversationScopeContext.Provider value={origin}>
           <SegmentFiles sessionId={origin}>
             <BubbleView bubble={bubble} readOnly sessionId={origin} recoveryDisabled />
@@ -1983,9 +1983,9 @@ export function VirtualBubbleList({
     // Same wrapper and keyed rows as the virtualized list, so mounted rows keep
     // their DOM nodes and the reader's selection survives into native find.
     return (
-      <div className="flex w-full flex-col" style={{ rowGap: ROW_GAP_PX }}>
+      <div className="flex w-full min-w-0 flex-col" style={{ rowGap: ROW_GAP_PX }}>
         {bubbles.map((bubble, index) => (
-          <div key={rowKey(bubble)} data-bubble-key={rowKey(bubble)} className="relative">
+          <div key={rowKey(bubble)} data-bubble-key={rowKey(bubble)} className="relative min-w-0">
             {renderRow(bubble, index)}
           </div>
         ))}
@@ -2000,7 +2000,7 @@ export function VirtualBubbleList({
   return (
     <div
       ref={wrapperRef}
-      className="flex w-full flex-col"
+      className="flex w-full min-w-0 flex-col"
       style={{
         rowGap: ROW_GAP_PX,
         paddingTop: firstItem ? firstItem.start - scrollMargin : 0,
@@ -2016,7 +2016,7 @@ export function VirtualBubbleList({
             data-index={item.index}
             data-bubble-key={rowKey(bubble)}
             ref={measureRow}
-            className="relative"
+            className="relative min-w-0"
           >
             {renderRow(bubble, item.index)}
           </div>

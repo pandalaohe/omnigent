@@ -287,6 +287,8 @@ async def test_auto_create_pi_terminal_no_spec_model_uses_provider_default(
     """Launch with the provider default and only selected registry MCP tools."""
     import omnigent.harnesses.pi_native.bridge as pi_bridge
     import omnigent.harnesses.pi_native.credentials as creds
+    from omnigent.permission_tiers import Verdict
+    from omnigent.permission_tiers.pi_light import PiHostFacts, evaluate_pi_call
 
     session_id = "conv_pi_model_default"
     workspace = tmp_path / "workspace"
@@ -391,11 +393,25 @@ async def test_auto_create_pi_terminal_no_spec_model_uses_provider_default(
     config_file = Path(launched["env"][pi_bridge.PI_NATIVE_CONFIG_ENV_VAR])
     config = json.loads(config_file.read_text(encoding="utf-8"))
     tools = {tool["name"]: tool for tool in config["tools"]}
-    assert {"sys_os_read", "sys_os_write"} <= tools.keys()
+    plan_tools = config["planVisibleTools"]
+    assert not [name for name in tools if name.startswith("sys_os_")]
+    assert not [name for name in plan_tools if name.startswith("sys_os_")]
     assert "authored__search" not in tools
-    assert "sys_os_read" in config["planVisibleTools"]
-    assert "sys_os_write" not in config["planVisibleTools"]
-    assert "notes__search" not in config["planVisibleTools"]
+    assert "read" in plan_tools
+    assert {"write", "edit"}.isdisjoint(plan_tools)
+    assert "notes__search" not in plan_tools
+
+    document = workspace / "README.md"
+    document.write_text("Example workspace file.\n", encoding="utf-8")
+    facts = PiHostFacts.local(str(workspace))
+    assert evaluate_pi_call("plan", "read", {"path": str(document)}, facts).action == Verdict.ALLOW
+    assert (
+        evaluate_pi_call(
+            "plan", "write", {"path": str(document), "content": "Updated text."}, facts
+        ).action
+        == Verdict.DENY
+    )
+
     if mcp_selection == "registry":
         (request,) = registry_requests
         assert request.url.path == "/v1/mcp/notes"

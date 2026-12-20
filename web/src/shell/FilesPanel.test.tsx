@@ -24,9 +24,18 @@ import { FileViewerContext } from "./FileViewerContext";
 
 const { copyTextMock } = vi.hoisted(() => ({ copyTextMock: vi.fn(() => Promise.resolve()) }));
 vi.mock("@/hooks/useHostSshTarget", () => ({ useHostSshTarget: () => null }));
+vi.mock("@/hooks/useServerFolders", async (importOriginal) => {
+  const actual = await importOriginal<typeof ServerFoldersModule>();
+  return {
+    ...actual,
+    useServerFolders: vi.fn(() => ({ data: [] })),
+  };
+});
 vi.mock("@/lib/clipboard", () => ({ copyText: copyTextMock }));
 
 import { useSession } from "@/hooks/useSession";
+import { useServerFolders } from "@/hooks/useServerFolders";
+import type * as ServerFoldersModule from "@/hooks/useServerFolders";
 import { type SessionDocument, useSessionDocuments } from "@/hooks/useSessionDocuments";
 import { FilesPanel, fileListStatus, revealFolderInFilesPanel } from "./FilesPanel";
 import { FilesPanelDrawer } from "./FilesPanelDrawer";
@@ -2612,5 +2621,70 @@ describe("FilesPanel tree split layout", () => {
     expect(useSessionDocumentsMock).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "Directory" })).toBeNull();
     expect(screen.queryByRole("button", { name: /Session documents/ })).toBeNull();
+  });
+
+  it("lets the classic files panel switch to a server shared folder and return via Back", async () => {
+    vi.mocked(useServerFolders).mockReturnValue({
+      data: [
+        {
+          id: "sf_shared",
+          object: "server_folder",
+          alias: "Shared Docs",
+          abilities: { read: true, write: false, delete: false, manage: false },
+          host_access: "read",
+          other_hosts: "none",
+          revision: 1,
+        },
+      ],
+    } as never);
+
+    renderPanel({
+      conversationId: "conv_classic_server",
+      workingDir: "/opt/work/project",
+      files: [
+        { path: "README.md", name: "README.md", type: "file", bytes: 12, modified_at: 1700000000 },
+      ],
+    });
+
+    fireEvent.click(screen.getByTestId("files-location-dropdown-trigger"));
+    const menu = await screen.findByTestId("files-location-dropdown-content");
+    fireEvent.click(menu.querySelector('[data-testid="server-folder-row-sf_shared"] button')!);
+
+    expect(screen.getByTestId("browse-location-path")).toHaveTextContent("server:sf_shared");
+    const backBtn = screen.getByRole("button", { name: "Back to working folder" });
+    fireEvent.click(backBtn);
+    expect(screen.getByTestId("browse-location-path")).toHaveTextContent("/opt/work/project");
+  });
+
+  it("still exposes server shared folders in the classic dropdown when workspaceRoot is null", async () => {
+    vi.mocked(useServerFolders).mockReturnValue({
+      data: [
+        {
+          id: "sf_shared",
+          object: "server_folder",
+          alias: "Shared Docs",
+          abilities: { read: true, write: false, delete: false, manage: false },
+          host_access: "read",
+          other_hosts: "none",
+          revision: 1,
+        },
+      ],
+    } as never);
+
+    renderPanel({
+      conversationId: "conv_classic_null_root",
+      workingDir: null,
+      files: [],
+    });
+
+    fireEvent.click(screen.getByTestId("files-location-dropdown-trigger"));
+    const menu = await screen.findByTestId("files-location-dropdown-content");
+    fireEvent.click(menu.querySelector('[data-testid="server-folder-row-sf_shared"] button')!);
+
+    expect(useAllFilesMock).toHaveBeenLastCalledWith(
+      "conv_classic_null_root",
+      { enabled: true },
+      "server:sf_shared",
+    );
   });
 });

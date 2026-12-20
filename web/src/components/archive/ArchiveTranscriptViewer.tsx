@@ -43,7 +43,8 @@ import { BubbleView, collectBubbleMarkdown } from "@/pages/ChatPage";
 import { TurnRail, type Turn } from "@/pages/TurnRail";
 import type { Conversation } from "@/hooks/useConversations";
 import { useIsAdmin } from "@/hooks/useIsAdmin";
-import { isSingleUserMode } from "@/lib/capabilities";
+import { isFeatureEnabled, isSingleUserMode } from "@/lib/capabilities";
+import { ArchivedDiscussionLinks } from "@/discussion/DiscussionLinks";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { coldSessionRoute, useRestoreSessionArchiveTree } from "@/lib/sessionArchiveApi";
 import { ARCHIVE_TRANSCRIPT_ENTRY } from "@/pages/settings/search/catalog/archived";
@@ -575,6 +576,13 @@ export function ArchiveTranscriptViewer({
         </ExplainedAction>
       </header>
 
+      {isFeatureEnabled(serverInfo, "discussions") && (
+        <ArchivedDiscussionLinks
+          key={conversation.id}
+          session={conversation.id}
+          seatOf={conversation.labels?.["omnigent.discussion_seat"]}
+        />
+      )}
       <div className="flex shrink-0 items-center gap-1 border-b border-border px-3 py-2">
         <div className="relative min-w-0 flex-1">
           <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />

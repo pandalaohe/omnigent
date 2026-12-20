@@ -24,7 +24,7 @@ from omnigent.host.skills import (
 )
 from omnigent.memory_availability import MEMORY_HEADER, without_memory_tools
 from omnigent.spec import load
-from omnigent.spec.skill_sources import resolve_session_skills
+from omnigent.spec.skill_sources import resolve_session_skill_registry, resolve_session_skills
 
 
 def _skill(name: str, *, hidden: bool = False) -> str:
@@ -237,6 +237,43 @@ def test_session_catalog_handles_host_skill_symlink_race(
     ]
     assert "Skipping host skill whose directory disappeared during discovery" in caplog.text
     assert str(changing) not in caplog.text
+
+
+def test_codex_session_catalog_and_registry_deduplicate_skill_directory_aliases(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    (workspace / ".git").mkdir(parents=True)
+    skills_dir = Path.home() / ".codex" / "skills"
+    project = workspace / ".agents" / "skills" / "project"
+    for directory in (project, skills_dir / "local"):
+        directory.mkdir(parents=True)
+        (directory / "SKILL.md").write_text(_skill(directory.name))
+    (skills_dir / "alias").symlink_to(project, target_is_directory=True)
+    (skills_dir / "broken").symlink_to(skills_dir / "missing", target_is_directory=True)
+    loop = skills_dir / "loop"
+    loop.symlink_to(loop, target_is_directory=True)
+
+    bundle = _bundle(
+        {"skills/bundled/SKILL.md": _skill("bundled")},
+        executor={"config": {"harness": "codex-native"}},
+        # The framework space skill appears only in the registry.
+        tool_groups={"journal": False, "spaces": False},
+    )
+    frame = HostSkillsFrame("request", "session", str(workspace), "session", "agent", "1")
+    catalog = HostSkillDiscovery(lambda _: _response(bundle)).discover(frame, workspace)
+    assert catalog == [
+        {"name": "bundled", "description": "bundled description"},
+        {"name": "project", "description": "project description"},
+        {"name": "local", "description": "local description"},
+    ]
+
+    bundle_dir = tmp_path / "runner-bundle"
+    spec = without_memory_tools(load(bundle, dest=bundle_dir, expand_env=False))
+    registry = resolve_session_skill_registry(spec, (workspace, bundle_dir), bundle_dir)
+    assert catalog == [
+        {"name": skill.name, "description": skill.description} for skill in registry
+    ]
 
 
 def test_nested_subagent_uses_directory_name_and_own_filter(tmp_path: Path) -> None:

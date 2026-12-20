@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from pathlib import Path
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
@@ -40,6 +41,7 @@ def _create_basic(
     starter_id: str | None = None,
     seat_b_id: str | None = None,
     now_ms: int = 1_000_000,
+    status: DiscussionStatus = DiscussionStatus.RUNNING,
 ) -> tuple[str, str, str]:
     did = _uid()
     s_a = starter_id or _uid()
@@ -81,7 +83,7 @@ def _create_basic(
             },
         ],
         now_ms=now_ms,
-        initial_status=DiscussionStatus.RUNNING,
+        initial_status=status,
     )
     return did, s_a, s_b
 
@@ -829,3 +831,192 @@ def test_enqueue_held_input_idempotent_across_open_and_purge_index_seek(
     assert store.purge_settled_held_inputs(settled_before_ms=200, batch_limit=1) == 1
     assert store.list_held_inputs(s_a).items == ()
     assert len(store.list_held_inputs(s_b).items) == 1
+
+
+def test_db_store_ask_card_cas_and_supersede(db_uri: str, tmp_path: Path) -> None:
+    """Ask card CAS attach/dismiss/renew/supersede works across workspaces and backends."""
+    store = _make_store(db_uri, tmp_path)
+    with workspace_scope(1):
+        did, s_a, _ = _create_basic(store)
+        gen = store.claim_or_renew_lease(did, owner="coord", ttl_s=60, now_ms=1_000)
+        assert gen is not None
+        asking = store.apply_coordinator_transition(
+            did,
+            expected_lease_generation=gen,
+            now_ms=2_000,
+            discussion_updates={"status": DiscussionStatus.ASKING},
+            open_ask_hit_limits=["rounds"],
+        )
+        assert asking is not None and asking.open_ask_id is not None
+        ask_id = asking.open_ask_id
+
+        # Initial CAS attach (expected None) succeeds once; competing claim fails.
+        attached = store.update_ask_card(
+            discussion_id=did,
+            ask_id=ask_id,
+            card_elicitation_id="elicit_card_1",
+            card_expires_at=86_402_000,
+            expected_card_elicitation_id=None,
+        )
+        assert attached is not None
+        assert attached.card_elicitation_id == "elicit_card_1"
+        assert attached.card_expires_at == 86_402_000
+
+        raced = store.update_ask_card(
+            discussion_id=did,
+            ask_id=ask_id,
+            card_elicitation_id="elicit_card_race",
+            card_expires_at=86_403_000,
+            expected_card_elicitation_id=None,
+        )
+        assert raced is None
+
+        # Dismiss keeps card_expires_at while clearing card_elicitation_id.
+        dismissed = store.update_ask_card(
+            discussion_id=did,
+            ask_id=ask_id,
+            card_elicitation_id=None,
+            card_expires_at=86_402_000,
+            expected_card_elicitation_id="elicit_card_1",
+        )
+        assert dismissed is not None
+        assert dismissed.card_elicitation_id is None
+        assert dismissed.card_expires_at == 86_402_000
+
+        # Renewal from dismissed (expected None) succeeds with new expiry.
+        renewed = store.update_ask_card(
+            discussion_id=did,
+            ask_id=ask_id,
+            card_elicitation_id="elicit_card_2",
+            card_expires_at=172_802_000,
+            expected_card_elicitation_id=None,
+        )
+        assert renewed is not None
+        assert renewed.card_elicitation_id == "elicit_card_2"
+
+        # Supersede closes the open ask atomically and blocks further card updates.
+        closing = store.apply_coordinator_transition(
+            did,
+            expected_lease_generation=gen,
+            now_ms=3_000,
+            discussion_updates={"status": DiscussionStatus.CLOSING, "stop_reason": "user_ended"},
+            supersede_open_ask=True,
+        )
+        assert closing is not None and closing.open_ask_id is None
+        final_ask = store.get_ask(did, ask_id)
+        assert final_ask is not None and final_ask.status.wire == "superseded"
+        assert (
+            store.update_ask_card(
+                discussion_id=did,
+                ask_id=ask_id,
+                card_elicitation_id="elicit_card_3",
+                card_expires_at=200_000_000,
+                expected_card_elicitation_id="elicit_card_2",
+            )
+            is None
+        )
+        assert store.get_discussion(did) is not None
+        assert s_a  # keep fixture session ID referenced cleanly
+
+
+def test_db_store_batched_starters_and_fence_skips_active(db_uri: str, tmp_path: Path) -> None:
+    store = _make_store(db_uri, tmp_path)
+    did_active, s_active, _ = _create_basic(store, now_ms=100)
+    did_adj, s_adj, s_adj_b = _create_basic(store, now_ms=100)
+    gen = store.claim_or_renew_lease(did_adj, owner="coord", ttl_s=30, now_ms=105)
+    assert gen is not None
+    assert (
+        store.apply_coordinator_transition(
+            did_adj,
+            expected_lease_generation=gen,
+            now_ms=106,
+            discussion_updates={"status": DiscussionStatus.ADJOURNED, "adjourned_at": 106},
+            release_active_guards=True,
+        )
+        is not None
+    )
+
+    assert store.list_active_starters_for_sessions([s_active, s_adj, _uid()]) == [s_active]
+    fenced_dids, still_active = store.fence_discussions_for_starters(
+        [s_active, s_adj, s_adj_b], now_ms=200
+    )
+    assert fenced_dids == [did_adj]
+    assert still_active == [s_active]
+    # Non-adjourned active discussion stays unfenced so lifecycle adjourn can claim its lease.
+    active_row = store.get_discussion(did_active)
+    assert active_row is not None
+    assert active_row.delete_fenced_at is None
+    assert store.claim_or_renew_lease(did_active, owner="coord", ttl_s=30, now_ms=201, force=True)
+    # Adjourned discussion is fenced and cannot be leased.
+    adj_row = store.get_discussion(did_adj)
+    assert adj_row is not None
+    assert adj_row.delete_fenced_at == 200
+    assert (
+        store.claim_or_renew_lease(did_adj, owner="coord", ttl_s=30, now_ms=201, force=True)
+        is None
+    )
+
+
+@pytest.mark.parametrize("abort", [True, False], ids=["enqueue", "adjourn"])
+def test_setup_concurrent_commit(db_uri: str, tmp_path: Path, abort: bool) -> None:
+    store = _make_store(db_uri, tmp_path)
+    if store._dialect_name != "mysql":
+        pytest.skip("Requires two MySQL transactions at REPEATABLE READ")
+    did, starter, sid = _create_basic(store, status=DiscussionStatus.SETUP)
+    target = "discussion_release_obligations" if abort else "discussions"
+    injected = False
+
+    def interleave(conn: sa.Connection, cursor: Any, statement: str, *args: Any) -> None:
+        nonlocal injected
+        if injected or not statement.lower().startswith(f"update {target} "):
+            return
+        injected = True
+        assert conn.get_isolation_level() == "REPEATABLE READ"
+        # The first transaction still owns its connection. Commit a second
+        # transaction immediately before the first one's write hits MySQL.
+        if abort:
+            _, created = store.enqueue_held_input(
+                session_id=sid,
+                discussion_id=did,
+                input_id="during-setup",
+                producer_kind=HeldProducerKind.COMPOSER,
+                acting_user_id="user_a",
+                event_type="message",
+                payload_bytes=b"hello",
+                producer_context={},
+                cancel_generation=0,
+                now_ms=1_000_001,
+            )
+            assert created
+        else:
+            gen = store.claim_or_renew_lease(did, owner="archive", ttl_s=30, now_ms=1_000_001)
+            assert gen is not None
+            assert (
+                store.apply_coordinator_transition(
+                    did,
+                    expected_lease_generation=gen,
+                    now_ms=1_000_002,
+                    discussion_updates={"status": DiscussionStatus.ADJOURNED},
+                    release_active_guards=True,
+                    ensure_obligations=True,
+                )
+                is not None
+            )
+
+    sa.event.listen(store._engine, "before_cursor_execute", interleave)
+    try:
+        if abort:
+            store.abort_setup_discussion(did, now_ms=1_000_003)
+        else:
+            promoted = store.promote_setup_to_starting(did, now_ms=1_000_003)
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", interleave)
+    assert injected
+    if abort:
+        obligation = store.get_release_obligation(sid)
+        assert obligation is not None and obligation.focus_state == FocusState.DRAINING
+    else:
+        assert store.list_active_starters_for_sessions([starter]) == []
+        disc = store.get_discussion(did)
+        assert disc is not None and disc.status == DiscussionStatus.ADJOURNED
+        assert promoted is None
