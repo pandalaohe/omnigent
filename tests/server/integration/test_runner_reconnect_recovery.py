@@ -468,8 +468,7 @@ async def test_large_mirror_tree_attaches_without_blocking_or_per_child_reads(
 
     monkeypatch.setattr(store, "get_conversation", get_conversation)
     monkeypatch.setattr(store, "get_conversations", get_conversations)
-    heartbeats: list[int] = []
-    stop = asyncio.Event()
+    heartbeat: tuple[int, int] | None = None
     requests: list[str] = []
 
     async def read_then_replace(call: Any, *args: Any, **kwargs: Any) -> Any:
@@ -486,11 +485,6 @@ async def test_large_mirror_tree_attaches_without_blocking_or_per_child_reads(
 
     _patch_to_thread(monkeypatch, server_app, read_then_replace)
 
-    async def heartbeat() -> None:
-        while not stop.is_set():
-            heartbeats.append(len(relays))
-            await asyncio.sleep(0)
-
     async def respond(request: httpx.Request) -> httpx.Response:
         requests.append(json.loads(request.content)["session_id"])
         return httpx.Response(201, json={})
@@ -499,19 +493,39 @@ async def test_large_mirror_tree_attaches_without_blocking_or_per_child_reads(
         relays,
         finished,
     ):
-        ticker = asyncio.create_task(heartbeat())
+        loop = asyncio.get_running_loop()
+        capture_relay = sessions._ensure_runner_relay
+
+        def record_heartbeat() -> None:
+            nonlocal heartbeat
+            heartbeat = (len(relays), len(attachment_batches))
+
+        def capture_relay_and_schedule_heartbeat(sid: str, *args: Any, **kwargs: Any) -> None:
+            capture_relay(sid, *args, **kwargs)
+            if sid != parent.id and len(relays) == 2:
+                loop.call_soon(record_heartbeat)
+
+        monkeypatch.setattr(sessions, "_ensure_runner_relay", capture_relay_and_schedule_heartbeat)
         try:
             await asyncio.wait_for(finished.wait(), budget(15))
+        except TimeoutError as exc:
+            current = registry.get(_RUNNER_ID)
+            generation = current.generation if current is not None else None
+            raise AssertionError(
+                f"Recovery timed out: batches={len(attachment_batches)}, relays={len(relays)}, "
+                f"heartbeat={heartbeat}, generation={generation}, requests={len(requests)}"
+            ) from exc
         finally:
-            stop.set()
-            await ticker
             monkeypatch.setattr(registry, "get", registry_get)
         assert relays[0] == parent.id
         assert not set(mirrors).intersection(sid for sid, _ in reads)
         assert all(thread != loop_thread for _, thread in reads)
         assert requirement_reads and all(thread != loop_thread for thread in requirement_reads)
         assert all(0 < len(ids) <= batch_size for ids in attachment_batches)
-        assert any(1 < count <= batch_size + 1 for count in heartbeats)
+        assert heartbeat is not None
+        relay_count, attachment_batch_count = heartbeat
+        assert 1 < relay_count <= batch_size + 1
+        assert attachment_batch_count == 1
         if superseded:
             assert len(attachment_batches) == 2
             assert set(relays) == {parent.id, *attachment_batches[0]}

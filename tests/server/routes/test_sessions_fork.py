@@ -2513,6 +2513,7 @@ async def test_fork_managed_launches_its_requested_host_id(
     assert conv_store.fork_calls[0]["extra_labels"] == {
         REQUESTED_HOST_ID_LABEL_KEY: host_id,
         "omnigent.client_surface": "web",
+        "omnigent.fork.same_agent": "1",
     }
     assert conv_store.label_writes == [(body["id"], {REQUESTED_HOST_ID_LABEL_KEY: host_id})]
 
@@ -3437,18 +3438,27 @@ def test_fork_tier_rejected_for_other_harness_and_invalid_value_rejected():
 @pytest.mark.parametrize("versioned", [False, True])
 @pytest.mark.parametrize("requested", ["full", "auto-relaxed"])
 def test_cross_agent_fork_to_pi_requires_protocol_and_stamps_tier(
-    monkeypatch, versioned, requested
-):
+    monkeypatch: pytest.MonkeyPatch, versioned: bool, requested: str
+) -> None:
+    """Pi forks stamp a ready tier with or without the retired protocol header."""
     from dataclasses import replace
 
     import omnigent.runtime as runtime
 
-    source = _make_conversation()
+    class _PiForkAgentCache(_StubAgentCache):
+        def load_spec(
+            self, agent_id: str, bundle_location: str, *, expand_env: bool = False
+        ) -> _StubLoadedSpec:
+            return self.load(agent_id, bundle_location, expand_env=expand_env).spec
+
+    source = _make_conversation(labels={"omnigent.fork.same_agent": "1"})
     target_id = "a98bb825ebd41391c19637c58fe3c0b7"
     agents = _switch_agent_store()
     agents._agents[target_id] = replace(agents._agents[target_id], session_id=None)
-    cache = _StubAgentCache({source.agent_id: "claude-sdk", target_id: "pi"})
+    assert source.agent_id is not None
+    cache = _PiForkAgentCache({source.agent_id: "claude-sdk", target_id: "pi"})
     monkeypatch.setattr(runtime, "get_agent_cache", lambda: cache)
+    monkeypatch.setattr("omnigent.runtime._globals._agent_store", agents)
     store = _ConversationStore({source.id: source})
     client = TestClient(_build_app(store, agents))
     response = client.post(
@@ -3456,12 +3466,19 @@ def test_cross_agent_fork_to_pi_requires_protocol_and_stamps_tier(
         json={"agent_id": target_id, "permission_tier": requested},
         headers={"X-Omnigent-Permission-Tiers": "1"} if versioned else {},
     )
-    expected = 426 if not versioned else 201 if requested == "full" else 400
-    assert response.status_code == expected, response.text
-    if expected == 201:
-        assert store.fork_calls[0]["extra_labels"]["omnigent.pi.permission_tier"] == "full"
-    else:
-        assert not store.fork_calls
+    assert response.status_code == 201, response.text
+    expected_tier = "full" if requested == "full" else "auto"
+    fork = response.json()
+    assert fork["permission_tier"] == expected_tier
+    assert fork["permission_tier_state"] == "ready"
+    assert fork["permission_tier_revision"] == 1
+    assert len(store.fork_calls) == 1
+    assert store.fork_calls[0]["extra_labels"]["omnigent.pi.permission_tier"] == expected_tier
+    assert "omnigent.fork.same_agent" in store.fork_calls[0]["dropped_label_keys"]
+    saved = store.get_conversation(fork["id"])
+    assert saved is not None
+    assert saved.labels["omnigent.pi.permission_tier"] == expected_tier
+    assert "omnigent.fork.same_agent" not in saved.labels
 
 
 @pytest.mark.parametrize("mode,status", [("review", 201), ("undeclared", 400)])

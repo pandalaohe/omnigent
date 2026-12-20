@@ -425,9 +425,8 @@ async def test_patch_rebind_init_carries_harness_override(
     assert patch.status_code == 200, patch.text
     if override == "pi":
         snapshot_after = (await client.get(f"/v1/sessions/{sid}")).json()
-        assert snapshot_after["permission_tier_state"] == (
-            "ready" if permission_ack else "blocked"
-        )
+        assert snapshot_after["permission_tier_state"] == "ready"
+        assert snapshot_after["permission_tier_revision"] == 1
         assert snapshot_after["permission_tiers_capability"] is permission_ack
 
     init_posts = [body for path, body in captured.get("posts", []) if path == "/v1/sessions"]
