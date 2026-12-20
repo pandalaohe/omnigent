@@ -538,6 +538,16 @@ def test_uv_winget_location_without_path(monkeypatch, tmp_path):
 def test_windows_upgrade_captures_before_drain_and_keeps_remote_wait(monkeypatch, tmp_path, force):
     from omnigent import cli
 
+    for key in ("OMNIGENT", "OMNIGENT_RUNNER_ID", "OMNIGENT_SESSION_ID"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(
+        service,
+        "_current_process_ancestors",
+        lambda: [SimpleNamespace(pid=100, cmdline=lambda: ["powershell.exe"])],
+    )
+    monkeypatch.setattr(cli, "_list_daemon_records", list)
+    monkeypatch.setattr("omnigent.host.local_server._read_local_server_pid_file", lambda: None)
+    monkeypatch.setattr("omnigent.host.local_server.find_untracked_local_server_pid", lambda: None)
     installed = service.HostService("windows_task", tmp_path / "task.xml", "test-task")
     events = []
     original = SimpleNamespace(pid=10)
