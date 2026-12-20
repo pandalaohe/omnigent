@@ -3121,6 +3121,8 @@ async def test_accepted_input_supersedes_recovery_before_runner_delivery(
             message = asyncio.create_task(
                 stack.ap_client.post(
                     f"/v1/sessions/{session_id}/events",
+                    # Title inference also calls the instrumented EchoHarness.
+                    headers={"x-omnigent-background-session-titles": "off"},
                     json={
                         "type": "message",
                         "data": {
@@ -3144,6 +3146,8 @@ async def test_accepted_input_supersedes_recovery_before_runner_delivery(
             await asyncio.wait_for(turn, timeout=budget(5.0))
         assert len(executed) == 1
         assert (RECOVERY_NOTICE in str(executed)) is (new_input is None)
+        if new_input is not None:
+            assert "New instruction" in str(executed[0])
     finally:
         release_history.set()
         release_delivery.set()

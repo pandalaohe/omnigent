@@ -16,15 +16,17 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
 
+from omnigent.stores.conversation_store import ConversationStore
+
 # Generous ceiling for awaiting relay tasks on a shared xdist runner.
 _TASK_TIMEOUT_S = 10.0
 
-# Readiness wait kept short so the pre-fix (no-recovery) path fails fast; the
-# post-fix path reconnects within the 0.5s retry interval, well inside this.
+# Keep the real readiness deadline even when the retry yields immediately.
 _READY_TIMEOUT_S = 2.5
 
 _HEARTBEAT_SSE = b'data: {"type": "session.heartbeat"}\n\ndata: [DONE]\n\n'
@@ -86,8 +88,13 @@ async def test_runner_relay_recovers_from_http_error_response(
     from omnigent.server.routes._sessions import orchestration
 
     monkeypatch.setattr(orchestration, "_RUNNER_RELAY_READY_TIMEOUT_S", _READY_TIMEOUT_S)
+    # Reconnect grace and retry spacing have their own clock-driven tests.
+    monkeypatch.setattr(orchestration, "_RELAY_RETRY_INTERVAL_S", 0.0)
 
     session_id = f"relayhttp{status_code}000000000000000000000"
+    # The lost stream checks whether the session moved to another runner.
+    store = Mock(spec=ConversationStore)
+    store.get_runner_liveness.return_value = None
     client, served = _error_then_heartbeat_client(status_code)
     sessions_module._runner_relay_tasks.clear()
     try:
@@ -95,7 +102,7 @@ async def test_runner_relay_recovers_from_http_error_response(
             session_id,
             "runner_http_error",
             client,
-            conversation_store=None,
+            conversation_store=store,
         )
 
         assert handle is not None
