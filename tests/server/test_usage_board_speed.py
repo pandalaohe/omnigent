@@ -5,7 +5,9 @@ from __future__ import annotations
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -157,6 +159,13 @@ async def test_spend_include_board_matches_separate_endpoints_and_rejects_custom
     """?include=board matches /analysis and /activity period data; plain spend stays 4-key."""
     from omnigent.llms.context_window import ModelPricing
 
+    # Both cold reads must price the same interval. Its end is part of the cohort ID.
+    now = int(datetime(2026, 11, 5, 12, 15, 30, tzinfo=UTC).timestamp())
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr("omnigent.server.routes.agent_quota.time", clock)
+    monkeypatch.setattr("omnigent.server.agent_quota.time", clock)
+    monkeypatch.setattr("omnigent.usage.analysis_v2.time", clock)
+
     monkeypatch.setattr(
         "omnigent.usage.price_resolution.selected_price",
         lambda model: ModelPricing(2e-6, 6e-6, None, 0),
@@ -169,7 +178,6 @@ async def test_spend_include_board_matches_separate_endpoints_and_rejects_custom
     owner = "owner@example.test"
     _make_user(db_uri, owner, is_admin=False)
     headers = _headers(owner)
-    now = int(time.time())
     hour = (now // 3600) * 3600 - 3600
 
     async with httpx.AsyncClient(
@@ -285,22 +293,38 @@ async def test_spend_include_board_matches_separate_endpoints_and_rejects_custom
 
         board = bundled_body["board"]
         assert board["account_classes"] == {"api-payg": "metered", "sub-plan": "subscription"}
+        assert set(board["account_money"]) == {"api-payg", "sub-plan"}
         for acct_id in ("api-payg", "sub-plan"):
-            got = board["account_money"][acct_id]
-            exp = analysis_body["pricing"]["account_money"][acct_id]
-            assert got.keys() == exp.keys()
-            for field in got:
-                if isinstance(got[field], dict) and "as_of" in got[field]:
-                    assert abs(got[field]["as_of"] - exp[field]["as_of"]) <= 5
-                    assert {k: v for k, v in got[field].items() if k != "as_of"} == {
-                        k: v for k, v in exp[field].items() if k != "as_of"
-                    }
-                else:
-                    assert got[field] == exp[field]
+            assert (
+                board["account_money"][acct_id]
+                == analysis_body["pricing"]["account_money"][acct_id]
+            )
+        start = int(datetime(2026, 10, 30, tzinfo=UTC).timestamp())
+        assert analysis_body["span"]["counted_from"] == start
+        assert analysis_body["span"]["until"] == now
+        spend = board["account_money"]["api-payg"]["spend"]
+        assert spend["as_of"] == now
+        assert spend["cohort_id"] == f"{start}:{now}:sub-plan:None:None:None"
+        assert (spend["low"], spend["high"], spend["currency"]) == ("0.05", "0.05", "USD")
 
         expected_period = {item["account"]: item["totals"] for item in activity_body["accounts"]}
         actual_period = {item["account"]: item["totals"] for item in board["period_accounts"]}
         assert actual_period == expected_period
+
+        # A fresh analysis a second later has the same charge but a different cohort.
+        clock.time = lambda: now + 1
+        app.state.agent_quota_service.invalidate_read_cache(owner)
+        later = await client.get(
+            "/v1/me/usage/analysis", headers=headers, params={"range": "d7", "tz": "UTC"}
+        )
+        assert later.status_code == 200, later.text
+        later_body = later.json()
+        assert later_body["span"] == {**analysis_body["span"], "until": now + 1}
+        assert later_body["pricing"]["account_money"]["api-payg"]["spend"] == {
+            **spend,
+            "as_of": now + 1,
+            "cohort_id": f"{start}:{now + 1}:sub-plan:None:None:None",
+        }
 
 
 def test_read_cache_single_flight_and_copy_isolation():
