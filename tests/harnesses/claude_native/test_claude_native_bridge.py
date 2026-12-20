@@ -25,6 +25,7 @@ import unicodedata
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, suppress
+from http import HTTPStatus
 from http.client import BadStatusLine, RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import pairwise
@@ -23279,7 +23280,7 @@ def test_http_ingress_authenticates_before_draining_a_bounded_body(tmp_path: Pat
             + oversized_body
         )
         assert _raw_unix_http_status(socket_path, oversized) == (
-            b"HTTP/1.0 413 Request Entity Too Large"
+            f"HTTP/1.0 413 {HTTPStatus(413).phrase}".encode("ascii")
         )
         assert notifications.empty()
     finally:
