@@ -789,3 +789,394 @@ async def test_enforce_stop_lines_stamps_quota_stopped_at_and_keeps_it_across_no
     assert updated is not None
     stamp = updated.labels.get(QUOTA_STOPPED_AT_LABEL_KEY, "")
     assert stamp.isdigit() and int(stamp) > 0
+
+
+def _wrap_stop_product_lookups(env, monkeypatch, *, fail_agent=None, on_load=None):
+    from omnigent.runtime import get_agent_cache
+
+    cache = env.app.state.agent_cache or get_agent_cache()
+    orig_load = cache.load_spec
+    orig_get = env.app.state.agent_store.get
+    load_counts: dict[str, int] = {}
+    get_counts: dict[str, int] = {}
+
+    def wrapped_load(agent_id, bundle_location, **kwargs):
+        load_counts[agent_id] = load_counts.get(agent_id, 0) + 1
+        if on_load is not None:
+            on_load(agent_id)
+        if fail_agent is not None and fail_agent(agent_id):
+            from omnigent.spec.tar_utils import ExtractionError
+
+            raise ExtractionError("corrupt tarball")
+        return orig_load(agent_id, bundle_location, **kwargs)
+
+    def wrapped_get(agent_id):
+        get_counts[agent_id] = get_counts.get(agent_id, 0) + 1
+        return orig_get(agent_id)
+
+    monkeypatch.setattr(cache, "load_spec", wrapped_load)
+    monkeypatch.setattr(env.app.state.agent_store, "get", wrapped_get)
+    return cache, load_counts, get_counts
+
+
+async def _create_non_quota_agent(client, name: str):
+    import io
+    import json
+    import tarfile
+
+    import yaml
+
+    from tests.server.helpers import PERMISSION_TIERS_HEADERS
+
+    raw = yaml.dump(
+        {
+            "spec_version": 1,
+            "name": name,
+            "llm": {"model": name, "connection": {"api_key": "test-key"}},
+            "executor": {"type": "agents_sdk"},
+        },
+        sort_keys=False,
+    ).encode()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo("config.yaml")
+        info.size = len(raw)
+        tf.addfile(info, io.BytesIO(raw))
+    resp = await client.post(
+        "/v1/sessions",
+        data={"metadata": json.dumps({})},
+        files={"bundle": ("agent.tar.gz", buf.getvalue(), "application/gzip")},
+        headers=dict(PERMISSION_TIERS_HEADERS),
+    )
+    assert resp.status_code == 201, resp.text
+    agent_resp = await client.get(
+        f"/v1/sessions/{resp.json()['session_id']}/agent",
+        headers=dict(PERMISSION_TIERS_HEADERS),
+    )
+    assert agent_resp.status_code == 200, agent_resp.text
+    return agent_resp.json()
+
+
+def _settings_with_links(env, links):
+    for row in [env.value["presets"][0], env.value["hosts"]["host-a"]["implementation"][0][0]]:
+        row["links"] = [dict(link) for link in links]
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL, env.value, env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"]
+    )
+    return parse_session_choice(env.value)
+
+
+@pytest.mark.asyncio
+async def test_stop_checks_recover_after_transient_extraction_error_without_re_resolving_siblings(
+    stop_env, client, monkeypatch
+):
+    from omnigent.server import session_choice_runtime as runtime
+    from omnigent.server.agent_quota import QuotaContext
+    from tests.server.helpers import create_test_agent
+
+    env = stop_env
+    opaque = await create_test_agent(
+        client,
+        name="opaque-stop",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+    )
+    healthy = await create_test_agent(
+        client,
+        name="healthy-stop",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+    )
+    non_quota = await _create_non_quota_agent(client, "non-quota-stop")
+    settings = _settings_with_links(
+        env,
+        [
+            {
+                "agent": opaque["id"],
+                "model": "gpt-example",
+                "meter": "account-a",
+                "effort": "high",
+            },
+            {"agent": healthy["id"], "model": "gpt-other", "meter": "account-a", "effort": "high"},
+            {"agent": non_quota["id"], "model": "plain-model", "effort": "high"},
+            {"agent": "missing-agent-id", "model": "missing-model", "effort": "high"},
+        ],
+    )
+    readings = env.service.pool_readings(QuotaContext(RESERVED_USER_LOCAL, None))
+    readings["other"] = readings["account-a"].model_copy(update={"id": "other"})
+    monkeypatch.setattr(env.service, "pool_readings", lambda *args, **kwargs: readings)
+    clock = [100.0]
+    monkeypatch.setattr(
+        runtime, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock[0])
+    )
+    corrupt = [True]
+    _, load_counts, get_counts = _wrap_stop_product_lookups(
+        env,
+        monkeypatch,
+        fail_agent=lambda agent_id: corrupt[0] and agent_id == opaque["id"],
+    )
+    conv = env.store.create_conversation(
+        agent_id=opaque["id"],
+        model_override="gpt-example",
+        host_id="a" * 32,
+        workspace="/opt/work/project",
+        runner_id="f" * 32,
+    )
+    env.store.touch_runner_liveness(["f" * 32], int(env.now))
+    env.store.set_session_live_status(conv.id, "running")
+    conv = env.store.get_conversation(conv.id)
+
+    assert stopped_line(env.app, conv) is None
+    resp = await client.post(
+        f"/v1/sessions/{conv.id}/policies/evaluate",
+        json={"event": {"type": "PHASE_REQUEST", "data": {}}},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json().get("reason") != "quota_stopped"
+    assert load_counts[healthy["id"]] == 1
+    assert load_counts[non_quota["id"]] == 1
+    assert get_counts["missing-agent-id"] == 1
+
+    corrupt[0] = False
+    with pytest.raises(OmnigentError) as exc:
+        refuse_if_stopped(env.app, conv)
+    assert exc.value.code == ErrorCode.QUOTA_STOPPED
+    assert load_counts[healthy["id"]] == 2
+    assert load_counts[non_quota["id"]] == 2
+    assert get_counts["missing-agent-id"] == 2
+
+    clock[0] += 1.0
+    line = stopped_line(env.app, conv)
+    assert line is not None and line.state == "stop"
+    denied = await client.post(
+        f"/v1/sessions/{conv.id}/policies/evaluate",
+        json={"event": {"type": "PHASE_REQUEST", "data": {}}},
+    )
+    assert denied.status_code == 200, denied.text
+    assert denied.json() == {"result": "POLICY_ACTION_DENY", "reason": "quota_stopped"}
+    assert load_counts[healthy["id"]] == 2
+    assert load_counts[non_quota["id"]] == 2
+    assert get_counts["missing-agent-id"] == 2
+
+    clock[0] += 13.0
+    assert stopped_line(env.app, conv) == line
+    assert stopped_line(env.app, conv) == line
+    opaque_before_cached_products = load_counts[opaque["id"]]
+    for _ in range(2):
+        products = session_products(
+            env.app, settings, host=conv.host_id, owner=RESERVED_USER_LOCAL, memoize=True
+        )
+        assert products[opaque["id"]] == "codex"
+        assert products[healthy["id"]] == "codex"
+        assert products[non_quota["id"]] is None
+        assert products["missing-agent-id"] is None
+    assert load_counts[opaque["id"]] == opaque_before_cached_products
+    assert load_counts[healthy["id"]] == 2
+    assert load_counts[non_quota["id"]] == 2
+    assert get_counts["missing-agent-id"] == 2
+
+
+@pytest.mark.asyncio
+async def test_stop_checks_bound_repeated_errors_and_missing_agents(stop_env, client, monkeypatch):
+    from omnigent.entities import Conversation
+    from omnigent.server import session_choice_runtime as runtime
+    from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
+    from tests.server.helpers import create_test_agent
+
+    env = stop_env
+    failing = await create_test_agent(
+        client,
+        name="always-corrupt",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+    )
+    non_quota = await _create_non_quota_agent(client, "non-quota-bound")
+    missing_uuid = "9" * 32
+    settings = _settings_with_links(
+        env,
+        [
+            {
+                "agent": failing["id"],
+                "model": "gpt-example",
+                "meter": "account-a",
+                "effort": "high",
+            },
+            {"agent": non_quota["id"], "model": "plain-model", "effort": "high"},
+            {"agent": missing_uuid, "model": "absent-model", "effort": "high"},
+            {"agent": "missing-agent-id", "model": "missing-model", "effort": "high"},
+        ],
+    )
+    clock = [100.0]
+    monkeypatch.setattr(
+        runtime, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock[0])
+    )
+    cache, load_counts, get_counts = _wrap_stop_product_lookups(
+        env, monkeypatch, fail_agent=lambda agent_id: agent_id == failing["id"]
+    )
+    assert (
+        _resolve_harness_impl(
+            Conversation(
+                id="", root_conversation_id="", created_at=0, updated_at=0, agent_id=failing["id"]
+            ),
+            agent_store=env.app.state.agent_store,
+            agent_cache=cache,
+        )
+        is None
+    )
+    load_counts.clear()
+    get_counts.clear()
+
+    for now in (100.0, 100.0, 100.5, 101.0, 101.5, 102.9, 103.0, 105.0, 107.0, 110.0, 114.9):
+        clock[0] = now
+        for _ in range(2):
+            products = session_products(
+                env.app, settings, host="a" * 32, owner=RESERVED_USER_LOCAL, memoize=True
+            )
+            assert products[failing["id"]] is None
+            assert products[non_quota["id"]] is None
+            assert products[missing_uuid] is None
+            assert products["missing-agent-id"] is None
+
+    assert load_counts[failing["id"]] == 4
+    assert load_counts[non_quota["id"]] == 1
+    assert get_counts[missing_uuid] == 1
+    assert get_counts["missing-agent-id"] == 1
+
+    clock[0] = 115.0
+    session_products(env.app, settings, host="a" * 32, owner=RESERVED_USER_LOCAL, memoize=True)
+    assert load_counts[failing["id"]] == 5
+    assert load_counts[non_quota["id"]] == 2
+    assert get_counts[missing_uuid] == 2
+    assert get_counts["missing-agent-id"] == 2
+
+
+@pytest.mark.asyncio
+async def test_stop_checks_coalesce_concurrent_recovery_and_preserve_cache_isolation(
+    stop_env, client, monkeypatch
+):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from omnigent.server import session_choice_runtime as runtime
+    from tests.server.helpers import create_test_agent
+
+    env = stop_env
+    opaque = await create_test_agent(
+        client,
+        name="concurrent-opaque",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+    )
+    non_quota = await _create_non_quota_agent(client, "concurrent-non-quota")
+    settings = _settings_with_links(
+        env,
+        [
+            {
+                "agent": opaque["id"],
+                "model": "gpt-example",
+                "meter": "account-a",
+                "effort": "high",
+            },
+            {"agent": non_quota["id"], "model": "plain-model", "effort": "high"},
+        ],
+    )
+    clock = [100.0]
+    monkeypatch.setattr(
+        runtime, "time", SimpleNamespace(time=time.time, monotonic=lambda: clock[0])
+    )
+    count_lock = threading.Lock()
+    load_counts: dict[str, int] = {}
+    corrupt = [True]
+    entered = threading.Event()
+    release = threading.Event()
+    gate_once = [True]
+    cache = env.app.state.agent_cache
+    orig_load = cache.load_spec
+
+    def guarded_load(agent_id, bundle_location, **kwargs):
+        with count_lock:
+            load_counts[agent_id] = load_counts.get(agent_id, 0) + 1
+            should_block = gate_once[0] and agent_id == opaque["id"]
+            if should_block:
+                gate_once[0] = False
+        if should_block:
+            entered.set()
+            assert release.wait(timeout=5)
+        if corrupt[0] and agent_id == opaque["id"]:
+            from omnigent.spec.tar_utils import ExtractionError
+
+            raise ExtractionError("corrupt tarball")
+        return orig_load(agent_id, bundle_location, **kwargs)
+
+    monkeypatch.setattr(cache, "load_spec", guarded_load)
+
+    def run_batch(target_settings, *, host="a" * 32, owner=RESERVED_USER_LOCAL, ws=0):
+        barrier = threading.Barrier(4)
+
+        def call(_):
+            with workspace_scope(ws):
+                barrier.wait(timeout=5)
+                return session_products(
+                    env.app, target_settings, host=host, owner=owner, memoize=True
+                )
+
+        entered.clear()
+        release.clear()
+        with count_lock:
+            gate_once[0] = True
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(call, i) for i in range(4)]
+            assert entered.wait(timeout=5)
+            release.set()
+            return [f.result(timeout=5) for f in futures]
+
+    failed_results = run_batch(settings)
+    assert all(
+        res[opaque["id"]] is None and res[non_quota["id"]] is None for res in failed_results
+    )
+    assert load_counts[opaque["id"]] == 1
+    assert load_counts[non_quota["id"]] == 1
+
+    corrupt[0] = False
+    clock[0] = 101.0
+    recovered_results = run_batch(settings)
+    assert all(
+        res[opaque["id"]] == "codex" and res[non_quota["id"]] is None for res in recovered_results
+    )
+    assert load_counts[opaque["id"]] == 2
+    assert load_counts[non_quota["id"]] == 1
+
+    # Distinct owner, workspace, host, and agent lists must keep separate cache entries.
+    corrupt[0] = True
+    other_settings = _settings_with_links(
+        env,
+        [{"agent": opaque["id"], "model": "gpt-example", "meter": "account-a", "effort": "high"}],
+    )
+    assert (
+        session_products(
+            env.app, settings, host="a" * 32, owner=RESERVED_USER_LOCAL, memoize=True
+        )[opaque["id"]]
+        == "codex"
+    )
+    assert (
+        session_products(
+            env.app, settings, host="a" * 32, owner="other@example.test", memoize=True
+        )[opaque["id"]]
+        is None
+    )
+    assert (
+        session_products(
+            env.app, settings, host="b" * 32, owner=RESERVED_USER_LOCAL, memoize=True
+        )[opaque["id"]]
+        is None
+    )
+    with workspace_scope(17):
+        assert (
+            session_products(
+                env.app, settings, host="a" * 32, owner=RESERVED_USER_LOCAL, memoize=True
+            )[opaque["id"]]
+            is None
+        )
+    assert (
+        session_products(
+            env.app, other_settings, host="a" * 32, owner=RESERVED_USER_LOCAL, memoize=True
+        )[opaque["id"]]
+        is None
+    )
+    assert len(env.app.state.stop_line_products) == 5

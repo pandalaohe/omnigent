@@ -500,10 +500,16 @@ def session_lines(app, session, settings, readings, products, floors, now):
     return tile, lines
 
 
+_STOP_PRODUCTS_TTL_S = 15.0
+_STOP_PRODUCTS_ERROR_RETRY_S = 1.0
+
+
 @dataclass
 class _StopProducts:
     lock: threading.Lock = field(default_factory=threading.Lock)
     products: dict[str, str | None] | None = None
+    retry_after: dict[str, float] = field(default_factory=dict)
+    failures: dict[str, int] = field(default_factory=dict)
 
 
 _stop_products_lock = threading.Lock()
@@ -530,35 +536,89 @@ def session_products(
         cache = getattr(app.state, "stop_line_products", None)
         if cache is None:
             cache = app.state.stop_line_products = TTLCache(
-                maxsize=256, ttl=15, timer=time.monotonic
+                maxsize=256, ttl=_STOP_PRODUCTS_TTL_S, timer=time.monotonic
             )
         entry = cache.setdefault(key, _StopProducts())
     # Coalesce simultaneous misses without holding the cache lock over store reads.
     with entry.lock:
         if entry.products is None:
-            entry.products = _resolve_products(app, agents, host_capabilities)
-        return entry.products
+            products: dict[str, str | None] = {}
+            retry_after: dict[str, float] = {}
+            failures: dict[str, int] = {}
+            to_resolve = agents
+        else:
+            now = time.monotonic()
+            to_resolve = tuple(
+                agent_id for agent_id, due_at in entry.retry_after.items() if now >= due_at
+            )
+            if not to_resolve:
+                return dict(entry.products)
+            products = dict(entry.products)
+            retry_after = dict(entry.retry_after)
+            failures = dict(entry.failures)
+        for agent_id in to_resolve:
+            product, failed = _resolve_agent_product(app, agent_id, host_capabilities)
+            products[agent_id] = product
+            if failed:
+                count = failures.get(agent_id, 0) + 1
+                failures[agent_id] = count
+                delay = min(
+                    _STOP_PRODUCTS_ERROR_RETRY_S * (2 ** (count - 1)), _STOP_PRODUCTS_TTL_S
+                )
+                retry_after[agent_id] = time.monotonic() + delay
+            else:
+                failures.pop(agent_id, None)
+                retry_after.pop(agent_id, None)
+        entry.products = products
+        entry.retry_after = retry_after
+        entry.failures = failures
+        return dict(products)
+
+
+def _is_permanent_agent_lookup_error(exc: BaseException) -> bool:
+    from sqlalchemy.exc import StatementError
+
+    from omnigent.util.uuid import InvalidUuidError
+
+    return isinstance(exc, InvalidUuidError) or (
+        isinstance(exc, StatementError) and isinstance(exc.orig, InvalidUuidError)
+    )
+
+
+def _resolve_agent_product(
+    app: Any, agent_id: str, host_capabilities: tuple[str, ...]
+) -> tuple[str | None, bool]:
+    from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
+
+    failed = False
+
+    def mark_error(exc: BaseException) -> None:
+        nonlocal failed
+        if not _is_permanent_agent_lookup_error(exc):
+            failed = True
+
+    product = choice_quota_product(
+        _resolve_harness_impl(
+            Conversation(
+                id="",
+                root_conversation_id="",
+                created_at=0,
+                updated_at=0,
+                agent_id=agent_id,
+            ),
+            agent_store=getattr(app.state, "agent_store", None),
+            agent_cache=getattr(app.state, "agent_cache", None),
+            preserve_acp_namespace=True,
+            on_error=mark_error,
+        ),
+        host_capabilities=host_capabilities,
+    )
+    return product, failed
 
 
 def _resolve_products(app, agents, host_capabilities):
-    from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
-
     return {
-        agent_id: choice_quota_product(
-            _resolve_harness_impl(
-                Conversation(
-                    id="",
-                    root_conversation_id="",
-                    created_at=0,
-                    updated_at=0,
-                    agent_id=agent_id,
-                ),
-                agent_store=getattr(app.state, "agent_store", None),
-                agent_cache=getattr(app.state, "agent_cache", None),
-                preserve_acp_namespace=True,
-            ),
-            host_capabilities=host_capabilities,
-        )
+        agent_id: _resolve_agent_product(app, agent_id, host_capabilities)[0]
         for agent_id in agents
     }
 

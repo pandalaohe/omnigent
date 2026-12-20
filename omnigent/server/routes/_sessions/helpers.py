@@ -2910,6 +2910,7 @@ def _resolve_harness_impl(
     agent: Agent | None = None,
     agents_by_id: Mapping[str, Agent] | None = None,
     preserve_acp_namespace: bool = False,
+    on_error: Callable[[BaseException], None] | None = None,
 ) -> str | None:
     """
     Resolve the canonical harness for a conversation's bound agent.
@@ -2929,6 +2930,7 @@ def _resolve_harness_impl(
     :param agents_by_id: Optional preloaded agents, avoiding per-session store reads.
     :param agent: The bound agent row when the caller already holds it, so
         the store is not read again. Ignored unless it is ``conv``'s agent.
+    :param on_error: Optional callback invoked with a caught exception before returning ``None``.
     :returns: The canonical harness (e.g. ``"openai-agents"`` or
         ``"claude-sdk"``), or ``None`` when unavailable.
     """
@@ -2994,7 +2996,9 @@ def _resolve_harness_impl(
         # degrade the same as a missing agent, not crash the caller.
         ExtractionError,
         OmnigentError,
-    ):
+    ) as exc:
+        if on_error is not None:
+            on_error(exc)
         return None
 
 
