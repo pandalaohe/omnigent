@@ -466,7 +466,7 @@ def _session_skills(
         resolved_dir = None
         if skill.skill_dir is not None:
             try:
-                resolved_dir = skill.skill_dir.resolve()
+                resolved_dir = skill.skill_dir.resolve(strict=True)
             except FileNotFoundError:
                 _log.warning("Skipping host skill whose directory disappeared during discovery")
                 continue
