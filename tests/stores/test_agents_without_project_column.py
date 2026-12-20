@@ -25,7 +25,7 @@ from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm import Session, undefer
 
 from omnigent.db import utils as db_utils
-from omnigent.db.db_models import SqlAgent, workspace_scope
+from omnigent.db.db_models import SqlAgent, SqlSessionSearchIndex, workspace_scope
 from omnigent.db.enum_codecs import encode_agent_kind
 from omnigent.db.utils import (
     _engine_cache,
@@ -71,6 +71,8 @@ def no_column_db_uri(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
         _REVISION_WITHOUT_COLUMN,
         root_uri=root_uri,
     ) as scratch:
+        # The search-index migration descends from a merge that adds agents.project_id.
+        SqlSessionSearchIndex.metadata.tables[SqlSessionSearchIndex.__tablename__].create(scratch)
         uri = scratch.url.render_as_string(hide_password=False)
         try:
             with pytest.MonkeyPatch.context() as patch:
