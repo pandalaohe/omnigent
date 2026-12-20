@@ -2422,7 +2422,7 @@ async def test_a_missing_environment_still_404s_while_the_default_one_scans(
     def held_first_status(
         argv: list[str], cwd: Path, timeout: float
     ) -> subprocess.CompletedProcess[bytes]:
-        if argv[0] == "status" and not status_started.is_set():
+        if "status" in argv and not status_started.is_set():
             status_started.set()
             release.wait(budget(10))
         return run_git(argv, cwd, timeout)
@@ -2463,7 +2463,7 @@ async def test_listings_sharing_a_failed_scan_each_report_it_and_the_next_listin
     def held_first_status(
         argv: list[str], cwd: Path, timeout: float
     ) -> subprocess.CompletedProcess[bytes]:
-        if argv[0] == "status" and not status_started.is_set():
+        if "status" in argv and not status_started.is_set():
             status_started.set()
             release.wait(budget(10))
         return run_git(argv, cwd, timeout)
@@ -2535,7 +2535,7 @@ async def test_a_listing_queued_behind_a_long_scan_gets_a_full_repository_budget
         argv: list[str], cwd: Path, timeout: float
     ) -> subprocess.CompletedProcess[bytes]:
         result = run_git(argv, cwd, timeout)
-        if argv[0] == "diff" and not diff_started.is_set():
+        if "diff" in argv and not diff_started.is_set():
             diff_started.set()
             release.wait(budget(10))
             # The first scan's last Git call outlasts any budget set while it ran.
