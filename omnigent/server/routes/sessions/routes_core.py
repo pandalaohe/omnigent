@@ -363,6 +363,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _read_session_snapshot_inputs,
     _retry_host_admission_lease,
     _run_managed_launch,
+    _session_agent_template_id,
     _session_is_moving,
     _session_is_starting,
     _settle_orphaned_running_rows,
@@ -501,6 +502,7 @@ from omnigent.version import VERSION
 
 if TYPE_CHECKING:
     from omnigent.server.routes.sessions.routes_peer import PeerSend
+    from omnigent.server.user_preferences_store import KeepWarmSettings
 
 # Harnesses whose sessions offer ``/rewind``.
 _REWIND_HARNESSES = frozenset({"claude-sdk", "claude-native"})
@@ -1830,6 +1832,7 @@ class _SessionBatchReads:
     child_ids_by_parent: dict[str, list[str]]
     comments_fingerprints: dict[str, CommentsFingerprint]
     pull_request_summaries: dict[str, SessionSummary]
+    cold_after_settings: dict[str, KeepWarmSettings | None] | None
     project_levels: dict[str, int] = dataclasses.field(default_factory=dict)
 
 
@@ -1840,6 +1843,7 @@ class _SessionPageReads:
     page: PagedList[Conversation]
     page_boundary: dict[str, Any] | None = None
     family_info: dict[str, SessionFamily] = dataclasses.field(default_factory=dict)
+    hidden_ids: set[str] = dataclasses.field(default_factory=set)
     user_is_admin: bool = False
     batches: list[_SessionBatchReads] = dataclasses.field(default_factory=list)
 
@@ -6262,11 +6266,18 @@ def register_core_routes(
         """
         response.headers["Cache-Control"] = "no-store"
         user_id = _get_user_id(request, auth_provider)
+        sweeper = getattr(request.app.state, "child_keep_warm", None)
+        preferences_store = getattr(request.app.state, "user_preferences_store", None)
 
-        # One read burst over a single pool checkout: authorization, the
-        # conversation row, the bound agent row and the side-chat owner
-        # grant, each reused by the snapshot instead of re-read.
-        def _read_inputs() -> tuple[SessionAccess, Conversation, Agent | None, bool]:
+        # Authorize and read the snapshot's stored inputs over one checkout.
+        def _read_inputs() -> tuple[
+            SessionAccess,
+            Conversation,
+            Agent | None,
+            bool,
+            str | None,
+            KeepWarmSettings | None,
+        ]:
             with shared_read_scope():
                 access, conv, agent = _read_session_snapshot_inputs(
                     user_id,
@@ -6275,9 +6286,23 @@ def register_core_routes(
                     conversation_store,
                     agent_store,
                 )
-                return access, conv, agent, _side_chat_allowed_sync(user_id, conv)
+                side_chat_ok = _side_chat_allowed_sync(user_id, conv)
+                agent_template_id = _session_agent_template_id(agent_store, conv.agent_id)
+                cold_after_settings = (
+                    sweeper.read_cold_after_settings([conv], preferences_store).get(conv.id)
+                    if sweeper is not None
+                    else None
+                )
+                return access, conv, agent, side_chat_ok, agent_template_id, cold_after_settings
 
-        access, conv, agent, side_chat_ok = await asyncio.to_thread(_read_inputs)
+        (
+            access,
+            conv,
+            agent,
+            side_chat_ok,
+            agent_template_id,
+            cold_after_settings,
+        ) = await asyncio.to_thread(_read_inputs)
         from omnigent.server.permission_tiers import require_permission_protocol
 
         harness = await asyncio.to_thread(
@@ -6293,6 +6318,8 @@ def register_core_routes(
             conversation=conv,
             agent=agent,
             harness=harness,
+            agent_template_id=agent_template_id,
+            cold_after_settings=cold_after_settings,
             liveness_lookup=liveness_lookup if include_liveness else None,
             include_items=include_items,
             include_live_status=include_live_status,
@@ -6647,6 +6674,8 @@ def register_core_routes(
         :param include_side_chats: Include side chats in a host inventory.
         :returns: The serialized :class:`PaginatedList` response body.
         """
+        sweeper = getattr(request.app.state, "child_keep_warm", None)
+        preferences_store = getattr(request.app.state, "user_preferences_store", None)
 
         def _read_enrichment() -> _SessionPageReads:
             from omnigent.server.session_families import project_families
@@ -6678,6 +6707,11 @@ def register_core_routes(
                     include_archived=include_archived,
                     archived_only=archived_only,
                 )
+                hidden_ids = (
+                    request.app.state.agent_session_scope.hidden_ids(request, page.data)
+                    if agent_scope_enabled(request)
+                    else set()
+                )
                 user_is_admin = (
                     permission_store.is_admin(user_id)
                     if permission_store is not None and user_id is not None
@@ -6688,8 +6722,13 @@ def register_core_routes(
                     conv_ids = [conv.id for conv in list_batch if conv.agent_id is not None]
                     if not conv_ids:
                         continue
+                    visible = [
+                        conv
+                        for conv in list_batch
+                        if conv.agent_id is not None and conv.id not in hidden_ids
+                    ]
                     unique_agent_ids = list(
-                        {c.agent_id for c in list_batch if c.agent_id is not None}
+                        {c.agent_id for c in visible if c.agent_id is not None}
                     )
                     perms_by_conv = (
                         permission_store.list_for_sessions(conv_ids)
@@ -6713,12 +6752,18 @@ def register_core_routes(
                             ),
                             comments_fingerprints=_comments_fingerprints_sync(conv_ids),
                             pull_request_summaries=_pull_request_summaries_sync(conv_ids),
+                            cold_after_settings=(
+                                sweeper.read_cold_after_settings(visible, preferences_store)
+                                if sweeper is not None
+                                else None
+                            ),
                         )
                     )
                 return _SessionPageReads(
                     page=page,
                     page_boundary=page_boundary,
                     family_info=family_info,
+                    hidden_ids=hidden_ids,
                     user_is_admin=user_is_admin,
                     batches=batches,
                 )
@@ -6796,7 +6841,14 @@ def register_core_routes(
                 liveness_lookup,
             )
             keep_warm_harnesses = _keep_warm_harnesses_for(list_batch, harnesses_by_id)
-            cold_after_by_session = await _cold_after_by_session_for(list_batch, request.app.state)
+            cold_after_by_session = None
+            if sweeper is not None and (settings := batch.cold_after_settings) is not None:
+                cold_after_by_session = await asyncio.to_thread(
+                    sweeper.cold_after_from_settings,
+                    [conv for conv in list_batch if conv.id in settings],
+                    settings,
+                    agents_by_id=batch.agents_by_id,
+                )
             reply_tier_sessions = await _reply_tier_sessions_for(
                 list_batch, perms_by_conv, request.app.state
             )
@@ -6849,13 +6901,8 @@ def register_core_routes(
         # single-session snapshot, the WS stream, and the /health poll, not
         # from list rows. Skipping it here removes the session-connectivity
         # and hosts-table queries from every GET /v1/sessions.
-        if agent_scope_enabled(request):
-            # An agent lists only its own project's sessions, ones it started, and unfiled ones.
-            listed = [conv for batch in reads.batches for conv in batch.conversations]
-            hidden = await asyncio.to_thread(
-                request.app.state.agent_session_scope.hidden_ids, request, listed
-            )
-            items = [item for item in items if item.id not in hidden]
+        if reads.hidden_ids:
+            items = [item for item in items if item.id not in reads.hidden_ids]
         data = [item.model_dump(exclude_none=True) for item in items]
         # Host self-update needs this inventory before it can upgrade its client.
         # Keep every row available without exposing tier controls to old clients.

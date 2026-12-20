@@ -7,7 +7,7 @@ from typing import Any, TypeVar
 
 from sqlalchemy.exc import StatementError
 
-from omnigent.entities import Conversation
+from omnigent.entities import Agent, Conversation
 from omnigent.errors import OmnigentError
 from omnigent.server.routes._sessions.helpers import _resolve_harness
 
@@ -20,20 +20,29 @@ def harness_for_session(
     cache: dict[str, str | None],
     *,
     bundles: dict[str, Any | None] | None = None,
+    agents_by_id: Mapping[str, Agent] | None = None,
 ) -> str | None:
-    """Resolve the effective harness once per session in a sweep pass."""
+    """Resolve the effective harness once per session in a sweep pass.
+
+    When sharing bundles, a supplied agent map includes the result of looking
+    up missing agents, so a missing key needs no further store call.
+    """
     if conv.id not in cache:
         if bundles is None:
             harness = _resolve_harness(conv)
             if harness == "acp":
                 harness = _installed_acp_slug(conv) or harness
         else:
-            harness = _harness_from_shared_bundle(conv, bundles)
+            harness = _harness_from_shared_bundle(conv, bundles, agents_by_id)
         cache[conv.id] = harness
     return cache[conv.id]
 
 
-def _harness_from_shared_bundle(conv: Conversation, bundles: dict[str, Any | None]) -> str | None:
+def _harness_from_shared_bundle(
+    conv: Conversation,
+    bundles: dict[str, Any | None],
+    agents_by_id: Mapping[str, Agent] | None,
+) -> str | None:
     """Read each agent bundle once while preserving per-session overrides."""
     if conv.harness_override:
         return conv.harness_override
@@ -42,9 +51,13 @@ def _harness_from_shared_bundle(conv: Conversation, bundles: dict[str, Any | Non
     if conv.agent_id not in bundles:
         bundles[conv.agent_id] = None
         from omnigent.runtime import get_agent_cache
-        from omnigent.runtime._globals import _agent_store
 
-        agent = _agent_store.get(conv.agent_id) if _agent_store is not None else None
+        if agents_by_id is None:
+            from omnigent.runtime._globals import _agent_store
+
+            agent = _agent_store.get(conv.agent_id) if _agent_store is not None else None
+        else:
+            agent = agents_by_id.get(conv.agent_id)
         bundles[conv.agent_id] = (
             get_agent_cache().load(
                 agent.id, agent.bundle_location, expand_env=agent.operator_authored

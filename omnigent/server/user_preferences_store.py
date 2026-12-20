@@ -50,6 +50,7 @@ from omnigent.db.db_models import SqlPreference, current_workspace_id
 from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
+    rollback_shared_reads,
     run_write_transaction,
 )
 from omnigent.host.git_worktree import WorktreeError, validate_worktree_path_template
@@ -1620,6 +1621,7 @@ def read_keep_warm_settings(
     except UserPreferencesValidationError:
         return _default_keep_warm_settings()
     except SQLAlchemyError:
+        rollback_shared_reads()
         logger.warning("Failed to read keep-warm preferences for %s", owner, exc_info=True)
         return _default_keep_warm_settings()
     if not isinstance(envelope, dict):

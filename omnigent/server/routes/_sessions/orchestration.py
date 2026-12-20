@@ -193,6 +193,7 @@ from omnigent.server.bundles import (
 )
 from omnigent.server.child_keep_warm import (
     ARCHIVE_REASON_LABEL,
+    ChildKeepWarmSweeper,
     keep_warm_family_for_harness,
     keep_warm_status_from_labels,
     pi_cache_label,
@@ -625,6 +626,7 @@ from omnigent.util.tmux_compat import MIN_TMUX_VERSION_HINT
 if TYPE_CHECKING:
     from omnigent.entities.workflow import Workflow
     from omnigent.server.host_session_recovery import HostSessionRecoverer
+    from omnigent.server.user_preferences_store import KeepWarmSettings
 
 
 def _harness_elicitation_request_fingerprint(params: ElicitationRequestParams) -> str:
@@ -3951,6 +3953,19 @@ class _UnresolvedHarness:
 _UNRESOLVED_HARNESS = _UnresolvedHarness()
 
 
+class _UnresolvedSnapshotField:
+    """A snapshot field the caller has left for the builder to read."""
+
+
+_UNRESOLVED_SNAPSHOT_FIELD = _UnresolvedSnapshotField()
+
+
+def _session_agent_template_id(agent_store: AgentStore | None, agent_id: str | None) -> str | None:
+    if agent_store is None or agent_id is None:
+        return None
+    return getattr(agent_store, "get_template_ids", lambda _ids: {})([agent_id]).get(agent_id)
+
+
 def _build_session_response(
     conv: Conversation,
     items: list[ConversationItem],
@@ -3977,6 +3992,7 @@ def _build_session_response(
     agent: Agent | None = None,
     background_agents: list[BackgroundTaskInfo] | None = None,
     harness: str | _UnresolvedHarness | None = _UNRESOLVED_HARNESS,
+    agent_template_id: str | _UnresolvedSnapshotField | None = _UNRESOLVED_SNAPSHOT_FIELD,
 ) -> SessionResponse:
     """
     Build a :class:`SessionResponse` from store-side entities.
@@ -4057,6 +4073,8 @@ def _build_session_response(
         e.g. ``"claude-sdk"``; resolved here from the agent spec otherwise.
     :param agent: The bound agent row when the caller already read it, so the
         harness resolution does not read it again.
+    :param agent_template_id: Preloaded template id, or ``None`` if no template
+        was found. When omitted, look up the template here.
     :returns: The :class:`SessionResponse` for the API.
     :raises OmnigentError: If ``conv.agent_id`` is ``None``.
     """
@@ -4189,16 +4207,12 @@ def _build_session_response(
     entry_binding = decode_permission_entry_label(conv.labels.get(PERMISSION_ENTRY_LABEL_KEY))
     permission_entry = entry_binding["tier"] if entry_binding is not None else None
 
+    if isinstance(agent_template_id, _UnresolvedSnapshotField):
+        agent_template_id = _session_agent_template_id(agent_store, conv.agent_id)
     return SessionResponse(
         id=conv.id,
         agent_id=conv.agent_id,
-        agent_template_id=(
-            getattr(agent_store, "get_template_ids", lambda _ids: {})([conv.agent_id]).get(
-                conv.agent_id
-            )
-            if agent_store is not None and conv.agent_id is not None
-            else None
-        ),
+        agent_template_id=agent_template_id,
         agent_name=agent_name,
         status=status,
         blocked_on=_blocked_on_for(conv.id, conv.blocked_on),
@@ -24950,6 +24964,11 @@ async def _get_session_snapshot(
     allow_host_fill: bool = True,
     agent: Agent | None = None,
     harness: str | _UnresolvedHarness | None = _UNRESOLVED_HARNESS,
+    *,
+    agent_template_id: str | _UnresolvedSnapshotField | None = _UNRESOLVED_SNAPSHOT_FIELD,
+    cold_after_settings: KeepWarmSettings | _UnresolvedSnapshotField | None = (
+        _UNRESOLVED_SNAPSHOT_FIELD
+    ),
 ) -> SessionResponse:
     """
     Read a full session snapshot from the store.
@@ -25003,6 +25022,9 @@ async def _get_session_snapshot(
     :param agent: The already-fetched bound agent row to reuse, skipping the
         ``agent_store.get`` read here and in the harness resolutions below.
         ``None`` reads it here as before.
+    :param agent_template_id: Preloaded template id, including ``None`` when absent.
+    :param cold_after_settings: Preloaded owner settings, including ``None`` for
+        the per-family rule. When omitted, use the sweeper if available.
     :returns: The fully populated :class:`SessionResponse`.
     :raises OmnigentError: 404 if no session exists, 500 if the
         underlying conversation has no agent binding
@@ -25356,18 +25378,25 @@ async def _get_session_snapshot(
         if status == "running" and _session_status_cache.get(session_id) == "waiting"
         else None
     )
-    # The sweeper owns the per-agent cold-after read (owner resolution +
-    # preferences). Without one — focused tests, or a request-free caller —
-    # the response keeps the per-family rule.
     cold_after_s: int | None = None
-    if request is not None:
-        sweeper = getattr(request.app.state, "child_keep_warm", None)
-        if sweeper is not None:
-            cold_after_s = await asyncio.to_thread(
-                sweeper.cold_after_for,
-                conv,
-                getattr(request.app.state, "user_preferences_store", None),
-            )
+    if isinstance(cold_after_settings, _UnresolvedSnapshotField):
+        if request is not None:
+            sweeper = getattr(request.app.state, "child_keep_warm", None)
+            if sweeper is not None:
+                cold_after_s = await asyncio.to_thread(
+                    sweeper.cold_after_for,
+                    conv,
+                    getattr(request.app.state, "user_preferences_store", None),
+                )
+    elif cold_after_settings is not None:
+        # Bundle resolution may need the agent row recovered by the retry above.
+        cold_after_by_session = await asyncio.to_thread(
+            ChildKeepWarmSweeper.cold_after_from_settings,
+            [conv],
+            {conv.id: cold_after_settings},
+            agents_by_id={agent.id: agent} if agent is not None else {},
+        )
+        cold_after_s = cold_after_by_session.get(conv.id)
     response = await asyncio.to_thread(
         _build_session_response,
         conv,
@@ -25391,6 +25420,7 @@ async def _get_session_snapshot(
         viewer_id=viewer_id,
         agent_store=agent_store,
         agent_cache=agent_cache,
+        agent_template_id=agent_template_id,
         conv_store=conv_store,
         cold_after_s=cold_after_s,
         harness=harness,

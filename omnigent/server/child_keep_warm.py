@@ -49,8 +49,8 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple
 
-from omnigent.db.utils import now_epoch
-from omnigent.entities import Conversation
+from omnigent.db.utils import now_epoch, rollback_shared_reads
+from omnigent.entities import Agent, Conversation
 from omnigent.harness_plugins import harness_capabilities
 from omnigent.native.native_coding_agents import public_agent_name
 from omnigent.runtime.pending_elicitations import snapshot_for
@@ -1435,31 +1435,50 @@ class ChildKeepWarmSweeper:
         :returns: Map from conversation id to the selected row's ``cold_after_s``
             (``0`` = never cold), or ``None``.
         """
-        by_session: dict[str, int | None] = {}
+        settings_by_session = self.read_cold_after_settings(convs, preferences_store)
+        return self.cold_after_from_settings(convs, settings_by_session)
+
+    def read_cold_after_settings(
+        self, convs: list[Conversation], preferences_store: Any
+    ) -> dict[str, KeepWarmSettings | None]:
+        """Read inherited owner settings without loading any agent bundles."""
         try:
             owner_by_session = collab_owners_for(
                 convs, self._conversation_store, self._permission_store
             )
         except Exception:
+            rollback_shared_reads()
             _logger.warning("Keep-warm cold-after owner batch failed", exc_info=True)
             return {conv.id: None for conv in convs}
         settings_by_owner: dict[str, KeepWarmSettings | None] = {}
-        harness_cache: dict[str, str | None] = {}
-        bundles: dict[str, Any | None] = {}
-        for conv in convs:
-            owner = owner_by_session.get(conv.id)
-            if owner is None:
-                by_session[conv.id] = None
-                continue
-            if owner not in settings_by_owner:
+        for owner in dict.fromkeys(owner_by_session.values()):
+            if owner is not None:
                 try:
                     settings_by_owner[owner] = read_keep_warm_settings(preferences_store, owner)
                 except Exception:
+                    rollback_shared_reads()
                     _logger.warning(
                         "Keep-warm cold-after settings read failed for %s", owner, exc_info=True
                     )
                     settings_by_owner[owner] = None
-            settings = settings_by_owner[owner]
+        return {
+            sid: settings_by_owner.get(owner) if owner is not None else None
+            for sid, owner in owner_by_session.items()
+        }
+
+    @staticmethod
+    def cold_after_from_settings(
+        convs: list[Conversation],
+        settings_by_session: Mapping[str, KeepWarmSettings | None],
+        *,
+        agents_by_id: Mapping[str, Agent] | None = None,
+    ) -> dict[str, int | None]:
+        """Resolve cold-after settings outside the read scope, where bundles may load."""
+        by_session: dict[str, int | None] = {}
+        harness_cache: dict[str, str | None] = {}
+        bundles: dict[str, Any | None] = {}
+        for conv in convs:
+            settings = settings_by_session.get(conv.id)
             if settings is None:
                 by_session[conv.id] = None
                 continue
@@ -1486,7 +1505,9 @@ class ChildKeepWarmSweeper:
                 by_session[conv.id] = settings.default.cold_after_s
                 continue
             try:
-                harness = harness_for_session(conv, harness_cache, bundles=bundles)
+                harness = harness_for_session(
+                    conv, harness_cache, bundles=bundles, agents_by_id=agents_by_id
+                )
             except Exception:
                 _logger.warning("Keep-warm harness read failed for %s", conv.id, exc_info=True)
                 harness = None
