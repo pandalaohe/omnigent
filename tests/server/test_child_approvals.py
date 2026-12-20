@@ -1363,7 +1363,14 @@ async def test_runner_owned_select_answer_through_tool(tree, monkeypatch, decisi
         transport=httpx.MockTransport(receive), base_url="http://runner"
     ) as runner:
         monkeypatch.setattr(helpers, "_get_runner_client", AsyncMock(return_value=runner))
-        await _publish(tree, to_elicitation_params(request))
+        event = await _publish(tree, to_elicitation_params(request))
+        # Offer dispatch and the parent mirror run independently.
+        await poll_until_async(
+            lambda: pending_elicitations.lookup(
+                event["elicitation_id"], conversation_id=tree.root_id
+            ),
+            timeout_s=5,
+        )
         assert pending_elicitations.count_for(tree.child_id) == 1
         assert pending_elicitations.display_count(tree.child_id, 1) == 0
         assert pending_elicitations.display_count(tree.root_id, 1) == 0
