@@ -19,7 +19,6 @@ from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.entities import USER_SESSION_TITLE_MAX_CHARS, MessageData, NewConversationItem
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY, managed_repo_labels
-from omnigent.server.routes.sessions import routes_core
 from omnigent.stores.conversation_store import (
     FORK_CARRY_HISTORY_LABEL_KEY,
 )
@@ -125,16 +124,6 @@ async def test_rewind_continues_on_a_truncated_fork_of_the_same_placement(
         return list_files(self, session_id, *args, **kwargs)
 
     monkeypatch.setattr(SqlAlchemyFileStore, "list", record_listing)
-    history_checks: list[str] = []
-    check_history = routes_core._require_attachment_compatible_history
-
-    def record_history_check(session_id: str, *args: Any, **kwargs: Any) -> Any:
-        history_checks.append(session_id)
-        return check_history(session_id, *args, **kwargs)
-
-    monkeypatch.setattr(
-        routes_core, "_require_attachment_compatible_history", record_history_check
-    )
 
     resp = await client.post(
         f"/v1/sessions/{source_id}/rewind", json={"item_id": items[item_index]}
@@ -147,7 +136,7 @@ async def test_rewind_continues_on_a_truncated_fork_of_the_same_placement(
     assert (resp.json()["attachments"], new_id in listed_files) == ([], False)
     # /rewind frees no live client first, so the fork's checks run only once,
     # with no preflight pass before it.
-    assert history_checks == [source_id]
+    assert listed_files == [source_id]
     assert message_texts(store, new_id) == kept
     fork = store.get_conversation(new_id)
     assert fork is not None
@@ -279,31 +268,19 @@ async def test_rewind_gives_the_fork_a_fresh_claude_session_id(
     assert source.terminal_launch_args == [*leading, *flags]
 
 
-@pytest.mark.parametrize(
-    ("harness", "rewound_to", "status"),
-    [
-        ("override:claude-native", "the_attachment_prompt", 200),
-        ("override:claude-native", "a_later_prompt", 200),
-        ("claude-sdk", "the_attachment_prompt", 200),
-        ("claude-sdk", "a_later_prompt", 400),
-    ],
-)
-async def test_rewind_checks_kept_filesystem_attachments_against_the_session_harness(
+@pytest.mark.parametrize("harness", ["override:claude-native", "claude-sdk"])
+@pytest.mark.parametrize("rewound_to", ["the_attachment_prompt", "a_later_prompt"])
+@pytest.mark.parametrize("denied", [False, True], ids=["allowed", "denied"])
+async def test_rewind_applies_deployment_policy_to_copied_files(
     client: httpx.AsyncClient,
     db_uri: str,
     live_runner: LiveRunner,
     monkeypatch: pytest.MonkeyPatch,
     harness: str,
     rewound_to: str,
-    status: int,
+    denied: bool,
 ) -> None:
-    """Only kept files a native harness must open are checked, against the session's harness.
-
-    The agent declares a non-native harness. Rewinding to the prompt that
-    attached the file keeps none of it, so any harness passes. Rewinding past
-    it keeps the file: a session overridden to Claude Code native can open it,
-    an SDK session cannot.
-    """
+    """Both harnesses copy files by path, including files from the rewound prompt."""
     store = SqlAlchemyConversationStore(db_uri)
     source_id = await create_placed_session(client, store, turns=0)
     if harness.startswith("override:"):
@@ -311,9 +288,8 @@ async def test_rewind_checks_kept_filesystem_attachments_against_the_session_har
     else:
         resolve_harness_as(monkeypatch, harness)
     # Recorded directly: the test host predates uploading such files.
-    report = SqlAlchemyFileStore(db_uri).create(
-        filename="report.xlsx", bytes=16, session_id=source_id
-    )
+    files = SqlAlchemyFileStore(db_uri)
+    report = files.create(filename="report.xlsx", bytes=16, session_id=source_id)
     for turn, extra in ((1, [{"type": "input_file", "file_id": report.id}]), (2, [])):
         store.append(
             source_id,
@@ -339,15 +315,27 @@ async def test_rewind_checks_kept_filesystem_attachments_against_the_session_har
         )
     items = item_ids(store, source_id)
     item_index = 0 if rewound_to == "the_attachment_prompt" else 2
+    if denied:
+        monkeypatch.setattr(
+            "omnigent.server.server_config.load_server_config",
+            lambda: {"filesystem_attachment_denied_extensions": ["xlsx"]},
+        )
+    before = len((await client.get("/v1/sessions")).json()["data"]) if denied else None
 
     resp = await client.post(
         f"/v1/sessions/{source_id}/rewind", json={"item_id": items[item_index]}
     )
 
-    assert resp.status_code == status, resp.text
-    if status != 200:
-        assert "report.xlsx" in resp.text
+    if denied:
+        assert resp.status_code == 415, resp.text
+        assert ".xlsx" in resp.text and "not accepted" in resp.text
+        assert len((await client.get("/v1/sessions")).json()["data"]) == before
+        assert live_runner.superseded == []
         return
+    assert resp.status_code == 200, resp.text
+    [copied] = files.list(resp.json()["session_id"]).data
+    assert copied.filename == "report.xlsx"
+    assert copied.id != report.id
     kept = [] if rewound_to == "the_attachment_prompt" else ["Q1", "A1"]
     assert [
         part["text"]
