@@ -521,7 +521,11 @@ async def test_fire_member_snapshot_uses_the_tasks_project_chain(
             json={
                 "name": "P",
                 "config": {
-                    "calling_defaults": {_HOST_ID: {"harnesses": {"codex": {"effort": "xhigh"}}}}
+                    "calling_defaults": {
+                        _HOST_ID: {
+                            "harnesses": {"codex": {"effort": "xhigh", "harness_wide": ["effort"]}}
+                        }
+                    }
                 },
             },
             headers=_headers(),

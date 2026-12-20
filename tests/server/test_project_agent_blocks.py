@@ -378,18 +378,29 @@ async def test_patch_project_validation_d5_d1_and_agent_tool_guard(rework_app: F
 
 
 @pytest.mark.asyncio
-async def test_settings_get_single_row_and_put_rejects_other_harness_and_d5(
+async def test_settings_lists_configured_harnesses_and_rejects_blocked_default(
     rework_app: FastAPI,
 ) -> None:
-    """Scenarios 12 & 13: GET single row; PUT rejects other harness or host without default."""
+    """Harness defaults are independent of the default agent. D5 still protects that agent."""
+    # Codex SDK is configured but has neither a catalog nor a saved row.
+    rework_app.state.host_store.update_harness_readiness(
+        _HOST_A, {"claude-native": True, "codex": True, "codex-native": True}
+    )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=rework_app), base_url="http://test"
     ) as client:
         project_id = await _make_project(client)
         url = f"/v1/projects/{project_id}/settings"
 
-        # Scenario 13b: host with no default rejects any host.harnesses key
-        rev0 = (await client.get(url)).json()["revision"]
+        initial = await client.get(url, params={"host_id": _HOST_A})
+        assert initial.status_code == 200
+        assert [row["harness"] for row in initial.json()["rows"]] == [
+            "claude-native",
+            "codex",
+            "codex-native",
+        ]
+        assert all(row["effective"]["agent_id"] is None for row in initial.json()["rows"])
+        rev0 = initial.json()["revision"]
         r13_none = await client.put(
             url,
             json={
@@ -400,7 +411,11 @@ async def test_settings_get_single_row_and_put_rejects_other_harness_and_d5(
                 },
             },
         )
-        assert r13_none.status_code == 400
+        assert r13_none.status_code == 200, r13_none.text
+        scoped = {"model": "gpt-6-sol", "harness_wide": ["model"]}
+        assert r13_none.json()["config"]["calling_defaults"][_HOST_A] == {
+            "harnesses": {"codex-native": scoped}
+        }
 
         # Seed default Claude Code + stale codex-native row
         assert (
@@ -422,15 +437,22 @@ async def test_settings_get_single_row_and_put_rejects_other_harness_and_d5(
             )
         ).status_code == 200
 
-        # Scenario 12: GET /settings with harness=codex-native returns no row
+        # The saved non-default row is visible but its unscoped model is dormant.
         r12_get = await client.get(url, params={"host_id": _HOST_A, "harness": "codex-native"})
         assert r12_get.status_code == 200
-        assert r12_get.json()["rows"] == []
+        (codex,) = r12_get.json()["rows"]
+        assert codex["harness"] == "codex-native"
+        assert codex["saved"] == {"model": "gpt-6-sol"}
+        assert codex["sources"]["model"] == "none"
 
         r12_claude = await client.get(url, params={"host_id": _HOST_A})
-        assert [row["harness"] for row in r12_claude.json()["rows"]] == ["claude-native"]
+        assert [row["harness"] for row in r12_claude.json()["rows"]] == [
+            "claude-native",
+            "codex",
+            "codex-native",
+        ]
 
-        # Scenario 13a: PUT /settings with codex-native while default is Claude Code → 400
+        # Saving the same value explicitly gives it harness-wide scope.
         rev1 = r12_claude.json()["revision"]
         r13_other = await client.put(
             url,
@@ -442,7 +464,14 @@ async def test_settings_get_single_row_and_put_rejects_other_harness_and_d5(
                 },
             },
         )
-        assert r13_other.status_code == 400
+        assert r13_other.status_code == 200, r13_other.text
+        saved = r13_other.json()["config"]["calling_defaults"][_HOST_A]
+        assert saved["agent_id"] == AGENT_CLAUDE
+        assert saved["harnesses"]["codex-native"] == scoped
+        current = await client.get(url, params={"host_id": _HOST_A, "harness": "codex-native"})
+        (codex,) = current.json()["rows"]
+        assert codex["effective"]["model"] == "gpt-6-sol"
+        assert codex["sources"]["model"] == "project_host"
 
         # D5 on PUT /settings: setting host default agent to a blocked agent → 400
         assert (
@@ -465,6 +494,7 @@ async def test_settings_get_single_row_and_put_rejects_other_harness_and_d5(
             },
         )
         assert r13_d5.status_code == 400
+        assert "cannot be blocked" in r13_d5.text
 
 
 @pytest.mark.asyncio

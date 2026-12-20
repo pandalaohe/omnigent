@@ -411,10 +411,16 @@ async def test_missing_default_row_keeps_model_null(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scope,expected_effort", [(["effort", "model"], "xhigh"), (["model"], None)]
+)
 async def test_member_chain_keeps_saved_model_and_fills_unset_effort(
-    member_server: _MemberServer, monkeypatch: pytest.MonkeyPatch
+    member_server: _MemberServer,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: list[str],
+    expected_effort: str | None,
 ) -> None:
-    """Scenario 14: the member's saved model wins; the project chain fills effort."""
+    """A saved model wins. Only a harness-wide effort fills the member's unset effort."""
     _arm_host(member_server.hosts)
     _stub_catalog(monkeypatch)
     project = member_server.projects.create(
@@ -424,7 +430,13 @@ async def test_member_chain_keeps_saved_model_and_fills_unset_effort(
         config={
             "calling_defaults": {
                 _HOST_ID: {
-                    "harnesses": {"claude-sdk": {"model": "chain-model", "effort": "xhigh"}}
+                    "harnesses": {
+                        "claude-sdk": {
+                            "model": "chain-model",
+                            "effort": "xhigh",
+                            "harness_wide": scope,
+                        }
+                    }
                 }
             }
         },
@@ -441,17 +453,23 @@ async def test_member_chain_keeps_saved_model_and_fills_unset_effort(
     )
 
     assert entries["researcher"]["model"] == "worker-model"
-    assert entries["researcher"]["effort"] == "xhigh"
+    assert entries["researcher"]["effort"] == expected_effort
     # No chain entry for the lead's harness, so its saved values stay.
     assert entries["custom-reviewer"]["model"] == "lead-model"
     assert entries["custom-reviewer"]["effort"] == "high"
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scope,expected_model", [({"harness_wide": ["model"]}, "chain-model"), ({}, "claude-opus-4-8")]
+)
 async def test_chain_model_precedes_the_catalog_is_default_row(
-    member_server: _MemberServer, monkeypatch: pytest.MonkeyPatch
+    member_server: _MemberServer,
+    monkeypatch: pytest.MonkeyPatch,
+    scope: dict[str, list[str]],
+    expected_model: str,
 ) -> None:
-    """A ``default`` member model takes the chain's model before the catalog row."""
+    """A harness-wide model precedes the catalog default. An unscoped row stays dormant."""
     _arm_host(member_server.hosts)
     _stub_catalog(monkeypatch)
     project = member_server.projects.create(
@@ -459,7 +477,9 @@ async def test_chain_model_precedes_the_catalog_is_default_row(
         "Chain project",
         _USER,
         config={
-            "calling_defaults": {_HOST_ID: {"harnesses": {"claude-sdk": {"model": "chain-model"}}}}
+            "calling_defaults": {
+                _HOST_ID: {"harnesses": {"claude-sdk": {"model": "chain-model", **scope}}}
+            }
         },
     )
 
@@ -473,7 +493,7 @@ async def test_chain_model_precedes_the_catalog_is_default_row(
         },
     )
 
-    assert entries["researcher"]["model"] == "chain-model"
+    assert entries["researcher"]["model"] == expected_model
 
 
 @pytest.mark.asyncio
