@@ -10,7 +10,7 @@ import logging
 import os
 import sys
 import threading
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -1431,6 +1431,8 @@ async def test_codex_config_read_preserves_unrelated_errors() -> None:
         "cold-start",
         "slow-cleanup",
         "cleanup-error",
+        "deadline-cleanup-error",
+        "delayed-return-cleanup-error",
         "startup-error-cleanup-error",
         "request-error-cleanup-error",
         "request-error-stop-timeout",
@@ -1512,6 +1514,57 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
     monkeypatch.setattr(app_server, "_wait_for_discovery_listener", ready)
     monkeypatch.setattr(app_server, "_stop_codex_model_discovery_process", stopped)
     monkeypatch.setattr(app_server, "CodexAppServerClient", lambda **kwargs: client)
+    publication = outcome in {
+        "cleanup-error",
+        "deadline-cleanup-error",
+        "delayed-return-cleanup-error",
+    }
+    if publication:
+        from omnigent.inner import codex_executor
+
+        # The stop error must preserve the probe result. Give only the subsequent
+        # optional write a logical schedule, independent of executor contention.
+        discover = app_server._discovery_app_server_client
+        replace_config = codex_executor.replace_config
+        elapsed = 0.0
+        budgets: list[float] = []
+        replacements: list[str] = []
+        required_config: bytes | None = None
+
+        def timed_replace(*args: object, **kwargs: object) -> None:
+            nonlocal elapsed
+            elapsed = 0.100 if outcome == "deadline-cleanup-error" else 0.099
+            try:
+                replace_config(*args, **kwargs)
+            except TimeoutError:
+                replacements.append("refused")
+                raise
+            replacements.append("published")
+
+        async def wait_for_write(write: Awaitable[list[str]], timeout: float) -> list[str]:
+            nonlocal elapsed
+            budgets.append(timeout)
+            # Await the real to_thread worker, including its lock and file cleanup.
+            result = await write
+            if outcome == "delayed-return-cleanup-error":
+                elapsed = 0.101
+            if elapsed >= timeout:
+                raise TimeoutError
+            return result
+
+        @asynccontextmanager
+        async def discover_then_schedule(**kwargs: object) -> AsyncIterator[CodexAppServerClient]:
+            nonlocal required_config
+            async with discover(**kwargs) as connected:
+                yield connected
+            required_config = (home / "config.toml").read_bytes()
+            scheduler = SimpleNamespace(**vars(asyncio))
+            scheduler.wait_for = wait_for_write
+            monkeypatch.setattr(app_server, "asyncio", scheduler)
+            monkeypatch.setattr(app_server, "time", SimpleNamespace(monotonic=lambda: elapsed))
+            monkeypatch.setattr(codex_executor, "replace_config", timed_replace)
+
+        monkeypatch.setattr(app_server, "_discovery_app_server_client", discover_then_schedule)
     overrides = [
         'model_provider="local"',
         'model_providers.local={name="Local",base_url="https://other.test",'
@@ -1548,7 +1601,16 @@ async def test_provider_attribution_uses_effective_codex_config_and_cleans_up(
     text = (home / "config.toml").read_text()
     providers = tomllib.loads(text)["model_providers"]
     assert providers["local"]["auth"] == {"command": "local-secret-helper"}
-    if not (
+    if publication:
+        assert budgets == [0.1]
+        assert replacements == ["refused" if outcome == "deadline-cleanup-error" else "published"]
+        assert ("config write failed (TimeoutError)" in caplog.text) == (
+            outcome != "cleanup-error"
+        )
+    if outcome == "deadline-cleanup-error":
+        assert (home / "config.toml").read_bytes() == required_config
+        assert "Inherited.Provider" not in providers
+    elif not (
         cancelled or startup_failure or request_failure or outcome in {"unsupported", "timeout"}
     ):
         assert providers["Inherited.Provider"]["http_headers"] == {
