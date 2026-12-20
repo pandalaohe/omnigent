@@ -531,6 +531,8 @@ async def test_automations_v2_rejects_invalid_scheduler_config_at_app_creation(
 async def test_legacy_startup_retries_without_skipping_cursor_reset(
     runtime_init, db_uri, tmp_path, monkeypatch, failure, config_source
 ):
+    import threading
+
     from tests._helpers.polling import poll_until_async
 
     monkeypatch.setenv("OMNIGENT_FEATURES", "-automations_v2")
@@ -550,6 +552,18 @@ async def test_legacy_startup_retries_without_skipping_cursor_reset(
         return original()
 
     monkeypatch.setattr(store, failure, unavailable_once)
+    reset_cursors = store.reset_dispatch_cursors
+    release_retry = threading.Event()
+    retry_wait_timed_out = threading.Event()
+
+    def reset_after_lifespan_check():
+        # Legacy startup publishes the scheduler after reset, before loading tasks.
+        if attempts > 0 and not release_retry.wait(10):
+            retry_wait_timed_out.set()
+            raise TimeoutError("Lifespan did not release the retry")
+        return reset_cursors()
+
+    monkeypatch.setattr(store, "reset_dispatch_cursors", reset_after_lifespan_check)
     app = _build_app(
         db_uri,
         tmp_path,
@@ -567,7 +581,11 @@ async def test_legacy_startup_retries_without_skipping_cursor_reset(
         ),
     )
     async with app.router.lifespan_context(app):
-        assert app.state.scheduled_task_scheduler is None
+        try:
+            assert attempts == 1
+            assert app.state.scheduled_task_scheduler is None
+        finally:
+            release_retry.set()
         await poll_until_async(
             lambda: (
                 app.state.scheduled_task_scheduler is not None
@@ -575,6 +593,7 @@ async def test_legacy_startup_retries_without_skipping_cursor_reset(
             ),
             timeout_s=10,
         )
+        assert not retry_wait_timed_out.is_set(), "Lifespan did not release the retry in time"
         scheduler = app.state.scheduled_task_scheduler
         assert scheduler.is_started
         assert scheduler.job_count == 1

@@ -1975,7 +1975,9 @@ async def test_rpc_reader_captures_warm_usage_before_and_during_close(
     from omnigent.usage_export.runtime import outbox
 
     monkeypatch.setenv("OMNIGENT_USAGE_EXPORT_CAPTURE", "1")
-    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "runtime"))
+    # Keep the cached outbox distinct even when pytest reuses a temporary path.
+    runtime_dir = "runtime-close" if emit_on_close else "runtime-before"
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / runtime_dir))
     marker = tmp_path / "emitted"
     entries = [
         {
