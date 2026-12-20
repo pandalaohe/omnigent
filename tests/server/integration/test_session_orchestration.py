@@ -1258,7 +1258,11 @@ async def test_launches_from_a_run_tree_are_shared_with_the_automation_grantees(
             direct = await auth_client.post(
                 "/v1/sessions",
                 headers={**auth_client.headers, ORCHESTRATION_SOURCE_HEADER: launcher},
-                json={"agent_id": source["agent_id"], "host_type": "managed"},
+                json={
+                    "agent_id": source["agent_id"],
+                    "host_type": "managed",
+                    "reasoning_effort": "high",
+                },
             )
             assert direct.status_code == 201, direct.text
             result = {"conversation_id": direct.json()["id"]}
@@ -1284,7 +1288,11 @@ async def test_launches_from_a_run_tree_are_shared_with_the_automation_grantees(
         if depth == 1:
             response = await auth_client.post(
                 "/v1/sessions",
-                json={"agent_id": source["agent_id"], "parent_session_id": worker.id},
+                json={
+                    "agent_id": source["agent_id"],
+                    "parent_session_id": worker.id,
+                    "reasoning_effort": "high",
+                },
             )
             assert response.status_code == 201, response.text
             launcher = response.json()["id"]
@@ -1292,11 +1300,14 @@ async def test_launches_from_a_run_tree_are_shared_with_the_automation_grantees(
     for value in (task.id, ""):
         labels = {SCHEDULED_TASK_LAUNCH_LABEL_KEY: value}
         response = await auth_client.post(
-            "/v1/sessions", json={"agent_id": source["agent_id"], "labels": labels}
+            "/v1/sessions",
+            json={"agent_id": source["agent_id"], "labels": labels, "reasoning_effort": "high"},
         )
         assert response.status_code == 400, response.text
+        assert SCHEDULED_TASK_LAUNCH_LABEL_KEY in response.text
         response = await auth_client.patch(f"/v1/sessions/{worker.id}", json={"labels": labels})
         assert response.status_code == 400, response.text
+        assert SCHEDULED_TASK_LAUNCH_LABEL_KEY in response.text
     assert conversations.get_conversation(worker.id).labels[SCHEDULED_TASK_LAUNCH_LABEL_KEY] == (
         task.id
     )
@@ -2320,7 +2331,7 @@ async def test_custom_native_parent_passes_on_its_mode(auth_client, peers, db_ur
     result = json.loads(
         await execute_tool(
             tool_name="sys_session_create",
-            arguments=json.dumps({"agent_id": worker_agent_id}),
+            arguments=json.dumps({"agent_id": worker_agent_id, "reasoning_effort": "high"}),
             server_client=auth_client,
             conversation_id=parent_id,
         )
