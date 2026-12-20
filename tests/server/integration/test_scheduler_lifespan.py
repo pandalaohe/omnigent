@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from contextvars import copy_context
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -654,14 +655,16 @@ async def test_legacy_startup_database_work_leaves_event_loop_responsive(
     monkeypatch.setattr(store, operation, blocked)
     app = _build_app(db_uri, tmp_path, scheduled_task_store=store)
     lifespan = app.router.lifespan_context(app)
-    startup = asyncio.create_task(lifespan.__aenter__())
+    # Lifespan teardown resets ContextVar tokens created during startup.
+    context = copy_context()
+    startup = asyncio.create_task(lifespan.__aenter__(), context=context)
     try:
         await asyncio.wait_for(entered.wait(), 10)
         assert not startup.done()
     finally:
         release.set()
         await startup
-        await lifespan.__aexit__(None, None, None)
+        await asyncio.create_task(lifespan.__aexit__(None, None, None), context=context)
 
 
 @pytest.mark.parametrize("reset_fails", [False, True])
@@ -705,14 +708,15 @@ async def test_shutdown_waits_for_cursor_reset_without_starting_timers(
         scheduler_config=ScheduledTaskSchedulerConfig(startup_retry_seconds=0.01),
     )
     lifespan = app.router.lifespan_context(app)
-    await lifespan.__aenter__()
+    context = copy_context()
+    await asyncio.create_task(lifespan.__aenter__(), context=context)
     shutdown = None
     try:
         await asyncio.wait_for(entered.wait(), 10)
         retry = next(
             t for t in asyncio.all_tasks() if t.get_name() == "scheduled-task-startup-retry"
         )
-        shutdown = asyncio.create_task(lifespan.__aexit__(None, None, None))
+        shutdown = asyncio.create_task(lifespan.__aexit__(None, None, None), context=context)
         await poll_until_async(lambda: retry.cancelling(), timeout_s=10)
         assert not shutdown.done()
         assert not finished.is_set()
@@ -721,7 +725,7 @@ async def test_shutdown_waits_for_cursor_reset_without_starting_timers(
         if shutdown is not None:
             await shutdown
         else:
-            await lifespan.__aexit__(None, None, None)
+            await asyncio.create_task(lifespan.__aexit__(None, None, None), context=context)
     assert finished.is_set()
     assert retry.done()
     load_tasks.assert_not_called()
@@ -828,7 +832,8 @@ async def test_shutdown_during_legacy_read_does_not_wait_or_arm_late_timers(
         scheduler_config=ScheduledTaskSchedulerConfig(startup_retry_seconds=0.01),
     )
     lifespan = app.router.lifespan_context(app)
-    await lifespan.__aenter__()
+    context = copy_context()
+    await asyncio.create_task(lifespan.__aenter__(), context=context)
     shutdown = None
     try:
         await asyncio.wait_for(entered.wait(), 10)
@@ -838,7 +843,7 @@ async def test_shutdown_during_legacy_read_does_not_wait_or_arm_late_timers(
             for task in asyncio.all_tasks()
             if task.get_name() == "scheduled-task-startup-retry"
         )
-        shutdown = asyncio.create_task(lifespan.__aexit__(None, None, None))
+        shutdown = asyncio.create_task(lifespan.__aexit__(None, None, None), context=context)
         await asyncio.wait_for(asyncio.shield(shutdown), 5)
         assert retry.cancelled()
         assert not finished.is_set()
@@ -849,7 +854,7 @@ async def test_shutdown_during_legacy_read_does_not_wait_or_arm_late_timers(
         if shutdown is not None:
             await shutdown
         else:
-            await lifespan.__aexit__(None, None, None)
+            await asyncio.create_task(lifespan.__aexit__(None, None, None), context=context)
     await asyncio.wait_for(finished.wait(), 10)
     assert not scheduler.is_started
     assert scheduler.job_count == 0
