@@ -6,6 +6,7 @@ import contextlib
 import logging
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 from omnigent.host.frames import HostCloneRepositoryFrame, HostCloneRepositoryResultFrame
@@ -53,7 +54,11 @@ def clone_repository(frame: HostCloneRepositoryFrame) -> HostCloneRepositoryResu
         )
 
     command = [
-        "git",
+        sys.executable,
+        "-I",
+        "-m",
+        "omnigent.git_commands",
+        "--",
         "clone",
         *GitCloneOptions(single_branch=False).clone_args(frame.branch),
         "--",
@@ -89,7 +94,8 @@ def clone_repository(frame: HostCloneRepositoryFrame) -> HostCloneRepositoryResu
         returncode = -1
 
     if returncode == 0:
-        _logger.info("Cloned %s into %s", frame.url, destination)
+        # The URL may carry a credential in its path, so only the destination is logged.
+        _logger.info("Cloned a repository into %s", destination)
         return HostCloneRepositoryResultFrame(
             request_id=frame.request_id, status="ok", path=str(destination)
         )
