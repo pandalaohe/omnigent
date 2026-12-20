@@ -613,26 +613,30 @@ async def test_idle_release_keeps_agy_native_oauth(tmp_path, monkeypatch) -> Non
     assert native_oauth.exists()
 
 
+@pytest.mark.parametrize("past_cutoff_s", [0, 86400], ids=["at-cutoff", "day-after"])
 @pytest.mark.parametrize(
-    "family,history_path,label_key",
+    "family,history_path,label_key,retention_days",
     [
         (
             "codex",
             "codex-home/sessions/2026/11/02/rollout-test-thread.jsonl",
             "omnigent.codex_native.bridge_id",
+            30,
         ),
-        ("pi", "sessions/session.jsonl", None),
+        ("pi", "sessions/session.jsonl", None, 30),
         (
             "antigravity",
             "agy-home/.gemini/antigravity/conversations/session.pb",
             "omnigent.antigravity_native.bridge_id",
+            70,
         ),
         (
             "opencode",
             "xdg-data/opencode/opencode.db",
             "omnigent.opencode_native.bridge_id",
+            30,
         ),
-        ("hermes", "hermes_home/state.db", None),
+        ("hermes", "hermes_home/state.db", None, 70),
     ],
 )
 async def test_idle_release_history_still_expires_or_deletes(
@@ -641,6 +645,8 @@ async def test_idle_release_history_still_expires_or_deletes(
     family: str,
     history_path: str,
     label_key: str | None,
+    retention_days: int,
+    past_cutoff_s: int,
 ) -> None:
     """Kept native histories retain their dead-owner TTL and explicit delete path."""
     from omnigent.native import native_bridge_common
@@ -680,17 +686,23 @@ async def test_idle_release_history_still_expires_or_deletes(
         assert not bridge.read_bridge_state(bridge_dir).helper_stop_pending
         assert bridge.read_active_child_turns(bridge_dir, strict=True) == {}
 
-    now = 2_000_000_000.0
+    last_activity = 2_000_000_000.0
+    expires_at = last_activity + retention_days * 86400
+    now = expires_at - 1
     monkeypatch.setattr(native_bridge_common.time, "time", lambda: now)
     for path in bridge_dir.rglob("*"):
         if path.is_file():
-            os.utime(path, (now - 69 * 86400, now - 69 * 86400))
+            os.utime(path, (last_activity, last_activity))
     monkeypatch.setattr("omnigent.inner.terminal._process_alive", lambda _pid: True)
     assert bridge.prune_orphaned_bridge_dirs() == 0
     monkeypatch.setattr("omnigent.inner.terminal._process_alive", lambda _pid: False)
     assert bridge.prune_orphaned_bridge_dirs() == 0
     assert history.read_text() == "native history"
-    monkeypatch.setattr(native_bridge_common.time, "time", lambda: now + 2 * 86400)
+    now = expires_at + past_cutoff_s
+    monkeypatch.setattr("omnigent.inner.terminal._process_alive", lambda _pid: True)
+    assert bridge.prune_orphaned_bridge_dirs() == 0
+    assert history.read_text() == "native history"
+    monkeypatch.setattr("omnigent.inner.terminal._process_alive", lambda _pid: False)
     assert bridge.prune_orphaned_bridge_dirs() == 1
     assert not bridge_dir.exists()
 
