@@ -45,6 +45,7 @@ from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxIte
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+from omnigent.tools import ToolManager
 from omnigent.tools.builtins.spaces import SPACE_TOOL_NAMES
 from tests.server.helpers import FakeSandboxLauncher
 
@@ -96,6 +97,12 @@ _GROUPS_RELEASED_RUNNERS_ACCEPT = {
 
 
 def test_bundle_opts_into_the_inbox_tools_only() -> None:
+    # Legacy readers reject this one extra key. Omitting it would expose the
+    # default-on task board to readers that already implement it.
+    raw_groups = yaml.safe_load(_BUNDLE.joinpath("config.yaml").read_text())["tool_groups"]
+    assert set(raw_groups) - _GROUPS_RELEASED_RUNNERS_ACCEPT == {"task_board"}
+    assert raw_groups["task_board"] is False
+
     spec = load(_BUNDLE)
 
     assert spec.name == PROACTIVE_AGENT_NAME
@@ -105,8 +112,14 @@ def test_bundle_opts_into_the_inbox_tools_only() -> None:
     # Spaces stay on as a group for older runners' sake; a policy denies their tools instead.
     assert groups.pop("spaces") is True
     assert not any(groups.values()), groups
-    raw = yaml.safe_load(_BUNDLE.joinpath("config.yaml").read_text())
-    assert set(raw["tool_groups"]) <= _GROUPS_RELEASED_RUNNERS_ACCEPT
+
+    manager = ToolManager(spec)
+    try:
+        registered = set(manager.get_tool_names())
+        assert {"sys_user_inbox_post", "sys_user_inbox_list"} <= registered
+        assert registered.isdisjoint({"sys_task", "sys_attention", "sys_schedule", "sys_digest"})
+    finally:
+        manager.shutdown()
 
 
 @pytest.mark.parametrize("tool", sorted(SPACE_TOOL_NAMES))
