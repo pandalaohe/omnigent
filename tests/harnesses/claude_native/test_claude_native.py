@@ -14409,6 +14409,7 @@ async def test_claude_launch_catalog_reads_the_store_then_probes_once(
 ) -> None:
     """The launch catalog is store-first; a miss probes once and persists."""
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(claude_native, "_read_claude_effort_settings", lambda config: {})
     calls: list[int] = []
 
     async def _fake_catalog(config: object) -> list[dict[str, object]]:
@@ -14419,7 +14420,10 @@ async def test_claude_launch_catalog_reads_the_store_then_probes_once(
     monkeypatch.setattr(claude_native, "claude_model_catalog", _fake_catalog)
     first = await claude_native.claude_launch_catalog(None)
     second = await claude_native.claude_launch_catalog(None)
-    assert first == second == [{"id": "sonnet", "model": "claude-sonnet-5", "isDefault": True}]
+    raw = await claude_native.claude_launch_catalog(None, include_efforts=False)
+    expected = {"id": "sonnet", "model": "claude-sonnet-5", "isDefault": True}
+    assert first == second == [{**expected, "defaultReasoningEffort": "high"}]
+    assert raw == [expected]
     assert len(calls) == 1, "the second read must come from the store, not a re-probe"
 
 
