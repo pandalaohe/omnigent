@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import io
 import tarfile
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -353,6 +355,7 @@ async def test_fire_launches_session_scoped_agent_from_saved_bundle(
         model_override="model-one",
         reasoning_effort="high",
         permission_mode="acceptEdits",
+        timezone="America/Los_Angeles",
     )
     dispatched: list[Any] = []
 
@@ -378,8 +381,10 @@ async def test_fire_launches_session_scoped_agent_from_saved_bundle(
         None,
     )
     on_fire = build_on_fire(deps, launch_dispatch=_dispatch)
-    await on_fire(0, task_id)
-    await _drain()
+    with patch("omnigent.server.scheduled.fire.time", wraps=time) as clock:
+        clock.time.return_value = 1_794_589_500.0  # 2026-11-13 17:05 UTC
+        await on_fire(0, task_id)
+        await _drain()
 
     assert len(dispatched) == 1
     conv = dispatched[0]
@@ -399,7 +404,7 @@ async def test_fire_launches_session_scoped_agent_from_saved_bundle(
     assert session.terminal_launch_args == ["--permission-mode", "acceptEdits"]
     assert session.host_id == _HOST_ID
     assert session.workspace == "/repo"
-    assert session.title == "library nightly"
+    assert session.title == "library nightly (2026-11-13 09:05)"
 
     runs, _ = library_server.tasks.list_runs(task_id)
     assert [run.status for run in runs] == ["running"]
