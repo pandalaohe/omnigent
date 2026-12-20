@@ -2427,6 +2427,95 @@ async def test_unconfirmed_native_submission_stops_holding_later_inputs(
     assert conv is not None and woken == [conv.host_id]
 
 
+@pytest.mark.parametrize(
+    ("race", "attempts"),
+    [
+        ("ready", ["pending", "ready"]),
+        ("cancelled", ["pending"]),
+        ("unchanged", ["pending"]),
+        ("archived", ["pending"]),
+        ("already_ready", ["ready"]),
+        ("no_deadline", [None]),
+        ("new_deadline", ["pending", "ready"]),
+        ("stop_on_retry", ["pending", "ready"]),
+    ],
+)
+async def test_receipt_expiry_rechecks_only_the_ready_advance(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, race: str, attempts: list[str | None]
+) -> None:
+    env = startup_env
+    store = env.conv_store
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    entry = _bind(env, session_id)
+    pending_id = pending_inputs.record(
+        session_id, [{"type": "input_text", "text": _TEXT}], stable_id=entry.id
+    )
+    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0.0)
+    context = StartupInputContext(env.app, Headers(), entry.created_by, entry.id)
+    assert await context.claim(store, session_id, wait_for_receipt=True)
+    deadline = context.receipt_deadline
+    assert deadline is not None
+    transition = store.transition_pending_input
+    labels: list[str | None] = []
+    if race == "already_ready":
+        store.set_labels(session_id, {STARTUP_LABEL: "ready"})
+
+    def race_with_expiry(session: str, item: str, **kwargs: Any) -> bool:
+        assert (session, item) == (session_id, entry.id)
+        if race == "no_deadline":
+            assert "expected_receipt_deadline" not in kwargs and "expected_labels" not in kwargs
+            labels.append(None)
+            store.set_labels(session, {STARTUP_LABEL: "ready"})
+            return False
+        assert kwargs["expected_receipt_deadline"] == deadline
+        labels.append(kwargs["expected_labels"][STARTUP_LABEL])
+        if len(labels) == 1:
+            if race in ("unchanged", "already_ready"):
+                return False
+            store.set_labels(
+                session, {STARTUP_LABEL: "cancelled" if race == "cancelled" else "ready"}
+            )
+            if race == "archived":
+                store.update_conversation(session, archived=True)
+            if race == "new_deadline":
+                assert transition(
+                    session,
+                    item,
+                    expected="incomplete",
+                    status="incomplete",
+                    receipt_deadline=deadline + 1,
+                )
+        elif race == "stop_on_retry":
+            store.set_labels(session, {STARTUP_LABEL: "cancelled"})
+        return transition(session, item, **kwargs)
+
+    woken: list[str] = []
+    monkeypatch.setattr(store, "transition_pending_input", race_with_expiry)
+    monkeypatch.setattr("omnigent.server.startup_inputs.wake_startup_worker", woken.append)
+    startup = env.app.state.startup_inputs
+    settled = await startup._settle_unconfirmed(
+        session_id,
+        entry.id,
+        pending_id,
+        expected_deadline=None if race == "no_deadline" else deadline,
+    )
+    assert labels == attempts
+    assert settled is (race == "ready")
+    [row] = store.list_pending_inputs(session_id)
+    assert row.id == entry.id and row.status == ("failed" if settled else "incomplete")
+    assert pending_inputs.pending_id_for_stable_id(session_id, entry.id) == (
+        None if settled else pending_id
+    )
+    notices = [
+        item.data.code
+        for item in store.list_items(session_id).data
+        if isinstance(item.data, ErrorData)
+    ]
+    assert notices == (["startup_input_failed"] if settled else [])
+    conv = store.get_conversation(session_id)
+    assert conv is not None and woken == ([conv.host_id] if settled else [])
+
+
 async def test_confirmed_native_submission_is_not_failed_by_its_receipt_watch(
     startup_env: _Env,
 ) -> None:

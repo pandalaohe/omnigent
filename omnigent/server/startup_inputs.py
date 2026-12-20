@@ -1643,7 +1643,21 @@ class ManagedStartupInputs:
             item_id,
             **transition_kwargs,
         ):
-            return False
+            # Delivery can mark the session ready between our read and expiry.
+            # Retry only that advance, keeping the original claim's deadline.
+            if expected_deadline is None or conv.labels.get(STARTUP_LABEL) != "pending":
+                return False
+            conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+            if conv is None or conv.archived or conv.labels.get(STARTUP_LABEL) != "ready":
+                return False
+            transition_kwargs["expected_labels"] = {STARTUP_LABEL: "ready"}
+            if not await asyncio.to_thread(
+                self.conversations.transition_pending_input,
+                session_id,
+                item_id,
+                **transition_kwargs,
+            ):
+                return False
         # Its queued bubble now renders from the failed row instead.
         resolved_pending_id = (
             pending_id
