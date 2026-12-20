@@ -646,6 +646,7 @@ async def test_codex_side_chat_routes_subtree_cancel_to_parent_runner(db_uri: st
 def test_f10_route_authorization_and_runner_ancestor_enforcement(
     db_uri: str,
     tmp_path: Path,
+    runtime_init: None,
 ) -> None:
     """F-10: owner/admin allowed, non-owner 403; runner needs header + token + strict ancestor."""
     conv_store = SqlAlchemyConversationStore(db_uri)
