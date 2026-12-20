@@ -274,12 +274,13 @@ def test_databricks_app_resolves_telemetry_before_first_engine_and_gates_zerobus
         (data_dir / "telemetry_enabled").write_text("on\n", encoding="utf-8")
 
     _patch_migrations(monkeypatch, lambda _attempt: None)
-    # Exercise real get_or_create_engine -> instrument_sqlalchemy_engine ordering
-    # on a fake SQLAlchemy engine without a live Postgres instance.
+    # Create an in-memory SQLite engine during boot so SQLAlchemy event listeners
+    # can attach while the test exercises the real engine instrumentation order.
     monkeypatch.setattr(db_utils, "_initialize_or_verify_schema", lambda _eng, _uri: None)
     monkeypatch.setattr(db_utils, "_engine_cache", {})
+    create_engine = db_utils.create_engine
     monkeypatch.setattr(
-        db_utils, "create_engine", lambda *a, **kw: MagicMock(name="databricks-engine")
+        db_utils, "create_engine", lambda _uri, **_kwargs: create_engine("sqlite://")
     )
     import omnigent.runtime as runtime
     import omnigent.server.auth as auth
@@ -321,3 +322,4 @@ def test_databricks_app_resolves_telemetry_before_first_engine_and_gates_zerobus
     finally:
         _restore_loggers(saved_loggers)
         sys.modules.pop(_APP_MODULE, None)
+        db_utils.clear_engine_cache()

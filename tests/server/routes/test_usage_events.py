@@ -313,7 +313,7 @@ async def test_cutover_gate_refuses_a_held_domain_and_records_nothing(
     tmp_path: Path,
     harness: str,
 ) -> None:
-    uri = f"sqlite:///{tmp_path / 'server.db'}"
+    uri = f"sqlite:///{tmp_path / f'server-{harness}.db'}"
     conversations = SqlAlchemyConversationStore(uri)
     app = _cutover_app(conversations, harness=harness)
     held = "a" * 32
