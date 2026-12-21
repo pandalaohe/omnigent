@@ -10262,6 +10262,7 @@ def test_real_pi_cli_defers_non_core_tools_until_tool_search_and_preserves_real_
             **shim_env,
             "HOME": str(tmp_path),
             "USERPROFILE": str(tmp_path),
+            "PI_CODING_AGENT_DIR": str(agent_dir),
             "OMNIGENT_PI_NATIVE_CONFIG": str(cfg_path),
         }
         proc = subprocess.run(
@@ -10271,8 +10272,6 @@ def test_real_pi_cli_defers_non_core_tools_until_tool_search_and_preserves_real_
                 str(ext_path),
                 "--tools",
                 "+tool_search",
-                "--agent-dir",
-                str(agent_dir),
                 "--provider",
                 "mock",
                 "--model",
@@ -10343,8 +10342,6 @@ def test_real_pi_cli_defers_non_core_tools_until_tool_search_and_preserves_real_
                     str(rpc_ext),
                     "--tools",
                     "ask_user_async,sys_read_inbox,sys_host_load,sys_os_write,read,tool_search",
-                    "--agent-dir",
-                    str(agent_dir),
                     "--provider",
                     "mock",
                     "--model",
@@ -10363,6 +10360,7 @@ def test_real_pi_cli_defers_non_core_tools_until_tool_search_and_preserves_real_
                         **shim_env,
                         "HOME": str(tmp_path),
                         "USERPROFILE": str(tmp_path),
+                        "PI_CODING_AGENT_DIR": str(agent_dir),
                     },
                     cwd=str(tmp_path),
                     stdout=asyncio.subprocess.PIPE,

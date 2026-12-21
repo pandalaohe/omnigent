@@ -252,6 +252,20 @@ def _clean_pending_elicitations() -> Any:
     pending_elicitations.reset_for_tests()
 
 
+@pytest.fixture(autouse=True)
+def _clean_session_live_state() -> Any:
+    """Clear global stores leaked by app fixtures between sweeper tests."""
+    from omnigent.runtime import _globals as runtime_globals
+
+    session_live_state.configure(None)
+    runtime_globals._agent_store = None
+    try:
+        yield
+    finally:
+        session_live_state.configure(None)
+        runtime_globals._agent_store = None
+
+
 @pytest.fixture
 def harness(db_uri: str, published: list[tuple[str, str | None]]) -> _Harness:
     """A sweeper wired to fakes and a real per-test sqlite store."""

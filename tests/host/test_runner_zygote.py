@@ -32,6 +32,7 @@ import omnigent
 from omnigent.host.connect import HostProcess
 from omnigent.host.identity import HostIdentity
 from omnigent.host.runner_zygote import (
+    _CONTROL_TIMEOUT_S,
     _ZYGOTE_LOST_EXIT_CODE,
     ZygoteManager,
     ZygoteRunnerProc,
@@ -320,7 +321,8 @@ def test_threaded_deferred_preload_preserves_children_and_refuses_new_forks(
         ]
     )
     client, server = socket.socketpair()
-    client.settimeout(10)
+    # Match ZygoteManager's control timeout while the child cold-imports the runner graph.
+    client.settimeout(_CONTROL_TIMEOUT_S)
     requests = [
         {"cmd": "ping"},
         {
@@ -353,6 +355,7 @@ def test_threaded_deferred_preload_preserves_children_and_refuses_new_forks(
 
     try:
         assert json.loads(replies.readline()) == {"pong": True}
+        client.settimeout(10)
         child_pid = json.loads(replies.readline())["pid"]
         deadline = time.monotonic() + 10
         while not marker.exists():

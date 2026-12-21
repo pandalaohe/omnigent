@@ -4456,7 +4456,7 @@ def _fail_conversation_listing(monkeypatch: pytest.MonkeyPatch, conversations: P
     real_scandir = os.scandir
 
     def _failing_scandir(path: object = ".") -> Any:
-        if Path(path) == conversations:
+        if isinstance(path, (str, os.PathLike)) and Path(path) == conversations:
             raise PermissionError("conversation store unreadable")
         return real_scandir(path)
 
