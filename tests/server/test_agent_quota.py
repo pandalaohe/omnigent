@@ -4157,6 +4157,118 @@ def test_native_windows_annotates_codex_spark_and_claude_weekly_model():
     assert cl_by_id["custom-wk"].models is None
 
 
+def test_codex_quota_uses_reported_endpoints_not_pool_labels(db_uri, monkeypatch):
+    from types import SimpleNamespace
+
+    from omnigent.server.session_choice import ChoiceRequest, Link, Row, SessionChoice
+    from omnigent.server.session_choice_runtime import with_resolved_quotas
+    from omnigent.usage.contract import UsageReportV2
+    from omnigent.usage.routes import HarnessRoutes
+
+    service = service_with_store(db_uri)
+    now = time.time()
+    primary, reviewer = "ep-111111111111", "ep-222222222222"
+    for name, endpoint in (("main", primary), ("review", reviewer)):
+        service.report_account(
+            OWNER,
+            name,
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": now,
+                    "source": "router",
+                    "product": "codex",
+                    "host_id": HOST,
+                    "route": {"product": "codex", "host_id": HOST, "endpoint": endpoint},
+                    "windows": [
+                        {
+                            "id": "7d",
+                            "kind": "weekly",
+                            "percent_used": 10.0,
+                            "window_minutes": 10080,
+                            "resets_at": now + 86400,
+                        }
+                    ],
+                }
+            ),
+            now=now,
+        )
+    settings = SessionChoice.model_validate(
+        {"codexRoutePools": {"cxrouter": "pool-a", "unknown": reviewer}}
+    )
+    app = SimpleNamespace(state=SimpleNamespace(agent_quota_service=service))
+    queries = []
+    resolve = service.resolve_quotas_batch
+
+    def capture(owner, batch, *args, **kwargs):
+        queries.extend(batch)
+        return resolve(owner, batch, *args, **kwargs)
+
+    monkeypatch.setattr(service, "resolve_quotas_batch", capture)
+    for providers, expected in (
+        ({"openai": primary, "review": reviewer}, None),
+        ({"openai": reviewer, "cxrouter": primary, "review": reviewer}, primary),
+    ):
+        queries.clear()
+        request = ChoiceRequest(
+            OWNER,
+            HOST,
+            preview=True,
+            products={"agent": "codex"},
+            host_routes={"codex": HarnessRoutes("openai", providers)},
+        )
+        resolved = with_resolved_quotas(
+            app,
+            settings,
+            request,
+            {},
+            now,
+            extra_links=[
+                Link(agent="agent", model=f"{prefix}/model")
+                for prefix in ("cxrouter", "unknown", "review")
+            ],
+        )
+        assert queries[0]["pool"] == "pool-a"
+        assert [q["endpoint"] for q in queries] == [expected, None, reviewer]
+        results = resolved.quota_resolutions
+        assert results["agent", "cxrouter/model"].matched_claim == (expected is not None)
+        assert not results["agent", "unknown/model"].matched_claim
+        assert results["agent", "review/model"].matched_claim
+
+    # Release uses the queued endpoint even if the same candidate now routes
+    # elsewhere. A live pool resembling an endpoint is still only a pool.
+    queued = Link(agent="agent", model="cxrouter/model")
+    legacy = Link(agent="agent", model="unknown/model")
+    settings = settings.model_copy(
+        update={
+            "hosts": {HOST: {"work": ((Row(links=(queued.model_copy(),)),),)}},
+            "codex_route_pools": {"cxrouter": primary, "unknown": reviewer},
+        }
+    )
+    for link, provider in ((queued, primary), (legacy, reviewer)):
+        object.__setattr__(link, "_bound_pool", "pool-a")
+        object.__setattr__(link, "_bound_routes", (f'["{HOST}", "agent", "{provider}"]',))
+    request = ChoiceRequest(
+        OWNER,
+        HOST,
+        preview=True,
+        products={"agent": "codex"},
+        host_routes={"codex": HarnessRoutes("openai", {"cxrouter": reviewer})},
+    )
+    released = with_resolved_quotas(
+        app,
+        settings,
+        request,
+        {},
+        now,
+        extra_links=(queued, legacy),
+        saved_route=queued._bound_routes[0],
+    )
+    main = released.quota_resolutions["agent", "cxrouter/model"]
+    assert main.matched_claim and main.view is not None and main.view.id == "main"
+    assert not released.quota_resolutions["agent", "unknown/model"].matched_claim
+
+
 def test_resolve_quota_route_model_adapter_precedence_and_hold_recovery(db_uri):
     import json
 

@@ -30,7 +30,7 @@ from omnigent.models.model_reference import (
 )
 from omnigent.quota_pace import QuotaTiers
 from omnigent.router_refusal import parse_router_refusal
-from omnigent.server.agent_quota import QuotaContext
+from omnigent.server.agent_quota import _ENDPOINT_ID_RE, QuotaContext
 from omnigent.server.model_resolution import (
     read_provider_groups,
     resolve_catalog_model,
@@ -2574,6 +2574,7 @@ def with_resolved_quotas(
     *,
     work_type: str | None = None,
     extra_links: Iterable[Link] = (),
+    saved_route: str | None = None,
 ) -> ChoiceRequest:
     """Attach per-candidate QuotaResolution results via one request-scoped snapshot."""
     service = getattr(app.state, "agent_quota_service", None)
@@ -2598,7 +2599,14 @@ def with_resolved_quotas(
                         links.extend(row.links)
         for preset in settings.presets:
             links.extend(preset.links)
-        links.extend(extra_links)
+        # A queued binding supersedes the same candidate in today's settings.
+        bound_links = []
+        for extra in extra_links:
+            if extra._bound_routes or extra._bound_pool:
+                bound_links.append(extra)
+            else:
+                links.append(extra)
+        links[:0] = bound_links
         if not links:
             return request
         member_limits = {
@@ -2632,13 +2640,34 @@ def with_resolved_quotas(
             )
             pool = pool_of(settings, cand, product, request.provider_groups)
             try:
-                provider = json.loads(route)[2]
+                binding = json.loads(route)
+                provider = binding[2]
             except (ValueError, IndexError, TypeError):
+                binding = None
                 provider = "default"
             is_launcher = provider == "launcher"
             m_prefix, m_sep, _ = (cand.model or "").partition("/")
             route_prefix = m_prefix if m_sep else None
             host_route = (request.host_routes or {}).get(product) if product else None
+            endpoint = None if provider in {"default", "launcher"} else provider
+            if product == "codex":
+                # The hold key may contain a pool or a model prefix, even one
+                # shaped like an endpoint. Only discovery or a saved binding
+                # distinct from the fallback identifies a Codex endpoint.
+                reported = (
+                    host_route.providers.get(m_prefix if m_sep else host_route.default_provider)
+                    if host_route is not None
+                    else None
+                )
+                if not (
+                    cand._bound_routes
+                    and route == saved_route
+                    and binding == [request.host, cand.agent_id, provider]
+                    and provider not in {pool, route_prefix}
+                    and isinstance(provider, str)
+                    and _ENDPOINT_ID_RE.fullmatch(provider)
+                ):
+                    endpoint = reported if provider == reported else None
             official_provider = provider == "default" or (
                 product == "antigravity" and provider == "launcher"
             )
@@ -2655,7 +2684,7 @@ def with_resolved_quotas(
                     "pool": pool,
                     "route": route,
                     "product": product,
-                    "endpoint": None if provider in {"default", "launcher"} else provider,
+                    "endpoint": endpoint,
                     "is_launcher": is_launcher,
                     "is_official": is_official,
                     "model": cand.model,
@@ -4439,6 +4468,7 @@ async def release_choice(app: Any, session: Conversation, host: str) -> bool:
             now,
             work_type=work.id,
             extra_links=(link,),
+            saved_route=bound_route if isinstance(bound_route, str) else None,
         )
         running = (
             running.without(session.id)
