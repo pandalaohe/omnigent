@@ -167,11 +167,17 @@ class RouteHolds:
         incoming: RouteHold,
         *,
         attempt_started_at: float | None = None,
+        require_state: Literal["limited", "stopped"] | None = None,
+        require_code: str | None = None,
     ) -> RouteHold | None:
         if incoming.state is None and incoming.last_success_at is not None:
             started = (
                 attempt_started_at if attempt_started_at is not None else incoming.last_success_at
             )
+            if require_state is not None and (previous is None or previous.state != require_state):
+                return None
+            if require_code is not None and (previous is None or previous.code != require_code):
+                return None
             if previous is not None and (
                 (previous.state is not None and started <= previous.observed_at)
                 or (previous.last_success_at is not None and started <= previous.last_success_at)
@@ -215,6 +221,8 @@ class RouteHolds:
         store: UsageSnapshotStore | None,
         *,
         attempt_started_at: float | None = None,
+        require_state: Literal["limited", "stopped"] | None = None,
+        require_code: str | None = None,
     ) -> bool:
         def merge_payload(existing_payload: dict | None) -> dict | None:
             existing = (
@@ -222,7 +230,13 @@ class RouteHolds:
                 if existing_payload is not None
                 else None
             )
-            merged = self._merge_hold(existing, hold, attempt_started_at=attempt_started_at)
+            merged = self._merge_hold(
+                existing,
+                hold,
+                attempt_started_at=attempt_started_at,
+                require_state=require_state,
+                require_code=require_code,
+            )
             return merged.model_dump() if merged is not None else None
 
         with self._lock:
@@ -242,7 +256,11 @@ class RouteHolds:
                     expired.pop(key, None)
                 return True
             merged = self._merge_hold(
-                owner_holds.get(hold.route), hold, attempt_started_at=attempt_started_at
+                owner_holds.get(hold.route),
+                hold,
+                attempt_started_at=attempt_started_at,
+                require_state=require_state,
+                require_code=require_code,
             )
             if merged is None:
                 return False

@@ -4300,6 +4300,7 @@ class ProviderAttempt:
     observed_route: str
     route_pools: Mapping[str, str]
     provider_groups: ProviderGroups
+    outer_route: str | None = None
 
 
 def _host_discovered_provider(

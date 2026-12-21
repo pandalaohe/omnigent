@@ -2061,6 +2061,10 @@ class AgentQuotaService:
         windows_changed = False
         windows_retracted = False
         windows_written: list[UsageWindow] = []
+        if report.status == "unavailable":
+            record["last_unavailable_at"] = max(
+                float(record.get("last_unavailable_at") or 0.0), observed
+            )
         if report.status == "archived":
             if not older_report:
                 record["archived_at"] = observed
@@ -2072,7 +2076,7 @@ class AgentQuotaService:
                 record.pop("archived_at", None)
                 record.pop("archived_reason", None)
                 stored["status"] = "available"
-        elif not _record_is_archived(record):
+        elif not _record_is_archived(record) and not older_report:
             stored["status"] = report.status
         if (previous is None or was_archived) and report.status != "archived":
             merged_candidate = {
@@ -4321,7 +4325,7 @@ class AgentQuotaService:
         *,
         visible_account_ids: set[str] | None = None,
     ) -> str | None:
-        best: tuple[tuple[int, int, int, int, float, str], str] | None = None
+        best: tuple[tuple[int, int, int, int, int, float, str], str] | None = None
         for account_id, record in account_records:
             if _record_is_archived(record):
                 continue
@@ -4347,6 +4351,7 @@ class AgentQuotaService:
             if not target.product or claim.product != target.product:
                 continue
             specificity = 0
+            exact_endpoint = 0
             exact_host = 0
             claim_hosts = list(
                 dict.fromkeys(([claim.host_id] if claim.host_id else []) + list(claim.host_ids))
@@ -4361,6 +4366,7 @@ class AgentQuotaService:
                 if target.endpoint != claim.endpoint:
                     continue
                 specificity += 1
+                exact_endpoint = 1
             if claim.model_prefixes:
                 if target.route_prefix is None or target.route_prefix not in claim.model_prefixes:
                     continue
@@ -4379,7 +4385,15 @@ class AgentQuotaService:
                 bucket_flag = 0
                 bucket_len = 0
             obs = float(route_sec.get("observed_at") or 0)
-            score = (specificity, exact_host, bucket_flag, bucket_len, obs, account_id)
+            score = (
+                exact_endpoint,
+                specificity,
+                exact_host,
+                bucket_flag,
+                bucket_len,
+                obs,
+                account_id,
+            )
             if best is None or score > best[0]:
                 best = (score, account_id)
         return best[1] if best is not None else None
@@ -4477,6 +4491,254 @@ class AgentQuotaService:
             visible_account_ids=visible_account_ids,
         )
 
+    @staticmethod
+    def _router_claim_clear_evidence_at(
+        *,
+        hold: Any,
+        claimed_id: str | None,
+        chosen_view: UsageAccountView | None,
+        matched_claim: bool,
+        claim_source: Literal["router", "user", "import", "account", "native"] | None,
+        raw_accounts: Mapping[str, dict[str, Any]],
+        group_decls: Mapping[str, AccountGroupSection],
+        all_views: Mapping[str, UsageAccountView],
+        target: _RouteTarget,
+        route: str,
+        pool: str,
+        canon_pool: str,
+        model: str | None,
+        settings: Any,
+        model_groups: Any,
+        candidate_period: str | None,
+        member_limits: Mapping[str, Any] | None,
+        member_floors: Mapping[str, Any] | None,
+        reserve_limits: Sequence[Any] | None,
+        work_type_id: str | None,
+        user_named: bool,
+        require_exact_endpoint_for_clear: bool,
+        now: float,
+    ) -> float | None:
+        """Return the conservative observation timestamp eligible to clear a relay_limit hold."""
+        if (
+            not matched_claim
+            or claim_source != "router"
+            or hold.state != "limited"
+            or hold.code != "relay_limit"
+            or claimed_id is None
+            or claimed_id not in raw_accounts
+            or chosen_view is None
+        ):
+            return None
+        claimed_rec = raw_accounts[claimed_id]
+        if require_exact_endpoint_for_clear:
+            raw_route = (claimed_rec.get("report") or {}).get("route")
+            try:
+                claim = (
+                    RouteClaim.model_validate(raw_route) if isinstance(raw_route, dict) else None
+                )
+            except ValidationError:
+                claim = None
+            if claim is None or claim.endpoint is None or claim.endpoint != target.endpoint:
+                return None
+        claimed_route_sec = (claimed_rec.get("sections") or {}).get("route") or {}
+        if claimed_route_sec.get("cleared"):
+            return None
+        route_fresh_until = claimed_route_sec.get("fresh_until")
+        if (
+            not isinstance(route_fresh_until, (int, float))
+            or isinstance(route_fresh_until, bool)
+            or now > float(route_fresh_until)
+        ):
+            return None
+        claimed_route_obs = float(claimed_route_sec.get("observed_at") or 0.0)
+        claimed_unavail_at = float(claimed_rec.get("last_unavailable_at") or 0.0)
+        if (claimed_rec.get("report") or {}).get("status", "available") != "available":
+            return None
+        if claimed_route_obs <= hold.observed_at or claimed_route_obs <= claimed_unavail_at:
+            return None
+
+        min_obs = claimed_route_obs
+        cur_gid = claimed_id
+        visited: set[str] = set()
+        picked_ids: list[str] = []
+        for _ in range(8):
+            if cur_gid in visited or cur_gid not in raw_accounts:
+                return None
+            visited.add(cur_gid)
+            cur_rec = raw_accounts[cur_gid]
+            if _record_is_archived(cur_rec) or _silent_account(cur_rec, now):
+                return None
+            if (cur_rec.get("report") or {}).get("status", "available") != "available":
+                return None
+            cur_group_sec = (cur_rec.get("sections") or {}).get("account_group") or {}
+            if cur_group_sec.get("cleared"):
+                return None
+            group_fresh_until = cur_group_sec.get("fresh_until")
+            if (
+                not isinstance(group_fresh_until, (int, float))
+                or isinstance(group_fresh_until, bool)
+                or now > float(group_fresh_until)
+            ):
+                return None
+            cur_group_obs = float(cur_group_sec.get("observed_at") or 0.0)
+            cur_group_unavail = float(cur_rec.get("last_unavailable_at") or 0.0)
+            if cur_group_obs <= hold.observed_at or cur_group_obs <= cur_group_unavail:
+                return None
+            min_obs = min(min_obs, cur_group_obs)
+            cur_view = all_views.get(cur_gid)
+            decl = group_decls.get(cur_gid)
+            if (
+                cur_view is None
+                or decl is None
+                or cur_view.state in {"exhausted", "stopped", "disabled", "unknown"}
+                or cur_view.group is None
+                or cur_view.group.usable <= 0
+                or cur_view.group.pick is None
+                or cur_view.group.pick_source != "router"
+                or cur_view.group.pick_disagrees
+            ):
+                return None
+            declared_pick = (
+                decl.host_picks.get(target.host_id) if target.host_id else None
+            ) or decl.pick
+            if declared_pick != cur_view.group.pick:
+                return None
+            if not any(
+                member.id == cur_view.group.pick and member.status == "available"
+                for member in cur_view.group.members
+            ):
+                return None
+            member_decl = next(
+                (member for member in decl.members if member.member_id == cur_view.group.pick),
+                None,
+            )
+            if member_decl is None or member_decl.available is False:
+                return None
+            picked_ids.append(member_decl.member_id)
+            if member_decl.account_id is not None:
+                if member_decl.account_id in group_decls:
+                    cur_gid = member_decl.account_id
+                    continue
+                leaf_id = member_decl.account_id
+                leaf_view = all_views.get(leaf_id)
+                leaf_rec = raw_accounts.get(leaf_id)
+                if (
+                    leaf_view is None
+                    or leaf_rec is None
+                    or leaf_view.freshness != "fresh"
+                    or leaf_view.state in {"exhausted", "stopped", "disabled", "unknown"}
+                    or (leaf_rec.get("report") or {}).get("status", "available") != "available"
+                ):
+                    return None
+                leaf_unavail = float(leaf_rec.get("last_unavailable_at") or 0.0)
+                leaf_read_at = float(
+                    leaf_view.read_at
+                    if leaf_view.read_at is not None
+                    else (leaf_rec.get("read_at") or 0.0)
+                )
+                if leaf_read_at <= leaf_unavail:
+                    return None
+            break
+        else:
+            return None
+
+        from omnigent.usage.account_groups import evaluate_window_reserve
+
+        limits_to_check: list[Any] = list(reserve_limits) if reserve_limits is not None else []
+        for limit_key in (canon_pool, pool, chosen_view.id):
+            candidate_limit = (member_limits or {}).get(limit_key)
+            if candidate_limit is not None:
+                limits_to_check.append(candidate_limit)
+        choice_cfg = getattr(settings, "session_choice", None)
+        if reserve_limits is None and choice_cfg is not None and choice_cfg.schema_version == 2:
+            route_agent: str | None = None
+            try:
+                parsed_route = json.loads(route)
+            except (ValueError, TypeError):
+                parsed_route = None
+            if (
+                isinstance(parsed_route, list)
+                and len(parsed_route) >= 3
+                and isinstance(parsed_route[1], str)
+            ):
+                route_agent = parsed_route[1]
+            if route_agent:
+                if model is None and any(
+                    rule.unresolved_for_missing_model(route_agent, target.host_id)
+                    and (
+                        bool(rule.model_fields_set & {"max_running", "reserve_exempt"})
+                        or (rule.reserve is not None and bool(rule.reserve.model_fields_set))
+                        or (rule.reserve is None and "reserve" in rule.model_fields_set)
+                    )
+                    and (
+                        not user_named
+                        or rule.max_running == 0
+                        or (
+                            rule.reserve is not None
+                            and bool(
+                                rule.reserve.model_fields_set & {"mode", "window", "stop_pct"}
+                            )
+                        )
+                        or (rule.reserve is None and "reserve" in rule.model_fields_set)
+                    )
+                    for rule in choice_cfg.limit_rules
+                ):
+                    return None
+                from omnigent.server.session_choice import resolve_binding_caps, rule_limits
+
+                if model is None:
+                    if any(
+                        rule.members is not None
+                        and rule.max_running == 0
+                        and any(
+                            scope.agent == route_agent
+                            and (scope.host is None or scope.host == target.host_id)
+                            and scope.model is None
+                            for scope in rule.members
+                        )
+                        for rule in choice_cfg.limit_rules
+                    ):
+                        return None
+                else:
+                    binding_caps = resolve_binding_caps(
+                        choice_cfg.limit_rules,
+                        agent=route_agent,
+                        host=target.host_id,
+                        model=model,
+                        groups=model_groups,
+                    )
+                    if any(cap.max_running == 0 for cap in binding_caps):
+                        return None
+
+                scoped_limit, _ = rule_limits(
+                    choice_cfg, route_agent, target.host_id, model, model_groups
+                )
+                if scoped_limit.reserve is not None or scoped_limit.max_running == 0:
+                    limits_to_check.append(scoped_limit)
+
+        effective_floor = None
+        if member_floors:
+            for floor_key in (*reversed(picked_ids), canon_pool, pool, chosen_view.id):
+                if floor_key and member_floors.get(floor_key) is not None:
+                    effective_floor = member_floors[floor_key]
+                    break
+        for limit in limits_to_check:
+            if getattr(limit, "max_running", None) == 0:
+                return None
+            if getattr(limit, "reserve", None) is not None:
+                decision = evaluate_window_reserve(
+                    limit,
+                    chosen_view,
+                    now,
+                    floor_off=effective_floor,
+                    work_type_id=work_type_id,
+                    candidate_model=target.model,
+                    candidate_period=candidate_period,
+                )
+                if decision.severity == "stop" or (not user_named and decision.held):
+                    return None
+        return min_obs
+
     def _resolve_from_snapshot(
         self,
         snapshot: _QuotaResolutionSnapshot,
@@ -4487,13 +4749,16 @@ class AgentQuotaService:
         product: str | None = None,
         endpoint: str | None = None,
         infer_endpoint: bool = True,
+        require_exact_endpoint_for_clear: bool = False,
         is_launcher: bool | None = None,
         is_official: bool | None = None,
         model: str | None = None,
         candidate_period: str | None = None,
         member_limits: Mapping[str, Any] | None = None,
         member_floors: Mapping[str, Any] | None = None,
+        reserve_limits: Sequence[Any] | None = None,
         work_type_id: str | None = None,
+        user_named: bool = False,
         route_holds: Any = None,
     ) -> QuotaResolution:
         from omnigent.models.model_reference import canonical_pool
@@ -4580,12 +4845,6 @@ class AgentQuotaService:
             if can_match_claim
             else None
         )
-        claimed_route_sec = (
-            (raw_accounts[claimed_id].get("sections") or {}).get("route") or {}
-            if claimed_id is not None and claimed_id in raw_accounts
-            else {}
-        )
-        claimed_route_observed_at = float(claimed_route_sec.get("observed_at") or 0.0)
         seed_ids = (
             {claimed_id}
             if claimed_id is not None and claimed_id in raw_accounts
@@ -4683,32 +4942,44 @@ class AgentQuotaService:
                 if hold.last_success_at is not None and hold.last_success_at > hold.observed_at:
                     return "cleared"
                 return "none"
-            if (
-                matched_claim
-                and claim_source == "router"
-                and chosen_view is not None
-                and chosen_view.group is not None
-                and chosen_view.group.usable > 0
-                and chosen_view.group.pick is not None
-                and chosen_view.group.pick_source == "router"
-                and not chosen_view.group.pick_disagrees
-                and any(
-                    member.id == chosen_view.group.pick and member.status == "available"
-                    for member in chosen_view.group.members
-                )
-                and claimed_route_observed_at > hold.observed_at
+            evidence_at = self._router_claim_clear_evidence_at(
+                hold=hold,
+                claimed_id=claimed_id,
+                chosen_view=chosen_view,
+                matched_claim=matched_claim,
+                claim_source=claim_source,
+                raw_accounts=raw_accounts,
+                group_decls=group_decls,
+                all_views=all_views,
+                target=target,
+                route=route,
+                pool=pool,
+                canon_pool=canon_pool,
+                model=model,
+                settings=settings,
+                model_groups=model_groups,
+                candidate_period=candidate_period,
+                member_limits=member_limits,
+                member_floors=member_floors,
+                reserve_limits=reserve_limits,
+                work_type_id=work_type_id,
+                user_named=user_named,
+                require_exact_endpoint_for_clear=require_exact_endpoint_for_clear,
+                now=now,
+            )
+            if evidence_at is not None and route_holds.record(
+                owner,
+                RouteHold(
+                    route=route,
+                    state=None,
+                    observed_at=evidence_at,
+                    last_success_at=evidence_at,
+                ),
+                store=self.snapshot_store,
+                require_state="limited",
+                require_code="relay_limit",
             ):
-                if route_holds.record(
-                    owner,
-                    RouteHold(
-                        route=route,
-                        state=None,
-                        observed_at=claimed_route_observed_at,
-                        last_success_at=claimed_route_observed_at,
-                    ),
-                    store=self.snapshot_store,
-                ):
-                    return "cleared"
+                return "cleared"
             return "active"
 
         if claimed_id is not None and claimed_id in all_views:
@@ -4880,6 +5151,7 @@ class AgentQuotaService:
         member_limits: Mapping[str, Any] | None = None,
         member_floors: Mapping[str, Any] | None = None,
         work_type_id: str | None = None,
+        user_named: bool = False,
         route_holds: Any = None,
     ) -> list[QuotaResolution]:
         """Resolve multiple pool/route quota queries using one owner-scoped snapshot."""
@@ -4896,13 +5168,18 @@ class AgentQuotaService:
                 endpoint=q.get("endpoint"),
                 # Explicit unknown from the selector must survive parsing the hold key.
                 infer_endpoint="endpoint" not in q,
+                require_exact_endpoint_for_clear=bool(
+                    q.get("require_exact_endpoint_for_clear", False)
+                ),
                 is_launcher=q.get("is_launcher"),
                 is_official=q.get("is_official"),
                 model=q.get("model"),
                 candidate_period=q.get("candidate_period"),
                 member_limits=q.get("member_limits", member_limits),
                 member_floors=q.get("member_floors", member_floors),
+                reserve_limits=q.get("reserve_limits"),
                 work_type_id=q.get("work_type_id", work_type_id),
+                user_named=bool(q.get("user_named", user_named)),
                 route_holds=q.get("route_holds", route_holds),
             )
             for q in queries
@@ -4918,12 +5195,17 @@ class AgentQuotaService:
         host_id: str | None = None,
         product: str | None = None,
         endpoint: str | None = None,
+        infer_endpoint: bool = True,
+        require_exact_endpoint_for_clear: bool = False,
         is_launcher: bool | None = None,
         is_official: bool | None = None,
         model: str | None = None,
+        candidate_period: str | None = None,
         member_limits: Mapping[str, Any] | None = None,
         member_floors: Mapping[str, Any] | None = None,
+        reserve_limits: Sequence[Any] | None = None,
         work_type_id: str | None = None,
+        user_named: bool = False,
         route_holds: Any = None,
     ) -> QuotaResolution:
         """Resolve one pool/route quota view via route claims, groups, or native fallback."""
@@ -4935,12 +5217,17 @@ class AgentQuotaService:
             host_id=host_id,
             product=product,
             endpoint=endpoint,
+            infer_endpoint=infer_endpoint,
+            require_exact_endpoint_for_clear=require_exact_endpoint_for_clear,
             is_launcher=is_launcher,
             is_official=is_official,
             model=model,
+            candidate_period=candidate_period,
             member_limits=member_limits,
             member_floors=member_floors,
+            reserve_limits=reserve_limits,
             work_type_id=work_type_id,
+            user_named=user_named,
             route_holds=route_holds,
         )
 

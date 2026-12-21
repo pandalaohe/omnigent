@@ -1988,7 +1988,7 @@ class ChildIdleSweeper:
                                 prune_exclusions=False,
                             )
                         else:
-                            choice_request = ChoiceRequest(owner=owner, host=host_id)
+                            choice_request = ChoiceRequest(owner=owner, host=host_id, preview=True)
                         readings, running, floors = await asyncio.to_thread(
                             inputs, self._app, settings, choice_request, now
                         )

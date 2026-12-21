@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -54,6 +55,7 @@ from omnigent.server.session_choice import (
     Skipped,
     WorkType,
     _candidate_link,
+    _host_discovered_provider,
     _is_codex_harness_for_link,
     _paused_skip,
     _paused_skip_v2,
@@ -81,9 +83,11 @@ from omnigent.server.session_choice import (
     pool_of_session,
     provider_route,
     quota_reset_at,
+    resolve_binding_caps,
     resolve_work_type,
     resolved_link,
     revalidate_drain_locks,
+    rule_limits,
     state_for,
     tile_line,
     unknown_quota_warning,
@@ -1185,6 +1189,285 @@ def _session_admission_route(app: Any, session: Conversation, host: str, owner: 
     )
 
 
+_UNSET = object()
+
+
+def _candidate_reserve_limits(
+    settings: SessionChoice,
+    *,
+    agent: str | None,
+    host: str | None,
+    model: str | None,
+    pool: str,
+    raw_pool: str | None,
+    groups: ProviderGroups,
+) -> tuple[tuple[Any, ...], bool]:
+    """Return matching legacy/v2 reserve limits and whether pause/unresolved rules block clear."""
+    canon = canonical_pool(pool, groups)
+    canon_limits = canonical_pool_values(settings.limits, groups)
+    limits_list: list[Any] = []
+    for candidate_key, source_map in (
+        (raw_pool, settings.limits),
+        (pool, settings.limits),
+        (canon, canon_limits),
+    ):
+        if candidate_key and candidate_key in source_map:
+            limits_list.append(source_map[candidate_key])
+            break
+    blocked = False
+    if settings.schema_version == 2 and agent:
+        if model is None:
+            if any(
+                rule.unresolved_for_missing_model(agent, host)
+                and (
+                    bool(rule.model_fields_set & {"max_running", "reserve_exempt"})
+                    or (rule.reserve is not None and bool(rule.reserve.model_fields_set))
+                    or (rule.reserve is None and "reserve" in rule.model_fields_set)
+                )
+                for rule in settings.limit_rules
+            ):
+                blocked = True
+            if any(
+                rule.members is not None
+                and rule.max_running == 0
+                and any(
+                    scope.agent == agent
+                    and (scope.host is None or scope.host == host)
+                    and scope.model is None
+                    for scope in rule.members
+                )
+                for rule in settings.limit_rules
+            ):
+                blocked = True
+        else:
+            binding_caps = resolve_binding_caps(
+                settings.limit_rules, agent=agent, host=host, model=model, groups=groups
+            )
+            if any(cap.max_running == 0 for cap in binding_caps):
+                blocked = True
+        scoped_limit, _ = rule_limits(settings, agent, host, model, groups)
+        if scoped_limit.reserve is not None or scoped_limit.max_running == 0:
+            limits_list.append(scoped_limit)
+    if any(getattr(limit, "max_running", None) == 0 for limit in limits_list):
+        blocked = True
+    return tuple(limits_list), blocked
+
+
+def _quota_route_query_params(
+    settings: SessionChoice,
+    *,
+    host: str | None,
+    agent_id: str | None,
+    product: str | None,
+    model: str | None,
+    pool: str,
+    raw_pool: str | None,
+    route: str,
+    groups: ProviderGroups,
+    host_routes: Mapping[str, Any] | None,
+    saved_route: str | None = None,
+    has_bound_routes: bool = False,
+    endpoint_override: Any = _UNSET,
+) -> dict[str, Any]:
+    try:
+        binding = json.loads(route)
+        provider = binding[2]
+    except (ValueError, IndexError, TypeError):
+        binding = None
+        provider = "default"
+    is_launcher = provider == "launcher"
+    m_prefix, m_sep, _ = (model or "").partition("/")
+    route_prefix = m_prefix if m_sep else None
+    host_route = (host_routes or {}).get(product) if product else None
+    reported = (
+        host_route.providers.get(m_prefix if m_sep else host_route.default_provider)
+        if product == "codex" and host_route is not None
+        else None
+    )
+    saved_ep_pinned = False
+    if (canonical_saved := _valid_bound_route(saved_route, groups)) is not None:
+        try:
+            s_host, s_agent, s_prov = json.loads(canonical_saved)
+        except (ValueError, TypeError):
+            s_host = s_agent = s_prov = None
+        saved_ep_pinned = bool(
+            s_host == host
+            and s_agent == agent_id
+            and isinstance(s_prov, str)
+            and s_prov not in {pool, raw_pool, route_prefix}
+            and _ENDPOINT_ID_RE.fullmatch(s_prov)
+        )
+    if endpoint_override is not _UNSET:
+        endpoint = (
+            None if endpoint_override in {None, "", "default", "launcher"} else endpoint_override
+        )
+        if product == "codex":
+            endpoint_pinned = bool(endpoint and (reported is not None or saved_ep_pinned))
+        else:
+            endpoint_pinned = bool(endpoint)
+    else:
+        endpoint = None if provider in {"default", "launcher"} else provider
+        endpoint_pinned = bool(endpoint)
+        if product == "codex":
+            saved_explicit_ep = bool(
+                has_bound_routes
+                and (
+                    route == saved_route
+                    or (canonical_saved is not None and route == canonical_saved)
+                )
+                and binding == [host, agent_id, provider]
+                and provider not in {pool, raw_pool, route_prefix}
+                and isinstance(provider, str)
+                and _ENDPOINT_ID_RE.fullmatch(provider)
+            )
+            if saved_explicit_ep:
+                endpoint = provider
+                endpoint_pinned = True
+            else:
+                endpoint = reported if provider == reported else None
+                endpoint_pinned = endpoint is not None
+    official_provider = provider == "default" or (
+        product == "antigravity" and provider == "launcher"
+    )
+    host_official = (
+        (host_route.official or (product == "antigravity" and host_route.launcher))
+        if host_route is not None
+        else True
+    )
+    is_official = bool(
+        product and official_provider and route_prefix in {None, product} and host_official
+    )
+    reserve_limits, skip_hold_clear = _candidate_reserve_limits(
+        settings,
+        agent=agent_id,
+        host=host,
+        model=model,
+        pool=pool,
+        raw_pool=raw_pool,
+        groups=groups,
+    )
+    return {
+        "pool": pool,
+        "route": route,
+        "product": product,
+        "endpoint": endpoint,
+        "require_exact_endpoint_for_clear": endpoint_pinned,
+        "is_launcher": is_launcher,
+        "is_official": is_official,
+        "model": model,
+        "reserve_limits": reserve_limits,
+        "skip_hold_clear": skip_hold_clear,
+    }
+
+
+def _filter_supported_kwargs(fn: Callable[..., Any], kwargs: dict[str, Any]) -> dict[str, Any]:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return kwargs
+    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        return kwargs
+    return {key: value for key, value in kwargs.items() if key in params}
+
+
+def _reconcile_route_hold_with_quota(
+    app: Any,
+    session: Conversation,
+    host: str,
+    owner: str,
+    route: str,
+    now: float,
+    state: ChoiceState,
+    *,
+    endpoint_override: Any = _UNSET,
+) -> None:
+    hold = state.route_holds.get(owner, route)
+    if (
+        hold is None
+        or not hold.blocks(now)
+        or hold.state != "limited"
+        or hold.code != "relay_limit"
+    ):
+        return
+    service = getattr(app.state, "agent_quota_service", None)
+    resolve_fn = getattr(service, "resolve_quota", None)
+    if service is None or not callable(resolve_fn):
+        return
+    try:
+        identity = replace(session_identity(app, session, owner=owner), host=host)
+        settings = SessionChoice()
+        with suppress(HTTPException):
+            settings = choice_settings(app, owner)
+        prefs = getattr(app.state, "user_preferences_store", None)
+        groups = read_provider_groups(prefs, owner)
+        floors = canonical_pool_values(prefs.choice_floor_off(owner) if prefs else {}, groups)
+        registry = getattr(app.state, "host_registry", None)
+        connection = registry.get(host) if registry is not None else None
+        host_routes = getattr(connection.hello, "routes", {}) if connection is not None else {}
+        record = choice_record(session)
+        bound_pool = record.get("pool") if record else None
+        raw_pool = (
+            record.get("rawPool") if record and isinstance(record.get("rawPool"), str) else None
+        )
+        canon_model = canonical_model(identity.model or "", groups)
+        default_pool = f"{identity.product or session.agent_id}:{canon_model}"
+        pool = (
+            canonical_pool(bound_pool, groups)
+            if isinstance(bound_pool, str) and bound_pool
+            else codex_route_pool(settings, identity.model, identity.product, groups)
+            or default_pool
+        )
+        saved_route = (
+            record.get("poolRoute")
+            if record and isinstance(record.get("poolRoute"), str)
+            else None
+        )
+        params = _quota_route_query_params(
+            settings,
+            host=host,
+            agent_id=session.agent_id,
+            product=identity.product,
+            model=identity.model,
+            pool=pool,
+            raw_pool=raw_pool,
+            route=route,
+            groups=groups,
+            host_routes=host_routes,
+            saved_route=saved_route,
+            has_bound_routes=bool(saved_route),
+            endpoint_override=endpoint_override,
+        )
+        if params["skip_hold_clear"]:
+            return
+        member_limits = {
+            **settings.limits,
+            **canonical_pool_values(settings.limits, groups),
+        }
+        flags = record.get("flags", ()) if record else ()
+        kwargs = _filter_supported_kwargs(
+            cast(Callable[..., Any], resolve_fn),
+            {
+                "host_id": host,
+                "product": params["product"],
+                "endpoint": params["endpoint"],
+                "infer_endpoint": False,
+                "require_exact_endpoint_for_clear": params["require_exact_endpoint_for_clear"],
+                "is_launcher": params["is_launcher"],
+                "is_official": params["is_official"],
+                "model": params["model"],
+                "member_limits": member_limits,
+                "member_floors": floors,
+                "reserve_limits": params["reserve_limits"],
+                "work_type_id": record.get("work_type") if record else None,
+                "user_named": "user_named" in flags,
+                "route_holds": state.route_holds,
+            },
+        )
+        resolve_fn(owner, pool, route, now, **kwargs)
+    except Exception:
+        _logger.warning("Route hold quota reconciliation unavailable", exc_info=True)
+
+
 async def admit_ordinary_route(app: Any, session: Conversation, host: str) -> None:
     """Apply route limits at the host admission seam when queue release is not owning it."""
     if choice_record(session) is not None and session.labels.get(SLOT_LABEL, "").startswith(
@@ -1204,6 +1487,9 @@ async def admit_ordinary_route(app: Any, session: Conversation, host: str) -> No
         if store is None and not state.route_holds.has_routes(owner):
             return
         route = await asyncio.to_thread(_session_admission_route, app, session, host, owner)
+        await asyncio.to_thread(
+            _reconcile_route_hold_with_quota, app, session, host, owner, route, now, state
+        )
         if not await asyncio.to_thread(state.route_holds.claim_probe, owner, route, store, now):
             raise ProviderRouteLimited()
 
@@ -1238,6 +1524,17 @@ async def admit_launched_endpoint(app: Any, session: Conversation, endpoint: str
         await asyncio.to_thread(_hydrate_route_holds, app, state, owner, now)
         if store is None and not state.route_holds.has_routes(owner):
             return
+        await asyncio.to_thread(
+            _reconcile_route_hold_with_quota,
+            app,
+            session,
+            host,
+            owner,
+            target_route,
+            now,
+            state,
+            endpoint_override=endpoint,
+        )
         if not await asyncio.to_thread(
             state.route_holds.claim_probe, owner, target_route, store, now
         ):
@@ -1539,6 +1836,85 @@ async def record_quota_exhaustion(
             state.quota_rejections.add(identity)
 
 
+def _unknown_endpoint_prelaunch_route(
+    app: Any,
+    session: Conversation,
+    current: RunningIdentity,
+    route_pools: Mapping[str, str],
+    groups: ProviderGroups,
+    bound_route: object,
+    record_model: object,
+    route_key: str,
+) -> str | None:
+    if _launched_endpoint(session) is None or not current.host:
+        return None
+    registry = getattr(app.state, "host_registry", None)
+    connection = registry.get(current.host) if registry is not None else None
+    reports = getattr(connection.hello, "routes", {}) if connection is not None else None
+    if not reports:
+        return None
+    caps = getattr(connection.hello, "capabilities", ()) if connection is not None else ()
+    from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
+
+    harness = (
+        _resolve_harness_impl(
+            session,
+            agent_store=getattr(app.state, "agent_store", None),
+            agent_cache=getattr(app.state, "agent_cache", None),
+            preserve_acp_namespace=True,
+        )
+        if hasattr(session, "harness_override") and hasattr(session, "agent_id")
+        else None
+    )
+    effective_product = choice_quota_product(harness, host_capabilities=caps) or current.product
+    if effective_product != "codex":
+        return None
+    m_prefix, m_sep, m_name = (current.model or "").partition("/")
+    if not (m_sep and m_prefix and m_name):
+        return None
+    host_route = reports.get("codex")
+    if host_route is None or host_route.launcher:
+        return None
+    if (
+        _host_discovered_provider(
+            current.model,
+            product=current.product,
+            host_routes=reports,
+            harness=harness,
+            host_capabilities=caps,
+        )
+        is not None
+    ):
+        return None
+    prelaunch = _session_provider_route(
+        app, session, current, current.model, route_pools, groups, use_launched=False
+    )
+    if prelaunch == route_key:
+        return None
+    if isinstance(record_model, str) and prelaunch != _session_provider_route(
+        app, session, current, record_model, route_pools, groups, use_launched=False
+    ):
+        return None
+    try:
+        prelaunch_provider = json.loads(prelaunch)[2]
+    except (ValueError, IndexError, TypeError):
+        return None
+    if prelaunch_provider in {"default", "launcher"} or (
+        isinstance(prelaunch_provider, str) and _ENDPOINT_ID_RE.fullmatch(prelaunch_provider)
+    ):
+        return None
+    if (canonical_bound := _valid_bound_route(bound_route, groups)) is not None:
+        try:
+            _, _, b_provider = json.loads(canonical_bound)
+        except (ValueError, IndexError, TypeError):
+            return None
+        if isinstance(b_provider, str) and _ENDPOINT_ID_RE.fullmatch(b_provider):
+            return None
+        if canonical_bound != prelaunch:
+            return None
+    return prelaunch
+
+
 async def record_provider_recovery(
     app,
     session,
@@ -1606,6 +1982,9 @@ async def record_provider_recovery(
         if newer(attempt):
             bound_route = record.get("poolRoute") if record else None
             route_key = _bound_or_host_route(session, current, bound_route, route, groups)
+            outer_route = _unknown_endpoint_prelaunch_route(
+                app, session, current, route_pools, groups, bound_route, model, route_key
+            )
             state.provider_attempts[execution] = ProviderAttempt(
                 response_id,
                 generation,
@@ -1615,6 +1994,7 @@ async def record_provider_recovery(
                 route,
                 dict(route_pools),
                 groups,
+                outer_route=outer_route,
             )
         return
     if attempt is None or (attempt.response_id, attempt.generation, attempt.pool) != (
@@ -1668,6 +2048,39 @@ async def record_provider_recovery(
             key = (owner, attempt.pool, attempt.route)
             state.provider_recoveries[key] = attempt.started_at
             state.refusals.pop(key, None)
+        if attempt.outer_route is not None and attempt.outer_route == (
+            _unknown_endpoint_prelaunch_route(
+                app,
+                session,
+                current,
+                attempt.route_pools,
+                attempt.provider_groups,
+                record.get("poolRoute") if record else None,
+                record.get("model") if record else None,
+                attempt.route,
+            )
+        ):
+            outer_hold = state.route_holds.get(owner, attempt.outer_route)
+            if (
+                outer_hold is not None
+                and outer_hold.active(now)
+                and outer_hold.state == "limited"
+                and outer_hold.code == "relay_limit"
+                and attempt.started_at > outer_hold.observed_at
+            ):
+                await asyncio.to_thread(
+                    state.route_holds.record,
+                    owner,
+                    RouteHold(
+                        route=attempt.outer_route,
+                        observed_at=now,
+                        last_success_at=attempt.started_at,
+                    ),
+                    store,
+                    attempt_started_at=attempt.started_at,
+                    require_state="limited",
+                    require_code="relay_limit",
+                )
 
 
 async def observe_external_admission(
@@ -1807,9 +2220,6 @@ def external_route_inputs(app, owner, host, now, *, read_only: bool = False):
         None,
     )
     return readings, floors
-
-
-_UNSET = object()
 
 
 def external_link_exclusions(app, settings, request, now, *, prune: bool = True):
@@ -2575,6 +2985,8 @@ def with_resolved_quotas(
     work_type: str | None = None,
     extra_links: Iterable[Link] = (),
     saved_route: str | None = None,
+    allow_hold_clear: bool | None = None,
+    user_named: bool = False,
 ) -> ChoiceRequest:
     """Attach per-candidate QuotaResolution results via one request-scoped snapshot."""
     service = getattr(app.state, "agent_quota_service", None)
@@ -2583,9 +2995,8 @@ def with_resolved_quotas(
     if service is None or (not callable(batch_fn) and not callable(resolve_fn)):
         return request
     try:
-        choice_state = (
-            (peek_state_for(app) or ChoiceState()) if request.preview else state_for(app)
-        )
+        clear_holds = (not request.preview) if allow_hold_clear is None else allow_hold_clear
+        choice_state = state_for(app) if clear_holds else (peek_state_for(app) or ChoiceState())
         host_tiers = settings.hosts.get(request.host, {})
         links: list[Link] = []
         if work_type is not None and work_type in host_tiers:
@@ -2616,6 +3027,7 @@ def with_resolved_quotas(
         queries: list[dict[str, Any]] = []
         query_meta: list[tuple[tuple[str, str | None], Link, Link]] = []
         seen: set[tuple[str, str | None]] = set()
+        route_holds = choice_state.route_holds if clear_holds else None
         for raw_link in links:
             cand = _candidate_link(settings, raw_link, request)
             key = (cand.agent_id, cand.model)
@@ -2639,99 +3051,84 @@ def with_resolved_quotas(
                 )
             )
             pool = pool_of(settings, cand, product, request.provider_groups)
-            try:
-                binding = json.loads(route)
-                provider = binding[2]
-            except (ValueError, IndexError, TypeError):
-                binding = None
-                provider = "default"
-            is_launcher = provider == "launcher"
-            m_prefix, m_sep, _ = (cand.model or "").partition("/")
-            route_prefix = m_prefix if m_sep else None
-            host_route = (request.host_routes or {}).get(product) if product else None
-            endpoint = None if provider in {"default", "launcher"} else provider
-            if product == "codex":
-                # The hold key may contain a pool or a model prefix, even one
-                # shaped like an endpoint. Only discovery or a saved binding
-                # distinct from the fallback identifies a Codex endpoint.
-                reported = (
-                    host_route.providers.get(m_prefix if m_sep else host_route.default_provider)
-                    if host_route is not None
-                    else None
-                )
-                if not (
-                    cand._bound_routes
-                    and route == saved_route
-                    and binding == [request.host, cand.agent_id, provider]
-                    and provider not in {pool, route_prefix}
-                    and isinstance(provider, str)
-                    and _ENDPOINT_ID_RE.fullmatch(provider)
-                ):
-                    endpoint = reported if provider == reported else None
-            official_provider = provider == "default" or (
-                product == "antigravity" and provider == "launcher"
+            params = _quota_route_query_params(
+                settings,
+                host=request.host,
+                agent_id=cand.agent_id,
+                product=product,
+                model=cand.model,
+                pool=pool,
+                raw_pool=cand._bound_raw_pool,
+                route=route,
+                groups=request.provider_groups,
+                host_routes=request.host_routes,
+                saved_route=saved_route,
+                has_bound_routes=bool(cand._bound_routes),
             )
-            host_official = (
-                (host_route.official or (product == "antigravity" and host_route.launcher))
-                if host_route is not None
-                else True
-            )
-            is_official = bool(
-                product and official_provider and route_prefix in {None, product} and host_official
-            )
-            queries.append(
-                {
-                    "pool": pool,
-                    "route": route,
-                    "product": product,
-                    "endpoint": endpoint,
-                    "is_launcher": is_launcher,
-                    "is_official": is_official,
-                    "model": cand.model,
-                    "candidate_period": candidate_period(request, cand.agent_id, cand.model),
-                }
-            )
+            query: dict[str, Any] = {
+                "pool": params["pool"],
+                "route": params["route"],
+                "product": params["product"],
+                "endpoint": params["endpoint"],
+                "require_exact_endpoint_for_clear": params["require_exact_endpoint_for_clear"],
+                "is_launcher": params["is_launcher"],
+                "is_official": params["is_official"],
+                "model": params["model"],
+                "candidate_period": candidate_period(request, cand.agent_id, cand.model),
+                "reserve_limits": params["reserve_limits"],
+                "user_named": user_named,
+            }
+            if params["skip_hold_clear"]:
+                query["route_holds"] = None
+            queries.append(query)
             query_meta.append((key, raw_link, cand))
-        route_holds = None if request.preview else choice_state.route_holds
         results: list[Any]
         if callable(batch_fn):
+            batch_call = cast(Callable[..., Any], batch_fn)
+            batch_kwargs = _filter_supported_kwargs(
+                batch_call,
+                {
+                    "host_id": request.host,
+                    "member_limits": member_limits,
+                    "member_floors": floors,
+                    "work_type_id": work_type,
+                    "user_named": user_named,
+                    "route_holds": route_holds,
+                },
+            )
             results = list(
                 cast(
                     Iterable[Any],
-                    batch_fn(
-                        request.owner,
-                        queries,
-                        now,
-                        host_id=request.host,
-                        member_limits=member_limits,
-                        member_floors=floors,
-                        work_type_id=work_type,
-                        route_holds=route_holds,
-                    ),
+                    batch_call(request.owner, queries, now, **batch_kwargs),
                 )
             )
         elif callable(resolve_fn):
             resolve_call = cast(Callable[..., Any], resolve_fn)
-            results = [
-                resolve_call(
-                    request.owner,
-                    q["pool"],
-                    q["route"],
-                    now,
-                    host_id=request.host,
-                    product=q["product"],
-                    endpoint=q["endpoint"],
-                    is_launcher=q["is_launcher"],
-                    is_official=q["is_official"],
-                    model=q["model"],
-                    candidate_period=q.get("candidate_period"),
-                    member_limits=member_limits,
-                    member_floors=floors,
-                    work_type_id=work_type,
-                    route_holds=route_holds,
+            results = []
+            for q in queries:
+                call_kwargs = _filter_supported_kwargs(
+                    resolve_call,
+                    {
+                        "host_id": request.host,
+                        "product": q["product"],
+                        "endpoint": q["endpoint"],
+                        "infer_endpoint": False,
+                        "require_exact_endpoint_for_clear": q["require_exact_endpoint_for_clear"],
+                        "is_launcher": q["is_launcher"],
+                        "is_official": q["is_official"],
+                        "model": q["model"],
+                        "candidate_period": q.get("candidate_period"),
+                        "member_limits": member_limits,
+                        "member_floors": floors,
+                        "reserve_limits": q["reserve_limits"],
+                        "work_type_id": work_type,
+                        "user_named": user_named,
+                        "route_holds": q.get("route_holds", route_holds),
+                    },
                 )
-                for q in queries
-            ]
+                results.append(
+                    resolve_call(request.owner, q["pool"], q["route"], now, **call_kwargs)
+                )
         else:
             return request
         resolved: dict[tuple[str, str | None], QuotaResolution] = dict(request.quota_resolutions)
@@ -3757,6 +4154,8 @@ async def admit_create(
             extra_links=(Link(agent=body.agent_id, model=body.model_override),)
             if named and body.agent_id
             else (),
+            allow_hold_clear=True,
+            user_named=bool(named and body.user_named),
         )
         try:
             plan = state.select(
@@ -4279,7 +4678,17 @@ async def resolved_pool_state_for_session(
     except HTTPException:
         return None
     check_now = time.time() if now is None else now
-    request = await context_request(app, owner, host, settings, session, load_controls=True)
+    request = await context_request(
+        app,
+        owner,
+        host,
+        settings,
+        session,
+        preview=True,
+        load_controls=True,
+        refresh_catalogs=False,
+        prune_exclusions=False,
+    )
     readings, running, floors = await asyncio.to_thread(inputs, app, settings, request, check_now)
     request = await authorize_agents(app, request)
     request = await asyncio.to_thread(
@@ -4459,17 +4868,6 @@ async def release_choice(app: Any, session: Conversation, host: str) -> bool:
                     ),
                 )
         readings, running, floors = await asyncio.to_thread(inputs, app, settings, request, now)
-        request = await asyncio.to_thread(
-            with_resolved_quotas,
-            app,
-            settings,
-            request,
-            floors,
-            now,
-            work_type=work.id,
-            extra_links=(link,),
-            saved_route=bound_route if isinstance(bound_route, str) else None,
-        )
         running = (
             running.without(session.id)
             if isinstance(running, RunningSnapshot)
@@ -4571,6 +4969,19 @@ async def release_choice(app: Any, session: Conversation, host: str) -> bool:
                 object.__setattr__(paused_check_link, "_bound_raw_pool", bound_raw_pool)
             if _paused_skip(settings, paused_check_link, request, running):
                 return False
+        request = await asyncio.to_thread(
+            with_resolved_quotas,
+            app,
+            settings,
+            request,
+            floors,
+            now,
+            work_type=work.id,
+            extra_links=(link,),
+            saved_route=bound_route if isinstance(bound_route, str) else None,
+            allow_hold_clear=True,
+            user_named="user_named" in record.get("flags", ()),
+        )
         if "user_named" in record.get("flags", ()):
             failure = check_candidate_limits(
                 settings, work, link, request, readings, running, floors, now, user_named=True

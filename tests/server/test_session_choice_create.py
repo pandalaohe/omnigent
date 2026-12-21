@@ -9038,7 +9038,13 @@ async def test_round1_fixes_visibility_batch_scaling_error_boundary_and_hold_rec
 
     state.route_holds.record(
         owner,
-        RouteHold(route=route_str, state="limited", observed_at=now, until=now + 600),
+        RouteHold(
+            route=route_str,
+            state="limited",
+            code="relay_limit",
+            observed_at=now,
+            until=now + 600,
+        ),
         aq.snapshot_store,
     )
     aq.report_account(
