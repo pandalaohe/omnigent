@@ -10092,6 +10092,18 @@ def test_real_pi_cli_defers_non_core_tools_until_tool_search_and_preserves_real_
 
     captured_llm_requests: list[dict[str, object]] = []
     captured_mcp_calls: list[dict[str, object]] = []
+    captured_policy_events: list[object] = []
+    expected_search_event = {
+        "type": "PHASE_TOOL_CALL",
+        "target": "",
+        "data": {
+            "name": "tool_search",
+            "arguments": {"query": "sys_host_load"},
+            "call_id": "call_search",
+            "expected_permission_tier_revision": 1,
+        },
+        "context": {},
+    }
 
     def _sse_tool_call(call_id: str, name: str, arguments: str) -> bytes:
         chunk1 = {
@@ -10186,6 +10198,23 @@ def test_real_pi_cli_defers_non_core_tools_until_tool_search_and_preserves_real_
                         {"result": {"content": [{"type": "text", "text": "cpu_load=0.2"}]}}
                     ).encode("utf-8")
                 )
+                return
+            if self.path == "/v1/sessions/conv_real_pi/policies/evaluate":
+                event = body.get("event") if isinstance(body, dict) else None
+                captured_policy_events.append(event)
+                response = {
+                    "result": "POLICY_ACTION_DENY",
+                    "reason": "Unexpected policy evaluation",
+                }
+                if (
+                    captured_policy_events == [expected_search_event]
+                    and type(event["data"]["expected_permission_tier_revision"]) is int
+                ):
+                    response = {"result": "POLICY_ACTION_ALLOW"}
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(response).encode("utf-8"))
                 return
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -10305,6 +10334,7 @@ def test_real_pi_cli_defers_non_core_tools_until_tool_search_and_preserves_real_
         assert "sys_os_write" not in req1_serialized
         assert "sys_host_load" in req2_tools
         assert [c["params"]["name"] for c in captured_mcp_calls] == ["sys_host_load"]
+        assert captured_policy_events == [expected_search_event]
 
         # Verify pi-rpc path with --no-tools + --tools <...,tool_search> and generated extension.
         captured_llm_requests.clear()
@@ -10386,6 +10416,9 @@ def test_real_pi_cli_defers_non_core_tools_until_tool_search_and_preserves_real_
         assert "sys_os_write" not in rpc_req1_serialized
         assert "sys_host_load" in rpc_req2
         assert [c["name"] for c in tcp_calls] == ["sys_host_load"]
+        # The generated RPC extension uses the local tool server, not the CLI HTTP bridge.
+        assert captured_policy_events == [expected_search_event]
+        assert len(captured_mcp_calls) == 1
     finally:
         server.shutdown()
         server.server_close()
