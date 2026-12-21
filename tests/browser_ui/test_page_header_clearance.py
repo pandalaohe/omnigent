@@ -35,6 +35,7 @@ def pages_url(appearance_url: str, browser_contract: BrowserContract) -> str:
         },
     )
     browser_contract.json("/v1/usage", {"daily_costs": [], "sessions": [], "total_cost_usd": 0})
+    browser_contract.json("/v1/me/usage", {"accounts": []})
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
     browser_contract.json("/v1/workflows", {"data": [], "has_more": False, "last_id": None})
     browser_contract.json("/v1/workflows/shared", {"data": [], "next_cursor": None})
@@ -175,11 +176,38 @@ def test_usage_clears_mobile_sidebar_control(
     page.screenshot(path=str(output / f"usage-mobile-{suffix}.png"))
     assert title_box["y"] >= menu_box["y"] + menu_box["height"], geometry
     menu.click()
-    more = page.get_by_test_id("sidebar-primary-nav").locator("button[aria-expanded]")
+    primary = page.get_by_test_id("sidebar-primary-nav")
+    more = primary.locator("button[aria-expanded]")
+    expect(more).to_have_attribute("aria-expanded", "false")
+    # C3 defaults the sidebar to the localized Usage board; the session Usage
+    # row stays hidden until its opt-in is turned on.
+    expect(primary.get_by_test_id("usage-nav")).to_have_count(0)
+    expect(more).not_to_contain_text("Usage")
+    more.click()
+    board = primary.get_by_role("link", name="Usage board", exact=True)
+    expect(board).to_be_visible()
+    expect(board).to_have_attribute("href", "/usage/board")
+    expect(primary.get_by_test_id("usage-nav")).to_have_count(0)
+    # Opt-in restores the session Usage row next to the board row.
+    page.evaluate(
+        "() => localStorage.setItem('omnigent:usage-context-preferences', "
+        "JSON.stringify({version: 6, board: {enabled: true, showSessionUsagePage: true}}))"
+    )
+    page.reload()
+    page.get_by_role("button", name="Open sidebar", exact=True).click()
+    primary = page.get_by_test_id("sidebar-primary-nav")
+    more = primary.locator("button[aria-expanded]")
+    if more.get_attribute("aria-expanded") == "true":
+        more.click()
     expect(more).to_have_attribute("aria-expanded", "false")
     expect(more).to_contain_text("Usage")
     more.click()
-    expect(page.get_by_test_id("usage-nav")).to_be_visible()
+    usage = primary.get_by_test_id("usage-nav")
+    expect(usage).to_be_visible()
+    expect(usage).to_have_attribute("href", "/usage")
+    board = primary.get_by_role("link", name="Usage board", exact=True)
+    expect(board).to_be_visible()
+    expect(board).to_have_attribute("href", "/usage/board")
 
 
 @pytest.mark.parametrize(("width", "height"), [(1280, 800), (390, 844)])
@@ -188,17 +216,23 @@ def test_sidebar_primary_menu(
 ) -> None:
     page.set_viewport_size({"width": width, "height": height})
     page.add_init_script("localStorage.setItem('omnigent:ui-language', 'zh-CN')")
-    page.goto(f"{pages_url}/usage")
+    page.goto(f"{pages_url}/usage/board")
+    expect(page.get_by_test_id("usage-empty-state")).to_be_visible()
     if width == 390:
         page.get_by_role("button", name="Open sidebar", exact=True).click()
     primary = page.get_by_test_id("sidebar-primary-nav")
     more = primary.get_by_role("button", name="更多菜单")
-    usage = primary.get_by_test_id("usage-nav")
+    board = primary.get_by_test_id("usage-settings-nav")
     expect(more).to_have_attribute("aria-expanded", "false" if width == 390 else "true")
     if width != 390:
         more.click()
-    expect(more).to_contain_text("Usage")
-    expect(usage).to_be_hidden()
+    # C3 default: the localized Usage board is the only Usage destination; the
+    # session Usage row stays hidden until its opt-in is turned on.
+    expect(primary.get_by_test_id("usage-nav")).to_have_count(0)
+    expect(more).not_to_contain_text("Usage")
+    expect(more).to_have_attribute("aria-expanded", "false")
+    expect(more).to_contain_text("用量看板")
+    expect(board).to_be_hidden()
     expect(primary.get_by_test_id("inbox-button")).to_be_visible()
     expect(primary.get_by_role("link", name="新建会话")).to_be_visible()
     shots = Path(request.config.getoption("output"))
@@ -208,19 +242,22 @@ def test_sidebar_primary_menu(
     collapsed = sessions.evaluate("el => el.clientHeight")
     page.screenshot(path=shots / f"primary-collapsed-{width}.png", animations="disabled")
     more.click()
-    expect(usage).to_be_visible()
-    expect(primary.get_by_test_id("usage-settings-nav")).to_have_attribute("href", "/usage/board")
+    expect(board).to_be_visible()
+    expect(board).to_have_attribute("href", "/usage/board")
+    expect(primary.get_by_role("link", name="用量看板", exact=True)).to_be_visible()
+    expect(primary.get_by_test_id("usage-nav")).to_have_count(0)
     assert sessions.evaluate("el => el.clientHeight") < collapsed
     assert primary.evaluate("el => el.scrollWidth <= el.clientWidth")
     page.screenshot(path=shots / f"primary-expanded-{width}.png", animations="disabled")
     primary.get_by_role("button", name="菜单设置").click()
-    primary.get_by_role("checkbox", name="Usage", exact=True).uncheck()
+    primary.get_by_role("checkbox", name="用量看板", exact=True).uncheck()
     page.screenshot(path=shots / f"primary-settings-{width}.png", animations="disabled")
     primary.get_by_role("button", name="完成").click()
     more.click()
-    expect(usage).to_be_visible()
+    expect(more).to_have_attribute("aria-expanded", "false")
+    expect(board).to_be_visible()
     expect(primary.get_by_test_id("system-status-nav")).to_be_hidden()
-    expect(more).not_to_contain_text("Usage")
+    expect(more).not_to_contain_text("用量看板")
     more.click()
     primary.get_by_test_id("system-status-nav").click()
     expect(page).to_have_url(f"{pages_url}/system")
