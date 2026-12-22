@@ -1659,6 +1659,106 @@ async def test_native_relay_discovers_session_mcp_tools_through_gateway(
 
 
 @pytest.mark.asyncio
+async def test_runner_relay_launch_keeps_new_session_progress_under_slow_registry_burst(
+    tmp_path: Path,
+) -> None:
+    """A blocked session's registry burst does not queue a second session's launch."""
+    a_id = f"conv_{uuid.uuid4().hex[:12]}"
+    b_id = f"conv_{uuid.uuid4().hex[:12]}"
+    registry_names = [f"svc{i:02d}" for i in range(5)]
+    a_started = asyncio.Event()
+    release_a = asyncio.Event()
+
+    class PerSessionClient(_SwitchableServerClient):
+        async def post(self, url: str, **kwargs: Any) -> _SwitchableServerClient._Response:
+            payload = kwargs.get("json") or {}
+            if payload.get("method") != "tools/list":
+                return self._Response({})
+            headers = kwargs.get("headers") or {}
+            session_id = headers.get("X-Omnigent-Session-Id")
+            if session_id is None:
+                for candidate in (a_id, b_id):
+                    if f"/v1/sessions/{candidate}/mcp" in url:
+                        session_id = candidate
+                        break
+            if session_id == a_id and url.startswith("/v1/mcp/"):
+                a_started.set()
+                await release_a.wait()
+            if url.startswith("/v1/mcp/"):
+                return self._Response(
+                    {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "ping"}]}}
+                )
+            return self._Response(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {"tools": [{"name": "github__get_me"}]},
+                }
+            )
+
+    server_client = PerSessionClient("with-mcp")
+    spec = AgentSpec(
+        spec_version=1,
+        executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
+        mcp_servers=[
+            MCPServerConfig(name="github", transport="http", url="https://mcp.example.com"),
+            *[MCPServerConfig(name=name, transport="registry") for name in registry_names],
+        ],
+    )
+    app = _switch_app(
+        tmp_path,
+        server_client,
+        {"with-mcp": ResolvedSpec(spec=spec, workdir=tmp_path)},
+    )
+    a_bridge = prepare_bridge_dir(a_id, workspace=tmp_path)
+    b_bridge = prepare_bridge_dir(b_id, workspace=tmp_path)
+    a_relay = a_bridge / _TOOL_RELAY_FILE
+    b_relay = b_bridge / _TOOL_RELAY_FILE
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://runner"
+        ) as client:
+            a_task = asyncio.create_task(_launch_bridged(client, a_id))
+            b_task: asyncio.Task[None] | None = None
+            results: list[object] = []
+            try:
+                try:
+                    await asyncio.wait_for(a_started.wait(), timeout=2)
+                    for _ in range(100):
+                        await asyncio.sleep(0)
+                    b_task = asyncio.create_task(_launch_bridged(client, b_id))
+                    for _ in range(500):
+                        if b_task.done():
+                            break
+                        await asyncio.sleep(0)
+                    assert b_task.done(), (
+                        "second session launch blocked behind first session registry burst"
+                    )
+                    await b_task
+                    b_names = _relay_tool_names(b_relay)
+                    assert "github__get_me" in b_names
+                    assert {f"{name}__ping" for name in registry_names} <= b_names
+                    assert not a_task.done()
+                finally:
+                    release_a.set()
+                    tasks = [a_task] + ([b_task] if b_task is not None else [])
+                    results = await asyncio.gather(*tasks, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
+                a_names = _relay_tool_names(a_relay)
+                assert "github__get_me" in a_names
+                assert {f"{name}__ping" for name in registry_names} <= a_names
+            finally:
+                with contextlib.suppress(httpx.HTTPError):
+                    await client.delete(f"/v1/sessions/{a_id}")
+                    await client.delete(f"/v1/sessions/{b_id}")
+    finally:
+        shutil.rmtree(a_bridge, ignore_errors=True)
+        shutil.rmtree(b_bridge, ignore_errors=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "launch", ["first-turn", "explicit", "wrong-directory", "labels-unavailable"]
 )
