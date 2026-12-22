@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from omnigent.harnesses.claude_native.bridge import ClaudeNativeToolRelay
     from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
     from omnigent.inner.terminal import TerminalInstance
+    from omnigent.runner.proxy_mcp_manager import McpDiscoveryCache
     from omnigent.terminals.registry import TerminalListEntry, TerminalRegistry
 
 import httpx
@@ -241,6 +242,7 @@ def register_resource_routes(
     _devin_terminal_ensure_locks: dict[str, asyncio.Lock],
     _discard_comment_relay: Callable[[str, ClaudeNativeToolRelay], None],
     _ensure_comment_relay_started: _EnsureCommentRelayStartedFn,
+    discovery_cache: McpDiscoveryCache | None = None,
     _ensure_session_registered: Callable[[str], Coroutine[Any, Any, None]],
     _goose_terminal_ensure_locks: dict[str, asyncio.Lock],
     _hermes_terminal_ensure_locks: dict[str, asyncio.Lock],
@@ -594,6 +596,7 @@ def register_resource_routes(
                 server_client=server_client,
                 event_dispatcher=getattr(app.state, "runner_event_dispatcher", None),
                 ensure_comment_relay=_ensure_comment_relay_started,
+                discovery_cache=discovery_cache,
                 peer_messaging_enabled=_session_peer_messaging_enabled.get(session_id, False),
                 session_open_enabled=_session_open_enabled.get(session_id, False),
                 global_instructions=_session_global_instructions.get(session_id),

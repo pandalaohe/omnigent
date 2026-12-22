@@ -987,6 +987,47 @@ async def test_discovery_cache_prunes_expired_entries_incrementally(
     assert len(cache._expiry) == 1
 
 
+@pytest.mark.asyncio
+async def test_discovery_cap_does_not_block_tool_calls() -> None:
+    """Holding every discovery slot leaves an ordinary MCP tool call unaffected."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _Held(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content)
+            if payload.get("method") == "tools/list":
+                started.set()
+                await release.wait()
+                return _json_resp(_PING_LISTING)
+            return _json_resp(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {"content": [{"type": "text", "text": "ok"}]},
+                }
+            )
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name="github", transport="http", url="https://mcp.example.com"),
+            MCPServerConfig(name="jira", transport="registry"),
+        ],
+    )
+    cache = McpDiscoveryCache(max_concurrent=1)
+    async with httpx.AsyncClient(transport=_Held(), base_url="http://ap-server") as client:
+        manager = ProxyMcpManager("conv_test", client, discovery_cache=cache)
+        discovery = asyncio.ensure_future(manager.schemas_for(_registry_spec("jira")))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        output = await asyncio.wait_for(manager.call_tool(spec, "github__get_me", {}), timeout=2)
+        assert output == "ok"
+        assert not discovery.done()
+        release.set()
+        assert (await discovery).tool_names == {"jira__ping"}
+
+
 # ── call_tool ──────────────────────────────────────────────────────────────
 
 

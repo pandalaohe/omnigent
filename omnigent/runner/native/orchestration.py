@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from omnigent.harnesses.opencode_native.forwarder import OpenCodeNativeForwarder
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
     from omnigent.inner.terminal import TerminalInstance
+    from omnigent.runner.proxy_mcp_manager import McpDiscoveryCache
     from omnigent.runner.subagent_routing import SubagentRouter
     from omnigent.runner.turn_routing import TurnRouter
     from omnigent.spec.types import MCPServerConfig
@@ -3417,6 +3418,7 @@ async def _auto_create_pi_terminal(
     server_client: httpx.AsyncClient | None,
     agent_spec: AgentSpec | ResolvedSpec | None = None,
     ensure_comment_relay: _EnsureCommentRelay | None = None,
+    discovery_cache: McpDiscoveryCache | None = None,
     peer_messaging_enabled: bool = False,
     session_open_enabled: bool = False,
     global_instructions: str | None = None,
@@ -3429,6 +3431,7 @@ async def _auto_create_pi_terminal(
         terminal.
     :param publish_event: Runner session event publisher.
     :param server_client: Runner Omnigent server client.
+    :param discovery_cache: Runner-shared MCP discovery cache and request cap.
     :param agent_spec: The session's resolved agent spec, passed so the Pi
         terminal inherits the agent's ``os_env.sandbox`` rather than falling
         back to the platform default. ``None`` only when the session has no
@@ -3576,7 +3579,9 @@ async def _auto_create_pi_terminal(
             ]
             if registry_servers:
                 registry_spec = dataclasses.replace(pi_spec, mcp_servers=registry_servers)
-                mcp = await ProxyMcpManager(session_id, server_client).schemas_for(registry_spec)
+                mcp = await ProxyMcpManager(
+                    session_id, server_client, discovery_cache=discovery_cache
+                ).schemas_for(registry_spec)
                 built_tools.extend(mcp.schemas)
         pi_tools = built_tools
     except Exception:  # tool registration is additive
@@ -12858,6 +12863,7 @@ class NativeLaunchContext:
     server_client: httpx.AsyncClient | None = None
     event_dispatcher: RunnerEventDispatcher | None = None
     ensure_comment_relay: _EnsureCommentRelay | None = None
+    discovery_cache: McpDiscoveryCache | None = None
     agent_spec: AgentSpec | ResolvedSpec | None = None
     bundle_dir: Path | None = None
     skills_filter: str | list[str] = "all"
@@ -12900,6 +12906,7 @@ async def _launch_pi(ctx: NativeLaunchContext) -> SessionResourceView:
         server_client=ctx.server_client,
         agent_spec=ctx.agent_spec,
         ensure_comment_relay=ctx.ensure_comment_relay,
+        discovery_cache=ctx.discovery_cache,
         peer_messaging_enabled=ctx.peer_messaging_enabled,
         session_open_enabled=ctx.session_open_enabled,
         global_instructions=ctx.global_instructions,
