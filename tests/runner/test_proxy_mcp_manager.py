@@ -867,6 +867,7 @@ async def test_discovery_cache_cancels_a_forgotten_listing_after_last_cancel() -
             await task
     assert cancelled_requests == 1
     assert sends == ["/v1/mcp/jira"]
+    _assert_discovery_clean(cache)
 
 
 @pytest.mark.asyncio
@@ -908,6 +909,7 @@ async def test_discovery_cache_survives_a_cancelled_caller_and_forgets_a_session
         await forgotten
         await discover()
         assert sends == ["/v1/mcp/jira"] * 3
+    _assert_discovery_clean(cache)
 
 
 @pytest.mark.asyncio
@@ -1423,6 +1425,94 @@ async def test_discovery_mixed_sessions_and_independent_gateways_make_progress()
 
 
 @pytest.mark.asyncio
+async def test_discovery_cross_session_registry_saturation_leaves_gateway_slot() -> None:
+    """Two sessions filling the registry budget still leave a global slot for a gateway."""
+    a_names = [f"a{i:02d}" for i in range(4)]
+    b_names = [f"b{i:02d}" for i in range(4)]
+    release = asyncio.Event()
+    gateway_started = asyncio.Event()
+    in_flight = 0
+    peak = 0
+    a_active = 0
+    b_active = 0
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, peak, a_active, b_active
+            in_flight += 1
+            peak = max(peak, in_flight)
+            path = request.url.path
+            session_id = request.headers.get("X-Omnigent-Session-Id")
+            try:
+                if session_id == "conv_a" and path.startswith("/v1/mcp/"):
+                    a_active += 1
+                    try:
+                        await release.wait()
+                    finally:
+                        a_active -= 1
+                    return _json_resp(_PING_LISTING)
+                if session_id == "conv_b" and path.startswith("/v1/mcp/"):
+                    b_active += 1
+                    try:
+                        await release.wait()
+                    finally:
+                        b_active -= 1
+                    return _json_resp(_PING_LISTING)
+                if path == "/v1/sessions/conv_c/mcp":
+                    gateway_started.set()
+                    return _json_resp(
+                        {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "ready"}]}}
+                    )
+                raise AssertionError(f"unexpected discovery request {request.url}")
+            finally:
+                in_flight -= 1
+
+    cache = McpDiscoveryCache()
+    async with httpx.AsyncClient(transport=_Transport(), base_url="http://ap-server") as client:
+        a_task = asyncio.create_task(
+            ProxyMcpManager("conv_a", client, discovery_cache=cache).schemas_for(
+                _registry_spec(*a_names)
+            )
+        )
+        b_task: asyncio.Task[McpSchemasResult] | None = None
+        c_task: asyncio.Task[McpSchemasResult] | None = None
+        try:
+            await _yield_until(lambda: a_active == 2)
+            b_task = asyncio.create_task(
+                ProxyMcpManager("conv_b", client, discovery_cache=cache).schemas_for(
+                    _registry_spec(*b_names)
+                )
+            )
+            await _yield_until(lambda: b_active == 1 and bool(cache._registry_slots._waiters))
+            c_task = asyncio.create_task(
+                ProxyMcpManager("conv_c", client, discovery_cache=cache).schemas_for(
+                    _gateway_spec()
+                )
+            )
+            await asyncio.wait_for(gateway_started.wait(), timeout=2)
+            await _yield_until(c_task.done, steps=100)
+            c_result = await c_task
+            assert c_result.tool_names == {"ready"}
+            assert not a_task.done()
+            assert not b_task.done()
+            assert peak <= 4
+        finally:
+            release.set()
+            tasks = [a_task] + [task for task in (b_task, c_task) if task is not None]
+            results = await asyncio.gather(*tasks)
+            a_result = results[0]
+            b_result = results[1] if b_task is not None else None
+            c_result = results[2] if c_task is not None else None
+
+    assert b_result is not None and b_result.tool_names == {f"{name}__ping" for name in b_names}
+    assert c_result is not None and c_result.tool_names == {"ready"}
+    assert a_result.tool_names == {f"{name}__ping" for name in a_names}
+    assert [schema["name"] for schema in a_result.schemas] == [f"{name}__ping" for name in a_names]
+    assert [schema["name"] for schema in b_result.schemas] == [f"{name}__ping" for name in b_names]
+    _assert_discovery_clean(cache)
+
+
+@pytest.mark.asyncio
 async def test_discovery_admission_cancel_holding_and_queued_registry_releases_capacity() -> None:
     """Cancelling a holding registry and its queued siblings leaves capacity and no metadata."""
     registry_names = ["jira", "svc", "tracker"]
@@ -1536,7 +1626,7 @@ async def test_discovery_cap_one_prefers_gateway_over_queued_registry() -> None:
                     _gateway_spec()
                 )
             )
-            await _yield_until(lambda: len(cache._pending) == 2)
+            await _yield_until(lambda: bool(cache._slots._waiters))
             assert sends == ["/v1/mcp/jira"]
             release.set()
             a_result, b_result = await asyncio.gather(a_task, b_task)

@@ -59,8 +59,9 @@ _DISCOVERY_REUSE_S = 60.0
 
 # Small runner-wide active request budget for discovery across sessions and routes,
 # including the uncached session gateway; ordinary passes keep their slowest-service cost.
-# Registry listings leave one global slot for gateways and admit each session before the
-# global queue so one session cannot occupy the budget or queue all its work ahead of others.
+# When the cap exceeds one, registry listings reserve one global slot for gateways and admit
+# each session before the global queue so one session cannot occupy the budget or queue all
+# its work ahead of others; at cap one all requests share the single slot.
 _DISCOVERY_CONCURRENCY_LIMIT = 4
 
 _DiscoveryKey = tuple[str, str, str | None]
@@ -72,8 +73,10 @@ class McpDiscoveryCache:
     Only successful listings are reused, so an unavailable service is retried by the
     next pass. The session gateway route is never cached because it reports a failed
     runner-local server as a clean empty listing. All discovery requests share a small
-    active-request cap; registry listings also use bounded per-session and registry
-    admission so one session cannot fill the cap or block gateways.
+    active-request cap; when that cap exceeds one, registry listings reserve one global
+    slot for gateways and also use bounded per-session and registry admission so one
+    session cannot fill the cap or block gateways. At cap one all requests share the
+    single slot without a reservation.
 
     :param reuse_s: Seconds a successful listing is reused, e.g. ``60.0``.
     :param max_concurrent: Runner-wide cap on active discovery requests, e.g. ``4``.
