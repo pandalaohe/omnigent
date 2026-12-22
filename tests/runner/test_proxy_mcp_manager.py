@@ -682,6 +682,39 @@ async def test_discovery_cache_cancels_an_abandoned_listing() -> None:
 
 
 @pytest.mark.asyncio
+async def test_discovery_cache_cancels_a_forgotten_listing_after_last_cancel() -> None:
+    """Forgetting a session then cancelling its last caller stops the old request."""
+    sends: list[str] = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+    cancelled_requests = 0
+
+    class _Held(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal cancelled_requests
+            sends.append(request.url.path)
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled_requests += 1
+                raise
+            return _json_resp(_PING_LISTING)
+
+    cache = McpDiscoveryCache()
+    async with httpx.AsyncClient(transport=_Held(), base_url="http://ap-server") as client:
+        manager = ProxyMcpManager("conv_test", client, discovery_cache=cache)
+        task = asyncio.ensure_future(manager.schemas_for(_registry_spec("jira")))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        cache.forget("conv_test")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert cancelled_requests == 1
+    assert sends == ["/v1/mcp/jira"]
+
+
+@pytest.mark.asyncio
 async def test_discovery_cache_survives_a_cancelled_caller_and_forgets_a_session() -> None:
     """A cancelled caller leaves a shared listing running; a forgotten session lists again."""
     sends: list[str] = []

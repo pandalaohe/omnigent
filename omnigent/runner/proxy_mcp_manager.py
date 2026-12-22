@@ -97,9 +97,10 @@ class McpDiscoveryCache:
                 self._waiters[pending] = remaining
             else:
                 self._waiters.pop(pending, None)
-                if self._pending.get(key) is pending and not pending.done():
+                if not pending.done():
                     # Last caller left: cancel abandoned work instead of leaving it running.
-                    del self._pending[key]
+                    if self._pending.get(key) is pending:
+                        del self._pending[key]
                     pending.cancel()
                     with suppress(asyncio.CancelledError, Exception):
                         await pending
