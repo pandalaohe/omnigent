@@ -1631,7 +1631,10 @@ async def test_native_relay_discovers_session_mcp_tools_through_gateway(
                 assert len(harness_client.posted_bodies) == 1
                 assert {"github__get_me", "list_comments"} <= _relay_tool_names(relay_file)
                 discovery_count = len(requests)
-                assert discovery_count > 1
+                if transport == "registry":
+                    assert discovery_count == (2 if fail_once else 1)
+                else:
+                    assert discovery_count > 1
 
                 server_client.agent_id = "without-mcp"
                 await _reset_state(client, session_id)

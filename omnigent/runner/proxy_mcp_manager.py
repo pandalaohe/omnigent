@@ -22,10 +22,11 @@ When to use each implementation:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import nullcontext, suppress
 from time import monotonic
 from typing import cast
@@ -39,7 +40,7 @@ from omnigent.runner.mcp_execution_registry import (
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
     McpExecutionRegistry,
 )
-from omnigent.runner.mcp_manager import McpSchemasResult
+from omnigent.runner.mcp_manager import McpSchemasResult, compute_spec_hash
 from omnigent.runner.tool_dispatch import MCP_PROXY_CALL_TIMEOUT_S
 from omnigent.spec.types import AgentSpec
 from omnigent.tools.builtins.request_secret import RequestSecretTool
@@ -49,6 +50,84 @@ _logger = logging.getLogger(__name__)
 
 _EventPublisher = Callable[[str, _JsonObject], None]
 _SERVER_RECONNECT_WAIT_S = 120.0
+
+
+# Long enough for a turn's relay and turn passes to share one listing; short enough
+# that a changed tool list shows up promptly.
+_DISCOVERY_REUSE_S = 60.0
+
+_DiscoveryKey = tuple[str, str, str | None]
+
+
+class McpDiscoveryCache:
+    """Share each registry service's ``tools/list`` between overlapping and recent passes.
+
+    Only successful listings are reused, so an unavailable service is retried by the
+    next pass. The session gateway route is never cached because it reports a failed
+    runner-local server as a clean empty listing.
+
+    :param reuse_s: Seconds a successful listing is reused, e.g. ``60.0``.
+    """
+
+    def __init__(self, reuse_s: float = _DISCOVERY_REUSE_S) -> None:
+        self._reuse_s = reuse_s
+        self._listed: dict[_DiscoveryKey, tuple[float, McpSchemasResult]] = {}
+        self._pending: dict[_DiscoveryKey, asyncio.Future[McpSchemasResult]] = {}
+        self._waiters: dict[asyncio.Future[McpSchemasResult], int] = {}
+
+    async def listing(
+        self, key: _DiscoveryKey, list_route: Callable[[], Awaitable[McpSchemasResult]]
+    ) -> McpSchemasResult:
+        """Return a recent listing for *key*, join one in flight, or start *list_route*."""
+        listed = self._listed.get(key)
+        if listed is not None and monotonic() - listed[0] < self._reuse_s:
+            return listed[1]
+        pending = self._pending.get(key)
+        if pending is None:
+            pending = asyncio.ensure_future(list_route())
+            self._pending[key] = pending
+            pending.add_done_callback(lambda done, key=key: self._settle(key, done))
+        self._waiters[pending] = self._waiters.get(pending, 0) + 1
+        try:
+            # A cancelled caller must not cancel the listing other callers are waiting for.
+            return await asyncio.shield(pending)
+        finally:
+            remaining = self._waiters.get(pending, 1) - 1
+            if remaining > 0:
+                self._waiters[pending] = remaining
+            else:
+                self._waiters.pop(pending, None)
+                if self._pending.get(key) is pending and not pending.done():
+                    # Last caller left: cancel abandoned work instead of leaving it running.
+                    del self._pending[key]
+                    pending.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await pending
+
+    def _settle(self, key: _DiscoveryKey, done: asyncio.Future[McpSchemasResult]) -> None:
+        if self._pending.get(key) is not done:
+            if not done.cancelled():
+                with suppress(Exception):
+                    done.exception()
+            return
+        del self._pending[key]
+        if done.cancelled() or done.exception() is not None:
+            return
+        result = done.result()
+        if result.failures:
+            return
+        now = monotonic()
+        self._listed = {
+            listed_key: listed
+            for listed_key, listed in self._listed.items()
+            if now - listed[0] < self._reuse_s
+        }
+        self._listed[key] = (now, result)
+
+    def forget(self, session_id: str) -> None:
+        """Drop a session's listings, including any still in flight, e.g. on delete."""
+        self._listed = {key: v for key, v in self._listed.items() if key[0] != session_id}
+        self._pending = {key: v for key, v in self._pending.items() if key[0] != session_id}
 
 
 def _json_object(value: object) -> _JsonObject | None:
@@ -162,6 +241,7 @@ class ProxyMcpManager:
         publish_event: _EventPublisher | None = None,
         execution_registry: McpExecutionRegistry | None = None,
         reattach_client_factory: Callable[[], httpx.AsyncClient] | None = None,
+        discovery_cache: McpDiscoveryCache | None = None,
     ) -> None:
         """Create a proxy manager bound to one session.
 
@@ -177,12 +257,15 @@ class ProxyMcpManager:
             server generation can reattach to after a tunnel replacement.
         :param reattach_client_factory: Open an isolated server connection for
             reattachment without disturbing requests on the shared client.
+        :param discovery_cache: Shares ``schemas_for`` listings with the session's
+            other discovery callers; ``None`` lists every route on each pass.
         """
         self._session_id = session_id
         self._omnigent_client = ap_client
         self._publish_event = publish_event
         self._execution_registry = execution_registry
         self._reattach_client_factory = reattach_client_factory
+        self._discovery_cache = discovery_cache
         self._registry_services: set[str] = set()
 
     @property
@@ -203,8 +286,20 @@ class ProxyMcpManager:
         routes.extend(sorted(self._registry_services))
         if any(c.transport != "registry" for c in spec.mcp_servers):
             routes.insert(0, None)
-        for service in routes:
-            result = await self._schemas_at(service)
+        cache = self._discovery_cache
+        spec_hash = compute_spec_hash(list(spec.mcp_servers)) if cache is not None else ""
+
+        async def list_route(service: str | None) -> McpSchemasResult:
+            # The session gateway reports runner-local connection failures as a clean listing.
+            if cache is None or service is None:
+                return await self._schemas_at(service)
+            return await cache.listing(
+                (self._session_id, spec_hash, service),
+                lambda: self._schemas_at(service),
+            )
+
+        results = await asyncio.gather(*(list_route(service) for service in routes))
+        for service, result in zip(routes, results, strict=True):
             for schema in result.schemas:
                 name = schema.get("name")
                 if not isinstance(name, str):
