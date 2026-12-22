@@ -565,8 +565,9 @@ describe("useSessionJournal", () => {
       const { result } = renderHook(() => useSessionJournal(SESSION, true), { wrapper });
       await waitFor(() => expect(requested).toContain("s5"));
       expect(requested).toEqual(["s1", "s2", "s3", "s4", "s5"]);
+      const failure = new Error("fallback status failed");
       await act(async () => {
-        rejectS1(new Error("fallback status failed"));
+        rejectS1(failure);
         await Promise.resolve();
       });
       expect(result.current.error).toBeNull();
@@ -574,9 +575,12 @@ describe("useSessionJournal", () => {
       await act(async () => {
         resolveS3(new Response(JSON.stringify(journalPage([]))));
         resolveS4(new Response(JSON.stringify(journalPage([]))));
+      });
+      expect(result.current.error).toBeNull();
+      await act(async () => {
         resolveS5(new Response(JSON.stringify(journalPage([]))));
       });
-      await waitFor(() => expect(result.current.error).toBeInstanceOf(Error));
+      await waitFor(() => expect(result.current.error).toBe(failure));
       expect(requested).toEqual(["s1", "s2", "s3", "s4", "s5"]);
       expect(unhandled).toEqual([]);
     } finally {
