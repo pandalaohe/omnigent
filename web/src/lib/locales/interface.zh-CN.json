@@ -147,6 +147,7 @@
   "quoteOpen": "「",
   "quoteClose": "」",
   "browserApprovalUnavailable": "需要已登录的浏览器会话。请使用账号登录或 OIDC。",
+  "sendingAwaitingAgent": "服务端已收到 · 等待智能体确认 · {{elapsed}}",
   "dismissPendingInput": "移除",
   "dismissPendingInputHint": "仅从聊天里移除。原生智能体已接管这条输入。",
   "dismissPendingInputFailed": "没能移除这条排队消息。请重试。",

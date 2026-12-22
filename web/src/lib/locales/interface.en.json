@@ -147,6 +147,7 @@
   "quoteOpen": "“",
   "quoteClose": "”",
   "browserApprovalUnavailable": "Needs a signed-in browser. Use accounts sign-in or OIDC.",
+  "sendingAwaitingAgent": "Server received · Waiting for agent confirmation · {{elapsed}}",
   "dismissPendingInput": "Remove",
   "dismissPendingInputHint": "Remove from chat only. The native agent already has this input.",
   "dismissPendingInputFailed": "Couldn't remove the pending message. Try again.",

@@ -370,6 +370,9 @@ export function buildPendingBubbles(
         : {}),
       ...(p.stillSending && p.posted !== true && !p.received ? { stillSending: true } : {}),
       ...(sendingSinceMs === undefined ? {} : { sendingSinceMs }),
+      ...(sendingSinceMs !== undefined && (p.posted || p.replayed || p.sendingSinceMs !== undefined)
+        ? { serverPending: true }
+        : {}),
       ...(p.uploadFailure !== undefined ? { uploadFailure: p.uploadFailure } : {}),
       ...(p.posted === true ? { accepted: true } : {}),
       ...(p.stableId ? { stableId: p.stableId } : {}),
@@ -1301,7 +1304,15 @@ function useMessageActionVisibility(persistentOnMobile = false, persistentOnDesk
 // How a composer reply quote is serialized into the sent text (see serializeReplyDraft).
 const REPLY_QUOTE_PARAGRAPH = /(^|\n\n)> /;
 
-function PendingSendIndicator({ sinceMs, sessionId }: { sinceMs?: number; sessionId?: string }) {
+function PendingSendIndicator({
+  sinceMs,
+  sessionId,
+  serverPending,
+}: {
+  sinceMs?: number;
+  sessionId?: string;
+  serverPending?: boolean;
+}) {
   const hostOnline = useSessionHostOnline(sessionId);
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
@@ -1309,23 +1320,23 @@ function PendingSendIndicator({ sinceMs, sessionId }: { sinceMs?: number; sessio
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, [sinceMs]);
-  // Interface copy is English only; these labels never follow the device locale.
   const seconds = Math.max(0, Math.floor((now - (sinceMs ?? now)) / 1000));
   const elapsed = [Math.floor(seconds / 60), seconds % 60]
     .map((value) => String(value).padStart(2, "0"))
     .join(":");
   return (
     <div
-      className="flex items-center gap-1 pt-1 text-[11px] leading-4 text-muted-foreground"
+      className="flex max-w-full items-center gap-1 pt-1 text-right text-[11px] leading-4 text-muted-foreground"
       data-testid="message-still-sending"
     >
-      <Loader2Icon size={12} className="animate-spin" aria-hidden />
+      <Loader2Icon size={12} className="shrink-0 animate-spin" aria-hidden />
       {sinceMs === undefined
         ? chatText.stillSending
-        : (hostOnline === false ? chatText.sendingWaitingForHost : chatText.sending).replace(
-            "{elapsed}",
-            elapsed,
-          )}
+        : hostOnline === false
+          ? chatText.sendingWaitingForHost.replace("{elapsed}", elapsed)
+          : serverPending
+            ? interfaceText("sendingAwaitingAgent", { elapsed })
+            : chatText.sending.replace("{elapsed}", elapsed)}
     </div>
   );
 }
@@ -1769,6 +1780,7 @@ function UserBubble({
           <PendingSendIndicator
             sinceMs={bubble.sendingSinceMs}
             sessionId={sessionId ?? undefined}
+            serverPending={bubble.serverPending}
           />
         )}
         {visibilityToggle}

@@ -9715,7 +9715,7 @@ describe("chatStore — delivered-but-unacked send", () => {
     await sent;
   });
 
-  it("shows sending at one minute and settles a native receipt at two minutes", async () => {
+  it("shows server acceptance at one minute and settles a native receipt at two minutes", async () => {
     vi.useFakeTimers();
     onTestFinished(() => {
       vi.useRealTimers();
@@ -9736,7 +9736,9 @@ describe("chatStore — delivered-but-unacked send", () => {
         }),
       ),
     );
-    expect(screen.getByTestId("message-still-sending")).toHaveTextContent("Sending 01:00");
+    expect(screen.getByTestId("message-still-sending")).toHaveTextContent(
+      "Server received · Waiting for agent confirmation · 01:00",
+    );
     expect(errorCards()).toEqual([]);
     expect(useChatStore.getState().failedSendDraft).toBeNull();
 

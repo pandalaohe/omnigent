@@ -31,6 +31,7 @@ import { type ReactNode, useLayoutEffect } from "react";
 import { Conversation, ConversationContent } from "@/components/ai-elements/conversation";
 import {
   BubbleView,
+  buildPendingBubbles,
   buildUndeliveredBubbles,
   ConversationScrollRefBridge,
   containsMermaidDiagram,
@@ -137,6 +138,79 @@ it.each(["en-US", "zh-CN", "zh-TW"])(
     } finally {
       vi.useRealTimers();
     }
+  },
+);
+
+it("distinguishes server acceptance from an agent receipt on the same pending message", () => {
+  const host = vi.spyOn(runnerHealth, "useSessionHostOnline").mockReturnValue(true);
+  const client = new QueryClient();
+  vi.useFakeTimers();
+  try {
+    const started = Date.now();
+    const row = (posted: boolean, received = false) => {
+      const [bubble] = buildPendingBubbles(
+        [
+          {
+            tempId: "pending_native",
+            content: [{ type: "input_text", text: "Continue" }],
+            nativeSendStartedAtMs: started,
+            posted,
+            received,
+          },
+        ],
+        null,
+      );
+      return (
+        <QueryClientProvider client={client}>
+          <BubbleView bubble={bubble!} isLastAssistant={false} sessionId="conv_retry" />
+        </QueryClientProvider>
+      );
+    };
+    const { rerender } = render(row(false));
+    const timer = () => screen.getByTestId("message-still-sending");
+    expect(timer()).toHaveTextContent("Sending 00:00");
+    act(() => vi.advanceTimersByTime(19_000));
+    rerender(row(true));
+    expect(timer()).toHaveTextContent("Server received · Waiting for agent confirmation · 00:19");
+    expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
+    host.mockReturnValue(false);
+    act(() => vi.advanceTimersByTime(1000));
+    expect(timer()).toHaveTextContent("Waiting for the host to reconnect · 00:20");
+    host.mockReturnValue(true);
+    act(() => vi.advanceTimersByTime(1000));
+    expect(timer()).toHaveTextContent("Waiting for agent confirmation · 00:21");
+    rerender(row(true, true));
+    expect(screen.queryByTestId("message-still-sending")).toBeNull();
+    expect(screen.getByTestId("message-awaiting-agent")).toBeInTheDocument();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([true, false])(
+  "recognizes server timing without a local POST (replayed=%s)",
+  (replayed) => {
+    const [bubble] = buildPendingBubbles(
+      [
+        {
+          tempId: "pending_remote",
+          content: [{ type: "input_text", text: "Continue" }],
+          sendingSinceMs: Date.now(),
+          replayed,
+        },
+      ],
+      null,
+    );
+    expect(bubble).not.toHaveProperty("accepted");
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <BubbleView bubble={bubble!} isLastAssistant={false} sessionId="conv_retry" />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByTestId("message-still-sending")).toHaveTextContent(
+      "Server received · Waiting for agent confirmation",
+    );
+    expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
   },
 );
 
