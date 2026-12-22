@@ -282,10 +282,22 @@ _services: weakref.WeakSet[ManagedStartupInputs] = weakref.WeakSet()
 def wake_startup_worker(host_id: str) -> None:
     """Prompt a running host worker to look for the next saved input now."""
     key = (current_workspace_id(), host_id)
-    for service in _services:
+    for service in list(_services):
         entry = service._workers.get(key)
-        if entry is not None:
+        if entry is not None and not entry[1].done():
             entry[2].set()
+
+
+def wake_session_drain(session_id: str) -> bool:
+    """Prompt a running per-session drain to look for the next saved input now."""
+    key = (current_workspace_id(), session_id)
+    woke = False
+    for service in list(_services):
+        drain = service._drains.get(key)
+        if drain is not None and not drain[0].done():
+            drain[1].set()
+            woke = True
+    return woke
 
 
 def session_inputs(app: Any) -> ManagedStartupInputs | None:
@@ -964,7 +976,7 @@ class ManagedStartupInputs:
         :param conv: The session, when the caller has just read it.
         """
         key = (current_workspace_id(), session_id)
-        if (drain := self._drains.get(key)) is not None:
+        if (drain := self._drains.get(key)) is not None and not drain[0].done():
             drain[1].set()
             return True
         if conv is None:
@@ -985,6 +997,12 @@ class ManagedStartupInputs:
             self._drain(app, key, wake), name=f"session-inputs-{session_id}"
         )
         self._drains[key] = (task, wake)
+
+        def remove_drain(done: asyncio.Task[None]) -> None:
+            if self._drains.get(key, (None, None))[0] is done:
+                self._drains.pop(key, None)
+
+        task.add_done_callback(remove_drain)
         return True
 
     async def _drain_head(self, session_id: str, items: list[Any]) -> Any:
@@ -1090,13 +1108,10 @@ class ManagedStartupInputs:
                         delay = min(delay * 2, 5.0)
                     elif head is None:
                         await self._finish(session_id)
-                        # Stop taking wakes before the last look, so an input saved
-                        # after it starts a new task instead of waking this one.
-                        if self._drains.get(key, (None, None))[1] is wake:
-                            self._drains.pop(key)
-                        if key in self._drains or not await self.has_undelivered(session_id):
+                        # Stay registered so shutdown can join this task. An input
+                        # saved after the last read wakes it for another pass.
+                        if not await self.has_undelivered(session_id) and not wake.is_set():
                             return
-                        self._drains[key] = (task, wake)
                         continue
                     elif await self._route_annotation_head(
                         app, session_id, head, recover_dispatching=False
@@ -1694,10 +1709,8 @@ class ManagedStartupInputs:
             await self._report_failure(
                 session_id, f"unconfirmed_{item_id}", _UNCONFIRMED_INPUT_NOTE, publish_status=False
             )
-        if conv.host_id is not None:
+        if not wake_session_drain(session_id) and conv.host_id is not None:
             wake_startup_worker(conv.host_id)
-        if (drain := self._drains.get((current_workspace_id(), session_id))) is not None:
-            drain[1].set()
         return True
 
     async def retry(self, session_id: str) -> bool:
@@ -1760,7 +1773,7 @@ class ManagedStartupInputs:
                         raw_initial,
                         json.dumps({"status": "cancelled"}),
                     )
-        if (drain := self._drains.get(key)) is not None:
+        if (drain := self._drains.get(key)) is not None and not drain[0].done():
             drain[1].set()
         return cancelled_before_dispatch and not await asyncio.to_thread(
             self.conversations.list_pending_inputs, session_id
@@ -1808,3 +1821,4 @@ class ManagedStartupInputs:
         await asyncio.gather(*tasks, return_exceptions=True)
         self._workers.clear()
         self._runner_workers.clear()
+        self._drains.clear()
