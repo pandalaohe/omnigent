@@ -104,6 +104,50 @@ describe("useSessionJournal", () => {
     },
   );
 
+  it.each([650, 1300])(
+    "keeps quiet steps in shared reads behind %i updates to one step",
+    async (extra) => {
+      const steps = Array.from({ length: 78 }, (_, i): [string] => [`s${i}`]);
+      const plan = journalPlan(0, ...steps);
+      const rows = Array.from({ length: steps.length + extra }, (_, i) => {
+        const step = steps[i]?.[0] ?? "s0";
+        return [
+          journalEntry(i * 2 + 1, { kind: "status", step, content: { status: "done" } }),
+          journalEntry(i * 2 + 2, { kind: "dispatch", step, content: { session_id: `peer-${i}` } }),
+        ];
+      })
+        .flat()
+        .reverse();
+      vi.mocked(authenticatedFetch).mockImplementation(async (url) => {
+        const q = new URL(String(url), "http://test").searchParams;
+        const kind = q.get("kind");
+        if (!kind)
+          return new Response(
+            JSON.stringify(journalPage([journalEntry(4000)], { has_more: true })),
+          );
+        if (kind === "plan") return new Response(JSON.stringify(journalPage([plan])));
+        const cut = rows.find((r) => r.id === q.get("after"))?.position ?? Infinity;
+        const matches = rows.filter(
+          (r) =>
+            r.position < cut && r.kind === kind && (!q.has("step") || q.get("step") === r.step),
+        );
+        const data = matches.slice(0, Number(q.get("limit")));
+        return new Response(
+          JSON.stringify(journalPage(data, { has_more: matches.length > data.length })),
+        );
+      });
+      const { result } = renderHook(() => useSessionJournal(SESSION, true), { wrapper });
+      await waitFor(() => expect(result.current.hydrated).toBe(true));
+      expect(result.current.entries.filter((e) => e.kind === "status")).toHaveLength(78);
+      expect(
+        result.current.entries.filter((e) => e.kind === "dispatch" && e.step === "s0"),
+      ).toHaveLength(Math.min(extra + 1, 1000));
+      expect(resolveStepLinks(result.current.entries).get("s77")).toEqual(["peer-77"]);
+      expect(requestedQueries().filter((q) => q.has("step"))).toHaveLength(0);
+      expect(requestedQueries().length).toBeLessThanOrEqual(13);
+    },
+  );
+
   it("continues from shared cursors for quiet steps, retaining only current links and latest statuses", async () => {
     const steps = ["busy", "quiet", "relinked", "redacted", "cleared", "new", "last"];
     const plan = journalPlan(0, ...steps.map((id): [string] => [id]));

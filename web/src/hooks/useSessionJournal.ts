@@ -139,10 +139,16 @@ async function readStepPages(
   const sharedPages = missing ? 1 : SHARED_STEP_PAGES;
   /* oxlint-disable no-await-in-loop -- cursor pages and bounded batches */
   for (let i = 0; i < sharedPages && remaining.size > 2; i++) {
+    // A single noisy step can fill several pages. When many steps are still
+    // missing, widen follow-up pages rather than fanning out to all of them.
+    // Polls and first reads stay small; even a dense scan reads at most 1,700 rows.
+    const pageSize = Number(PAGE_SIZE);
+    const sharedLimit =
+      i === 0 ? pageSize : Math.min(pageSize * 4, Math.max(pageSize, remaining.size * 5));
     const page = await fetchJournalPage(conversationId, {
       kind,
       order: "desc",
-      limit: PAGE_SIZE,
+      limit: String(sharedLimit),
       ...(after ? { after } : {}),
     });
     const data: JournalEntry[] = [];
