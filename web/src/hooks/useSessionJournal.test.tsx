@@ -66,6 +66,209 @@ afterEach(() => {
 });
 
 describe("useSessionJournal", () => {
+  it.each([0, 78])(
+    "loads a 78-step plan with %i dispatches without per-step fanout",
+    async (count) => {
+      const ids = Array.from({ length: 78 }, (_, i) => `step-${i}`);
+      const plan = journalPlan(0, ...ids.map((id): [string] => [id]));
+      const statuses = ids.map((step, i) =>
+        journalEntry(i + 1, { kind: "status", step, content: { status: "done" } }),
+      );
+      const dispatches = ids
+        .slice(0, count)
+        .map((step, i) =>
+          journalEntry(i + 100, { kind: "dispatch", step, content: { session_id: `worker-${i}` } }),
+        );
+      const rows = [plan, ...statuses, ...dispatches].reverse();
+      let active = 0;
+      let peak = 0;
+      vi.mocked(authenticatedFetch).mockImplementation(async (url) => {
+        const params = new URL(String(url), "http://test").searchParams;
+        const kind = params.get("kind");
+        const step = params.get("step");
+        const matching = rows.filter(
+          (entry) => entry.kind === kind && (!step || step === entry.step),
+        );
+        peak = Math.max(peak, ++active);
+        await Promise.resolve();
+        active--;
+        const data = kind ? matching.slice(0, Number(params.get("limit"))) : [journalEntry(300)];
+        return new Response(JSON.stringify(journalPage(data, { has_more: !kind })));
+      });
+      const { result } = renderHook(() => useSessionJournal(SESSION, true), { wrapper });
+      await waitFor(() => expect(result.current.hydrated).toBe(true));
+      expect(result.current.entries.filter((entry) => entry.kind === "status")).toHaveLength(78);
+      expect(resolveStepLinks(result.current.entries).size).toBe(count);
+      expect(requestedQueries()).toHaveLength(5);
+      expect(peak).toBeLessThanOrEqual(4);
+    },
+  );
+
+  it("continues from shared cursors for quiet steps, retaining only current links and latest statuses", async () => {
+    const steps = ["busy", "quiet", "relinked", "redacted", "cleared", "new", "last"];
+    const plan = journalPlan(0, ...steps.map((id): [string] => [id]));
+    const latest = journalEntry(1190, {
+      kind: "status",
+      step: "busy",
+      content: { status: "done" },
+    });
+    const quiet = journalEntry(1, { kind: "status", step: "quiet", content: { status: "done" } });
+    const oldLink = journalEntry(2, {
+      kind: "dispatch",
+      step: "quiet",
+      content: { session_id: "old" },
+    });
+    const relink = journalEntry(1150, {
+      kind: "status",
+      step: "relinked",
+      content: { status: "started", linked_sessions: ["manual"] },
+    });
+    const clear = journalEntry(1149, {
+      kind: "status",
+      step: "cleared",
+      content: { status: "started", linked_sessions: [] },
+    });
+    const hidden = journalEntry(1180, {
+      kind: "dispatch",
+      step: "redacted",
+      content: { redacted: true },
+    });
+    const dropped = journalEntry(1181, {
+      kind: "dispatch",
+      step: "dropped",
+      content: { session_id: "unused" },
+    });
+    const rows = [
+      plan,
+      quiet,
+      oldLink,
+      journalEntry(3, { kind: "dispatch", step: "relinked", content: { session_id: "previous" } }),
+      journalEntry(4, { kind: "dispatch", step: "cleared", content: { session_id: "removed" } }),
+      relink,
+      clear,
+      hidden,
+      dropped,
+      latest,
+      ...Array.from({ length: 505 }, (_, i) =>
+        journalEntry(i + 10, {
+          kind: "status",
+          step: "busy",
+          content: { status: "started" },
+        }),
+      ),
+      ...Array.from({ length: 505 }, (_, i) =>
+        journalEntry(i + 600, {
+          kind: "dispatch",
+          step: "busy",
+          content: { session_id: "worker" },
+        }),
+      ),
+    ].sort((a, b) => b.position - a.position);
+    let active = 0;
+    let peak = 0;
+    vi.mocked(authenticatedFetch).mockImplementation(async (url) => {
+      const params = new URL(String(url), "http://test").searchParams;
+      const kind = params.get("kind");
+      const step = params.get("step");
+      const cut = rows.find((r) => r.id === params.get("after"))?.position ?? Infinity;
+      const limit = Number(params.get("limit"));
+      const matches = rows.filter(
+        (r) => r.position < cut && r.kind === kind && (!step || r.step === step),
+      );
+      const data = kind ? matches.slice(0, limit) : [journalEntry(1800)];
+      peak = Math.max(peak, ++active);
+      await Promise.resolve();
+      active--;
+      return new Response(
+        JSON.stringify(
+          journalPage(data, {
+            has_more: !kind || matches.length > limit,
+            linked_sessions: Object.fromEntries(
+              data.flatMap((entry) =>
+                entry.content.session_id
+                  ? [[entry.content.session_id, { id: entry.content.session_id }]]
+                  : [],
+              ),
+            ),
+          }),
+        ),
+      );
+    });
+    const { result } = renderHook(() => useSessionJournal(SESSION, true), { wrapper });
+    await waitFor(() => expect(result.current.hydrated).toBe(true));
+    const links = resolveStepLinks(result.current.entries);
+    expect(links.get("quiet")).toEqual(["old"]);
+    expect(links.get("relinked")).toEqual(["manual"]);
+    expect(links.get("redacted")).toEqual(["redacted:hidden"]);
+    expect(links.get("cleared")).toEqual([]);
+    expect(result.current.linkedSessions?.previous?.id).toBe("previous");
+    expect(result.current.linkedSessions?.removed?.id).toBe("removed");
+    expect(links.has("dropped")).toBe(false);
+    expect(result.current.linkedSessions?.old?.id).toBe("old");
+    expect(result.current.entries.filter((e) => e.kind === "status" && e.step === "busy")).toEqual([
+      latest,
+    ]);
+    expect(result.current.entries).toContainEqual(quiet);
+    expect(
+      sessionTaskList(result.current.entries, [], true).progress.find((p) => p.step.id === "quiet")
+        ?.status?.created_at,
+    ).toBe(quiet.created_at);
+    expect(peak).toBeLessThanOrEqual(4);
+    const targeted = requestedQueries().filter((q) => q.has("step"));
+    expect(targeted.some((q) => q.get("step") === "quiet")).toBe(true);
+    expect(targeted.every((q) => q.has("after"))).toBe(true);
+  });
+
+  it("settles outstanding step reads before surfacing a batch failure for retry", async () => {
+    const plan = journalPlan(0, ["failed"], ["slow"]);
+    byKind.plan = journalPage([plan]);
+    respond(journalPage([journalEntry(120)], { has_more: true }));
+    let finish!: (response: Response) => void;
+    const fetch = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    vi.mocked(authenticatedFetch).mockImplementation((...args) => {
+      const step = new URL(String(args[0]), "http://test").searchParams.get("step");
+      if (step === "failed") return Promise.resolve(new Response(null, { status: 500 }));
+      if (step === "slow")
+        return new Promise<Response>((resolve) => {
+          finish = resolve;
+        });
+      return fetch(...args);
+    });
+    const { result } = renderHook(() => useSessionJournal(SESSION, true), { wrapper });
+    await waitFor(() => expect(finish).toBeTypeOf("function"));
+    expect(result.current.error).toBeNull();
+    await act(async () => finish(new Response(JSON.stringify(journalPage([])))));
+    await waitFor(() => expect(result.current.error).toBeInstanceOf(Error));
+  });
+
+  it("reuses the supplement on switching back and refreshes it once on replan", async () => {
+    noteSessionStreamOpen(SESSION, false);
+    const plan = journalPlan(0, ["one"], ["two"], ["three"]);
+    const next = journalPlan(151, ["one"], ["two"], ["four"]);
+    const status = journalEntry(152, { kind: "status", step: "four", content: { status: "done" } });
+    byKind = { plan: journalPage([plan]) };
+    respond(journalPage([journalEntry(150)], { has_more: true }));
+    const hook = renderHook(({ id }) => useSessionJournal(id, true), {
+      wrapper,
+      initialProps: { id: SESSION },
+    });
+    await waitFor(() => expect(hook.result.current.hydrated).toBe(true));
+    /* oxlint-disable no-await-in-loop -- each switch must finish before the next remount */
+    for (let i = 0; i < 3; i++) {
+      respond(journalPage([journalEntry(0)]), journalPage([]));
+      hook.rerender({ id: `other-${i}` });
+      await waitFor(() => expect(hook.result.current.entries).toHaveLength(1));
+      hook.rerender({ id: SESSION });
+      await waitFor(() => expect(hook.result.current.entries).toContainEqual(plan));
+    }
+    /* oxlint-enable no-await-in-loop */
+    expect(requestedQueries().filter((q) => q.get("kind") === "status")).toHaveLength(1);
+    byKind = { plan: journalPage([next]), status: journalPage([status]) };
+    act(() => applyJournalEntry(queryClient, SESSION, next));
+    await waitFor(() => expect(hook.result.current.entries).toContainEqual(status));
+    expect(requestedQueries().filter((q) => q.get("kind") === "status")).toHaveLength(2);
+  });
+
   it("loads the newest page, then older pages only on request", async () => {
     respond(journalPage([journalEntry(2), journalEntry(1)]));
     const { result } = renderHook(() => useSessionJournal(SESSION, true), { wrapper });
@@ -575,6 +778,77 @@ describe("useSessionJournal", () => {
     const countAfterArchive = vi.mocked(authenticatedFetch).mock.calls.length;
     await act(async () => vi.advanceTimersByTimeAsync(LINKED_SUMMARY_POLL_MS * 2));
     expect(authenticatedFetch).toHaveBeenCalledTimes(countAfterArchive);
+  });
+
+  it("refreshes only missing summaries across shared poll pages and skips hidden or completed steps", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const steps = ["first", "second", "third", "fourth", "done", "hidden"];
+    const plan = journalPlan(0, ...steps.map((step): [string] => [step]));
+    const entries = [
+      plan,
+      ...steps.map((step, i) =>
+        journalEntry(i + 1, {
+          kind: "dispatch",
+          step,
+          content: step === "hidden" ? { redacted: true } : { session_id: `peer-${step}` },
+        }),
+      ),
+      journalEntry(10, { kind: "status", step: "done", content: { status: "done" } }),
+    ];
+    const link = (step: string) => ({ [`peer-${step}`]: { id: `peer-${step}`, busy: true } });
+    const key = sessionJournalKey(SESSION);
+    queryClient.setQueryData(key, { pages: [journalPage([journalEntry(99)])], pageParams: [null] });
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    const { unmount } = renderHook(
+      () => {
+        useExternalLinkedSummaryPolling(SESSION, true, entries, {}, true);
+        useExternalLinkedSummaryPolling(SESSION, true, entries, {}, true);
+      },
+      { wrapper },
+    );
+    try {
+      await act(async () => vi.advanceTimersByTimeAsync(LINKED_SUMMARY_POLL_MS));
+      expect(authenticatedFetch).not.toHaveBeenCalled();
+      visibility.mockReturnValue("visible");
+      respond(journalPage([journalEntry(110)], { linked_sessions: link("first") }));
+      byKind = {
+        dispatch: journalPage([entries[3], entries[2]], {
+          has_more: true,
+          linked_sessions: { ...link("second"), ...link("third") },
+        }),
+        "dispatch:fourth": journalPage([]),
+        "status:fourth": journalPage(
+          [
+            journalEntry(7, {
+              kind: "status",
+              step: "fourth",
+              content: { linked_sessions: ["peer-fourth"] },
+            }),
+          ],
+          { linked_sessions: link("fourth") },
+        ),
+      };
+      await act(async () => vi.advanceTimersByTimeAsync(LINKED_SUMMARY_POLL_MS));
+      expect(requestedQueries().map((q) => [q.get("kind"), q.get("step"), q.get("after")])).toEqual(
+        [
+          [null, null, null],
+          ["dispatch", null, null],
+          ["dispatch", "fourth", "e2"],
+          ["status", "fourth", null],
+        ],
+      );
+      const page = queryClient.getQueryData<{ pages: JournalPage[] }>(key)!.pages[0];
+      expect(page.data[0].position).toBe(99);
+      expect(Object.keys(page.linked_sessions!).sort()).toEqual([
+        "peer-first",
+        "peer-fourth",
+        "peer-second",
+        "peer-third",
+      ]);
+    } finally {
+      visibility.mockRestore();
+      unmount();
+    }
   });
 
   it("preserves older same-run dispatch links across a metadata-only replan", async () => {

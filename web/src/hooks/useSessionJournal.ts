@@ -41,6 +41,10 @@ export const LINKED_SUMMARY_POLL_MS = 15_000;
 const CATCH_UP_MAX_PAGES = 5;
 // Cursor cap for step dispatch history beyond the initial page.
 const DISPATCH_MAX_PAGES = 10;
+// Read the indexed kind feed first. Limit both the shared scan and the
+// concurrent step lookups needed when a very busy step fills those pages.
+const SHARED_STEP_PAGES = 5;
+const STEP_BATCH = 4;
 
 type JournalData = InfiniteData<JournalPage, string | null>;
 // A response can predate live events received during its fetch. Keep those
@@ -52,8 +56,7 @@ const liveLinkedEntriesPendingHydration = new WeakMap<Query, Set<string>>();
 const liveHydrationInFlight = new WeakMap<Query, boolean>();
 
 interface ExternalPollObserver {
-  externalIds: Set<string>;
-  externalSteps: Set<string>;
+  links: Map<string, Set<string>>;
   olderExist: boolean;
 }
 
@@ -119,6 +122,98 @@ function referencedSessionIds(entry: JournalEntry): string[] {
     );
   }
   return [];
+}
+
+async function readStepPages(
+  conversationId: string,
+  kind: "status" | "dispatch",
+  steps: string[],
+  { relinks, missing }: { relinks?: Map<string, number>; missing?: Map<string, Set<string>> } = {},
+): Promise<JournalPage[]> {
+  const pages: JournalPage[] = [];
+  const limit = kind === "status" ? 1 : Number(PAGE_SIZE) * (missing ? 1 : DISPATCH_MAX_PAGES);
+  const remaining = new Map(steps.map((step) => [step, limit]));
+  let after: string | null = null;
+  // A cursor is a position in the session, independent of the kind/step filter.
+  // For one or two steps, the narrower indexed reads are already cheap.
+  const sharedPages = missing ? 1 : SHARED_STEP_PAGES;
+  /* oxlint-disable no-await-in-loop -- cursor pages and bounded batches */
+  for (let i = 0; i < sharedPages && remaining.size > 2; i++) {
+    const page = await fetchJournalPage(conversationId, {
+      kind,
+      order: "desc",
+      limit: PAGE_SIZE,
+      ...(after ? { after } : {}),
+    });
+    const data: JournalEntry[] = [];
+    const linked: Record<string, LinkedSessionSummaryWire> = {};
+    for (const entry of page.data) {
+      if (!entry.step) continue;
+      const left = remaining.get(entry.step);
+      if (!left) continue;
+      data.push(entry);
+      for (const id of referencedSessionIds(entry)) {
+        if (page.linked_sessions && Object.hasOwn(page.linked_sessions, id)) {
+          linked[id] = page.linked_sessions[id];
+        }
+      }
+      // Finish the step's own 100-row page across a manual relink. Another
+      // step crossing that position says nothing about this step's history.
+      const crossed = entry.position <= (relinks?.get(entry.step) ?? -1);
+      const next = crossed ? (left - 1) % Number(PAGE_SIZE) : left - 1;
+      if (next === 0) remaining.delete(entry.step);
+      else remaining.set(entry.step, next);
+    }
+    pages.push({ ...page, data, linked_sessions: linked });
+    if (!page.has_more || !page.last_id || !page.data.length) return pages;
+    after = page.last_id;
+    if (missing) {
+      for (const [step, ids] of missing) {
+        if ([...ids].every((id) => Object.hasOwn(linked, id))) remaining.delete(step);
+      }
+    }
+  }
+
+  // A journal without a plan can still have dispatches; retain its unfiltered history.
+  const unresolved: [string | undefined, number][] = [...remaining];
+  if (!steps.length && kind === "dispatch" && !missing) unresolved.push([undefined, limit]);
+  for (let i = 0; i < unresolved.length; i += STEP_BATCH) {
+    // Keep the single-flight guard until slow siblings of a failed read settle.
+    const batch = await Promise.allSettled(
+      unresolved.slice(i, i + STEP_BATCH).map(async ([step, quota]) => {
+        const collected: JournalPage[] = [];
+        let left = quota;
+        let cursor = after;
+        for (let n = 0; n < DISPATCH_MAX_PAGES && left > 0; n++) {
+          const page = await fetchJournalPage(conversationId, {
+            kind,
+            ...(step ? { step } : {}),
+            order: "desc",
+            limit: String(left % Number(PAGE_SIZE) || Number(PAGE_SIZE)),
+            ...(cursor ? { after: cursor } : {}),
+          });
+          collected.push(page);
+          left -= page.data.length;
+          const oldest = page.data.at(-1);
+          if (
+            !page.has_more ||
+            !page.last_id ||
+            !oldest ||
+            (step && oldest.position <= (relinks?.get(step) ?? -1))
+          )
+            break;
+          cursor = page.last_id;
+        }
+        return collected;
+      }),
+    );
+    for (const result of batch) {
+      if (result.status === "rejected") throw result.reason;
+      pages.push(...result.value);
+    }
+  }
+  /* oxlint-enable no-await-in-loop */
+  return pages;
 }
 
 function mergeLinkedMaps(
@@ -356,60 +451,17 @@ export function useSessionJournal(
         order: "desc",
         limit: "1",
       });
-      // A busy step must not crowd another step's last status or dispatch links out.
-      const steps = plan.data[0] ? planSteps(plan.data[0]) : [];
-      const statuses = await Promise.all(
-        steps.map(({ id }) =>
-          fetchJournalPage(conversationId!, {
-            kind: "status",
-            step: id,
-            order: "desc",
-            limit: "1",
-          }),
-        ),
-      );
-      const manualRelinkPosByStep = new Map<string, number>();
-      for (let index = 0; index < steps.length; index += 1) {
-        const latestStatus = statuses[index]?.data[0];
-        if (latestStatus && Array.isArray(latestStatus.content.linked_sessions)) {
-          manualRelinkPosByStep.set(steps[index].id, latestStatus.position);
+      const steps = plan.data[0] ? planSteps(plan.data[0]).map(({ id }) => id) : [];
+      const statuses = await readStepPages(conversationId!, "status", steps);
+      const relinks = new Map<string, number>();
+      for (const page of statuses) {
+        for (const entry of page.data) {
+          if (entry.step && Array.isArray(entry.content.linked_sessions)) {
+            relinks.set(entry.step, entry.position);
+          }
         }
       }
-      const fetchDispatches = async (stepId?: string, stopPos = -1): Promise<JournalPage[]> => {
-        const collected: JournalPage[] = [];
-        let cursor: string | null = null;
-        /* oxlint-disable no-await-in-loop -- cursor pagination requires each page's last_id */
-        for (let pageIndex = 0; pageIndex < DISPATCH_MAX_PAGES; pageIndex += 1) {
-          const page = await fetchJournalPage(conversationId!, {
-            kind: "dispatch",
-            ...(stepId ? { step: stepId } : {}),
-            order: "desc",
-            limit: PAGE_SIZE,
-            ...(cursor ? { after: cursor } : {}),
-          });
-          collected.push(page);
-          const oldest = page.data.at(-1);
-          if (
-            !page.has_more ||
-            !page.last_id ||
-            !oldest ||
-            (stopPos >= 0 && oldest.position <= stopPos)
-          ) {
-            break;
-          }
-          cursor = page.last_id;
-        }
-        /* oxlint-enable no-await-in-loop */
-        return collected;
-      };
-      const dispatchPages =
-        steps.length > 0
-          ? (
-              await Promise.all(
-                steps.map(({ id }) => fetchDispatches(id, manualRelinkPosByStep.get(id) ?? -1)),
-              )
-            ).flat()
-          : await fetchDispatches();
+      const dispatchPages = await readStepPages(conversationId!, "dispatch", steps, { relinks });
       return [plan, ...statuses, ...dispatchPages];
     },
     enabled: active && olderExist,
@@ -534,12 +586,11 @@ export function useExternalLinkedSummaryPolling(
   const plan = useMemo(() => currentPlan(entries), [entries]);
 
   const externalLinks = useMemo(() => {
-    const ids = new Set<string>();
-    const steps = new Set<string>();
-    if (!active) return { ids, steps };
+    const links = new Map<string, Set<string>>();
+    if (!active) return links;
     const runEntries = currentRunEntries(entries);
     const stepLinks = resolveStepLinks(runEntries);
-    if (stepLinks.size === 0) return { ids, steps };
+    if (stepLinks.size === 0) return links;
     const activeStepIds = plan ? new Set(planSteps(plan).map((step) => step.id)) : null;
     const latestStepStatus = new Map<string, string>();
     for (const entry of runEntries) {
@@ -556,30 +607,28 @@ export function useExternalLinkedSummaryPolling(
         if (sid.startsWith("redacted:")) continue;
         if (liveChildIds?.has(sid)) continue;
         if (linkedSessions?.[sid]?.archived === true) continue;
+        const ids = links.get(stepId) ?? new Set<string>();
         ids.add(sid);
-        steps.add(stepId);
+        links.set(stepId, ids);
       }
     }
-    return { ids, steps };
+    return links;
   }, [active, entries, plan, linkedSessions, liveChildIds]);
 
   const observerRef = useRef<ExternalPollObserver>({
-    externalIds: new Set(),
-    externalSteps: new Set(),
+    links: new Map(),
     olderExist: false,
   });
   useEffect(() => {
-    observerRef.current.externalIds = externalLinks.ids;
-    observerRef.current.externalSteps = externalLinks.steps;
+    observerRef.current.links = externalLinks;
     observerRef.current.olderExist = olderExist;
   }, [externalLinks, olderExist]);
 
-  const hasActiveExternalLinks = externalLinks.ids.size > 0;
+  const hasActiveExternalLinks = externalLinks.size > 0;
   useEffect(() => {
     if (!active || !hasActiveExternalLinks || !queryClient || !conversationId) return;
     const observer = observerRef.current;
-    observer.externalIds = externalLinks.ids;
-    observer.externalSteps = externalLinks.steps;
+    observer.links = externalLinks;
     observer.olderExist = olderExist;
 
     let byConv = externalPollSlots.get(queryClient);
@@ -602,15 +651,17 @@ export function useExternalLinkedSummaryPolling(
         ) {
           return;
         }
-        const unionIds = new Set<string>();
-        const unionSteps = new Set<string>();
+        const missing = new Map<string, Set<string>>();
         let anyOlder = false;
         for (const item of activeSlot.observers) {
-          for (const id of item.externalIds) unionIds.add(id);
-          for (const step of item.externalSteps) unionSteps.add(step);
+          for (const [step, ids] of item.links) {
+            const union = missing.get(step) ?? new Set<string>();
+            for (const id of ids) union.add(id);
+            missing.set(step, union);
+          }
           if (item.olderExist) anyOlder = true;
         }
-        if (unionIds.size === 0) return;
+        if (!missing.size) return;
 
         activeSlot.inFlight = true;
         void (async () => {
@@ -622,34 +673,18 @@ export function useExternalLinkedSummaryPolling(
             const mergedLinked: Record<string, LinkedSessionSummaryWire> = {
               ...(page.linked_sessions ?? {}),
             };
-            if (anyOlder && [...unionIds].some((id) => !Object.hasOwn(mergedLinked, id))) {
-              const dispatchPages = await Promise.all(
-                [...unionSteps].map((step) =>
-                  fetchJournalPage(conversationId, {
-                    kind: "dispatch",
-                    step,
-                    order: "desc",
-                    limit: PAGE_SIZE,
-                  }),
-                ),
-              );
-              for (const extra of dispatchPages) {
-                if (extra.linked_sessions) Object.assign(mergedLinked, extra.linked_sessions);
-              }
-              if ([...unionIds].some((id) => !Object.hasOwn(mergedLinked, id))) {
-                const statusPages = await Promise.all(
-                  [...unionSteps].map((step) =>
-                    fetchJournalPage(conversationId, {
-                      kind: "status",
-                      step,
-                      order: "desc",
-                      limit: "1",
-                    }),
-                  ),
-                );
-                for (const extra of statusPages) {
-                  if (extra.linked_sessions) Object.assign(mergedLinked, extra.linked_sessions);
+            if (anyOlder) {
+              for (const kind of ["dispatch", "status"] as const) {
+                for (const [step, ids] of missing) {
+                  for (const id of ids) if (Object.hasOwn(mergedLinked, id)) ids.delete(id);
+                  if (!ids.size) missing.delete(step);
                 }
+                if (!missing.size) break;
+                // oxlint-disable-next-line no-await-in-loop -- only read statuses for unresolved links
+                const extras = await readStepPages(conversationId, kind, [...missing.keys()], {
+                  missing,
+                });
+                for (const extra of extras) Object.assign(mergedLinked, extra.linked_sessions);
               }
             }
             if (Object.keys(mergedLinked).length > 0) {
