@@ -208,7 +208,7 @@ from omnigent.runner.permission_tiers import (
     decision_payload,
 )
 from omnigent.runner.policy_proxy import _evaluate_policy_via_omnigent
-from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+from omnigent.runner.proxy_mcp_manager import McpDiscoveryCache, ProxyMcpManager
 from omnigent.runner.resource_registry import (
     SessionResourceRegistry,
     TerminalExitEvent,
@@ -2676,6 +2676,7 @@ def create_runner_app(
     _session_builtin_tool_schemas_epoch: dict[str, int] = {}
     _session_mcp_tool_schemas: dict[str, list[_JsonObject]] = {}
     _session_mcp_spec_hash: dict[str, str] = {}  # session_id → last MCP spec hash
+    _mcp_discovery = McpDiscoveryCache()
 
     def _invalidate_session_builtin_tool_schemas(session_id: str) -> None:
         _session_builtin_tool_schemas.pop(session_id, None)
@@ -5644,6 +5645,7 @@ def create_runner_app(
                 server_client=server_client,
                 event_dispatcher=getattr(app.state, "runner_event_dispatcher", None),
                 ensure_comment_relay=_ensure_comment_relay_started,
+                discovery_cache=_mcp_discovery,
                 peer_messaging_enabled=_session_peer_messaging_enabled.get(session_id, False),
                 session_open_enabled=_session_open_enabled.get(session_id, False),
                 global_instructions=_session_global_instructions.get(session_id),
@@ -6909,6 +6911,7 @@ def create_runner_app(
         _invalidate_session_builtin_tool_schemas(session_id)
         _session_mcp_tool_schemas.pop(session_id, None)
         _session_mcp_spec_hash.pop(session_id, None)
+        _mcp_discovery.forget(session_id)
         _instruction_delivery_warned.pop(session_id, None)
         _session_sub_agent_resolved.pop(session_id, None)
         if _binding := _session_comment_relays.pop(session_id, None):
@@ -11287,7 +11290,9 @@ def create_runner_app(
         mcp_discovery_failed = False
         if relay_spec is not None and relay_spec.mcp_servers:
             # Native terminals consume the persistent relay, not per-turn schemas.
-            mcp = await ProxyMcpManager(session_id, server_client).schemas_for(relay_spec)
+            mcp = await ProxyMcpManager(
+                session_id, server_client, discovery_cache=_mcp_discovery
+            ).schemas_for(relay_spec)
             relay_schemas.extend(mcp.schemas)
             mcp_discovery_failed = bool(mcp.failures)
             for service, error in mcp.failures.items():
@@ -12322,6 +12327,7 @@ def create_runner_app(
                     server_client,
                     execution_registry=mcp_execution_registry,
                     reattach_client_factory=mcp_reattach_client_factory,
+                    discovery_cache=_mcp_discovery,
                 )
                 try:
                     mcp_result = await _session_mcp_proxy.schemas_for(
@@ -12886,6 +12892,7 @@ def create_runner_app(
                             _ensure_comment_relay_started,
                             effective_spec_entry=selected_spec_entry,
                         ),
+                        discovery_cache=_mcp_discovery,
                         peer_messaging_enabled=_session_peer_messaging_enabled.get(conv_id, False),
                         session_open_enabled=_session_open_enabled.get(conv_id, False),
                         global_instructions=_session_global_instructions.get(conv_id),
@@ -12990,6 +12997,7 @@ def create_runner_app(
                 server_client,
                 execution_registry=mcp_execution_registry,
                 reattach_client_factory=mcp_reattach_client_factory,
+                discovery_cache=_mcp_discovery,
             )
             if _eager_spec_error is None and _turn_spec is not None:
                 try:
@@ -18465,6 +18473,7 @@ def create_runner_app(
         _devin_terminal_ensure_locks=_devin_terminal_ensure_locks,
         _discard_comment_relay=_discard_comment_relay,
         _ensure_comment_relay_started=_ensure_comment_relay_started,
+        discovery_cache=_mcp_discovery,
         _ensure_session_registered=_ensure_session_registered,
         _goose_terminal_ensure_locks=_goose_terminal_ensure_locks,
         _hermes_terminal_ensure_locks=_hermes_terminal_ensure_locks,
@@ -18980,6 +18989,7 @@ def create_runner_app(
         _invalidate_session_builtin_tool_schemas(session_id)
         _session_mcp_tool_schemas.pop(session_id, None)
         _session_mcp_spec_hash.pop(session_id, None)
+        _mcp_discovery.forget(session_id)
         _instruction_delivery_warned.pop(session_id, None)
         _session_sub_agent_resolved.pop(session_id, None)
 

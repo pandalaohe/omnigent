@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -33,8 +34,9 @@ from omnigent.runner.mcp_execution_registry import (
     McpExecutionResult,
 )
 from omnigent.runner.mcp_manager import McpSchemasResult
-from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+from omnigent.runner.proxy_mcp_manager import McpDiscoveryCache, ProxyMcpManager
 from omnigent.spec.types import DEFAULT_ASK_TIMEOUT, AgentSpec, MCPServerConfig
+from tests._helpers.polling import poll_until_async
 
 
 @pytest.mark.asyncio
@@ -510,6 +512,1299 @@ async def test_schemas_for_malformed_rpc_objects_return_failure(
     assert result.schemas == []
     assert result.tool_names == set()
     assert expected_message in result.failures["proxy"]
+
+
+def _registry_spec(*services: str) -> AgentSpec:
+    return AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[MCPServerConfig(name=name, transport="registry") for name in services],
+    )
+
+
+def _gateway_spec() -> AgentSpec:
+    return AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name="github", transport="http", url="https://mcp.example.com")
+        ],
+    )
+
+
+async def _yield_until(predicate: Callable[[], bool], *, steps: int = 200) -> None:
+    """Yield to the event loop until *predicate* holds, without a wall-clock wait."""
+    for _ in range(steps):
+        if predicate():
+            return
+        await asyncio.sleep(0)
+    assert predicate(), "event loop condition was not reached"
+
+
+def _assert_discovery_clean(cache: McpDiscoveryCache) -> None:
+    assert cache._pending == {}
+    assert cache._waiters == {}
+    assert cache._session_registry_slots == {}
+    assert cache._session_registry_users == {}
+    assert not cache._slots._waiters
+    assert not cache._registry_slots._waiters
+
+
+_PING_LISTING = {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "ping"}]}}
+
+
+@pytest.mark.asyncio
+async def test_schemas_for_lists_registry_services_concurrently() -> None:
+    """A discovery pass costs its slowest service, not the sum of every listing."""
+    in_flight = 0
+    peak = 0
+    both_listing = asyncio.Event()
+
+    class _HeldListing(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            if in_flight == 2:
+                both_listing.set()
+            try:
+                await asyncio.wait_for(both_listing.wait(), timeout=1.0)
+            except TimeoutError:
+                pass
+            finally:
+                in_flight -= 1
+            return _json_resp(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {"tools": [{"name": "ping", "inputSchema": {"type": "object"}}]},
+                }
+            )
+
+    async with httpx.AsyncClient(transport=_HeldListing(), base_url="http://ap-server") as client:
+        result = await ProxyMcpManager(session_id="conv_test", ap_client=client).schemas_for(
+            _registry_spec("jira", "tracker")
+        )
+
+    assert result.tool_names == {"jira__ping", "tracker__ping"}
+    assert peak == 2
+
+
+@pytest.mark.asyncio
+async def test_discovery_cache_shares_successful_listings_and_retries_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Overlapping and recent passes list a service once; a failed service is listed again."""
+    clock = {"now": 0.0}
+    monkeypatch.setattr("omnigent.runner.proxy_mcp_manager.monotonic", lambda: clock["now"])
+    sends: list[str] = []
+    tracker_up = False
+
+    class _Registry(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            sends.append(request.url.path)
+            await asyncio.sleep(0)
+            if request.url.path.endswith("/tracker") and not tracker_up:
+                return _json_resp({}, status=503)
+            return _json_resp(_PING_LISTING)
+
+    cache = McpDiscoveryCache(reuse_s=60.0)
+    async with httpx.AsyncClient(transport=_Registry(), base_url="http://ap-server") as client:
+
+        async def discover() -> McpSchemasResult:
+            manager = ProxyMcpManager("conv_test", client, discovery_cache=cache)
+            return await manager.schemas_for(_registry_spec("jira", "tracker"))
+
+        first, overlapping = await asyncio.gather(discover(), discover())
+        assert sorted(sends) == ["/v1/mcp/jira", "/v1/mcp/tracker"]
+        assert first == overlapping
+        assert set(first.failures) == {"tracker"}
+
+        tracker_up = True
+        recent = await discover()
+        assert sends[2:] == ["/v1/mcp/tracker"]
+        assert recent.tool_names == {"jira__ping", "tracker__ping"}
+
+        clock["now"] += 60
+        await discover()
+        assert sorted(sends[3:]) == ["/v1/mcp/jira", "/v1/mcp/tracker"]
+
+
+@pytest.mark.asyncio
+async def test_discovery_cache_isolates_sessions_and_specs() -> None:
+    """A cache entry is shared only by the same session, MCP spec and service."""
+    sends: list[str] = []
+
+    class _Registry(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            sends.append(request.url.path)
+            return _json_resp(_PING_LISTING)
+
+    cache = McpDiscoveryCache()
+    async with httpx.AsyncClient(transport=_Registry(), base_url="http://ap-server") as client:
+
+        async def discover(session_id: str, spec: AgentSpec) -> McpSchemasResult:
+            return await ProxyMcpManager(session_id, client, discovery_cache=cache).schemas_for(
+                spec
+            )
+
+        assert (await discover("conv_a", _registry_spec("jira"))).tool_names == {"jira__ping"}
+        assert (await discover("conv_b", _registry_spec("jira"))).tool_names == {"jira__ping"}
+        assert (await discover("conv_a", _registry_spec("jira"))).tool_names == {"jira__ping"}
+        assert sends == ["/v1/mcp/jira", "/v1/mcp/jira"]
+
+        changed_spec = AgentSpec(
+            spec_version=1,
+            name="test-agent",
+            mcp_servers=[
+                MCPServerConfig(
+                    name="jira", transport="registry", headers={"Authorization": "Bearer other"}
+                )
+            ],
+        )
+        await discover("conv_a", changed_spec)
+        assert sends == ["/v1/mcp/jira"] * 3
+
+
+@pytest.mark.asyncio
+async def test_discovery_cache_reuse_isolates_concurrent_sessions_and_results() -> None:
+    """Concurrent, overlapping and reused requests keep sessions and result containers separate."""
+    sends: list[str] = []
+    first_started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _Registry(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            sends.append(request.url.path)
+            if len(sends) == 1:
+                first_started.set()
+            await release.wait()
+            return _json_resp(_PING_LISTING)
+
+    cache = McpDiscoveryCache()
+    async with httpx.AsyncClient(transport=_Registry(), base_url="http://ap-server") as client:
+
+        async def discover(session_id: str) -> McpSchemasResult:
+            return await ProxyMcpManager(session_id, client, discovery_cache=cache).schemas_for(
+                _registry_spec("jira")
+            )
+
+        first = asyncio.ensure_future(discover("conv_a"))
+        await asyncio.wait_for(first_started.wait(), timeout=2)
+        overlapping = asyncio.ensure_future(discover("conv_a"))
+        other_session = asyncio.ensure_future(discover("conv_b"))
+        await poll_until_async(lambda: len(sends) == 2, timeout_s=2)
+        release.set()
+        first_result, overlap_result, other_result = await asyncio.gather(
+            first, overlapping, other_session
+        )
+
+        assert sorted(sends) == ["/v1/mcp/jira", "/v1/mcp/jira"]
+        assert first_result.tool_names == {"jira__ping"}
+        assert overlap_result.tool_names == {"jira__ping"}
+        assert other_result.tool_names == {"jira__ping"}
+        assert first_result is not overlap_result
+        assert first_result.schemas is not overlap_result.schemas
+        assert first_result.tool_names is not overlap_result.tool_names
+        assert first_result.failures is not overlap_result.failures
+        assert first_result is not other_result
+
+        first_reuse = await discover("conv_a")
+        other_reuse = await discover("conv_b")
+        assert sorted(sends) == ["/v1/mcp/jira", "/v1/mcp/jira"]
+        assert first_reuse.tool_names == {"jira__ping"}
+        assert other_reuse.tool_names == {"jira__ping"}
+        assert first_reuse is not first_result
+        assert other_reuse is not other_result
+
+        cache.forget("conv_a")
+        await discover("conv_a")
+        await discover("conv_b")
+        assert len(sends) == 3
+
+
+@pytest.mark.asyncio
+async def test_discovery_cache_cancels_gateway_waiting_for_cap_slot() -> None:
+    """Cancelling a gateway discovery queued for the shared cap frees the slot cleanly."""
+    sends: list[str] = []
+    in_flight = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _Held(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight
+            sends.append(request.url.path)
+            in_flight += 1
+            started.set()
+            try:
+                await release.wait()
+                return _json_resp(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "tools": [
+                                {
+                                    "name": "github__get_me",
+                                    "inputSchema": {"type": "object", "properties": {}},
+                                }
+                            ]
+                        },
+                    }
+                )
+            finally:
+                in_flight -= 1
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name="github", transport="http", url="https://mcp.example.com")
+        ],
+    )
+    cache = McpDiscoveryCache(max_concurrent=1)
+    async with httpx.AsyncClient(transport=_Held(), base_url="http://ap-server") as client:
+
+        def discover(session_id: str) -> asyncio.Task[McpSchemasResult]:
+            manager = ProxyMcpManager(session_id, client, discovery_cache=cache)
+            return asyncio.ensure_future(manager.schemas_for(spec))
+
+        holder = discover("conv_a")
+        await asyncio.wait_for(started.wait(), timeout=2)
+        waiter = discover("conv_b")
+        await poll_until_async(lambda: bool(cache._slots._waiters), timeout_s=2)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        assert sends == ["/v1/sessions/conv_a/mcp"]
+        assert in_flight == 1
+        assert not cache._slots._waiters
+        assert not holder.done()
+        release.set()
+        assert (await holder).tool_names == {"github__get_me"}
+        next_result = await discover("conv_b")
+        assert next_result.tool_names == {"github__get_me"}
+        assert sends == ["/v1/sessions/conv_a/mcp", "/v1/sessions/conv_b/mcp"]
+        assert in_flight == 0
+        assert not cache._slots._waiters
+
+
+@pytest.mark.asyncio
+async def test_discovery_cache_cancels_an_abandoned_listing() -> None:
+    """Cancelling the only caller stops its in-flight listing rather than leaving it running."""
+    sends: list[str] = []
+    started = asyncio.Event()
+    second_started = asyncio.Event()
+    release = asyncio.Event()
+    cancelled_requests = 0
+
+    class _Held(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal cancelled_requests
+            sends.append(request.url.path)
+            if len(sends) == 1:
+                started.set()
+            else:
+                second_started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled_requests += 1
+                raise
+            return _json_resp(_PING_LISTING)
+
+    cache = McpDiscoveryCache()
+    async with httpx.AsyncClient(transport=_Held(), base_url="http://ap-server") as client:
+
+        def discover() -> asyncio.Task[McpSchemasResult]:
+            manager = ProxyMcpManager("conv_test", client, discovery_cache=cache)
+            return asyncio.ensure_future(manager.schemas_for(_registry_spec("jira")))
+
+        first = discover()
+        await asyncio.wait_for(started.wait(), timeout=2)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert cancelled_requests == 1
+
+        second = discover()
+        await asyncio.wait_for(second_started.wait(), timeout=2)
+        release.set()
+        assert (await second).tool_names == {"jira__ping"}
+        assert sends == ["/v1/mcp/jira", "/v1/mcp/jira"]
+
+
+@pytest.mark.asyncio
+async def test_discovery_cache_cancels_a_forgotten_listing_after_last_cancel() -> None:
+    """Forgetting a session then cancelling its last caller stops the old request."""
+    sends: list[str] = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+    cancelled_requests = 0
+
+    class _Held(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal cancelled_requests
+            sends.append(request.url.path)
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled_requests += 1
+                raise
+            return _json_resp(_PING_LISTING)
+
+    cache = McpDiscoveryCache()
+    async with httpx.AsyncClient(transport=_Held(), base_url="http://ap-server") as client:
+        manager = ProxyMcpManager("conv_test", client, discovery_cache=cache)
+        task = asyncio.ensure_future(manager.schemas_for(_registry_spec("jira")))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        cache.forget("conv_test")
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert cancelled_requests == 1
+    assert sends == ["/v1/mcp/jira"]
+    _assert_discovery_clean(cache)
+
+
+@pytest.mark.asyncio
+async def test_discovery_cache_survives_a_cancelled_caller_and_forgets_a_session() -> None:
+    """A cancelled caller leaves a shared listing running; a forgotten session lists again."""
+    sends: list[str] = []
+    release = asyncio.Event()
+
+    class _Held(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            sends.append(request.url.path)
+            await release.wait()
+            return _json_resp(_PING_LISTING)
+
+    cache = McpDiscoveryCache()
+    async with httpx.AsyncClient(transport=_Held(), base_url="http://ap-server") as client:
+
+        def discover() -> asyncio.Task[McpSchemasResult]:
+            manager = ProxyMcpManager("conv_test", client, discovery_cache=cache)
+            return asyncio.ensure_future(manager.schemas_for(_registry_spec("jira")))
+
+        cancelled, waiting = discover(), discover()
+        while not sends:
+            await asyncio.sleep(0)
+        cancelled.cancel()
+        release.set()
+        assert (await waiting).tool_names == {"jira__ping"}
+        assert cancelled.cancelled()
+        await discover()
+        assert sends == ["/v1/mcp/jira"]
+
+        cache.forget("conv_test")
+        release.clear()
+        forgotten = discover()
+        while len(sends) < 2:
+            await asyncio.sleep(0)
+        cache.forget("conv_test")
+        release.set()
+        await forgotten
+        await discover()
+        assert sends == ["/v1/mcp/jira"] * 3
+    _assert_discovery_clean(cache)
+
+
+@pytest.mark.asyncio
+async def test_discovery_cache_relists_session_gateway_but_reuses_registry() -> None:
+    """The session gateway is listed on every pass; registry services share a listing."""
+    github_up = False
+    sends: list[str] = []
+
+    class _Server(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            sends.append(request.url.path)
+            if request.url.path == "/v1/sessions/conv_test/mcp":
+                tools = (
+                    [{"name": "github__get_me", "inputSchema": {"type": "object"}}]
+                    if github_up
+                    else []
+                )
+                return _json_resp({"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}})
+            return _json_resp(_PING_LISTING)
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name="github", transport="http", url="https://mcp.example.com"),
+            MCPServerConfig(name="jira", transport="registry"),
+        ],
+    )
+    cache = McpDiscoveryCache()
+    async with httpx.AsyncClient(transport=_Server(), base_url="http://ap-server") as client:
+
+        async def discover() -> McpSchemasResult:
+            manager = ProxyMcpManager("conv_test", client, discovery_cache=cache)
+            return await manager.schemas_for(spec)
+
+        assert (await discover()).tool_names == {"jira__ping"}
+        github_up = True
+        assert (await discover()).tool_names == {"github__get_me", "jira__ping"}
+    assert sorted(sends) == [
+        "/v1/mcp/jira",
+        "/v1/sessions/conv_test/mcp",
+        "/v1/sessions/conv_test/mcp",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_discovery_cache_caps_shared_active_requests_including_gateway() -> None:
+    """The shared cap bounds active discovery across sessions and counts the gateway route."""
+    in_flight = 0
+    peak = 0
+
+    class _Slow(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            try:
+                await asyncio.sleep(0.02)
+                if request.url.path.endswith("/mcp"):
+                    tool = "github__get_me"
+                else:
+                    tool = "ping"
+                return _json_resp(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {"tools": [{"name": tool}]},
+                    }
+                )
+            finally:
+                in_flight -= 1
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name="github", transport="http", url="https://mcp.example.com"),
+            MCPServerConfig(name="jira", transport="registry"),
+            MCPServerConfig(name="tracker", transport="registry"),
+        ],
+    )
+    cache = McpDiscoveryCache(max_concurrent=2)
+    async with httpx.AsyncClient(transport=_Slow(), base_url="http://ap-server") as client:
+
+        async def discover(session_id: str) -> McpSchemasResult:
+            manager = ProxyMcpManager(session_id, client, discovery_cache=cache)
+            return await manager.schemas_for(spec)
+
+        results = await asyncio.gather(discover("conv_a"), discover("conv_b"))
+
+    assert peak == 2
+    assert all(
+        result.tool_names == {"github__get_me", "jira__ping", "tracker__ping"}
+        for result in results
+    )
+
+
+@pytest.mark.asyncio
+async def test_default_discovery_cap_bounds_high_service_multi_session_burst() -> None:
+    """Default cap holds active discovery to four requests across a multi-session burst."""
+    names = [f"svc{i:02d}" for i in range(12)]
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name="github", transport="http", url="https://mcp.example.com"),
+            *[MCPServerConfig(name=name, transport="registry") for name in names],
+        ],
+    )
+    in_flight = 0
+    peak = 0
+    started = 0
+    four_active = asyncio.Event()
+    release = asyncio.Event()
+
+    class _Burst(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, peak, started
+            in_flight += 1
+            peak = max(peak, in_flight)
+            started += 1
+            if started >= 4:
+                four_active.set()
+            try:
+                await release.wait()
+                tool = "github__get_me" if request.url.path.endswith("/mcp") else "ping"
+                return _json_resp(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {"tools": [{"name": tool}]},
+                    }
+                )
+            finally:
+                in_flight -= 1
+
+    cache = McpDiscoveryCache()
+    async with httpx.AsyncClient(transport=_Burst(), base_url="http://ap-server") as client:
+        tasks = [
+            asyncio.create_task(
+                ProxyMcpManager(f"conv_{i}", client, discovery_cache=cache).schemas_for(spec)
+            )
+            for i in range(3)
+        ]
+        await asyncio.wait_for(four_active.wait(), timeout=2)
+        await asyncio.sleep(0)
+        assert in_flight == 4
+        release.set()
+        results = await asyncio.gather(*tasks)
+
+    expected = {"github__get_me"} | {f"{name}__ping" for name in names}
+    assert peak == 4
+    assert all(result.tool_names == expected for result in results)
+    assert [schema["name"] for schema in results[0].schemas] == ["github__get_me"] + [
+        f"{name}__ping" for name in names
+    ]
+
+
+@pytest.mark.asyncio
+async def test_discovery_cache_cancels_caller_waiting_for_cap_slot() -> None:
+    """Cancelling a pass while one route waits for the cap stops the running request cleanly."""
+    sends: list[str] = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+    cancelled_requests = 0
+
+    class _Held(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal cancelled_requests
+            sends.append(request.url.path)
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled_requests += 1
+                raise
+            return _json_resp(_PING_LISTING)
+
+    cache = McpDiscoveryCache(max_concurrent=1)
+    async with httpx.AsyncClient(transport=_Held(), base_url="http://ap-server") as client:
+        manager = ProxyMcpManager("conv_test", client, discovery_cache=cache)
+        task = asyncio.ensure_future(manager.schemas_for(_registry_spec("jira", "tracker")))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await poll_until_async(lambda: len(cache._pending) == 2, timeout_s=2)
+        assert len(sends) == 1
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert cancelled_requests == 1
+    assert len(sends) == 1
+
+    release.set()
+    async with httpx.AsyncClient(transport=_Held(), base_url="http://ap-server") as client:
+        result = await ProxyMcpManager("conv_test", client, discovery_cache=cache).schemas_for(
+            _registry_spec("jira", "tracker")
+        )
+    assert result.tool_names == {"jira__ping", "tracker__ping"}
+    assert len(sends) == 3
+
+
+@pytest.mark.asyncio
+async def test_discovery_cache_prunes_expired_entries_incrementally(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expiry maintenance removes only expired entries and keeps the heap bounded."""
+    clock = {"now": 0.0}
+    monkeypatch.setattr("omnigent.runner.proxy_mcp_manager.monotonic", lambda: clock["now"])
+    sends: list[str] = []
+
+    class _Registry(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            sends.append(request.url.path)
+            return _json_resp(_PING_LISTING)
+
+    cache = McpDiscoveryCache(reuse_s=10.0)
+    async with httpx.AsyncClient(transport=_Registry(), base_url="http://ap-server") as client:
+
+        async def discover(session_id: str) -> McpSchemasResult:
+            manager = ProxyMcpManager(session_id, client, discovery_cache=cache)
+            return await manager.schemas_for(_registry_spec("jira"))
+
+        await discover("conv_a")
+        await discover("conv_b")
+        assert len(cache._listed) == 2
+        clock["now"] = 10.0
+        await discover("conv_a")
+
+    assert len(sends) == 3
+    assert len(cache._listed) == 1
+    assert next(iter(cache._listed))[0] == "conv_a"
+    assert len(cache._expiry) == 1
+
+
+@pytest.mark.asyncio
+async def test_discovery_cap_does_not_block_tool_calls() -> None:
+    """Holding every discovery slot leaves an ordinary MCP tool call unaffected."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _Held(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content)
+            if payload.get("method") == "tools/list":
+                started.set()
+                await release.wait()
+                return _json_resp(_PING_LISTING)
+            return _json_resp(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {"content": [{"type": "text", "text": "ok"}]},
+                }
+            )
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name="github", transport="http", url="https://mcp.example.com"),
+            MCPServerConfig(name="jira", transport="registry"),
+        ],
+    )
+    cache = McpDiscoveryCache(max_concurrent=1)
+    async with httpx.AsyncClient(transport=_Held(), base_url="http://ap-server") as client:
+        manager = ProxyMcpManager("conv_test", client, discovery_cache=cache)
+        discovery = asyncio.ensure_future(manager.schemas_for(_registry_spec("jira")))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        output = await asyncio.wait_for(manager.call_tool(spec, "github__get_me", {}), timeout=2)
+        assert output == "ok"
+        assert not discovery.done()
+        release.set()
+        assert (await discovery).tool_names == {"jira__ping"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("registry_count", [4, 5, 12])
+async def test_discovery_registry_burst_cannot_fill_cap_or_block_other_gateway(
+    registry_count: int,
+) -> None:
+    """A session's registry burst stays below the shareable cap so another gateway runs."""
+    registry_names = [f"svc{i:02d}" for i in range(registry_count)]
+    a_started = asyncio.Event()
+    b_gateway_started = asyncio.Event()
+    release_a = asyncio.Event()
+    in_flight = 0
+    peak = 0
+    a_registry_active = 0
+    a_registry_peak = 0
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, peak, a_registry_active, a_registry_peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            path = request.url.path
+            session_id = request.headers.get("X-Omnigent-Session-Id")
+            try:
+                if path == "/v1/sessions/conv_b/mcp":
+                    b_gateway_started.set()
+                    return _json_resp(
+                        {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "ready"}]}}
+                    )
+                if session_id == "conv_a" and path.startswith("/v1/mcp/"):
+                    a_registry_active += 1
+                    a_registry_peak = max(a_registry_peak, a_registry_active)
+                    a_started.set()
+                    try:
+                        await release_a.wait()
+                    finally:
+                        a_registry_active -= 1
+                    return _json_resp(_PING_LISTING)
+                raise AssertionError(f"unexpected discovery request {request.url}")
+            finally:
+                in_flight -= 1
+
+    cache = McpDiscoveryCache()
+    async with httpx.AsyncClient(transport=_Transport(), base_url="http://ap-server") as client:
+        a_task = asyncio.create_task(
+            ProxyMcpManager("conv_a", client, discovery_cache=cache).schemas_for(
+                _registry_spec(*registry_names)
+            )
+        )
+        b_task: asyncio.Task[McpSchemasResult] | None = None
+        try:
+            await asyncio.wait_for(a_started.wait(), timeout=2)
+            await _yield_until(lambda: len(cache._pending) == registry_count)
+            b_task = asyncio.create_task(
+                ProxyMcpManager("conv_b", client, discovery_cache=cache).schemas_for(
+                    _gateway_spec()
+                )
+            )
+            await _yield_until(b_gateway_started.is_set, steps=50)
+            await _yield_until(b_task.done)
+        finally:
+            release_a.set()
+            if b_task is None:
+                a_result = await a_task
+                b_result = None
+            else:
+                a_result, b_result = await asyncio.gather(a_task, b_task)
+
+    assert b_result is not None
+    assert a_registry_peak < 4
+    assert peak <= 4
+    assert b_result.tool_names == {"ready"}
+    assert a_result.tool_names == {f"{name}__ping" for name in registry_names}
+    assert [schema["name"] for schema in a_result.schemas] == [
+        f"{name}__ping" for name in registry_names
+    ]
+    _assert_discovery_clean(cache)
+
+
+@pytest.mark.asyncio
+async def test_discovery_other_session_tools_ready_while_slow_registries_blocked() -> None:
+    """Another session can finish its gateway and registry tools while one session is blocked."""
+    registry_names = [f"svc{i:02d}" for i in range(12)]
+    a_started = asyncio.Event()
+    release_a = asyncio.Event()
+    in_flight = 0
+    peak = 0
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            path = request.url.path
+            session_id = request.headers.get("X-Omnigent-Session-Id")
+            try:
+                if session_id == "conv_a" and path.startswith("/v1/mcp/"):
+                    a_started.set()
+                    await release_a.wait()
+                    return _json_resp(_PING_LISTING)
+                if path == "/v1/sessions/conv_b/mcp":
+                    return _json_resp(
+                        {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "ready"}]}}
+                    )
+                if session_id == "conv_b" and path.startswith("/v1/mcp/"):
+                    return _json_resp(_PING_LISTING)
+                raise AssertionError(f"unexpected discovery request {request.url}")
+            finally:
+                in_flight -= 1
+
+    b_spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name="github", transport="http", url="https://mcp.example.com"),
+            MCPServerConfig(name="jira", transport="registry"),
+            MCPServerConfig(name="tracker", transport="registry"),
+        ],
+    )
+    cache = McpDiscoveryCache()
+    async with httpx.AsyncClient(transport=_Transport(), base_url="http://ap-server") as client:
+        a_task = asyncio.create_task(
+            ProxyMcpManager("conv_a", client, discovery_cache=cache).schemas_for(
+                _registry_spec(*registry_names)
+            )
+        )
+        b_task: asyncio.Task[McpSchemasResult] | None = None
+        try:
+            await asyncio.wait_for(a_started.wait(), timeout=2)
+            await _yield_until(lambda: len(cache._pending) == len(registry_names))
+            b_task = asyncio.create_task(
+                ProxyMcpManager("conv_b", client, discovery_cache=cache).schemas_for(b_spec)
+            )
+            await _yield_until(b_task.done, steps=300)
+            b_result = await b_task
+            assert not a_task.done()
+            assert b_result.tool_names == {"ready", "jira__ping", "tracker__ping"}
+            assert [schema["name"] for schema in b_result.schemas] == [
+                "ready",
+                "jira__ping",
+                "tracker__ping",
+            ]
+        finally:
+            release_a.set()
+            tasks = [a_task] + ([b_task] if b_task is not None else [])
+            results = await asyncio.gather(*tasks)
+            a_result = results[0]
+
+    assert peak <= 4
+    assert a_result.tool_names == {f"{name}__ping" for name in registry_names}
+    _assert_discovery_clean(cache)
+
+
+@pytest.mark.asyncio
+async def test_discovery_mixed_sessions_and_independent_gateways_make_progress() -> None:
+    """Slow registries leave room for two independent gateways without serializing them."""
+    registry_names = [f"svc{i:02d}" for i in range(12)]
+    a_started = asyncio.Event()
+    b_started = asyncio.Event()
+    c_started = asyncio.Event()
+    release_a = asyncio.Event()
+    release_gateways = asyncio.Event()
+    a_active = 0
+    a_peak = 0
+    in_flight = 0
+    peak = 0
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal a_active, a_peak, in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            path = request.url.path
+            session_id = request.headers.get("X-Omnigent-Session-Id")
+            try:
+                if session_id == "conv_a" and path.startswith("/v1/mcp/"):
+                    a_active += 1
+                    a_peak = max(a_peak, a_active)
+                    a_started.set()
+                    try:
+                        await release_a.wait()
+                    finally:
+                        a_active -= 1
+                    return _json_resp(_PING_LISTING)
+                if path == "/v1/sessions/conv_b/mcp":
+                    b_started.set()
+                    await release_gateways.wait()
+                    return _json_resp(
+                        {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "b_ready"}]}}
+                    )
+                if path == "/v1/sessions/conv_c/mcp":
+                    c_started.set()
+                    await release_gateways.wait()
+                    return _json_resp(
+                        {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "c_ready"}]}}
+                    )
+                raise AssertionError(f"unexpected discovery request {request.url}")
+            finally:
+                in_flight -= 1
+
+    cache = McpDiscoveryCache()
+    async with httpx.AsyncClient(transport=_Transport(), base_url="http://ap-server") as client:
+        a_task = asyncio.create_task(
+            ProxyMcpManager("conv_a", client, discovery_cache=cache).schemas_for(
+                _registry_spec(*registry_names)
+            )
+        )
+        b_task: asyncio.Task[McpSchemasResult] | None = None
+        c_task: asyncio.Task[McpSchemasResult] | None = None
+        try:
+            await asyncio.wait_for(a_started.wait(), timeout=2)
+            await _yield_until(lambda: len(cache._pending) == len(registry_names))
+            b_task = asyncio.create_task(
+                ProxyMcpManager("conv_b", client, discovery_cache=cache).schemas_for(
+                    _gateway_spec()
+                )
+            )
+            c_task = asyncio.create_task(
+                ProxyMcpManager("conv_c", client, discovery_cache=cache).schemas_for(
+                    _gateway_spec()
+                )
+            )
+            await _yield_until(lambda: b_started.is_set() and c_started.is_set())
+            assert not a_task.done()
+            assert a_peak < 4
+            assert peak <= 4
+        finally:
+            release_gateways.set()
+            release_a.set()
+            tasks = [a_task] + [task for task in (b_task, c_task) if task is not None]
+            results = await asyncio.gather(*tasks)
+            a_result = results[0]
+            b_result = results[1] if b_task is not None else None
+            c_result = results[2] if c_task is not None else None
+
+    assert b_result is not None and b_result.tool_names == {"b_ready"}
+    assert c_result is not None and c_result.tool_names == {"c_ready"}
+    assert a_result.tool_names == {f"{name}__ping" for name in registry_names}
+    _assert_discovery_clean(cache)
+
+
+@pytest.mark.asyncio
+async def test_discovery_cross_session_registry_saturation_leaves_gateway_slot() -> None:
+    """Two sessions filling the registry budget still leave a global slot for a gateway."""
+    a_names = [f"a{i:02d}" for i in range(4)]
+    b_names = [f"b{i:02d}" for i in range(4)]
+    release = asyncio.Event()
+    gateway_started = asyncio.Event()
+    in_flight = 0
+    peak = 0
+    a_active = 0
+    b_active = 0
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, peak, a_active, b_active
+            in_flight += 1
+            peak = max(peak, in_flight)
+            path = request.url.path
+            session_id = request.headers.get("X-Omnigent-Session-Id")
+            try:
+                if session_id == "conv_a" and path.startswith("/v1/mcp/"):
+                    a_active += 1
+                    try:
+                        await release.wait()
+                    finally:
+                        a_active -= 1
+                    return _json_resp(_PING_LISTING)
+                if session_id == "conv_b" and path.startswith("/v1/mcp/"):
+                    b_active += 1
+                    try:
+                        await release.wait()
+                    finally:
+                        b_active -= 1
+                    return _json_resp(_PING_LISTING)
+                if path == "/v1/sessions/conv_c/mcp":
+                    gateway_started.set()
+                    return _json_resp(
+                        {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "ready"}]}}
+                    )
+                raise AssertionError(f"unexpected discovery request {request.url}")
+            finally:
+                in_flight -= 1
+
+    cache = McpDiscoveryCache()
+    async with httpx.AsyncClient(transport=_Transport(), base_url="http://ap-server") as client:
+        a_task = asyncio.create_task(
+            ProxyMcpManager("conv_a", client, discovery_cache=cache).schemas_for(
+                _registry_spec(*a_names)
+            )
+        )
+        b_task: asyncio.Task[McpSchemasResult] | None = None
+        c_task: asyncio.Task[McpSchemasResult] | None = None
+        try:
+            await _yield_until(lambda: a_active == 2)
+            b_task = asyncio.create_task(
+                ProxyMcpManager("conv_b", client, discovery_cache=cache).schemas_for(
+                    _registry_spec(*b_names)
+                )
+            )
+            await _yield_until(lambda: b_active == 1 and bool(cache._registry_slots._waiters))
+            c_task = asyncio.create_task(
+                ProxyMcpManager("conv_c", client, discovery_cache=cache).schemas_for(
+                    _gateway_spec()
+                )
+            )
+            await asyncio.wait_for(gateway_started.wait(), timeout=2)
+            await _yield_until(c_task.done, steps=100)
+            c_result = await c_task
+            assert c_result.tool_names == {"ready"}
+            assert not a_task.done()
+            assert not b_task.done()
+            assert peak <= 4
+        finally:
+            release.set()
+            tasks = [a_task] + [task for task in (b_task, c_task) if task is not None]
+            results = await asyncio.gather(*tasks)
+            a_result = results[0]
+            b_result = results[1] if b_task is not None else None
+            c_result = results[2] if c_task is not None else None
+
+    assert b_result is not None and b_result.tool_names == {f"{name}__ping" for name in b_names}
+    assert c_result is not None and c_result.tool_names == {"ready"}
+    assert a_result.tool_names == {f"{name}__ping" for name in a_names}
+    assert [schema["name"] for schema in a_result.schemas] == [f"{name}__ping" for name in a_names]
+    assert [schema["name"] for schema in b_result.schemas] == [f"{name}__ping" for name in b_names]
+    _assert_discovery_clean(cache)
+
+
+@pytest.mark.asyncio
+async def test_discovery_admission_cancel_holding_and_queued_registry_releases_capacity() -> None:
+    """Cancelling a holding registry and its queued siblings leaves capacity and no metadata."""
+    registry_names = ["jira", "svc", "tracker"]
+    first_started = asyncio.Event()
+    release = asyncio.Event()
+    sends: list[str] = []
+    cancelled_requests = 0
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal cancelled_requests
+            path = request.url.path
+            if path == "/v1/sessions/conv_b/mcp":
+                return _json_resp(
+                    {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "ready"}]}}
+                )
+            if path.startswith("/v1/mcp/"):
+                sends.append(path)
+                if len(sends) == 1:
+                    first_started.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    cancelled_requests += 1
+                    raise
+                return _json_resp(_PING_LISTING)
+            raise AssertionError(f"unexpected discovery request {request.url}")
+
+    cache = McpDiscoveryCache(max_concurrent=2)
+    async with httpx.AsyncClient(transport=_Transport(), base_url="http://ap-server") as client:
+        a_task = asyncio.create_task(
+            ProxyMcpManager("conv_a", client, discovery_cache=cache).schemas_for(
+                _registry_spec(*registry_names)
+            )
+        )
+        b_task: asyncio.Task[McpSchemasResult] | None = None
+        try:
+            await asyncio.wait_for(first_started.wait(), timeout=2)
+            await _yield_until(lambda: len(cache._pending) == len(registry_names))
+            assert len(sends) == 1
+            b_task = asyncio.create_task(
+                ProxyMcpManager("conv_b", client, discovery_cache=cache).schemas_for(
+                    _gateway_spec()
+                )
+            )
+            await _yield_until(b_task.done)
+            assert not a_task.done()
+            assert (await b_task).tool_names == {"ready"}
+            a_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await a_task
+            assert cancelled_requests == 1
+            assert len(sends) == 1
+        finally:
+            release.set()
+            tasks = [a_task] + ([b_task] if b_task is not None else [])
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        fresh = await ProxyMcpManager("conv_a", client, discovery_cache=cache).schemas_for(
+            _registry_spec("fresh")
+        )
+    assert fresh.tool_names == {"fresh__ping"}
+    assert len(sends) == 2
+    _assert_discovery_clean(cache)
+
+
+@pytest.mark.asyncio
+async def test_discovery_cap_one_prefers_gateway_over_queued_registry() -> None:
+    """At cap one a queued gateway runs before a registry still waiting on admission."""
+    first_started = asyncio.Event()
+    release = asyncio.Event()
+    sends: list[str] = []
+    in_flight = 0
+    peak = 0
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            path = request.url.path
+            try:
+                if path == "/v1/sessions/conv_b/mcp":
+                    sends.append("gateway")
+                    return _json_resp(
+                        {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "ready"}]}}
+                    )
+                if path.startswith("/v1/mcp/"):
+                    sends.append(path)
+                    if len([item for item in sends if item.startswith("/v1/mcp/")]) == 1:
+                        first_started.set()
+                        await release.wait()
+                    return _json_resp(_PING_LISTING)
+                raise AssertionError(f"unexpected discovery request {request.url}")
+            finally:
+                in_flight -= 1
+
+    cache = McpDiscoveryCache(max_concurrent=1)
+    async with httpx.AsyncClient(transport=_Transport(), base_url="http://ap-server") as client:
+        a_task = asyncio.create_task(
+            ProxyMcpManager("conv_a", client, discovery_cache=cache).schemas_for(
+                _registry_spec("jira", "tracker")
+            )
+        )
+        b_task: asyncio.Task[McpSchemasResult] | None = None
+        try:
+            await asyncio.wait_for(first_started.wait(), timeout=2)
+            await _yield_until(lambda: len(cache._pending) == 2)
+            b_task = asyncio.create_task(
+                ProxyMcpManager("conv_b", client, discovery_cache=cache).schemas_for(
+                    _gateway_spec()
+                )
+            )
+            await _yield_until(lambda: bool(cache._slots._waiters))
+            assert sends == ["/v1/mcp/jira"]
+            release.set()
+            a_result, b_result = await asyncio.gather(a_task, b_task)
+        finally:
+            release.set()
+            tasks = [a_task] + ([b_task] if b_task is not None else [])
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert sends == ["/v1/mcp/jira", "gateway", "/v1/mcp/tracker"]
+    assert peak == 1
+    assert a_result.tool_names == {"jira__ping", "tracker__ping"}
+    assert b_result.tool_names == {"ready"}
+    _assert_discovery_clean(cache)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("max_concurrent", [1, 2, 3, 4])
+async def test_discovery_small_caps_complete_without_deadlock(max_concurrent: int) -> None:
+    """Every small cap completes mixed discovery, including cap one, and cleans metadata."""
+    names = [f"svc{i:02d}" for i in range(3)]
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name="github", transport="http", url="https://mcp.example.com"),
+            *[MCPServerConfig(name=name, transport="registry") for name in names],
+        ],
+    )
+    in_flight = 0
+    peak = 0
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await asyncio.sleep(0)
+            try:
+                if request.url.path.endswith("/mcp"):
+                    return _json_resp(
+                        {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "ready"}]}}
+                    )
+                return _json_resp(_PING_LISTING)
+            finally:
+                in_flight -= 1
+
+    cache = McpDiscoveryCache(max_concurrent=max_concurrent)
+    async with httpx.AsyncClient(transport=_Transport(), base_url="http://ap-server") as client:
+        results = await asyncio.gather(
+            ProxyMcpManager("conv_a", client, discovery_cache=cache).schemas_for(spec),
+            ProxyMcpManager("conv_b", client, discovery_cache=cache).schemas_for(spec),
+        )
+    expected = {"ready", *(f"{name}__ping" for name in names)}
+    assert all(result.tool_names == expected for result in results)
+    assert [schema["name"] for schema in results[0].schemas] == [
+        "ready",
+        *[f"{name}__ping" for name in names],
+    ]
+    assert peak <= max_concurrent
+    _assert_discovery_clean(cache)
+
+
+@pytest.mark.asyncio
+async def test_discovery_default_single_session_registry_waves_tradeoff() -> None:
+    """Default admission runs one session two listings per wave (six waves for 12 services)."""
+    names = [f"svc{i:02d}" for i in range(12)]
+    handlers: list[asyncio.Event] = []
+    active = 0
+    peak = 0
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal active, peak
+            event = asyncio.Event()
+            handlers.append(event)
+            active += 1
+            peak = max(peak, active)
+            try:
+                await event.wait()
+                return _json_resp(_PING_LISTING)
+            finally:
+                active -= 1
+
+    cache = McpDiscoveryCache()
+    async with httpx.AsyncClient(transport=_Transport(), base_url="http://ap-server") as client:
+        task = asyncio.create_task(
+            ProxyMcpManager("conv_a", client, discovery_cache=cache).schemas_for(
+                _registry_spec(*names)
+            )
+        )
+        waves: list[int] = []
+        released = 0
+        while released < len(names):
+            await _yield_until(lambda released=released: len(handlers) == released + 2)
+            wave = handlers[released : released + 2]
+            waves.append(len(wave))
+            for event in wave:
+                event.set()
+            released += len(wave)
+        result = await task
+
+    assert waves == [2, 2, 2, 2, 2, 2]
+    assert peak == 2
+    assert result.tool_names == {f"{name}__ping" for name in names}
+    assert [schema["name"] for schema in result.schemas] == [f"{name}__ping" for name in names]
+    _assert_discovery_clean(cache)
+
+
+def test_discovery_cache_rejects_nonpositive_cap() -> None:
+    with pytest.raises(ValueError, match="max_concurrent"):
+        McpDiscoveryCache(max_concurrent=0)
+
+
+@pytest.mark.asyncio
+async def test_discovery_admission_failed_registry_retries_without_blocking_other_session() -> (
+    None
+):
+    """A failed registry releases admission and retries while another session is blocked."""
+    registry_names = [f"svc{i:02d}" for i in range(4)]
+    a_started = asyncio.Event()
+    release_a = asyncio.Event()
+    tracker_calls = 0
+
+    class _Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal tracker_calls
+            path = request.url.path
+            session_id = request.headers.get("X-Omnigent-Session-Id")
+            if session_id == "conv_a" and path.startswith("/v1/mcp/"):
+                a_started.set()
+                await release_a.wait()
+                return _json_resp(_PING_LISTING)
+            if session_id == "conv_b" and path == "/v1/mcp/tracker":
+                tracker_calls += 1
+                if tracker_calls == 1:
+                    return _json_resp({}, status=503)
+                return _json_resp(_PING_LISTING)
+            raise AssertionError(f"unexpected discovery request {request.url}")
+
+    cache = McpDiscoveryCache()
+    async with httpx.AsyncClient(transport=_Transport(), base_url="http://ap-server") as client:
+        a_task = asyncio.create_task(
+            ProxyMcpManager("conv_a", client, discovery_cache=cache).schemas_for(
+                _registry_spec(*registry_names)
+            )
+        )
+        first_task: asyncio.Task[McpSchemasResult] | None = None
+        second_task: asyncio.Task[McpSchemasResult] | None = None
+        try:
+            await asyncio.wait_for(a_started.wait(), timeout=2)
+            await _yield_until(lambda: len(cache._pending) == len(registry_names))
+            first_task = asyncio.create_task(
+                ProxyMcpManager("conv_b", client, discovery_cache=cache).schemas_for(
+                    _registry_spec("tracker")
+                )
+            )
+            await _yield_until(first_task.done)
+            first_result = await first_task
+            assert set(first_result.failures) == {"tracker"}
+            assert not a_task.done()
+            second_task = asyncio.create_task(
+                ProxyMcpManager("conv_b", client, discovery_cache=cache).schemas_for(
+                    _registry_spec("tracker")
+                )
+            )
+            await _yield_until(second_task.done)
+            second_result = await second_task
+            assert second_result.tool_names == {"tracker__ping"}
+            assert tracker_calls == 2
+            assert not a_task.done()
+        finally:
+            release_a.set()
+            tasks = [a_task] + [task for task in (first_task, second_task) if task is not None]
+            results = await asyncio.gather(*tasks)
+            a_result = results[0]
+
+    assert a_result.tool_names == {f"{name}__ping" for name in registry_names}
+    _assert_discovery_clean(cache)
 
 
 # ── call_tool ──────────────────────────────────────────────────────────────

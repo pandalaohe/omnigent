@@ -681,6 +681,7 @@ def _launch_ctx(**overrides: Any) -> NativeLaunchContext:
                 "server_client",
                 "agent_spec",
                 "ensure_comment_relay",
+                "discovery_cache",
                 "peer_messaging_enabled",
                 "session_open_enabled",
                 "global_instructions",
