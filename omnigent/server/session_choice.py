@@ -1397,6 +1397,7 @@ class ChoiceRequest:
     recoverable_route_holds: Mapping[tuple[str, str | None, str, str], float] = field(
         default_factory=dict
     )
+    recoverable_endpoint_wide: frozenset[tuple[str, str | None, str, str]] = frozenset()
     check_running: bool = True
     discussion_seat: bool = False
 

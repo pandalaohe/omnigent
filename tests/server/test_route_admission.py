@@ -298,6 +298,7 @@ def _make_recovery_env(
     other_host: str = "b" * 32,
     agent: str = "codex-native",
     model: str = "cxrouter/model",
+    route_pools: dict[str, str] | None = None,
 ):
     from omnigent.server.agent_quota import AgentQuotaService
     from omnigent.server.session_choice import SessionChoice
@@ -339,7 +340,9 @@ def _make_recovery_env(
             }
         },
     }
-    if mode == "mapped":
+    if route_pools is not None:
+        raw["codexRoutePools"] = route_pools
+    elif mode == "mapped":
         raw["codexRoutePools"] = {"cxrouter": "pool-a"}
     if limits is not None:
         raw["limits"] = limits
@@ -392,6 +395,7 @@ def _report_recovery_claim(
     group_id: str = "grp-cx",
     member_id: str = "m-ok",
     percent_used: float = 10.0,
+    pool: str = "pool-a",
 ) -> None:
     from omnigent.usage.contract import UsageReportV2
 
@@ -403,7 +407,7 @@ def _report_recovery_claim(
                 "schema_version": 2,
                 "observed_at": observed_at,
                 "fresh_until": observed_at + 3600,
-                "source": "pool-a",
+                "source": pool,
                 "product": "codex",
                 "host_id": host,
                 "windows": [
@@ -433,7 +437,7 @@ def _report_recovery_claim(
                 "account_group": {
                     "members": [{"account_id": member_id}],
                     "pick": member_id,
-                    "bucket": "pool-a",
+                    "bucket": pool,
                 },
             }
         ),
@@ -460,6 +464,1466 @@ def _report_recovery_claim(
         ),
         now=observed_at,
     )
+
+
+def test_low_level_batch_resolve_and_admit_routes_keep_caller_distinct_routes_scoped(db_uri):
+    """Low-level test of resolve_quotas_batch + admit_routes with caller-supplied endpoints.
+
+    Uses provider_route (with empty host_routes) only to derive distinct pool-scoped route keys
+    and passes explicit endpoint parameters directly into resolve_quotas_batch. Asserts public
+    QuotaResolution fields, internal _clear_evidence_at (no public pre-commit equivalent), and
+    stored RouteHold state; HostHello and real admit_create admission are tested below.
+    """
+    from omnigent.server.session_choice import Link, pool_of
+    from omnigent.usage.route_holds import RouteHolds
+    from omnigent.usage.routes import endpoint_id
+
+    owner, host, agent = "owner@example.test", "a" * 32, "codex-native"
+    t0 = 1_800_000_000.0
+    now = t0 + 30
+    pools = {"route-a": "pool-a", "route-b": "pool-b", "krill": "pool-c", "cxrouter": "pool-d"}
+    endpoint = endpoint_id("http://127.0.0.1:7312/codex/omnigent")
+    user_endpoint = endpoint_id("http://127.0.0.1:7312/codex")
+    assert endpoint and user_endpoint and endpoint != user_endpoint
+    app, service, store, _, _, settings, host_routes = _make_recovery_env(
+        db_uri, mode="mapped", route_pools=pools
+    )
+    holds = state_for(app).route_holds
+    routes = {}
+    queries = []
+    for prefix, pool in pools.items():
+        model = f"{prefix}/example-model"
+        link = Link(agent=agent, model=model)
+        assert pool_of(settings, link, "codex", {}) == pool
+        route = provider_route(
+            host,
+            agent,
+            model,
+            route_pools=settings.codex_route_pools,
+            product="codex",
+            host_routes=host_routes,
+        )
+        routes[prefix] = route
+        assert holds.record(
+            owner,
+            RouteHold(route=route, state="limited", code="relay_limit", observed_at=t0),
+            store,
+        )
+        # Caller-supplied endpoint qualifies the low-level batch query directly.
+        queries.append(
+            {
+                "pool": pool,
+                "route": route,
+                "product": "codex",
+                "model": model,
+                "endpoint": endpoint,
+                "link": link,
+            }
+        )
+    assert len(set(routes.values())) == len(pools)
+
+    # A claim on the same transport is useful only for its declared prefix. A
+    # claim for the right prefix on a different host or zone also cannot clear it.
+    _report_recovery_claim(
+        service,
+        owner,
+        host,
+        observed_at=t0 + 10,
+        endpoint=user_endpoint,
+        model_prefixes=["cxrouter"],
+        group_id="wrong-zone",
+        member_id="zone-member",
+    )
+    _report_recovery_claim(
+        service,
+        owner,
+        "b" * 32,
+        observed_at=t0 + 10,
+        endpoint=endpoint,
+        model_prefixes=["cxrouter"],
+        group_id="wrong-host",
+        member_id="host-member",
+    )
+    _report_recovery_claim(
+        service,
+        owner,
+        host,
+        observed_at=t0 + 10,
+        model_prefixes=["cxrouter"],
+        group_id="prefix-only",
+        member_id="prefix-member",
+    )
+
+    def resolve():
+        return service.resolve_quotas_batch(
+            owner, queries, now, host_id=host, route_holds=holds, mutate_route_holds=False
+        )
+
+    initial = dict(zip(pools, resolve(), strict=True))
+    assert all(
+        result.hold_state == "active" and result._clear_evidence_at is None
+        for result in initial.values()
+    )
+    assert all(not initial[other].matched_claim for other in ("route-a", "route-b", "krill"))
+    assert initial["cxrouter"].matched_claim and initial["cxrouter"].view is not None
+    assert initial["cxrouter"].view.id == "prefix-only"
+    assert all(holds.get(owner, route).blocks(now) for route in routes.values())
+    cleared_prefixes: set[str] = set()
+    for prefix, pool in pools.items():
+        _report_recovery_claim(
+            service,
+            owner,
+            host,
+            observed_at=t0 + 20,
+            endpoint=endpoint,
+            model_prefixes=[prefix],
+            group_id=f"group-{pool}",
+            member_id=f"member-{pool}",
+            pool=pool,
+        )
+        results = dict(zip(pools, resolve(), strict=True))
+        result = results[prefix]
+        assert result.matched_claim and result.claim_source == "router"
+        assert result.view is not None and result.view.id == f"group-{pool}"
+        assert result.hold_state == "active"
+        assert result._clear_evidence_at == t0 + 20
+        assert all(
+            peer._clear_evidence_at is None
+            and peer.hold_state == ("none" if other in cleared_prefixes else "active")
+            and holds.get(owner, routes[other]).blocks(now) == (other not in cleared_prefixes)
+            for other, peer in results.items()
+            if other != prefix
+        )
+        assert holds.get(owner, routes[prefix]).blocks(now)
+        assert (
+            holds.admit_routes(
+                owner,
+                (routes[prefix],),
+                store,
+                now,
+                recoverable={routes[prefix]: result._clear_evidence_at},
+            )
+            == "committed"
+        )
+        cleared_prefixes.add(prefix)
+        post = dict(zip(pools, resolve(), strict=True))[prefix]
+        # Read-only resolve reports "none" when admit_routes sets observed_at == last_success_at.
+        assert post.hold_state == "none"
+        cleared_hold = holds.get(owner, routes[prefix])
+        assert cleared_hold is not None and not cleared_hold.blocks(now)
+        assert cleared_hold.status(now) == "usable"
+
+    reloaded = RouteHolds()
+    reloaded.hydrate(owner, store, now)
+    for (prefix, pool), result in zip(pools.items(), resolve(), strict=True):
+        hold = reloaded.get(owner, routes[prefix])
+        assert hold is not None and hold.status(now) == "usable"
+        assert hold.last_success_at == t0 + 20
+        assert result.hold_state == "none"
+        assert result.view is not None and result.view.id == f"group-{pool}"
+
+
+_DEFAULT_ROUTE_POOLS = {
+    "route-a": "pool-a",
+    "route-b": "pool-b",
+    "krill": "pool-c",
+    "cxrouter": "pool-d",
+}
+_USER_ZONE = "http://127.0.0.1:7312/codex"
+_LAUNCH_ZONE = "http://127.0.0.1:7312/codex/omnigent"
+
+
+def _dispatch_create_body(**overrides):
+    from pydantic import BaseModel
+
+    class _DispatchCreateBody(BaseModel):
+        parent_session_id: str | None = None
+        work_type: str | None = "work"
+        agent_id: str | None = None
+        user_named: bool = False
+        choice_reason: str | None = None
+        model_override: str | None = None
+        reasoning_effort: str | None = None
+        permission_tier: str | None = None
+        permission_mode: str | None = None
+        host_id: str | None = "a" * 32
+        host_type: str = "host"
+        project_id: str | None = None
+        sandbox_provider: str | None = None
+        sub_agent_name: str | None = None
+        harness_override: str | None = None
+        exclude: list[str] = []
+        differ_from: str | None = None
+        require_work_type: bool = False
+
+    return _DispatchCreateBody(**overrides)
+
+
+def _decode_codex_host_hello(config: dict[str, object]):
+    from omnigent.host.frames import HostHelloFrame, decode_host_frame, encode_host_frame
+    from omnigent.usage.routes import codex_routes_from_config
+
+    routes = {"codex": codex_routes_from_config(config)} if config else {}
+    hello = decode_host_frame(
+        encode_host_frame(HostHelloFrame("0.1.0", 1, "Example host", routes=routes))
+    )
+    assert isinstance(hello, HostHelloFrame)
+    return hello.routes
+
+
+def _make_four_prefix_dispatch_env(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    host_routes: dict[str, object],
+    tiers: list[list[dict[str, object]]],
+    now_ref: list[float],
+):
+    from omnigent.server.session_choice import ChoiceRequest, SessionChoice
+
+    owner, host, agent = "owner@example.test", "a" * 32, "codex-native"
+    app, service, store, convs, prefs, base_settings, routes_map = _make_recovery_env(
+        db_uri,
+        mode="mapped",
+        host_routes=host_routes,
+        route_pools=_DEFAULT_ROUTE_POOLS,
+    )
+    raw = base_settings.model_dump(mode="json", by_alias=True, exclude_none=True)
+    raw["hosts"][host]["work"] = tiers
+    settings = SessionChoice.model_validate(raw)
+    prefs.replace_session_choice(
+        owner,
+        settings.model_dump(mode="json", by_alias=True, exclude_none=True),
+        prefs.session_choice(owner)["revision"],
+    )
+    captured_batches: list[list[dict[str, object]]] = []
+    orig_batch = service.resolve_quotas_batch
+
+    def spy_batch(batch_owner, queries, batch_now, **kwargs):
+        captured_batches.append([dict(q) for q in queries])
+        return orig_batch(batch_owner, queries, batch_now, **kwargs)
+
+    monkeypatch.setattr(service, "resolve_quotas_batch", spy_batch)
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: now_ref[0])
+    monkeypatch.setattr(
+        "omnigent.server.session_collab.collab_owner_for", lambda *_a, **_kw: owner
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
+        lambda *_a, **_kw: "codex-native",
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.session_identity",
+        lambda _a, s, *_args, **_kw: RunningIdentity(
+            s.id, s.agent_id or agent, s.host_id or host, s.model_override, product="codex"
+        ),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.read_provider_groups", lambda *_a, **_kw: {}
+    )
+
+    async def clean_ctx(*_a, **_kw):
+        # Clean ChoiceRequest: never inject quota_resolutions or recoverable_route_holds.
+        return ChoiceRequest(
+            owner,
+            host,
+            preview=bool(_kw.get("preview", False)),
+            products={agent: "codex"},
+            harnesses={agent: "codex-native"},
+            host_routes=routes_map,
+        )
+
+    async def identity_auth(_a, req):
+        return req
+
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.context_request", clean_ctx)
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.authorize_agents", identity_auth)
+    return app, service, store, convs, prefs, settings, routes_map, captured_batches
+
+
+def _fresh_holds(owner: str, store: UsageSnapshotStore, now: float):
+    from omnigent.usage.route_holds import RouteHolds
+
+    reloaded = RouteHolds()
+    reloaded.hydrate(owner, store, now)
+    return reloaded
+
+
+@pytest.mark.asyncio
+async def test_single_dispatch_openai_only_four_prefixes_and_hold_isolation(
+    db_uri, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from omnigent.server.session_choice import ChoiceRequest, Link
+    from omnigent.server.session_choice_runtime import admit_create, with_resolved_quotas
+    from omnigent.usage.routes import endpoint_id
+
+    owner, host, other_host, agent = "owner@example.test", "a" * 32, "b" * 32, "codex-native"
+    t0 = 1_800_000_000.0
+    now_ref = [t0 + 25]
+    user_ep, launch_ep = endpoint_id(_USER_ZONE), endpoint_id(_LAUNCH_ZONE)
+    assert user_ep and launch_ep and user_ep != launch_ep
+
+    # Empty HostHello keeps default model on official "default" route.
+    empty_hello = _decode_codex_host_hello({})
+    assert empty_hello == {}
+
+    hello_routes = _decode_codex_host_hello({"openai_base_url": _USER_ZONE})
+    tiers = [
+        [{"links": [{"agent": agent, "model": f"{prefix}/example-model"}]}]
+        for prefix in ("krill", "route-a", "route-b", "cxrouter")
+    ]
+    app, service, store, convs, _prefs, settings, routes_map, batches = (
+        _make_four_prefix_dispatch_env(
+            db_uri, monkeypatch, host_routes=hello_routes, tiers=tiers, now_ref=now_ref
+        )
+    )
+    holds = state_for(app).route_holds
+    routes = {
+        prefix: provider_route(
+            host,
+            agent,
+            f"{prefix}/example-model",
+            route_pools=settings.codex_route_pools,
+            product="codex",
+            host_routes=routes_map,
+        )
+        for prefix in _DEFAULT_ROUTE_POOLS
+    }
+    assert len(set(routes.values())) == 4
+    bare_link = Link(agent=agent, model="example-model")
+    bare_route = provider_route(
+        host, agent, "example-model", product="codex", host_routes=routes_map
+    )
+    assert json.loads(bare_route) == [host, agent, user_ep]
+    other_host_route = json.dumps([other_host, agent, "pool-a"])
+
+    # Verify empty HostHello default query shape via with_resolved_quotas.
+    empty_req = ChoiceRequest(
+        owner, host, products={agent: "codex"}, harnesses={agent: "codex-native"}, host_routes={}
+    )
+    batches.clear()
+    with_resolved_quotas(
+        app,
+        settings,
+        empty_req,
+        {},
+        now_ref[0],
+        links_override=(bare_link,),
+        check_recoverable_holds=True,
+    )
+    assert len(batches) == 1 and len(batches[0]) == 1
+    assert batches[0][0]["route"] == json.dumps([host, agent, "default"])
+    assert batches[0][0]["endpoint"] is None
+    assert batches[0][0]["is_official"] is True
+
+    # Seed simultaneous active + unrelated holds.
+    for prefix in ("route-a", "route-b", "cxrouter"):
+        assert holds.record(
+            owner,
+            RouteHold(route=routes[prefix], state="limited", code="relay_limit", observed_at=t0),
+            store,
+        )
+    assert holds.record(
+        owner,
+        RouteHold(route=routes["krill"], state="stopped", code="billing_disabled", observed_at=t0),
+        store,
+    )
+    assert holds.record(
+        owner,
+        RouteHold(route=bare_route, state="limited", code="relay_limit", observed_at=t0),
+        store,
+    )
+    assert holds.record(
+        owner,
+        RouteHold(route=other_host_route, state="limited", code="relay_limit", observed_at=t0),
+        store,
+    )
+
+    # Under openai-only HostHello, exact launch-endpoint claim cannot match route-a pre-dispatch.
+    _report_recovery_claim(
+        service,
+        owner,
+        host,
+        observed_at=t0 + 20,
+        endpoint=launch_ep,
+        model_prefixes=["route-a"],
+        group_id="grp-exact-only",
+        member_id="m-exact-only",
+        pool="pool-a",
+    )
+    clean_req = ChoiceRequest(
+        owner,
+        host,
+        products={agent: "codex"},
+        harnesses={agent: "codex-native"},
+        host_routes=routes_map,
+    )
+    batches.clear()
+    probe_exact = with_resolved_quotas(
+        app,
+        settings,
+        clean_req,
+        {},
+        now_ref[0],
+        work_type="work",
+        extra_links=(bare_link,),
+        check_recoverable_holds=True,
+    )
+    by_model = {q["model"]: q for q in batches[-1]}
+    for prefix, pool in _DEFAULT_ROUTE_POOLS.items():
+        q = by_model[f"{prefix}/example-model"]
+        assert q["route"] == json.dumps([host, agent, pool])
+        assert q["endpoint"] is None
+        assert q["require_exact_endpoint_for_clear"] is False
+        assert q["is_official"] is False
+    bare_q = by_model["example-model"]
+    assert bare_q["route"] == bare_route
+    assert bare_q["endpoint"] == user_ep
+    assert bare_q["require_exact_endpoint_for_clear"] is True
+    assert bare_q["is_official"] is False
+    res_a = probe_exact.quota_resolutions[(agent, "route-a/example-model")]
+    assert not res_a.matched_claim and res_a.hold_state == "active"
+    assert probe_exact.recoverable_route_holds == {}
+
+    caller = convs.create_conversation(host_id=host, workspace="/opt/work/project")
+    with pytest.raises(HTTPException) as blocked_exact:
+        async with admit_create(
+            app,
+            _dispatch_create_body(
+                parent_session_id=caller.id,
+                agent_id=agent,
+                model_override="route-a/example-model",
+                choice_reason="probe",
+            ),
+            caller,
+            owner,
+        ):
+            raise AssertionError("exact-only claim must not admit under openai-only HostHello")
+    assert blocked_exact.value.status_code == 409
+    assert _fresh_holds(owner, store, now_ref[0]).get(owner, routes["route-a"]).blocks(now_ref[0])
+
+    # Report fresh prefix-only claims for route-a, route-b, and stopped krill.
+    for prefix, pool in (("route-a", "pool-a"), ("route-b", "pool-b"), ("krill", "pool-c")):
+        _report_recovery_claim(
+            service,
+            owner,
+            host,
+            observed_at=t0 + 20,
+            model_prefixes=[prefix],
+            group_id=f"grp-{pool}",
+            member_id=f"m-{pool}",
+            pool=pool,
+        )
+    ro_resolved = with_resolved_quotas(
+        app, settings, clean_req, {}, now_ref[0], work_type="work", check_recoverable_holds=True
+    )
+    for prefix, pool in (("route-a", "pool-a"), ("route-b", "pool-b"), ("krill", "pool-c")):
+        r = ro_resolved.quota_resolutions[(agent, f"{prefix}/example-model")]
+        expected_hold_state = "none" if prefix == "krill" else "active"
+        assert (
+            r.matched_claim and r.claim_source == "router" and r.hold_state == expected_hold_state
+        )
+        assert r.view is not None and r.view.id == f"grp-{pool}"
+    assert set(ro_resolved.recoverable_route_holds) == {
+        (agent, "route-a/example-model", "pool-a", routes["route-a"]),
+        (agent, "route-b/example-model", "pool-b", routes["route-b"]),
+    }
+    ro_db = _fresh_holds(owner, store, now_ref[0])
+    assert all(
+        ro_db.get(owner, r).blocks(now_ref[0])
+        for r in (*routes.values(), bare_route, other_host_route)
+    )
+
+    # Single auto/default dispatch skips stopped krill, picks route-a, keeps others blocked.
+    async with admit_create(
+        app, _dispatch_create_body(parent_session_id=caller.id), caller, owner
+    ) as chosen:
+        assert chosen is not None and chosen.body.model_override == "route-a/example-model"
+    after_auto = _fresh_holds(owner, store, now_ref[0])
+    assert after_auto.get(owner, routes["route-a"]).status(now_ref[0]) == "usable"
+    assert after_auto.get(owner, routes["route-a"]).last_success_at == t0 + 20
+    for still_blocked in (
+        routes["route-b"],
+        routes["krill"],
+        routes["cxrouter"],
+        bare_route,
+        other_host_route,
+    ):
+        assert after_auto.get(owner, still_blocked).blocks(now_ref[0])
+
+    # Explicit named dispatch keeps unrecovered cxrouter and stopped krill blocked.
+    for blocked_model in ("cxrouter/example-model", "krill/example-model", "example-model"):
+        with pytest.raises(HTTPException) as exc:
+            async with admit_create(
+                app,
+                _dispatch_create_body(
+                    parent_session_id=caller.id,
+                    agent_id=agent,
+                    model_override=blocked_model,
+                    choice_reason="probe",
+                ),
+                caller,
+                owner,
+            ):
+                raise AssertionError(f"{blocked_model} must remain blocked")
+        assert exc.value.status_code == 409
+
+    # Explicit named dispatch admits route-b and clears only route-b.
+    async with admit_create(
+        app,
+        _dispatch_create_body(
+            parent_session_id=caller.id,
+            agent_id=agent,
+            model_override="route-b/example-model",
+            choice_reason="probe",
+        ),
+        caller,
+        owner,
+    ) as chosen_b:
+        assert chosen_b is not None and chosen_b.body.model_override == "route-b/example-model"
+    after_b = _fresh_holds(owner, store, now_ref[0])
+    assert after_b.get(owner, routes["route-b"]).status(now_ref[0]) == "usable"
+    for still_blocked in (routes["krill"], routes["cxrouter"], bare_route, other_host_route):
+        assert after_b.get(owner, still_blocked).blocks(now_ref[0])
+
+    # Exact user_ep claim clears bare/default model only.
+    _report_recovery_claim(
+        service,
+        owner,
+        host,
+        observed_at=t0 + 21,
+        endpoint=user_ep,
+        group_id="grp-default",
+        member_id="m-default",
+        pool="pool-default",
+    )
+    async with admit_create(
+        app,
+        _dispatch_create_body(
+            parent_session_id=caller.id,
+            agent_id=agent,
+            model_override="example-model",
+            choice_reason="probe",
+        ),
+        caller,
+        owner,
+    ) as chosen_default:
+        assert chosen_default is not None and chosen_default.body.model_override == "example-model"
+    after_default = _fresh_holds(owner, store, now_ref[0])
+    assert after_default.get(owner, bare_route).status(now_ref[0]) == "usable"
+    for still_blocked in (routes["krill"], routes["cxrouter"], other_host_route):
+        assert after_default.get(owner, still_blocked).blocks(now_ref[0])
+
+
+@pytest.mark.asyncio
+async def test_single_dispatch_shared_endpoint_queries_and_readonly_scoping(
+    db_uri, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from omnigent.server.session_choice import ChoiceRequest, Link
+    from omnigent.server.session_choice_runtime import admit_create, with_resolved_quotas
+    from omnigent.usage.routes import endpoint_id
+
+    owner, host, other_host, agent = "owner@example.test", "a" * 32, "b" * 32, "codex-native"
+    t0 = 1_800_000_000.0
+    now_ref = [t0 + 30]
+    user_ep, launch_ep = endpoint_id(_USER_ZONE), endpoint_id(_LAUNCH_ZONE)
+    assert user_ep and launch_ep and user_ep != launch_ep
+    hello_routes = _decode_codex_host_hello(
+        {
+            "openai_base_url": _USER_ZONE,
+            "model_providers": {p: {"base_url": _LAUNCH_ZONE} for p in _DEFAULT_ROUTE_POOLS},
+        }
+    )
+    tiers = [
+        [{"links": [{"agent": agent, "model": f"{prefix}/example-model"}]}]
+        for prefix in _DEFAULT_ROUTE_POOLS
+    ]
+    app, service, store, convs, _prefs, settings, routes_map, batches = (
+        _make_four_prefix_dispatch_env(
+            db_uri, monkeypatch, host_routes=hello_routes, tiers=tiers, now_ref=now_ref
+        )
+    )
+    shared_route = json.dumps([host, agent, launch_ep])
+    holds = state_for(app).route_holds
+    assert holds.record(
+        owner,
+        RouteHold(route=shared_route, state="limited", code="relay_limit", observed_at=t0),
+        store,
+    )
+
+    clean_req = ChoiceRequest(
+        owner,
+        host,
+        products={agent: "codex"},
+        harnesses={agent: "codex-native"},
+        host_routes=routes_map,
+    )
+    bare_link = Link(agent=agent, model="example-model")
+    # Wrong-zone, wrong-host, and prefix-only claims must not produce recovery evidence.
+    _report_recovery_claim(
+        service,
+        owner,
+        host,
+        observed_at=t0 + 10,
+        endpoint=user_ep,
+        model_prefixes=["route-a"],
+        group_id="wrong-zone",
+        member_id="m-zone",
+    )
+    _report_recovery_claim(
+        service,
+        owner,
+        other_host,
+        observed_at=t0 + 10,
+        endpoint=launch_ep,
+        model_prefixes=["route-a"],
+        group_id="wrong-host",
+        member_id="m-host",
+    )
+    _report_recovery_claim(
+        service,
+        owner,
+        host,
+        observed_at=t0 + 10,
+        model_prefixes=["route-a"],
+        group_id="prefix-only",
+        member_id="m-prefix",
+    )
+    batches.clear()
+    neg = with_resolved_quotas(
+        app,
+        settings,
+        clean_req,
+        {},
+        now_ref[0],
+        work_type="work",
+        extra_links=(bare_link,),
+        check_recoverable_holds=True,
+    )
+    by_model = {q["model"]: q for q in batches[-1]}
+    for prefix in _DEFAULT_ROUTE_POOLS:
+        q = by_model[f"{prefix}/example-model"]
+        assert q["route"] == shared_route
+        assert q["endpoint"] == launch_ep
+        assert q["require_exact_endpoint_for_clear"] is True
+        assert q["is_official"] is False
+    assert by_model["example-model"]["endpoint"] == user_ep
+    assert by_model["example-model"]["require_exact_endpoint_for_clear"] is True
+    assert neg.recoverable_route_holds == {}
+
+    # Exact endpoint + single-prefix claim marks only route-a recoverable while staying read-only.
+    _report_recovery_claim(
+        service,
+        owner,
+        host,
+        observed_at=t0 + 20,
+        endpoint=launch_ep,
+        model_prefixes=["route-a"],
+        group_id="group-pool-a",
+        member_id="member-pool-a",
+        pool="pool-a",
+    )
+    scoped = with_resolved_quotas(
+        app, settings, clean_req, {}, now_ref[0], work_type="work", check_recoverable_holds=True
+    )
+    res_a = scoped.quota_resolutions[(agent, "route-a/example-model")]
+    assert res_a.matched_claim and res_a.claim_source == "router"
+    assert res_a.view is not None and res_a.view.id == "group-pool-a"
+    assert res_a.hold_state == "active"
+    assert set(scoped.recoverable_route_holds) == {
+        (agent, "route-a/example-model", "pool-a", shared_route)
+    }
+    for peer in ("route-b", "krill", "cxrouter"):
+        peer_res = scoped.quota_resolutions[(agent, f"{peer}/example-model")]
+        assert not peer_res.matched_claim and peer_res.hold_state == "active"
+    assert _fresh_holds(owner, store, now_ref[0]).get(owner, shared_route).blocks(now_ref[0])
+
+    # Before route-a clears the shared hold, real explicit admission for route-b is rejected.
+    caller = convs.create_conversation(host_id=host, workspace="/opt/work/project")
+    with pytest.raises(HTTPException) as exc_b:
+        async with admit_create(
+            app,
+            _dispatch_create_body(
+                parent_session_id=caller.id,
+                agent_id=agent,
+                model_override="route-b/example-model",
+                choice_reason="probe",
+            ),
+            caller,
+            owner,
+        ):
+            raise AssertionError("unrecovered route-b must be blocked before route-a clears hold")
+    assert exc_b.value.status_code == 409
+    assert _fresh_holds(owner, store, now_ref[0]).get(owner, shared_route).blocks(now_ref[0])
+
+
+@pytest.mark.asyncio
+async def test_repro_shared_endpoint_single_prefix_keeps_peers_blocked(
+    db_uri, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Preserved failing repro for Defect A: shared-endpoint provider_route collapses prefixes.
+
+    When HostHello reports the same endpoint for all four prefixes, admitting one recovered
+    prefix (route-a) clears the collapsed [host, agent, ep] hold key and unblocks unrecovered
+    route-b/krill/cxrouter despite zero recovery claims for them.
+    """
+    from omnigent.server.session_choice_runtime import admit_create
+
+    owner, host, agent = "owner@example.test", "a" * 32, "codex-native"
+    t0 = 1_800_000_000.0
+    now_ref = [t0 + 30]
+    from omnigent.usage.routes import endpoint_id
+
+    launch_ep = endpoint_id(_LAUNCH_ZONE)
+    assert launch_ep
+    hello_routes = _decode_codex_host_hello(
+        {
+            "openai_base_url": _USER_ZONE,
+            "model_providers": {p: {"base_url": _LAUNCH_ZONE} for p in _DEFAULT_ROUTE_POOLS},
+        }
+    )
+    tiers = [
+        [{"links": [{"agent": agent, "model": f"{prefix}/example-model"}]}]
+        for prefix in _DEFAULT_ROUTE_POOLS
+    ]
+    app, service, store, convs, _prefs, settings, routes_map, _batches = (
+        _make_four_prefix_dispatch_env(
+            db_uri, monkeypatch, host_routes=hello_routes, tiers=tiers, now_ref=now_ref
+        )
+    )
+    holds = state_for(app).route_holds
+    for prefix in _DEFAULT_ROUTE_POOLS:
+        route = provider_route(
+            host,
+            agent,
+            f"{prefix}/example-model",
+            route_pools=settings.codex_route_pools,
+            product="codex",
+            host_routes=routes_map,
+        )
+        assert holds.record(
+            owner,
+            RouteHold(route=route, state="limited", code="relay_limit", observed_at=t0),
+            store,
+        )
+    _report_recovery_claim(
+        service,
+        owner,
+        host,
+        observed_at=t0 + 20,
+        endpoint=launch_ep,
+        model_prefixes=["route-a"],
+        group_id="group-pool-a",
+        member_id="member-pool-a",
+        pool="pool-a",
+    )
+    caller = convs.create_conversation(host_id=host, workspace="/opt/work/project")
+    with pytest.raises(HTTPException) as pre_b:
+        async with admit_create(
+            app,
+            _dispatch_create_body(
+                parent_session_id=caller.id,
+                agent_id=agent,
+                model_override="route-b/example-model",
+                choice_reason="probe",
+            ),
+            caller,
+            owner,
+        ):
+            raise AssertionError("unrecovered route-b must start blocked")
+    assert pre_b.value.status_code == 409
+
+    # Real single dispatch admits recovered route-a.
+    async with admit_create(
+        app,
+        _dispatch_create_body(
+            parent_session_id=caller.id,
+            agent_id=agent,
+            model_override="route-a/example-model",
+            choice_reason="probe",
+        ),
+        caller,
+        owner,
+    ) as chosen_a:
+        assert chosen_a is not None and chosen_a.body.model_override == "route-a/example-model"
+
+    # Required invariant: unrecovered route-b must STILL be blocked after route-a admission.
+    with pytest.raises(HTTPException) as post_b:
+        async with admit_create(
+            app,
+            _dispatch_create_body(
+                parent_session_id=caller.id,
+                agent_id=agent,
+                model_override="route-b/example-model",
+                choice_reason="probe",
+            ),
+            caller,
+            owner,
+        ):
+            raise AssertionError("unrecovered route-b must remain blocked after route-a clears")
+    assert post_b.value.status_code == 409
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "stale_observed_at_equal_to_hold",
+        "clock_skew_prehold_receipt",
+        "fresh_until_boundary",
+        "older_section_ignored_and_unavailable_retires_claim",
+    ],
+)
+async def test_single_dispatch_claim_version_and_freshness_boundaries(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from omnigent.server.session_choice import ChoiceRequest
+    from omnigent.server.session_choice_runtime import admit_create, with_resolved_quotas
+    from omnigent.usage.contract import UsageReportV2
+
+    owner, host, agent = "owner@example.test", "a" * 32, "codex-native"
+    t0 = 1_800_000_000.0
+    now_ref = [t0 + 25]
+    hello_routes = _decode_codex_host_hello({"openai_base_url": _USER_ZONE})
+    tiers = [
+        [{"links": [{"agent": agent, "model": "route-a/example-model"}]}],
+        [{"links": [{"agent": agent, "model": "route-b/example-model"}]}],
+    ]
+    app, service, store, convs, _prefs, settings, routes_map, _batches = (
+        _make_four_prefix_dispatch_env(
+            f"sqlite:///{tmp_path / f'{case}.db'}",
+            monkeypatch,
+            host_routes=hello_routes,
+            tiers=tiers,
+            now_ref=now_ref,
+        )
+    )
+    route_a = provider_route(
+        host,
+        agent,
+        "route-a/example-model",
+        route_pools=settings.codex_route_pools,
+        product="codex",
+        host_routes=routes_map,
+    )
+    route_b = provider_route(
+        host,
+        agent,
+        "route-b/example-model",
+        route_pools=settings.codex_route_pools,
+        product="codex",
+        host_routes=routes_map,
+    )
+    holds = state_for(app).route_holds
+    assert holds.record(
+        owner, RouteHold(route=route_a, state="limited", code="relay_limit", observed_at=t0), store
+    )
+    caller = convs.create_conversation(host_id=host, workspace="/opt/work/project")
+
+    async def explicit(model: str):
+        async with admit_create(
+            app,
+            _dispatch_create_body(
+                parent_session_id=caller.id,
+                agent_id=agent,
+                model_override=model,
+                choice_reason="probe",
+            ),
+            caller,
+            owner,
+        ) as chosen:
+            return chosen
+
+    if case == "stale_observed_at_equal_to_hold":
+        _report_recovery_claim(
+            service, owner, host, observed_at=t0, model_prefixes=["route-a"], group_id="grp-a"
+        )
+        with pytest.raises(HTTPException) as exc:
+            await explicit("route-a/example-model")
+        assert exc.value.status_code == 409
+        assert _fresh_holds(owner, store, now_ref[0]).get(owner, route_a).blocks(now_ref[0])
+    elif case == "clock_skew_prehold_receipt":
+        # Report claims observed_at=t0+10, received at t0 (first_received_at <= hold).
+        service.report_account(
+            owner,
+            "m-skew",
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": t0 + 10,
+                    "fresh_until": t0 + 3600,
+                    "source": "pool-a",
+                    "product": "codex",
+                    "host_id": host,
+                    "windows": [
+                        {
+                            "id": "7d",
+                            "kind": "weekly",
+                            "percent_used": 10.0,
+                            "window_minutes": 10080,
+                            "resets_at": t0 + 86400,
+                        }
+                    ],
+                }
+            ),
+            now=t0,
+        )
+        service.report_account(
+            owner,
+            "grp-skew",
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": t0 + 10,
+                    "fresh_until": t0 + 600,
+                    "source": "cx-router",
+                    "product": "codex",
+                    "host_id": host,
+                    "account_group": {
+                        "members": [{"account_id": "m-skew"}],
+                        "pick": "m-skew",
+                        "bucket": "pool-a",
+                    },
+                }
+            ),
+            now=t0,
+        )
+        service.report_account(
+            owner,
+            "grp-skew",
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": t0 + 10,
+                    "fresh_until": t0 + 600,
+                    "source": "cx-router",
+                    "product": "codex",
+                    "host_id": host,
+                    "route": {"product": "codex", "host_id": host, "model_prefixes": ["route-a"]},
+                }
+            ),
+            now=t0,
+        )
+        with pytest.raises(HTTPException) as exc:
+            await explicit("route-a/example-model")
+        assert exc.value.status_code == 409
+        assert _fresh_holds(owner, store, now_ref[0]).get(owner, route_a).blocks(now_ref[0])
+    elif case == "fresh_until_boundary":
+        service.report_account(
+            owner,
+            "m-bnd",
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": t0 + 20,
+                    "fresh_until": t0 + 3600,
+                    "source": "pool-a",
+                    "product": "codex",
+                    "host_id": host,
+                    "windows": [
+                        {
+                            "id": "7d",
+                            "kind": "weekly",
+                            "percent_used": 10.0,
+                            "window_minutes": 10080,
+                            "resets_at": t0 + 86400,
+                        }
+                    ],
+                }
+            ),
+            now=t0 + 20,
+        )
+        for section in (
+            {
+                "account_group": {
+                    "members": [{"account_id": "m-bnd"}],
+                    "pick": "m-bnd",
+                    "bucket": "pool-a",
+                }
+            },
+            {"route": {"product": "codex", "host_id": host, "model_prefixes": ["route-a"]}},
+        ):
+            service.report_account(
+                owner,
+                "grp-bnd",
+                UsageReportV2.model_validate(
+                    {
+                        "schema_version": 2,
+                        "observed_at": t0 + 20,
+                        "fresh_until": t0 + 100,
+                        "source": "cx-router",
+                        "product": "codex",
+                        "host_id": host,
+                        **section,
+                    }
+                ),
+                now=t0 + 20,
+            )
+        clean_req = ChoiceRequest(
+            owner,
+            host,
+            products={agent: "codex"},
+            harnesses={agent: "codex-native"},
+            host_routes=routes_map,
+        )
+        now_ref[0] = t0 + 101
+        expired = with_resolved_quotas(
+            app,
+            settings,
+            clean_req,
+            {},
+            now_ref[0],
+            work_type="work",
+            check_recoverable_holds=True,
+        ).quota_resolutions[(agent, "route-a/example-model")]
+        assert not expired.matched_claim
+        with pytest.raises(HTTPException) as exc:
+            await explicit("route-a/example-model")
+        assert exc.value.status_code == 409
+        assert _fresh_holds(owner, store, now_ref[0]).get(owner, route_a).blocks(now_ref[0])
+
+        now_ref[0] = t0 + 100
+        assert await explicit("route-a/example-model") is not None
+        assert (
+            _fresh_holds(owner, store, now_ref[0]).get(owner, route_a).status(now_ref[0])
+            == "usable"
+        )
+    else:
+        assert holds.record(
+            owner,
+            RouteHold(route=route_b, state="limited", code="relay_limit", observed_at=t0),
+            store,
+        )
+        _report_recovery_claim(
+            service,
+            owner,
+            host,
+            observed_at=t0 + 20,
+            model_prefixes=["route-a"],
+            group_id="grp-a",
+            member_id="m-a",
+            pool="pool-a",
+        )
+        older_group = service.report_account(
+            owner,
+            "grp-a",
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": t0 + 10,
+                    "fresh_until": t0 + 600,
+                    "source": "cx-router",
+                    "product": "codex",
+                    "host_id": host,
+                    "account_group": {
+                        "members": [{"account_id": "m-a"}],
+                        "pick": "m-a",
+                        "bucket": "pool-a",
+                    },
+                }
+            ),
+            now=t0 + 21,
+        )
+        older_route = service.report_account(
+            owner,
+            "grp-a",
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": t0 + 10,
+                    "fresh_until": t0 + 600,
+                    "source": "cx-router",
+                    "product": "codex",
+                    "host_id": host,
+                    "route": {"product": "codex", "host_id": host, "model_prefixes": ["route-a"]},
+                }
+            ),
+            now=t0 + 21,
+        )
+        assert older_group is not None and "account_group" in older_group.older_sections
+        assert older_route is not None and "route" in older_route.older_sections
+        assert await explicit("route-a/example-model") is not None
+        assert (
+            _fresh_holds(owner, store, now_ref[0]).get(owner, route_a).status(now_ref[0])
+            == "usable"
+        )
+
+        # Unavailable report retires route-b recovery until a strictly newer full fresh report.
+        _report_recovery_claim(
+            service,
+            owner,
+            host,
+            observed_at=t0 + 20,
+            model_prefixes=["route-b"],
+            group_id="grp-b",
+            member_id="m-b",
+            pool="pool-b",
+        )
+        service.report_account(
+            owner,
+            "grp-b",
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": t0 + 22,
+                    "status": "unavailable",
+                    "source": "cx-router",
+                    "product": "codex",
+                    "host_id": host,
+                }
+            ),
+            now=t0 + 22,
+        )
+        with pytest.raises(HTTPException) as exc_unavail:
+            await explicit("route-b/example-model")
+        assert exc_unavail.value.status_code == 409
+        assert _fresh_holds(owner, store, now_ref[0]).get(owner, route_b).blocks(now_ref[0])
+
+        _report_recovery_claim(
+            service,
+            owner,
+            host,
+            observed_at=t0 + 25,
+            model_prefixes=["route-b"],
+            group_id="grp-b",
+            member_id="m-b",
+            pool="pool-b",
+        )
+        now_ref[0] = t0 + 26
+        assert await explicit("route-b/example-model") is not None
+        assert (
+            _fresh_holds(owner, store, now_ref[0]).get(owner, route_b).status(now_ref[0])
+            == "usable"
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "newer_relay_limit_denial",
+        "newer_stopped_denial",
+        "two_replica_concurrent_dispatch",
+        "cancel_before_commit",
+        "cancel_after_commit",
+    ],
+)
+async def test_single_dispatch_newer_denial_concurrency_and_cancel_boundaries(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    import threading
+
+    from omnigent.server.session_choice_runtime import admit_create
+    from omnigent.usage.route_holds import RouteHolds
+
+    owner, host, agent = "owner@example.test", "a" * 32, "codex-native"
+    t0 = 1_800_000_000.0
+    now_ref = [t0 + 30]
+    hello_routes = _decode_codex_host_hello({"openai_base_url": _USER_ZONE})
+    tiers = [
+        [{"links": [{"agent": agent, "model": "route-a/example-model"}]}],
+        [{"links": [{"agent": agent, "model": "route-b/example-model"}]}],
+    ]
+    db_uri = f"sqlite:///{tmp_path / f'{case}.db'}"
+    app, service, store, convs, _prefs, settings, routes_map, _batches = (
+        _make_four_prefix_dispatch_env(
+            db_uri, monkeypatch, host_routes=hello_routes, tiers=tiers, now_ref=now_ref
+        )
+    )
+    route_a = provider_route(
+        host,
+        agent,
+        "route-a/example-model",
+        route_pools=settings.codex_route_pools,
+        product="codex",
+        host_routes=routes_map,
+    )
+    route_b = provider_route(
+        host,
+        agent,
+        "route-b/example-model",
+        route_pools=settings.codex_route_pools,
+        product="codex",
+        host_routes=routes_map,
+    )
+    holds = state_for(app).route_holds
+    for r in (route_a, route_b):
+        assert holds.record(
+            owner, RouteHold(route=r, state="limited", code="relay_limit", observed_at=t0), store
+        )
+    _report_recovery_claim(
+        service,
+        owner,
+        host,
+        observed_at=t0 + 20,
+        model_prefixes=["route-a"],
+        group_id="grp-a",
+        member_id="m-a",
+        pool="pool-a",
+    )
+    caller = convs.create_conversation(host_id=host, workspace="/opt/work/project")
+
+    async def explicit(target_app, model: str):
+        async with admit_create(
+            target_app,
+            _dispatch_create_body(
+                parent_session_id=caller.id,
+                agent_id=agent,
+                model_override=model,
+                choice_reason="probe",
+            ),
+            caller,
+            owner,
+        ) as chosen:
+            return chosen
+
+    if case in {"newer_relay_limit_denial", "newer_stopped_denial"}:
+        denial_state = "stopped" if case == "newer_stopped_denial" else "limited"
+        denial_code = "billing_disabled" if case == "newer_stopped_denial" else "relay_limit"
+        orig_admit = holds.admit_routes
+
+        def inject_newer_denial(*args, **kwargs):
+            RouteHolds().record(
+                owner,
+                RouteHold(
+                    route=route_a,
+                    state=denial_state,
+                    code=denial_code,
+                    observed_at=t0 + 25,
+                ),
+                store,
+            )
+            return orig_admit(*args, **kwargs)
+
+        monkeypatch.setattr(holds, "admit_routes", inject_newer_denial)
+        with pytest.raises(HTTPException) as exc:
+            await explicit(app, "route-a/example-model")
+        assert exc.value.status_code == 409
+        reloaded = _fresh_holds(owner, store, now_ref[0])
+        hold_a = reloaded.get(owner, route_a)
+        assert hold_a is not None and hold_a.state == denial_state and hold_a.code == denial_code
+        assert hold_a.observed_at == t0 + 25 and hold_a.blocks(now_ref[0])
+        assert reloaded.get(owner, route_b).blocks(now_ref[0])
+    elif case == "two_replica_concurrent_dispatch":
+        replica_b = SimpleNamespace(
+            state=SimpleNamespace(
+                **{
+                    **{k: v for k, v in vars(app.state).items() if k != "session_choice_states"},
+                    "agent_quota_service": app.state.agent_quota_service,
+                    "child_cap_locks": ChildCapLocks(),
+                }
+            )
+        )
+        assert state_for(replica_b) is not state_for(app)
+        assert state_for(replica_b).route_holds is not state_for(app).route_holds
+        state_for(replica_b).route_holds.hydrate(owner, UsageSnapshotStore(db_uri), now_ref[0])
+        res_a, res_b = await asyncio.gather(
+            explicit(app, "route-a/example-model"),
+            explicit(replica_b, "route-b/example-model"),
+            return_exceptions=True,
+        )
+        assert not isinstance(res_a, BaseException) and res_a is not None
+        assert isinstance(res_b, HTTPException) and res_b.status_code == 409
+        reloaded = _fresh_holds(owner, store, now_ref[0])
+        assert reloaded.get(owner, route_a).status(now_ref[0]) == "usable"
+        assert reloaded.get(owner, route_b).blocks(now_ref[0])
+    else:
+        _report_recovery_claim(
+            service,
+            owner,
+            host,
+            observed_at=t0 + 20,
+            model_prefixes=["route-b"],
+            group_id="grp-b",
+            member_id="m-b",
+            pool="pool-b",
+        )
+        entered = threading.Event()
+        allow_finish = threading.Event()
+        settled = threading.Event()
+        orig_admit = holds.admit_routes
+
+        def blocking_admit(*args, **kwargs):
+            try:
+                if case == "cancel_after_commit":
+                    result = orig_admit(*args, **kwargs)
+                    entered.set()
+                    assert allow_finish.wait(5.0)
+                    return result
+                entered.set()
+                assert allow_finish.wait(5.0)
+                return orig_admit(*args, **kwargs)
+            finally:
+                settled.set()
+
+        monkeypatch.setattr(holds, "admit_routes", blocking_admit)
+        task = asyncio.create_task(explicit(app, "route-a/example-model"))
+        assert await asyncio.to_thread(entered.wait, 5.0)
+        task.cancel()
+        await asyncio.sleep(0)
+        allow_finish.set()
+        if case == "cancel_before_commit":
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert await asyncio.to_thread(settled.wait, 5.0)
+            reloaded = _fresh_holds(owner, store, now_ref[0])
+            assert reloaded.get(owner, route_a).blocks(now_ref[0])
+            assert reloaded.get(owner, route_b).blocks(now_ref[0])
+        else:
+            assert await task is not None
+            assert await asyncio.to_thread(settled.wait, 5.0)
+            reloaded = _fresh_holds(owner, store, now_ref[0])
+            assert reloaded.get(owner, route_a).status(now_ref[0]) == "usable"
+            assert reloaded.get(owner, route_b).blocks(now_ref[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["probe_after", "until_expiry", "pool_cooldown"])
+async def test_single_dispatch_cooldown_and_hold_expiry_boundaries(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    from omnigent.server.session_choice_runtime import admit_create
+    from omnigent.usage.route_holds import ROUTE_PROBE_INTERVAL
+
+    owner, host, agent = "owner@example.test", "a" * 32, "codex-native"
+    t0 = 1_800_000_000.0
+    now_ref = [t0 + 59]
+    hello_routes = _decode_codex_host_hello({"openai_base_url": _USER_ZONE})
+    tiers = [
+        [{"links": [{"agent": agent, "model": "route-a/example-model"}]}],
+        [{"links": [{"agent": agent, "model": "route-b/example-model"}]}],
+    ]
+    db_uri = f"sqlite:///{tmp_path / f'{case}.db'}"
+    app, service, store, convs, _prefs, settings, routes_map, _batches = (
+        _make_four_prefix_dispatch_env(
+            db_uri, monkeypatch, host_routes=hello_routes, tiers=tiers, now_ref=now_ref
+        )
+    )
+    route_a = provider_route(
+        host,
+        agent,
+        "route-a/example-model",
+        route_pools=settings.codex_route_pools,
+        product="codex",
+        host_routes=routes_map,
+    )
+    route_b = provider_route(
+        host,
+        agent,
+        "route-b/example-model",
+        route_pools=settings.codex_route_pools,
+        product="codex",
+        host_routes=routes_map,
+    )
+    state = state_for(app)
+    assert state.route_holds.record(
+        owner, RouteHold(route=route_b, state="limited", code="relay_limit", observed_at=t0), store
+    )
+    caller = convs.create_conversation(host_id=host, workspace="/opt/work/project")
+
+    async def explicit(target_app, model: str):
+        async with admit_create(
+            target_app,
+            _dispatch_create_body(
+                parent_session_id=caller.id,
+                agent_id=agent,
+                model_override=model,
+                choice_reason="probe",
+            ),
+            caller,
+            owner,
+        ) as chosen:
+            return chosen
+
+    if case == "probe_after":
+        assert state.route_holds.record(
+            owner,
+            RouteHold(
+                route=route_a,
+                state="limited",
+                code="relay_limit",
+                observed_at=t0,
+                probe_after=t0 + 60,
+            ),
+            store,
+        )
+        with pytest.raises(HTTPException) as early:
+            await explicit(app, "route-a/example-model")
+        assert early.value.status_code == 409
+
+        replica_b = SimpleNamespace(
+            state=SimpleNamespace(
+                **{
+                    **{k: v for k, v in vars(app.state).items() if k != "session_choice_states"},
+                    "child_cap_locks": ChildCapLocks(),
+                }
+            )
+        )
+        assert state_for(replica_b) is not state_for(app)
+        assert state_for(replica_b).route_holds is not state_for(app).route_holds
+        state_for(replica_b).route_holds.hydrate(owner, UsageSnapshotStore(db_uri), t0 + 60)
+        now_ref[0] = t0 + 60
+        outcomes = await asyncio.gather(
+            explicit(app, "route-a/example-model"),
+            explicit(replica_b, "route-a/example-model"),
+            return_exceptions=True,
+        )
+        assert sum(not isinstance(o, BaseException) and o is not None for o in outcomes) == 1
+        [denied] = [o for o in outcomes if isinstance(o, HTTPException)]
+        assert denied.status_code == 409
+        reloaded = _fresh_holds(owner, store, now_ref[0])
+        assert reloaded.get(owner, route_a).probe_after == t0 + 60 + ROUTE_PROBE_INTERVAL
+        assert reloaded.get(owner, route_b).blocks(now_ref[0])
+    elif case == "until_expiry":
+        now_ref[0] = t0 + 119
+        assert state.route_holds.record(
+            owner,
+            RouteHold(
+                route=route_a,
+                state="limited",
+                code="relay_limit",
+                observed_at=t0,
+                until=t0 + 120,
+            ),
+            store,
+        )
+        with pytest.raises(HTTPException) as early:
+            await explicit(app, "route-a/example-model")
+        assert early.value.status_code == 409
+        now_ref[0] = t0 + 120
+        assert await explicit(app, "route-a/example-model") is not None
+        assert _fresh_holds(owner, store, now_ref[0]).get(owner, route_b).blocks(now_ref[0])
+    else:
+        assert state.route_holds.record(
+            owner,
+            RouteHold(route=route_a, state="limited", code="relay_limit", observed_at=t0),
+            store,
+        )
+        _report_recovery_claim(
+            service,
+            owner,
+            host,
+            observed_at=t0 + 20,
+            model_prefixes=["route-a"],
+            group_id="grp-a",
+            member_id="m-a",
+            pool="pool-a",
+        )
+        state.cooldowns[(owner, "pool-a")] = t0 + 60
+        with pytest.raises(HTTPException) as cooled:
+            await explicit(app, "route-a/example-model")
+        assert cooled.value.status_code == 409
+        assert cooled.value.detail["code"] == "cooldown"
+        assert _fresh_holds(owner, store, now_ref[0]).get(owner, route_a).blocks(now_ref[0])
+        now_ref[0] = t0 + 60
+        assert await explicit(app, "route-a/example-model") is not None
+        reloaded = _fresh_holds(owner, store, now_ref[0])
+        assert reloaded.get(owner, route_a).status(now_ref[0]) == "usable"
+        assert reloaded.get(owner, route_b).blocks(now_ref[0])
 
 
 @pytest.mark.asyncio

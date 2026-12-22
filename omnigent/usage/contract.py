@@ -1148,3 +1148,4 @@ class QuotaResolution(BaseModel):
     claim_source: Literal["router", "user", "import", "account", "native"] | None = None
     hold_state: Literal["active", "cleared", "none"] = "none"
     _clear_evidence_at: float | None = PrivateAttr(default=None)
+    _clear_endpoint_wide: bool = PrivateAttr(default=False)

@@ -1323,6 +1323,111 @@ def _recoverable_for_candidate(
     return scoped
 
 
+def _route_provider(route: str) -> str | None:
+    try:
+        binding = json.loads(route)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(binding, list) and len(binding) == 3 and isinstance(binding[2], str):
+        return binding[2]
+    return None
+
+
+def _observed_route_prefix(model: str | None, default_provider: str | None) -> str | None:
+    prefix, separator, _name = (model or "").partition("/")
+    return prefix if separator else default_provider
+
+
+def _recovery_clear_allowed(
+    settings: SessionChoice,
+    request: ChoiceRequest,
+    route: str,
+    *,
+    agent_id: str | None,
+    model: str | None,
+    pool: str,
+    recoverable: Mapping[tuple[str, str | None, str, str], float] | None,
+    product: str | None,
+    harness: str | None,
+    endpoint_wide: bool = False,
+) -> bool:
+    """Persist a recovery clear only when every other route user has fresh evidence."""
+    provider = _route_provider(route)
+    if provider is None:
+        return False
+    if endpoint_wide:
+        return True
+    from omnigent.runtime.instruction_layers import quota_product_for_harness
+
+    route_product = (
+        quota_product_for_harness(harness, host_capabilities=request.host_capabilities)
+        or product
+        or (request.products.get(agent_id) if agent_id else None)
+    )
+    host_route = request.host_routes.get(route_product or "")
+    declared = (
+        [
+            name
+            for name, endpoint in host_route.providers.items()
+            if provider not in {"default", "launcher"} and endpoint == provider
+        ]
+        if host_route is not None
+        else []
+    )
+    if not declared and _ENDPOINT_ID_RE.fullmatch(provider):
+        return False
+    current = (agent_id, model, pool)
+    covered_prefixes: set[str] = set()
+    if declared and host_route is not None:
+        prefix = _observed_route_prefix(model, host_route.default_provider)
+        if prefix is not None and prefix in declared:
+            covered_prefixes.add(prefix)
+    rec_map = recoverable or {}
+    raw_links: list[Link] = []
+    for tiers in settings.hosts.get(request.host, {}).values():
+        for tier in tiers:
+            for row in tier:
+                raw_links.extend(row.links)
+    for preset in settings.presets:
+        raw_links.extend(preset.links)
+    for raw_link in raw_links:
+        cand = _candidate_link(settings, raw_link, request)
+        peer_product = request.products.get(cand.agent_id, cand.agent_id)
+        peer_pool = pool_of(settings, cand, peer_product, request.provider_groups)
+        routes = cand._bound_routes or (
+            provider_route(
+                request.host,
+                cand.agent_id,
+                cand.model,
+                route_pools=settings.codex_route_pools,
+                product=peer_product,
+                groups=request.provider_groups,
+                host_routes=request.host_routes,
+                harness=request.harnesses.get(cand.agent_id),
+                host_capabilities=request.host_capabilities,
+            ),
+        )
+        if route not in routes:
+            continue
+        identity = (cand.agent_id, cand.model, peer_pool)
+        if identity == current:
+            if declared and host_route is not None:
+                prefix = _observed_route_prefix(cand.model, host_route.default_provider)
+                if prefix is not None and prefix in declared:
+                    covered_prefixes.add(prefix)
+            continue
+        scoped = _recoverable_for_candidate(
+            rec_map, link=cand, raw_link=raw_link, pool=peer_pool, routes=(route,)
+        )
+        if not scoped:
+            return False
+        if declared and host_route is not None:
+            prefix = _observed_route_prefix(cand.model, host_route.default_provider)
+            if prefix is not None and prefix in declared:
+                covered_prefixes.add(prefix)
+    return all(prefix in covered_prefixes for prefix in declared)
+
+
 async def _revert_release_label(
     app: Any,
     session_id: str,
@@ -1351,6 +1456,7 @@ async def _admit_routes_joined(
     now: float,
     *,
     recoverable: Mapping[str, float],
+    clear_recoverable: bool = True,
 ) -> RouteAdmission | Literal["cancelled"]:
     """Join admission on cancellation and keep any route changes that already committed."""
     cancel_event = threading.Event()
@@ -1363,6 +1469,7 @@ async def _admit_routes_joined(
             now,
             recoverable=recoverable,
             cancel_event=cancel_event,
+            clear_recoverable=clear_recoverable,
         )
     )
     try:
@@ -1383,7 +1490,7 @@ def _reconcile_route_hold_with_quota(
     state: ChoiceState,
     *,
     endpoint_override: Any = _UNSET,
-) -> None:
+) -> float | None:
     hold = state.route_holds.get(owner, route)
     if (
         hold is None
@@ -1391,11 +1498,11 @@ def _reconcile_route_hold_with_quota(
         or hold.state != "limited"
         or hold.code != "relay_limit"
     ):
-        return
+        return None
     service = getattr(app.state, "agent_quota_service", None)
     resolve_fn = getattr(service, "resolve_quota", None)
     if service is None or not callable(resolve_fn):
-        return
+        return None
     try:
         from omnigent.server.user_preferences_store import read_authoritative_collab_policy
 
@@ -1470,6 +1577,40 @@ def _reconcile_route_hold_with_quota(
             **canonical_pool_values(settings.limits, groups),
         }
         flags = record.get("flags", ()) if record else ()
+        route_scope_products = (
+            {session.agent_id: identity.product} if session.agent_id and identity.product else {}
+        )
+        route_scope_request = ChoiceRequest(
+            owner=owner,
+            host=host,
+            products=route_scope_products,
+            harnesses=(
+                {session.agent_id: "codex-native"}
+                if session.agent_id and identity.product == "codex"
+                else {}
+            ),
+            provider_groups=groups,
+            host_routes=host_routes,
+            host_capabilities=tuple(
+                getattr(getattr(connection, "hello", None), "capabilities", ())
+            )
+            if connection is not None
+            else (),
+            effective_models={session.agent_id: identity.model}
+            if session.agent_id and identity.model
+            else {},
+        )
+        clear_recoverable = _recovery_clear_allowed(
+            settings,
+            route_scope_request,
+            route,
+            agent_id=session.agent_id,
+            model=identity.model,
+            pool=pool,
+            recoverable=None,
+            product=identity.product,
+            harness=None,
+        )
         kwargs = _filter_supported_kwargs(
             cast(Callable[..., Any], resolve_fn),
             {
@@ -1489,14 +1630,35 @@ def _reconcile_route_hold_with_quota(
                 "work_type_id": record.get("work_type") if record else None,
                 "user_named": "user_named" in flags,
                 "route_holds": state.route_holds,
-                "mutate_route_holds": True,
+                "mutate_route_holds": clear_recoverable,
                 "collab_settings": authoritative_collab,
                 "model_groups": groups,
             },
         )
-        resolve_fn(owner, pool, route, now, **kwargs)
+        resolved = resolve_fn(owner, pool, route, now, **kwargs)
+        if clear_recoverable:
+            return None
+        evidence_at = getattr(resolved, "_clear_evidence_at", None)
+        if evidence_at is None:
+            return None
+        if getattr(resolved, "_clear_endpoint_wide", False):
+            state.route_holds.record(
+                owner,
+                RouteHold(
+                    route=route,
+                    state=None,
+                    observed_at=evidence_at,
+                    last_success_at=evidence_at,
+                ),
+                _route_snapshot_store(app),
+                require_state="limited",
+                require_code="relay_limit",
+            )
+            return None
+        return float(evidence_at)
     except Exception:
         _logger.warning("Route hold quota reconciliation unavailable", exc_info=True)
+        return None
 
 
 async def admit_ordinary_route(app: Any, session: Conversation, host: str) -> None:
@@ -1518,9 +1680,22 @@ async def admit_ordinary_route(app: Any, session: Conversation, host: str) -> No
         if store is None and not state.route_holds.has_routes(owner):
             return
         route = await asyncio.to_thread(_session_admission_route, app, session, host, owner)
-        await asyncio.to_thread(
+        evidence_at = await asyncio.to_thread(
             _reconcile_route_hold_with_quota, app, session, host, owner, route, now, state
         )
+        if evidence_at is not None:
+            outcome = await asyncio.to_thread(
+                state.route_holds.admit_routes,
+                owner,
+                (route,),
+                store,
+                now,
+                recoverable={route: evidence_at},
+                clear_recoverable=False,
+            )
+            if outcome == "blocked":
+                raise ProviderRouteLimited()
+            return
         if not await asyncio.to_thread(state.route_holds.claim_probe, owner, route, store, now):
             raise ProviderRouteLimited()
 
@@ -1555,7 +1730,7 @@ async def admit_launched_endpoint(app: Any, session: Conversation, endpoint: str
         await asyncio.to_thread(_hydrate_route_holds, app, state, owner, now)
         if store is None and not state.route_holds.has_routes(owner):
             return
-        await asyncio.to_thread(
+        evidence_at = await asyncio.to_thread(
             _reconcile_route_hold_with_quota,
             app,
             session,
@@ -1566,6 +1741,19 @@ async def admit_launched_endpoint(app: Any, session: Conversation, endpoint: str
             state,
             endpoint_override=endpoint,
         )
+        if evidence_at is not None:
+            outcome = await asyncio.to_thread(
+                state.route_holds.admit_routes,
+                owner,
+                (target_route,),
+                store,
+                now,
+                recoverable={target_route: evidence_at},
+                clear_recoverable=False,
+            )
+            if outcome == "blocked":
+                raise ProviderRouteLimited()
+            return
         if not await asyncio.to_thread(
             state.route_holds.claim_probe, owner, target_route, store, now
         ):
@@ -3281,6 +3469,9 @@ def with_resolved_quotas(
         recoverable: dict[tuple[str, str | None, str, str], float] = dict(
             request.recoverable_route_holds
         )
+        endpoint_wide_recovery: set[tuple[str, str | None, str, str]] = set(
+            request.recoverable_endpoint_wide
+        )
         for q, (key, raw_link, cand, pool, is_primary), res in zip(
             queries, query_meta, results, strict=True
         ):
@@ -3296,11 +3487,24 @@ def with_resolved_quotas(
                         recoverable[(raw_link.agent_id, raw_link.model, pool, q["route"])] = float(
                             evidence_at
                         )
-        if resolved == dict(request.quota_resolutions) and recoverable == dict(
-            request.recoverable_route_holds
+                    if getattr(res, "_clear_endpoint_wide", False):
+                        endpoint_wide_recovery.add((cand.agent_id, cand.model, pool, q["route"]))
+                        if raw_link.model != cand.model:
+                            endpoint_wide_recovery.add(
+                                (raw_link.agent_id, raw_link.model, pool, q["route"])
+                            )
+        if (
+            resolved == dict(request.quota_resolutions)
+            and recoverable == dict(request.recoverable_route_holds)
+            and endpoint_wide_recovery == set(request.recoverable_endpoint_wide)
         ):
             return request
-        return replace(request, quota_resolutions=resolved, recoverable_route_holds=recoverable)
+        return replace(
+            request,
+            quota_resolutions=resolved,
+            recoverable_route_holds=recoverable,
+            recoverable_endpoint_wide=frozenset(endpoint_wide_recovery),
+        )
     except Exception:
         _logger.warning("Session quota resolution unavailable", exc_info=True)
         return request
@@ -4841,6 +5045,24 @@ async def admit_create(
                 pool=admitted_pool,
                 routes=(pool_route,),
             )
+            clear_recoverable = _recovery_clear_allowed(
+                settings,
+                request,
+                pool_route,
+                agent_id=cand_link.agent_id,
+                model=cand_link.model,
+                pool=admitted_pool,
+                recoverable=request.recoverable_route_holds,
+                product=product,
+                harness=request.harnesses.get(link.agent_id),
+                endpoint_wide=any(
+                    key in request.recoverable_endpoint_wide
+                    for key in (
+                        (cand_link.agent_id, cand_link.model, admitted_pool, pool_route),
+                        (link.agent_id, link.model, admitted_pool, pool_route),
+                    )
+                ),
+            )
             if not await asyncio.to_thread(
                 state.route_holds.can_admit_routes,
                 owner,
@@ -4848,6 +5070,7 @@ async def admit_create(
                 store,
                 admit_now,
                 recoverable=admit_recoverable,
+                clear_recoverable=clear_recoverable,
             ):
                 raise HTTPException(
                     409, {"code": "session_choice_ask", "reason": "Provider route is limited"}
@@ -4868,6 +5091,7 @@ async def admit_create(
                     store,
                     time.time(),
                     recoverable=admit_recoverable,
+                    clear_recoverable=clear_recoverable,
                 )
                 if outcome in ("admitted", "committed"):
                     route_changed = outcome == "committed"
@@ -5277,6 +5501,27 @@ async def release_choice(app: Any, session: Conversation, host: str) -> bool:
         )
         store = _route_snapshot_store(app)
         choice_state = state_for(app)
+        clear_recoverable = all(
+            _recovery_clear_allowed(
+                settings,
+                request,
+                target_route,
+                agent_id=cand_link.agent_id,
+                model=cand_link.model,
+                pool=expected_pool,
+                recoverable=request.recoverable_route_holds,
+                product=product,
+                harness=request.harnesses.get(link.agent_id),
+                endpoint_wide=any(
+                    key in request.recoverable_endpoint_wide
+                    for key in (
+                        (cand_link.agent_id, cand_link.model, expected_pool, target_route),
+                        (link.agent_id, link.model, expected_pool, target_route),
+                    )
+                ),
+            )
+            for target_route in routes_to_admit
+        )
         if not await asyncio.to_thread(
             choice_state.route_holds.can_admit_routes,
             owner,
@@ -5284,6 +5529,7 @@ async def release_choice(app: Any, session: Conversation, host: str) -> bool:
             store,
             now,
             recoverable=admit_recoverable,
+            clear_recoverable=clear_recoverable,
         ):
             return False
         route = link._bound_routes[0] if link._bound_routes else live_route
@@ -5335,6 +5581,7 @@ async def release_choice(app: Any, session: Conversation, host: str) -> bool:
                 store,
                 now,
                 recoverable=admit_recoverable,
+                clear_recoverable=clear_recoverable,
             )
         finally:
             if outcome in ("blocked", "cancelled"):

@@ -5297,18 +5297,18 @@ class AgentQuotaService:
             *,
             matched_claim: bool,
             claim_source: Literal["router", "user", "import", "account", "native"] | None,
-        ) -> tuple[Literal["active", "cleared", "none"], float | None]:
+        ) -> tuple[Literal["active", "cleared", "none"], float | None, bool]:
             if route is None or route_holds is None:
-                return "none", None
+                return "none", None, False
             hold = route_holds.get(owner, route)
             if hold is None:
-                return "none", None
+                return "none", None, False
             if not hold.blocks(now):
                 if hold.last_success_at is not None and hold.last_success_at > hold.observed_at:
-                    return "cleared", None
-                return "none", None
+                    return "cleared", None, False
+                return "none", None, False
             if snapshot.preferences_unreadable:
-                return "active", None
+                return "active", None, False
             evidence_at = self._router_claim_clear_evidence_at(
                 hold=hold,
                 claimed_id=claimed_id,
@@ -5335,9 +5335,22 @@ class AgentQuotaService:
                 now=now,
             )
             if evidence_at is None:
-                return "active", None
+                return "active", None, False
+            endpoint_wide = False
+            claimed_rec = raw_accounts.get(claimed_id) if claimed_id is not None else None
+            raw_route = (
+                (claimed_rec.get("report") or {}).get("route")
+                if isinstance(claimed_rec, dict)
+                else None
+            )
+            if isinstance(raw_route, dict):
+                try:
+                    claim = RouteClaim.model_validate(raw_route)
+                except ValidationError:
+                    claim = None
+                endpoint_wide = bool(claim is not None and not claim.model_prefixes)
             if not mutate_route_holds:
-                return "active", evidence_at
+                return "active", evidence_at, endpoint_wide
             if route_holds.record(
                 owner,
                 RouteHold(
@@ -5350,8 +5363,8 @@ class AgentQuotaService:
                 require_state="limited",
                 require_code="relay_limit",
             ):
-                return "cleared", evidence_at
-            return "active", None
+                return "cleared", evidence_at, endpoint_wide
+            return "active", None, False
 
         def _make_resolution(
             view: UsageAccountView | None,
@@ -5359,7 +5372,7 @@ class AgentQuotaService:
             matched_claim: bool,
             claim_source: Literal["router", "user", "import", "account", "native"] | None,
         ) -> QuotaResolution:
-            hold_state, evidence_at = _hold_state_for(
+            hold_state, evidence_at, endpoint_wide = _hold_state_for(
                 view, matched_claim=matched_claim, claim_source=claim_source
             )
             res = QuotaResolution(
@@ -5370,6 +5383,8 @@ class AgentQuotaService:
             )
             if evidence_at is not None:
                 object.__setattr__(res, "_clear_evidence_at", evidence_at)
+                if endpoint_wide:
+                    object.__setattr__(res, "_clear_endpoint_wide", True)
             return res
 
         if claimed_id is not None and claimed_id in all_views:

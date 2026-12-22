@@ -72,6 +72,8 @@ def _plan_route_admission(
     route: str,
     now: float,
     recoverable: Mapping[str, float],
+    *,
+    clear_recoverable: bool = True,
 ) -> tuple[Literal["ok", "write", "blocked"], RouteHold | None]:
     if existing is None or not existing.active(now):
         return "ok", None
@@ -92,6 +94,8 @@ def _plan_route_admission(
         )
         if merged is None:
             return "blocked", None
+        if not clear_recoverable:
+            return "ok", None
         return "write", merged
     return "write", existing.model_copy(update={"probe_after": now + ROUTE_PROBE_INTERVAL})
 
@@ -352,6 +356,7 @@ class RouteHolds:
         now: float,
         *,
         recoverable: Mapping[str, float] | None = None,
+        clear_recoverable: bool = True,
     ) -> bool:
         """Read-only check confirming every route is clear, due for probe, or recoverable."""
         unique_routes = list(dict.fromkeys(routes))
@@ -362,7 +367,13 @@ class RouteHolds:
             with self._lock:
                 owner_holds = self._holds.get(owner, {})
                 return all(
-                    _plan_route_admission(owner_holds.get(route), route, now, recovery_map)[0]
+                    _plan_route_admission(
+                        owner_holds.get(route),
+                        route,
+                        now,
+                        recovery_map,
+                        clear_recoverable=clear_recoverable,
+                    )[0]
                     != "blocked"
                     for route in unique_routes
                 )
@@ -401,7 +412,13 @@ class RouteHolds:
             _logger.warning("Could not read usage route holds for admission check", exc_info=True)
             return False
         return all(
-            _plan_route_admission(existing_by_route.get(route), route, now, recovery_map)[0]
+            _plan_route_admission(
+                existing_by_route.get(route),
+                route,
+                now,
+                recovery_map,
+                clear_recoverable=clear_recoverable,
+            )[0]
             != "blocked"
             for route in unique_routes
         )
@@ -415,6 +432,7 @@ class RouteHolds:
         *,
         recoverable: Mapping[str, float] | None = None,
         cancel_event: threading.Event | None = None,
+        clear_recoverable: bool = True,
     ) -> RouteAdmission:
         """Admit all routes atomically, returning 'committed' when holds changed."""
         unique_routes = list(dict.fromkeys(routes))
@@ -432,7 +450,11 @@ class RouteHolds:
                 planned: list[tuple[str, RouteHold]] = []
                 for route in ordered_routes:
                     action, target = _plan_route_admission(
-                        owner_holds.get(route), route, now, recovery_map
+                        owner_holds.get(route),
+                        route,
+                        now,
+                        recovery_map,
+                        clear_recoverable=clear_recoverable,
                     )
                     if action == "blocked":
                         return "blocked"
@@ -475,7 +497,11 @@ class RouteHolds:
                     planned_writes: list[tuple[str, RouteHold]] = []
                     for route in ordered_routes:
                         action, target = _plan_route_admission(
-                            existing_by_route.get(route), route, now, recovery_map
+                            existing_by_route.get(route),
+                            route,
+                            now,
+                            recovery_map,
+                            clear_recoverable=clear_recoverable,
                         )
                         if action == "blocked":
                             return "blocked", existing_by_route
@@ -511,7 +537,12 @@ class RouteHolds:
 
             # Fallback for custom mock stores without SQLAlchemy session hooks.
             if not self.can_admit_routes(
-                owner, ordered_routes, store, now, recoverable=recovery_map
+                owner,
+                ordered_routes,
+                store,
+                now,
+                recoverable=recovery_map,
+                clear_recoverable=clear_recoverable,
             ):
                 return "blocked"
             prior_db: dict[str, dict | None] = {}
@@ -526,7 +557,13 @@ class RouteHolds:
                     existing = (
                         RouteHold.model_validate(raw_payload) if raw_payload is not None else None
                     )
-                    action, target = _plan_route_admission(existing, route, now, recovery_map)
+                    action, target = _plan_route_admission(
+                        existing,
+                        route,
+                        now,
+                        recovery_map,
+                        clear_recoverable=clear_recoverable,
+                    )
                     if action == "blocked":
                         return "blocked"
                     if action == "write" and target is not None:
