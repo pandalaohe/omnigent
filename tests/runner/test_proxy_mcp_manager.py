@@ -638,6 +638,130 @@ async def test_discovery_cache_isolates_sessions_and_specs() -> None:
 
 
 @pytest.mark.asyncio
+async def test_discovery_cache_reuse_isolates_concurrent_sessions_and_results() -> None:
+    """Concurrent, overlapping and reused requests keep sessions and result containers separate."""
+    sends: list[str] = []
+    first_started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _Registry(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            sends.append(request.url.path)
+            if len(sends) == 1:
+                first_started.set()
+            await release.wait()
+            return _json_resp(_PING_LISTING)
+
+    cache = McpDiscoveryCache()
+    async with httpx.AsyncClient(transport=_Registry(), base_url="http://ap-server") as client:
+
+        async def discover(session_id: str) -> McpSchemasResult:
+            return await ProxyMcpManager(session_id, client, discovery_cache=cache).schemas_for(
+                _registry_spec("jira")
+            )
+
+        first = asyncio.ensure_future(discover("conv_a"))
+        await asyncio.wait_for(first_started.wait(), timeout=2)
+        overlapping = asyncio.ensure_future(discover("conv_a"))
+        other_session = asyncio.ensure_future(discover("conv_b"))
+        await poll_until_async(lambda: len(sends) == 2, timeout_s=2)
+        release.set()
+        first_result, overlap_result, other_result = await asyncio.gather(
+            first, overlapping, other_session
+        )
+
+        assert sorted(sends) == ["/v1/mcp/jira", "/v1/mcp/jira"]
+        assert first_result.tool_names == {"jira__ping"}
+        assert overlap_result.tool_names == {"jira__ping"}
+        assert other_result.tool_names == {"jira__ping"}
+        assert first_result is not overlap_result
+        assert first_result.schemas is not overlap_result.schemas
+        assert first_result.tool_names is not overlap_result.tool_names
+        assert first_result.failures is not overlap_result.failures
+        assert first_result is not other_result
+
+        first_reuse = await discover("conv_a")
+        other_reuse = await discover("conv_b")
+        assert sorted(sends) == ["/v1/mcp/jira", "/v1/mcp/jira"]
+        assert first_reuse.tool_names == {"jira__ping"}
+        assert other_reuse.tool_names == {"jira__ping"}
+        assert first_reuse is not first_result
+        assert other_reuse is not other_result
+
+        cache.forget("conv_a")
+        await discover("conv_a")
+        await discover("conv_b")
+        assert len(sends) == 3
+
+
+@pytest.mark.asyncio
+async def test_discovery_cache_cancels_gateway_waiting_for_cap_slot() -> None:
+    """Cancelling a gateway discovery queued for the shared cap frees the slot cleanly."""
+    sends: list[str] = []
+    in_flight = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class _Held(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight
+            sends.append(request.url.path)
+            in_flight += 1
+            started.set()
+            try:
+                await release.wait()
+                return _json_resp(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {
+                            "tools": [
+                                {
+                                    "name": "github__get_me",
+                                    "inputSchema": {"type": "object", "properties": {}},
+                                }
+                            ]
+                        },
+                    }
+                )
+            finally:
+                in_flight -= 1
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name="github", transport="http", url="https://mcp.example.com")
+        ],
+    )
+    cache = McpDiscoveryCache(max_concurrent=1)
+    async with httpx.AsyncClient(transport=_Held(), base_url="http://ap-server") as client:
+
+        def discover(session_id: str) -> asyncio.Task[McpSchemasResult]:
+            manager = ProxyMcpManager(session_id, client, discovery_cache=cache)
+            return asyncio.ensure_future(manager.schemas_for(spec))
+
+        holder = discover("conv_a")
+        await asyncio.wait_for(started.wait(), timeout=2)
+        waiter = discover("conv_b")
+        await poll_until_async(lambda: len(cache._slots._waiters) == 1, timeout_s=2)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+
+        assert sends == ["/v1/sessions/conv_a/mcp"]
+        assert in_flight == 1
+        assert len(cache._slots._waiters) == 0
+        assert not holder.done()
+        release.set()
+        assert (await holder).tool_names == {"github__get_me"}
+        next_result = await discover("conv_b")
+        assert next_result.tool_names == {"github__get_me"}
+        assert sends == ["/v1/sessions/conv_a/mcp", "/v1/sessions/conv_b/mcp"]
+        assert in_flight == 0
+
+
+@pytest.mark.asyncio
 async def test_discovery_cache_cancels_an_abandoned_listing() -> None:
     """Cancelling the only caller stops its in-flight listing rather than leaving it running."""
     sends: list[str] = []

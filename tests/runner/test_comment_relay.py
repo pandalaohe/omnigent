@@ -1647,6 +1647,11 @@ async def test_native_relay_discovers_session_mcp_tools_through_gateway(
                 await _launch_bridged(client, session_id)
                 assert "github__get_me" in _relay_tool_names(relay_file)
                 assert len(requests) == discovery_count + 1
+
+                await client.delete(f"/v1/sessions/{session_id}")
+                await _launch_bridged(client, session_id)
+                assert "github__get_me" in _relay_tool_names(relay_file)
+                assert len(requests) == discovery_count + 2
             finally:
                 await client.delete(f"/v1/sessions/{session_id}")
     finally:
