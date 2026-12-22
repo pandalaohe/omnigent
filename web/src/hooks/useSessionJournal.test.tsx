@@ -508,6 +508,82 @@ describe("useSessionJournal", () => {
     await waitFor(() => expect(result.current.error).toBeInstanceOf(Error));
   });
 
+  it("settles a six-step fallback pool when a lane rejects after slot reuse", async () => {
+    const steps = ["hot", "s1", "s2", "s3", "s4", "s5", "s6"];
+    const plan = journalPlan(0, ...steps.map((id): [string] => [id]));
+    const hot = journalEntry(500, { kind: "status", step: "hot", content: { status: "done" } });
+    const requested: string[] = [];
+    let rejectS1!: (reason: unknown) => void;
+    let resolveS3!: (response: Response) => void;
+    let resolveS4!: (response: Response) => void;
+    let resolveS5!: (response: Response) => void;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      vi.mocked(authenticatedFetch).mockImplementation(async (url) => {
+        const q = new URL(String(url), "http://test").searchParams;
+        const kind = q.get("kind");
+        if (!kind) {
+          return new Response(JSON.stringify(journalPage([journalEntry(900)], { has_more: true })));
+        }
+        if (kind === "plan") return new Response(JSON.stringify(journalPage([plan])));
+        if (kind === "status" && q.get("step") === null) {
+          return new Response(
+            JSON.stringify(journalPage([hot], { has_more: true, last_id: hot.id })),
+          );
+        }
+        if (kind === "status") {
+          const step = q.get("step")!;
+          requested.push(step);
+          if (step === "s1") {
+            return new Promise<Response>((_, reject) => {
+              rejectS1 = reject;
+            });
+          }
+          if (step === "s2") return new Response(JSON.stringify(journalPage([])));
+          if (step === "s3") {
+            return new Promise<Response>((resolve) => {
+              resolveS3 = resolve;
+            });
+          }
+          if (step === "s4") {
+            return new Promise<Response>((resolve) => {
+              resolveS4 = resolve;
+            });
+          }
+          if (step === "s5") {
+            return new Promise<Response>((resolve) => {
+              resolveS5 = resolve;
+            });
+          }
+        }
+        return new Response(JSON.stringify(journalPage([])));
+      });
+      const { result } = renderHook(() => useSessionJournal(SESSION, true), { wrapper });
+      await waitFor(() => expect(requested).toContain("s5"));
+      expect(requested).toEqual(["s1", "s2", "s3", "s4", "s5"]);
+      await act(async () => {
+        rejectS1(new Error("fallback status failed"));
+        await Promise.resolve();
+      });
+      expect(result.current.error).toBeNull();
+      expect(requested).not.toContain("s6");
+      await act(async () => {
+        resolveS3(new Response(JSON.stringify(journalPage([]))));
+        resolveS4(new Response(JSON.stringify(journalPage([]))));
+        resolveS5(new Response(JSON.stringify(journalPage([]))));
+      });
+      await waitFor(() => expect(result.current.error).toBeInstanceOf(Error));
+      expect(requested).toEqual(["s1", "s2", "s3", "s4", "s5"]);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
   it("reuses the supplement on switching back and refreshes it once on replan", async () => {
     noteSessionStreamOpen(SESSION, false);
     const plan = journalPlan(0, ["one"], ["two"], ["three"]);
