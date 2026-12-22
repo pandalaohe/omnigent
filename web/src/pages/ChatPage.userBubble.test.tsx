@@ -978,7 +978,7 @@ describe("UserBubble @-mention pills", () => {
 describe("UserBubble still-sending note", () => {
   const content: MessageContentBlock[] = [{ type: "input_text", text: "ship it" }];
 
-  it("shows on a send whose POST is unanswered and clears once it is posted", () => {
+  it("shows unanswered, then server-received waiting after posting without a timer", () => {
     const [unanswered] = buildPendingBubbles(
       [{ tempId: "pend_slow", content, stillSending: true }],
       null,
@@ -995,7 +995,31 @@ describe("UserBubble still-sending note", () => {
         <BubbleView bubble={posted!} />
       </FileViewerContext.Provider>,
     );
-    expect(screen.queryByTestId("message-still-sending")).toBeNull();
+    const indicator = screen.getByTestId("message-still-sending");
+    expect(indicator).toHaveTextContent("Server received · Waiting for agent confirmation");
+    expect(indicator.textContent).not.toMatch(/\d{2}:\d{2}/);
+    expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
+  });
+});
+
+describe("UserBubble replayed queued delivery", () => {
+  it("shows a queued replay before claim without a timer or agent receipt", () => {
+    const [queued] = buildPendingBubbles(
+      [
+        {
+          tempId: "pending_queued",
+          content: [{ type: "input_text", text: "ship it" }],
+          replayed: true,
+        },
+      ],
+      null,
+    );
+    renderBubble(queued!);
+    const indicator = screen.getByTestId("message-still-sending");
+    expect(indicator).toHaveTextContent("Queued · Waiting for delivery to the agent");
+    expect(indicator.textContent).not.toMatch(/\d{2}:\d{2}/);
+    expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit and resend" })).toBeNull();
   });
 });
 

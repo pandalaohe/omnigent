@@ -214,6 +214,93 @@ it.each([true, false])(
   },
 );
 
+it("shows a replayed pre-claim input as queued without elapsed time or agent receipt", () => {
+  const [bubble] = buildPendingBubbles(
+    [
+      {
+        tempId: "pending_queued",
+        content: [{ type: "input_text", text: "Continue" }],
+        replayed: true,
+      },
+    ],
+    null,
+  );
+  expect(bubble).toMatchObject({
+    pending: true,
+    queuedForDelivery: true,
+    serverPending: true,
+  });
+  expect(bubble).not.toHaveProperty("accepted");
+  expect(bubble).not.toHaveProperty("awaitingAgent");
+  expect(bubble).not.toHaveProperty("sendingSinceMs");
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <BubbleView bubble={bubble!} isLastAssistant={false} sessionId="conv_retry" />
+    </QueryClientProvider>,
+  );
+  const indicator = screen.getByTestId("message-still-sending");
+  expect(indicator).toHaveTextContent("Queued · Waiting for delivery to the agent");
+  expect(indicator.textContent).not.toMatch(/\d{2}:\d{2}/);
+  expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
+});
+
+it("names the host reconnect wait on a queued replay without a timer", () => {
+  const hostOnline = vi.spyOn(runnerHealth, "useSessionHostOnline").mockReturnValue(false);
+  try {
+    const [bubble] = buildPendingBubbles(
+      [
+        {
+          tempId: "pending_queued_offline",
+          content: [{ type: "input_text", text: "Continue" }],
+          replayed: true,
+        },
+      ],
+      null,
+    );
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <BubbleView bubble={bubble!} isLastAssistant={false} sessionId="conv_retry" />
+      </QueryClientProvider>,
+    );
+    const indicator = screen.getByTestId("message-still-sending");
+    expect(indicator).toHaveTextContent("Waiting for the host to reconnect");
+    expect(indicator.textContent).not.toMatch(/\d{2}:\d{2}/);
+    expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
+  } finally {
+    hostOnline.mockRestore();
+  }
+});
+
+it("shows server acceptance for a posted non-native send without elapsed time or agent receipt", () => {
+  const [bubble] = buildPendingBubbles(
+    [
+      {
+        tempId: "pending_sdk",
+        content: [{ type: "input_text", text: "Continue" }],
+        posted: true,
+      },
+    ],
+    null,
+  );
+  expect(bubble).toMatchObject({
+    pending: true,
+    accepted: true,
+    serverPending: true,
+  });
+  expect(bubble).not.toHaveProperty("queuedForDelivery");
+  expect(bubble).not.toHaveProperty("sendingSinceMs");
+  expect(bubble).not.toHaveProperty("awaitingAgent");
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <BubbleView bubble={bubble!} isLastAssistant={false} sessionId="conv_retry" />
+    </QueryClientProvider>,
+  );
+  const indicator = screen.getByTestId("message-still-sending");
+  expect(indicator).toHaveTextContent("Server received · Waiting for agent confirmation");
+  expect(indicator.textContent).not.toMatch(/\d{2}:\d{2}/);
+  expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
+});
+
 it("names the host reconnect wait in the pending row and resumes the same timer", () => {
   const hostOnline = vi.spyOn(runnerHealth, "useSessionHostOnline").mockReturnValue(false);
   vi.useFakeTimers();

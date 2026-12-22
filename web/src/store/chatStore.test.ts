@@ -1849,6 +1849,15 @@ describe("chatStore — switchTo", () => {
         replayed: true,
       },
     ]);
+    const [bubble] = buildPendingBubbles(state.pendingUserMessages, null);
+    expect(bubble).toMatchObject({
+      pending: true,
+      queuedForDelivery: true,
+      serverPending: true,
+    });
+    expect(bubble).not.toHaveProperty("accepted");
+    expect(bubble).not.toHaveProperty("awaitingAgent");
+    expect(bubble).not.toHaveProperty("sendingSinceMs");
   });
 
   it("clears only the dismissed server pending id when a collaborator removes it", async () => {
@@ -9255,6 +9264,15 @@ describe("chatStore — delivered-but-unacked send", () => {
     answerPost();
     await sent;
     expect(pending()).toEqual([expect.objectContaining({ posted: true })]);
+    const [bubble] = buildPendingBubbles(pending(), null);
+    expect(bubble).toMatchObject({
+      pending: true,
+      accepted: true,
+      serverPending: true,
+    });
+    expect(bubble).not.toHaveProperty("queuedForDelivery");
+    expect(bubble).not.toHaveProperty("sendingSinceMs");
+    expect(bubble).not.toHaveProperty("awaitingAgent");
   });
 
   it("retracts the failed-send draft and card when its message commits under the send's stable id", async () => {

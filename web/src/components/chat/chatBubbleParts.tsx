@@ -359,6 +359,14 @@ export function buildPendingBubbles(
     // An input the agent accepted is no longer sending, though a turn may still queue it;
     // every device shows that from the server's flag, not this client's send-time status.
     const sendingSinceMs = p.received ? undefined : (p.nativeSendStartedAtMs ?? p.sendingSinceMs);
+    const queuedForDelivery = !p.received && sendingSinceMs === undefined && p.replayed === true;
+    const serverPending = Boolean(
+      !p.received &&
+      ((sendingSinceMs !== undefined &&
+        (p.posted === true || p.replayed === true || p.sendingSinceMs !== undefined)) ||
+        (sendingSinceMs === undefined &&
+          (p.replayed === true || (p.posted === true && p.sentMidTurn !== true)))),
+    );
     return {
       kind: "user",
       // No server item id yet; tempId keeps React keys stable until promotion.
@@ -370,9 +378,8 @@ export function buildPendingBubbles(
         : {}),
       ...(p.stillSending && p.posted !== true && !p.received ? { stillSending: true } : {}),
       ...(sendingSinceMs === undefined ? {} : { sendingSinceMs }),
-      ...(sendingSinceMs !== undefined && (p.posted || p.replayed || p.sendingSinceMs !== undefined)
-        ? { serverPending: true }
-        : {}),
+      ...(queuedForDelivery ? { queuedForDelivery: true } : {}),
+      ...(serverPending ? { serverPending: true } : {}),
       ...(p.uploadFailure !== undefined ? { uploadFailure: p.uploadFailure } : {}),
       ...(p.posted === true ? { accepted: true } : {}),
       ...(p.stableId ? { stableId: p.stableId } : {}),
@@ -1307,10 +1314,12 @@ const REPLY_QUOTE_PARAGRAPH = /(^|\n\n)> /;
 function PendingSendIndicator({
   sinceMs,
   sessionId,
+  queuedForDelivery,
   serverPending,
 }: {
   sinceMs?: number;
   sessionId?: string;
+  queuedForDelivery?: boolean;
   serverPending?: boolean;
 }) {
   const hostOnline = useSessionHostOnline(sessionId);
@@ -1324,19 +1333,31 @@ function PendingSendIndicator({
   const elapsed = [Math.floor(seconds / 60), seconds % 60]
     .map((value) => String(value).padStart(2, "0"))
     .join(":");
+  let label: string;
+  if (sinceMs === undefined) {
+    if (!queuedForDelivery && !serverPending) {
+      label = chatText.stillSending;
+    } else if (hostOnline === false) {
+      label = interfaceText("sendingWaitingForHostNoTimer");
+    } else {
+      label = queuedForDelivery
+        ? interfaceText("sendingQueuedForDelivery")
+        : interfaceText("sendingAwaitingAgentNoTimer");
+    }
+  } else if (hostOnline === false) {
+    label = chatText.sendingWaitingForHost.replace("{elapsed}", elapsed);
+  } else if (serverPending) {
+    label = interfaceText("sendingAwaitingAgent", { elapsed });
+  } else {
+    label = chatText.sending.replace("{elapsed}", elapsed);
+  }
   return (
     <div
       className="flex max-w-full items-center gap-1 pt-1 text-right text-[11px] leading-4 text-muted-foreground"
       data-testid="message-still-sending"
     >
       <Loader2Icon size={12} className="shrink-0 animate-spin" aria-hidden />
-      {sinceMs === undefined
-        ? chatText.stillSending
-        : hostOnline === false
-          ? chatText.sendingWaitingForHost.replace("{elapsed}", elapsed)
-          : serverPending
-            ? interfaceText("sendingAwaitingAgent", { elapsed })
-            : chatText.sending.replace("{elapsed}", elapsed)}
+      {label}
     </div>
   );
 }
@@ -1776,13 +1797,18 @@ function UserBubble({
         {bubble.undelivered && (
           <UndeliveredMessageNotice sessionId={sessionId} text={text} content={bubble.content} />
         )}
-        {bubble.pending && (bubble.stillSending || bubble.sendingSinceMs !== undefined) && (
-          <PendingSendIndicator
-            sinceMs={bubble.sendingSinceMs}
-            sessionId={sessionId ?? undefined}
-            serverPending={bubble.serverPending}
-          />
-        )}
+        {bubble.pending &&
+          (bubble.stillSending ||
+            bubble.sendingSinceMs !== undefined ||
+            bubble.queuedForDelivery ||
+            bubble.serverPending) && (
+            <PendingSendIndicator
+              sinceMs={bubble.sendingSinceMs}
+              sessionId={sessionId ?? undefined}
+              queuedForDelivery={bubble.queuedForDelivery}
+              serverPending={bubble.serverPending}
+            />
+          )}
         {visibilityToggle}
         <div className="flex max-w-full items-center justify-end gap-3 pt-1 mobile-app:py-0">
           {awaitingAgent && (

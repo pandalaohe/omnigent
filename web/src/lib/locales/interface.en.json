@@ -515,5 +515,8 @@
   "hostBadgePatternDashed": "Dashed",
   "hostBadgePatternDotted": "Dotted",
   "hostBadgePatternDouble": "Double",
-  "hostBadgeTextLabel": "Short label"
+  "hostBadgeTextLabel": "Short label",
+  "sendingAwaitingAgentNoTimer": "Server received · Waiting for agent confirmation",
+  "sendingQueuedForDelivery": "Queued · Waiting for delivery to the agent",
+  "sendingWaitingForHostNoTimer": "Waiting for the host to reconnect"
 }

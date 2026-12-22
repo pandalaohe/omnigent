@@ -243,6 +243,8 @@ export type Bubble =
       /** Pending input whose send request has not been answered for a while. */
       stillSending?: boolean;
       sendingSinceMs?: number;
+      /** Snapshot replay of a saved input the runner has not claimed yet. Display only. */
+      queuedForDelivery?: boolean;
       /** The server has this pending input, even if another client posted it. Display only. */
       serverPending?: boolean;
       /** Attachment upload progress for this pending user bubble. */
@@ -2428,6 +2430,7 @@ export function bubblesEqual(a: Bubble, b: Bubble): boolean {
       a.dismissiblePendingId !== b.dismissiblePendingId ||
       Boolean(a.stillSending) !== Boolean(b.stillSending) ||
       a.sendingSinceMs !== b.sendingSinceMs ||
+      Boolean(a.queuedForDelivery) !== Boolean(b.queuedForDelivery) ||
       Boolean(a.serverPending) !== Boolean(b.serverPending) ||
       a.uploadFailure?.fileId !== b.uploadFailure?.fileId ||
       a.uploadFailure?.message !== b.uploadFailure?.message ||

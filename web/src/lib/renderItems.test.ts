@@ -4077,6 +4077,16 @@ describe("bubblesEqual — React.memo comparator", () => {
     expect(bubblesEqual(bubbles[0]!, bubbles[1]!)).toBe(false);
   });
 
+  it("reports not-equal when a pending delivery wait changes", () => {
+    const content: MessageContentBlock[] = [{ type: "input_text", text: "Hello" }];
+    const pending: Bubble = { kind: "user", itemId: "u1", pending: true, content };
+    const queued: Bubble = { ...pending, queuedForDelivery: true };
+    const server: Bubble = { ...pending, serverPending: true };
+    expect(bubblesEqual(pending, queued)).toBe(false);
+    expect(bubblesEqual(pending, server)).toBe(false);
+    expect(bubblesEqual(queued, { ...queued })).toBe(true);
+  });
+
   it("reports not-equal when a user bubble's createdBy differs", () => {
     // Author attribution feeds the bubble's rendered label, so a changed
     // author must re-render. Without the createdBy compare in bubblesEqual,

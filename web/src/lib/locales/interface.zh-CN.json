@@ -515,5 +515,8 @@
   "hostBadgePatternDashed": "虚线",
   "hostBadgePatternDotted": "点线",
   "hostBadgePatternDouble": "双线",
-  "hostBadgeTextLabel": "短标签"
+  "hostBadgeTextLabel": "短标签",
+  "sendingAwaitingAgentNoTimer": "服务端已收到 · 等待智能体确认",
+  "sendingQueuedForDelivery": "已排队 · 等待投递给智能体",
+  "sendingWaitingForHostNoTimer": "等待主机重新连接"
 }

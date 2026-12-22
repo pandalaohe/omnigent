@@ -132,6 +132,7 @@ async function readStepPages(
 ): Promise<JournalPage[]> {
   const pages: JournalPage[] = [];
   const limit = kind === "status" ? 1 : Number(PAGE_SIZE) * (missing ? 1 : DISPATCH_MAX_PAGES);
+  const maxPageRows = Number(PAGE_SIZE) * 4;
   const remaining = new Map(steps.map((step) => [step, limit]));
   let after: string | null = null;
   // A cursor is a position in the session, independent of the kind/step filter.
@@ -139,12 +140,12 @@ async function readStepPages(
   const sharedPages = missing ? 1 : SHARED_STEP_PAGES;
   /* oxlint-disable no-await-in-loop -- cursor pages and bounded batches */
   for (let i = 0; i < sharedPages && remaining.size > 2; i++) {
-    // A single noisy step can fill several pages. When many steps are still
-    // missing, widen follow-up pages rather than fanning out to all of them.
-    // Polls and first reads stay small; even a dense scan reads at most 1,700 rows.
+    // A single noisy step can fill several pages. Once many steps remain,
+    // widen follow-up pages to the server's four-block ceiling; the first
+    // page, polls, and the 1,700-row shared cap stay small.
     const pageSize = Number(PAGE_SIZE);
     const sharedLimit =
-      i === 0 ? pageSize : Math.min(pageSize * 4, Math.max(pageSize, remaining.size * 5));
+      i === 0 ? pageSize : Math.min(maxPageRows, Math.max(pageSize, remaining.size * pageSize));
     const page = await fetchJournalPage(conversationId, {
       kind,
       order: "desc",
@@ -183,40 +184,62 @@ async function readStepPages(
   // A journal without a plan can still have dispatches; retain its unfiltered history.
   const unresolved: [string | undefined, number][] = [...remaining];
   if (!steps.length && kind === "dispatch" && !missing) unresolved.push([undefined, limit]);
-  for (let i = 0; i < unresolved.length; i += STEP_BATCH) {
-    // Keep the single-flight guard until slow siblings of a failed read settle.
-    const batch = await Promise.allSettled(
-      unresolved.slice(i, i + STEP_BATCH).map(async ([step, quota]) => {
-        const collected: JournalPage[] = [];
-        let left = quota;
-        let cursor = after;
-        for (let n = 0; n < DISPATCH_MAX_PAGES && left > 0; n++) {
-          const page = await fetchJournalPage(conversationId, {
-            kind,
-            ...(step ? { step } : {}),
-            order: "desc",
-            limit: String(left % Number(PAGE_SIZE) || Number(PAGE_SIZE)),
-            ...(cursor ? { after: cursor } : {}),
-          });
-          collected.push(page);
-          left -= page.data.length;
-          const oldest = page.data.at(-1);
-          if (
-            !page.has_more ||
-            !page.last_id ||
-            !oldest ||
-            (step && oldest.position <= (relinks?.get(step) ?? -1))
-          )
-            break;
-          cursor = page.last_id;
-        }
-        return collected;
-      }),
-    );
-    for (const result of batch) {
-      if (result.status === "rejected") throw result.reason;
-      pages.push(...result.value);
+  // A bounded lane pool keeps at most STEP_BATCH chains in flight while letting
+  // a finished step free its lane before slower siblings finish. On failure no
+  // new chain starts, and every already-started sibling settles before retry.
+  const fallbackResults: (PromiseSettledResult<JournalPage[]> | undefined)[] = [];
+  let nextTask = 0;
+  let failed = false;
+  const readFallback = async ([step, quota]: [string | undefined, number]) => {
+    const collected: JournalPage[] = [];
+    // Relinked steps keep their 100-row stop boundary so a crossing page selects
+    // the same history as the original per-step read.
+    const pageLimit = step && relinks?.has(step) ? Number(PAGE_SIZE) : maxPageRows;
+    let left = quota;
+    let cursor = after;
+    for (let n = 0; n < DISPATCH_MAX_PAGES && left > 0; n++) {
+      const page = await fetchJournalPage(conversationId, {
+        kind,
+        ...(step ? { step } : {}),
+        order: "desc",
+        limit: String(Math.min(pageLimit, left)),
+        ...(cursor ? { after: cursor } : {}),
+      });
+      collected.push(page);
+      left -= page.data.length;
+      const oldest = page.data.at(-1);
+      if (
+        !page.has_more ||
+        !page.last_id ||
+        !oldest ||
+        (step && oldest.position <= (relinks?.get(step) ?? -1))
+      )
+        break;
+      cursor = page.last_id;
     }
+    return collected;
+  };
+  const runLane = async () => {
+    while (!failed) {
+      const index = nextTask;
+      nextTask += 1;
+      const task = unresolved[index];
+      if (!task) return;
+      try {
+        fallbackResults[index] = { status: "fulfilled", value: await readFallback(task) };
+      } catch (reason) {
+        failed = true;
+        fallbackResults[index] = { status: "rejected", reason };
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(STEP_BATCH, unresolved.length) }, () => runLane()),
+  );
+  for (const result of fallbackResults) {
+    if (!result) continue;
+    if (result.status === "rejected") throw result.reason;
+    pages.push(...result.value);
   }
   /* oxlint-enable no-await-in-loop */
   return pages;

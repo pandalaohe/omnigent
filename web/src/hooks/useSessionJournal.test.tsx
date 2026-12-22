@@ -151,7 +151,7 @@ describe("useSessionJournal", () => {
   it("continues from shared cursors for quiet steps, retaining only current links and latest statuses", async () => {
     const steps = ["busy", "quiet", "relinked", "redacted", "cleared", "new", "last"];
     const plan = journalPlan(0, ...steps.map((id): [string] => [id]));
-    const latest = journalEntry(1190, {
+    const latest = journalEntry(3905, {
       kind: "status",
       step: "busy",
       content: { status: "done" },
@@ -162,22 +162,22 @@ describe("useSessionJournal", () => {
       step: "quiet",
       content: { session_id: "old" },
     });
-    const relink = journalEntry(1150, {
+    const relink = journalEntry(3904, {
       kind: "status",
       step: "relinked",
       content: { status: "started", linked_sessions: ["manual"] },
     });
-    const clear = journalEntry(1149, {
+    const clear = journalEntry(3903, {
       kind: "status",
       step: "cleared",
       content: { status: "started", linked_sessions: [] },
     });
-    const hidden = journalEntry(1180, {
+    const hidden = journalEntry(3901, {
       kind: "dispatch",
       step: "redacted",
       content: { redacted: true },
     });
-    const dropped = journalEntry(1181, {
+    const dropped = journalEntry(3902, {
       kind: "dispatch",
       step: "dropped",
       content: { session_id: "unused" },
@@ -193,15 +193,15 @@ describe("useSessionJournal", () => {
       hidden,
       dropped,
       latest,
-      ...Array.from({ length: 505 }, (_, i) =>
+      ...Array.from({ length: 1805 }, (_, i) =>
         journalEntry(i + 10, {
           kind: "status",
           step: "busy",
           content: { status: "started" },
         }),
       ),
-      ...Array.from({ length: 505 }, (_, i) =>
-        journalEntry(i + 600, {
+      ...Array.from({ length: 1805 }, (_, i) =>
+        journalEntry(i + 2000, {
           kind: "dispatch",
           step: "busy",
           content: { session_id: "worker" },
@@ -219,7 +219,7 @@ describe("useSessionJournal", () => {
       const matches = rows.filter(
         (r) => r.position < cut && r.kind === kind && (!step || r.step === step),
       );
-      const data = kind ? matches.slice(0, limit) : [journalEntry(1800)];
+      const data = kind ? matches.slice(0, limit) : [journalEntry(5000)];
       peak = Math.max(peak, ++active);
       await Promise.resolve();
       active--;
@@ -261,6 +261,145 @@ describe("useSessionJournal", () => {
     const targeted = requestedQueries().filter((q) => q.has("step"));
     expect(targeted.some((q) => q.get("step") === "quiet")).toBe(true);
     expect(targeted.every((q) => q.has("after"))).toBe(true);
+    const targetedDispatch = requestedQueries().filter(
+      (q) => q.get("kind") === "dispatch" && q.has("step"),
+    );
+    expect(targetedDispatch.find((q) => q.get("step") === "quiet")?.get("limit")).toBe("400");
+    expect(targetedDispatch.find((q) => q.get("step") === "relinked")?.get("limit")).toBe("100");
+  });
+
+  it("reads dense mixed updates through widened shared pages without per-step fanout", async () => {
+    const steps = Array.from({ length: 10 }, (_, i) => `s${i}`);
+    const plan = journalPlan(0, ...steps.map((id): [string] => [id]));
+    const rows = [plan];
+    let position = 1;
+    for (const step of steps.slice(1)) {
+      rows.push(journalEntry(position++, { kind: "status", step, content: { status: "done" } }));
+      rows.push(
+        journalEntry(position++, {
+          kind: "dispatch",
+          step,
+          content: { session_id: `peer-${step}` },
+        }),
+      );
+    }
+    for (let i = 0; i < 2000; i++) {
+      rows.push(
+        journalEntry(position++, {
+          kind: i % 2 === 0 ? "status" : "dispatch",
+          step: "s0",
+          content:
+            i % 2 === 0
+              ? { status: i === 1998 ? "done" : "started" }
+              : { session_id: `peer-hot-${i}` },
+        }),
+      );
+    }
+    rows.sort((a, b) => b.position - a.position);
+    let active = 0;
+    let peak = 0;
+    vi.mocked(authenticatedFetch).mockImplementation(async (url) => {
+      const q = new URL(String(url), "http://test").searchParams;
+      const kind = q.get("kind");
+      if (!kind) {
+        return new Response(JSON.stringify(journalPage([journalEntry(5000)], { has_more: true })));
+      }
+      if (kind === "plan") return new Response(JSON.stringify(journalPage([plan])));
+      if (kind === "plan_status") return new Response(JSON.stringify(journalPage([])));
+      const cut = rows.find((r) => r.id === q.get("after"))?.position ?? Infinity;
+      const step = q.get("step");
+      const limit = Number(q.get("limit"));
+      const matches = rows.filter(
+        (r) => r.position < cut && r.kind === kind && (step === null || step === r.step),
+      );
+      const data = matches.slice(0, limit);
+      peak = Math.max(peak, ++active);
+      await Promise.resolve();
+      active--;
+      return new Response(
+        JSON.stringify(
+          journalPage(data, {
+            has_more: matches.length > limit,
+            linked_sessions: Object.fromEntries(
+              data.flatMap((entry) =>
+                entry.content.session_id
+                  ? [[entry.content.session_id, { id: entry.content.session_id }]]
+                  : [],
+              ),
+            ),
+          }),
+        ),
+      );
+    });
+    const { result } = renderHook(() => useSessionJournal(SESSION, true), { wrapper });
+    await waitFor(() => expect(result.current.hydrated).toBe(true));
+    const statuses = result.current.entries.filter((entry) => entry.kind === "status");
+    expect(statuses).toHaveLength(10);
+    expect(statuses.find((entry) => entry.step === "s0")?.content.status).toBe("done");
+    const dispatches = result.current.entries.filter((entry) => entry.kind === "dispatch");
+    expect(dispatches.filter((entry) => entry.step === "s0")).toHaveLength(1000);
+    expect(resolveStepLinks(result.current.entries).get("s9")).toEqual(["peer-s9"]);
+    expect(requestedQueries().filter((q) => q.has("step"))).toHaveLength(0);
+    expect(requestedQueries().filter((q) => q.get("kind") === "status")).toHaveLength(4);
+    expect(requestedQueries().filter((q) => q.get("kind") === "dispatch")).toHaveLength(4);
+    expect(
+      requestedQueries()
+        .find((q) => q.get("kind") === "status")
+        ?.get("limit"),
+    ).toBe("100");
+    expect(
+      requestedQueries()
+        .filter((q) => q.get("kind") === "status")[1]
+        ?.get("limit"),
+    ).toBe("400");
+    expect(peak).toBeLessThanOrEqual(4);
+    const positions = result.current.entries.map((entry) => entry.position);
+    expect(positions).toEqual([...positions].sort((a, b) => a - b));
+    expect(new Set(positions).size).toBe(positions.length);
+  });
+
+  it("frees a fallback lane when a step finishes instead of waiting for a slow sibling", async () => {
+    const steps = ["hot", "s1", "s2", "s3", "s4", "s5"];
+    const plan = journalPlan(0, ...steps.map((id): [string] => [id]));
+    const hot = journalEntry(500, { kind: "status", step: "hot", content: { status: "done" } });
+    let releaseSlow!: (response: Response) => void;
+    let fifthStarted = false;
+    vi.mocked(authenticatedFetch).mockImplementation(async (url) => {
+      const q = new URL(String(url), "http://test").searchParams;
+      const kind = q.get("kind");
+      if (!kind) {
+        return new Response(JSON.stringify(journalPage([journalEntry(900)], { has_more: true })));
+      }
+      if (kind === "plan") return new Response(JSON.stringify(journalPage([plan])));
+      if (kind === "status" && q.get("step") === null) {
+        return new Response(
+          JSON.stringify(journalPage([hot], { has_more: true, last_id: hot.id })),
+        );
+      }
+      if (kind === "status" && q.get("step") === "s1") {
+        return new Promise<Response>((resolve) => {
+          releaseSlow = resolve;
+        });
+      }
+      if (kind === "status" && q.get("step") === "s5") fifthStarted = true;
+      return new Response(JSON.stringify(journalPage([])));
+    });
+    const { result } = renderHook(() => useSessionJournal(SESSION, true), { wrapper });
+    await waitFor(() => expect(fifthStarted).toBe(true));
+    expect(releaseSlow).toBeTypeOf("function");
+    expect(result.current.isLoading).toBe(true);
+    await act(async () => releaseSlow(new Response(JSON.stringify(journalPage([])))));
+    await waitFor(() => expect(result.current.hydrated).toBe(true));
+    const sharedStatus = requestedQueries().filter(
+      (q) => q.get("kind") === "status" && q.get("step") === null,
+    );
+    expect(sharedStatus).toHaveLength(5);
+    expect(sharedStatus[1]?.get("limit")).toBe("400");
+    expect(
+      requestedQueries()
+        .find((q) => q.get("kind") === "status" && q.get("step") === "s1")
+        ?.get("limit"),
+    ).toBe("1");
   });
 
   it("settles outstanding step reads before surfacing a batch failure for retry", async () => {
@@ -359,8 +498,8 @@ describe("useSessionJournal", () => {
       { kind: "plan", order: "desc", limit: "1" },
       { kind: "status", step: "a", order: "desc", limit: "1" },
       { kind: "status", step: "b", order: "desc", limit: "1" },
-      { kind: "dispatch", step: "a", order: "desc", limit: "100" },
-      { kind: "dispatch", step: "b", order: "desc", limit: "100" },
+      { kind: "dispatch", step: "a", order: "desc", limit: "400" },
+      { kind: "dispatch", step: "b", order: "desc", limit: "400" },
       { kind: "plan_status", order: "desc", limit: "1" },
       { kind: "plan", order: "asc", after: "e0", limit: "1" },
     ]);
@@ -404,6 +543,11 @@ describe("useSessionJournal", () => {
     await waitFor(() => expect(result.current.isLoading).toBe(false));
     expect(resolveStepLinks(result.current.entries).get("inspect")).toEqual(["conv_child_old"]);
     expect(result.current.linkedSessions?.conv_child_old?.title).toBe("worker:inspect");
+    expect(
+      requestedQueries()
+        .find((q) => q.get("kind") === "dispatch" && q.get("step") === "inspect")
+        ?.get("limit"),
+    ).toBe("400");
   });
 
   it("reads no run boundary when the loaded entries reach the journal's start", async () => {
