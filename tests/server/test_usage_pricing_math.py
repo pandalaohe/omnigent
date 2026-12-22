@@ -94,8 +94,19 @@ def test_worked_example_discount_fx_and_quota_independence():
         assert result["remaining_quota"].state == "unknown"
 
 
-def test_valuation_reuses_builtin_prices_across_rows_and_accounts(monkeypatch):
+@pytest.mark.parametrize("path", ["preview", "spend", "board"])
+def test_valuation_reuses_builtin_prices_across_rows_and_accounts(monkeypatch, path):
     from omnigent.llms.context_window import ModelPricing
+    from omnigent.usage.pricing_projection import ValueUsageFold, _PricingFold
+
+    def evaluate(sample):
+        if path == "preview":
+            return value_usage(sample, PricingBaseline())["api_value"]
+        fold_type = _PricingFold if path == "spend" else ValueUsageFold
+        fold = fold_type(sample, PricingBaseline(), card_models={})
+        for entry in sample.rows:
+            fold.add([entry])
+        return fold.result()["api_value"]
 
     sample = view()
     sample.account_spans = {"account-a": sample.span, "account-b": sample.span}
@@ -120,13 +131,13 @@ def test_valuation_reuses_builtin_prices_across_rows_and_accounts(monkeypatch):
     monkeypatch.setattr("omnigent.usage.price_resolution.fetch_model_pricing", lookup)
 
     sample.rows = [*rows, *(entry.model_copy(update={"hour": row.hour + 3600}) for entry in rows)]
-    result = value_usage(sample, PricingBaseline())["api_value"]
+    result = evaluate(sample)
     assert result.state == "partial" and result.low == "148"
     assert calls == ["model-a", "model-b"]
 
     prices["model-b"] = ModelPricing(2e-6, 2e-6, 2e-6, 2e-6)
     sample.rows = rows
-    assert value_usage(sample, PricingBaseline())["api_value"].low == "222"
+    assert evaluate(sample).low == "222"
     assert calls == ["model-a", "model-b", "model-a", "model-b"]
 
 

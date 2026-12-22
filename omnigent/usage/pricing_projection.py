@@ -635,12 +635,19 @@ def add_card_models(result, rows, view, baseline, *, limit=None) -> None:
                 raise UsageReadLimit("card_models_over_limit")
 
 
+def _cached_builtin_price():
+    # Catalog lookups can deserialize the model list. Cache hits and misses
+    # for one valuation only, including chunks added by the background reader.
+    return lru_cache(maxsize=_BUILTIN_MODEL_PRICE_CACHE_SIZE)(builtin_model_price)
+
+
 class _PricingFold:
-    def __init__(self, view, baseline, *, card_models=None, **options):
+    def __init__(self, view, baseline, *, card_models=None, builtin_price=None, **options):
         self.view = view
         self.stream = _value_usage_stream(
             view,
             baseline,
+            builtin_price=_cached_builtin_price() if builtin_price is None else builtin_price,
             card_models=card_models
             if card_models is not None
             else card_model_sets(view, baseline),
@@ -681,8 +688,10 @@ class ValueUsageFold:
         include_components=True,
         valuation_cache=None,
         payment_context=None,
-        builtin_price=builtin_model_price,
+        builtin_price=None,
     ):
+        if builtin_price is None:
+            builtin_price = _cached_builtin_price()
         self.view, self.baseline = view, baseline
         self.include_accounts = include_accounts
         self.options = {"pools": pools, "models": models, "card_ids": card_ids}
@@ -875,12 +884,7 @@ def value_usage(
     pools = {(parent, pool) for parent in view.account_spans} if pool is not None else pools
     models = {model} if model is not None else models
     card_ids = {card_id} if card_id is not None else card_ids
-    # Catalog lookups can deserialize the model list. Share hits and misses
-    # across this preview's rows, then resolve against current prices next time.
-    builtin_price = lru_cache(maxsize=_BUILTIN_MODEL_PRICE_CACHE_SIZE)(builtin_model_price)
-    fold = ValueUsageFold(
-        view, baseline, pools=pools, models=models, card_ids=card_ids, builtin_price=builtin_price
-    )
+    fold = ValueUsageFold(view, baseline, pools=pools, models=models, card_ids=card_ids)
     fold.add(view.rows)
     return fold.result()
 
