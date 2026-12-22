@@ -310,8 +310,6 @@ from omnigent.util.session_lifecycle import (
 
 _logger = logging.getLogger(__name__)
 
-_METADATA_ID_BATCH_SIZE = 500
-
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
 _FAMILY_READ_BATCH_SIZE = 10
@@ -10342,22 +10340,20 @@ class SqlAlchemyConversationStore(ConversationStore):
             {str(row.id): row.session_usage for row in members} if joined else {}
         )
         if members and not joined:
+            # Match list_conversations: one statement for the bounded page.
+            # Separate SELECTs can see different commits under READ COMMITTED.
             with self._session("list_spawn_tree_for_policy_page") as session:
-                for batch in batched((row.id for row in members), _METADATA_ID_BATCH_SIZE):
-                    usage_by_id.update(
-                        {
-                            str(row.id): row.session_usage
-                            for row in session.execute(
-                                select(
-                                    SqlConversationMetadata.id,
-                                    SqlConversationMetadata.session_usage,
-                                ).where(
-                                    SqlConversationMetadata.workspace_id == current_workspace_id(),
-                                    SqlConversationMetadata.id.in_(batch),
-                                )
-                            ).all()
-                        }
-                    )
+                usage_by_id = {
+                    str(row.id): row.session_usage
+                    for row in session.execute(
+                        select(
+                            SqlConversationMetadata.id, SqlConversationMetadata.session_usage
+                        ).where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.id.in_([row.id for row in members]),
+                        )
+                    ).all()
+                }
         # One bulk read after the walk, so these rows are no older than the
         # listing they replace. A row recreated under another root since the
         # walk is no longer this tree's member: leave it out, so the engine

@@ -11,10 +11,7 @@ from sqlalchemy import event
 
 from omnigent.entities import Conversation
 from omnigent.stores.conversation_store import SpawnTreeUsage
-from omnigent.stores.conversation_store.sqlalchemy_store import (
-    _METADATA_ID_BATCH_SIZE,
-    SqlAlchemyConversationStore,
-)
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 
 def _store(tmp_path: Path, split: bool) -> SqlAlchemyConversationStore:
@@ -278,14 +275,14 @@ def test_usage_page_holds_the_tree_listings_members_and_usage(tmp_path: Path, sp
     assert inherits.list_spawn_tree_usage_page(root.id, limit=100) is None
 
 
-def test_usage_page_split_database_binds_at_most_one_batch_of_ids(tmp_path: Path) -> None:
-    """A split-database page past one batch reads every member's usage, in bounded ``IN`` lists."""
+def test_usage_page_split_database_reads_one_snapshot_per_page(tmp_path: Path) -> None:
+    """Crossing 500 rows must not split the page across different usage snapshots."""
     store = _store(tmp_path, split=True)
     root = store.create_conversation()
     store.set_session_usage(root.id, {"total_cost_usd": 0.25})
     members = [
         store.create_conversation(kind="sub_agent", parent_conversation_id=root.id)
-        for _ in range(_METADATA_ID_BATCH_SIZE + 1)
+        for _ in range(501)
     ]
     for i, conv in enumerate(members, start=1):
         store.set_session_usage(conv.id, {"total_cost_usd": float(i)})
@@ -303,9 +300,7 @@ def test_usage_page_split_database_binds_at_most_one_batch_of_ids(tmp_path: Path
         event.remove(store._engine, "before_cursor_execute", capture)
 
     assert page is not None and not page.has_more
-    # One statement per batch, each binding the workspace plus at most one batch of ids.
-    assert len(statements) == 2
-    assert all(s.count("?") <= _METADATA_ID_BATCH_SIZE + 1 for s in statements)
+    assert len(statements) == 1
     usage = {row.id: row.session_usage for row in page.data}
     assert len(page.data) == len(members) + 1
     assert usage[root.id] == {"total_cost_usd": 0.25}
