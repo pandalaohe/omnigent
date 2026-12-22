@@ -3493,6 +3493,9 @@ def create_runner_app(
     _deferred_async_result_wakes: set[str] = set()
 
     _session_histories = _session_histories_ref
+    # A cold Codex terminal owns its transcript. Keep track of the live inputs
+    # until a switch to an SDK requires a complete runner-side history.
+    _codex_mirror_inputs: dict[str, list[_JsonObject]] = {}
     _last_server_item_id: dict[str, str] = {}
     # Sessions whose by-path attachment dir was removed by a cleanup that left
     # the cached history alive. The next turn re-materializes the files before
@@ -6911,6 +6914,7 @@ def create_runner_app(
         if _binding := _session_comment_relays.pop(session_id, None):
             _binding.relay.close()
         _session_histories.pop(session_id, None)
+        _codex_mirror_inputs.pop(session_id, None)
         _attachment_restore_pending.discard(session_id)
         _last_server_item_id.pop(session_id, None)
         _session_event_queues.pop(session_id, None)
@@ -8538,6 +8542,8 @@ def create_runner_app(
                 )
         _turn_occurrences[conv_id] = _shared_scheduled_run(turn_inputs)
         _turn_bind_epoch[conv_id] = next(_turn_epoch_seq)
+        if conv_id in _codex_mirror_inputs:
+            _codex_mirror_inputs[conv_id] = history_entries or []
         source = body or {}
         _admission_history_entries.pop(conv_id, None)
         if history_entries is not None and (
@@ -11922,6 +11928,29 @@ def create_runner_app(
                 _session_spec_cache[conv] = cached_spec_entry
                 _session_spec_start_harness[conv] = (cached_spec_entry, harness_name)
 
+        if conv in _codex_mirror_inputs and not is_native_harness(harness_name):
+            # Resolve the actual agent and override first. A queued turn may
+            # contain several inputs, some already persisted by the server.
+            epoch = _turn_bind_epoch.get(conv)
+            inputs = _codex_mirror_inputs[conv]
+            ids = {value for item in inputs if isinstance(value := item.get("id"), str)}
+            stored = await _fetch_history_items(conv)
+            # A later queued message can already be persisted. Stop *before*
+            # the first current input and leave later rows to their own turns.
+            boundary = len(stored)
+            cursor = None
+            for index, item in enumerate(stored):
+                item_id = item.get("id")
+                if isinstance(item_id, str) and item_id in ids:
+                    boundary = min(boundary, index)
+                    cursor = item_id
+            prior = await _load_history_as_input(conv, items=stored[:boundary])
+            if _turn_bind_epoch.get(conv) != epoch or conv not in _codex_mirror_inputs:
+                return
+            if cursor is not None:
+                _last_server_item_id[conv] = cursor
+            _session_histories[conv] = [*prior, *inputs]
+            _codex_mirror_inputs.pop(conv)
         if conv not in _session_histories:
             _session_histories[conv] = (
                 [] if is_native_harness(harness_name) else await _load_history_as_input(conv)
@@ -16083,15 +16112,23 @@ def create_runner_app(
                 new_item = _history_message_from_body(message_body)
                 if _peer_delivery is not None:
                     new_item["peer_message_id"] = _peer_delivery.peer_id
+                cold_codex = False
                 if conversation_id in _session_histories:
                     await _restore_pending_session_attachments(conversation_id)
                     history = _session_histories[conversation_id]
                 else:
                     _attachment_restore_pending.discard(conversation_id)
                     persisted_item_id = message_body.get("persisted_item_id")
-                    loaded = await _load_history_as_input(
-                        conversation_id,
-                        drop_item_id=persisted_item_id,
+                    # Codex already restored its transcript at launch. Re-reading it here
+                    # holds the ingest slot for every page before the first turn can run.
+                    cold_codex = _session_harness_name(conversation_id) == _CODEX_NATIVE_HARNESS
+                    loaded = (
+                        []
+                        if cold_codex
+                        else await _load_history_as_input(
+                            conversation_id,
+                            drop_item_id=persisted_item_id,
+                        )
                     )
                     if _session_delete_epochs.get(conversation_id, 0) != _post_delete_epoch:
                         return JSONResponse(status_code=404, content={"error": "session_deleted"})
@@ -16147,6 +16184,8 @@ def create_runner_app(
                     )
                     history.append(new_item)
                     _session_histories[conversation_id] = history
+                    if cold_codex:
+                        _codex_mirror_inputs[conversation_id] = []
                     _begin_turn_slot(conversation_id, message_body, history_entries=[new_item])
                 if _peer_delivery is not None:
                     _track_sdk_peer(conversation_id, _peer_delivery)
@@ -18609,6 +18648,7 @@ def create_runner_app(
             # Keep an explicit empty list so the next turn sends only the new
             # prompt rather than replaying pre-clear items from the server.
             _session_histories[conv_id] = []
+            _codex_mirror_inputs.pop(conv_id, None)
             _reset_acp_auto_compact(conv_id)
             return JSONResponse(
                 status_code=200,

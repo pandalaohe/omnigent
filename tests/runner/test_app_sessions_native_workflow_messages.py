@@ -1877,12 +1877,15 @@ def _build_recovery_app(
     history_items: list[dict[str, Any]],
     *,
     harness_name: str | None = None,
+    server_client: _FakeServerClient | None = None,
 ) -> tuple[FastAPI, _FakeProcessManager, _ScriptedHarnessClient]:
     """Build a runner app with a fake server_client returning history.
 
     :param history_items: Items returned by GET /v1/sessions/{id}/items.
     :param harness_name: Optional harness override for the resolved spec,
         e.g. ``"codex-native"``.
+    :param server_client: Optional fake server client whose GET calls the
+        caller inspects; defaults to one serving *history_items*.
     :returns: ``(app, process_manager, harness_client)`` tuple.
     """
     spec_kwargs: dict[str, Any] = {
@@ -1902,7 +1905,8 @@ def _build_recovery_app(
     ]
     hc = _ScriptedHarnessClient(sse_frames)
     pm = _FakeProcessManager(hc)
-    server_client = _FakeServerClient(history_items)
+    if server_client is None:
+        server_client = _FakeServerClient(history_items)
 
     async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
         del agent_id
@@ -2077,6 +2081,98 @@ async def test_session_creation_does_not_replay_trailing_user_for_codex_native(
         "mirrored trailing user item. A POST here means the previous failed "
         "prompt was resent to Codex."
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native_first", [True, False])
+async def test_codex_native_defers_history_reload_until_sdk_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    native_first: bool,
+) -> None:
+    """
+    A Codex-native message on a cold history cache must not page stored items.
+
+    Native harnesses mirror their own transcript and only take the latest user
+    input, so reading the stored history first only delays the message request.
+    On long sessions those sequential page reads outlast the request timeout.
+
+    :param monkeypatch: Pytest monkeypatch fixture used to bypass real
+        terminal auto-create.
+    :param native_first: Switch to SDK after one native message or immediately.
+    """
+    from omnigent.runner import app as runner_app_mod
+
+    session_id = "0d6c1f8f2a2e4b7c9e3a5d1b7f9c2e4a"
+    runner_app_mod._session_histories_ref.pop(session_id, None)
+    monkeypatch.setattr(
+        "omnigent.runner.native.orchestration._auto_create_codex_terminal",
+        _fake_auto_create_codex_terminal,
+    )
+    monkeypatch.setattr(
+        claude_native_bridge, "post_tools_changed", lambda _bridge_dir, **kwargs: None
+    )
+    history = [
+        {
+            "id": f"item_{index}",
+            "type": "message",
+            "role": "user" if index % 2 == 0 else "assistant",
+            "content": [{"type": "input_text", "text": f"stored {index}"}],
+        }
+        for index in range(250)
+    ]
+    server_client = _FakeServerClient(history, session_snapshot={"labels": {}})
+    app, _pm, hc = _build_recovery_app(
+        history, harness_name="codex-native", server_client=server_client
+    )
+
+    try:
+        async with _runner_client(app) as client:
+            resp = await client.post(
+                "/v1/sessions",
+                json={"session_id": session_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+            assert resp.status_code == 201
+            server_client.get_calls.clear()
+
+            async def send(item_id: str, **overrides: str) -> list[str]:
+                message = {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": item_id}],
+                }
+                history.append({**message, "id": item_id})
+                if overrides:
+                    # The server may already have persisted the next queued input.
+                    history.append({**message, "id": "msg_later"})
+                expected = len(hc.posted_bodies) + 1
+                response = await client.post(
+                    f"/v1/sessions/{session_id}/events",
+                    json={
+                        **message,
+                        "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb",
+                        "model": "test-agent",
+                        "persisted_item_id": item_id,
+                        **overrides,
+                    },
+                )
+                assert response.status_code == 202
+                await poll_until_async(
+                    lambda: not app.state.active_turns and len(hc.posted_bodies) == expected,
+                    timeout_s=budget(5.0),
+                )
+                return [
+                    item["id"]
+                    for item in hc.posted_bodies[-1]["content"]
+                    if item.get("role") == "user"
+                ]
+
+            if native_first:
+                assert await send("msg_native_next") == ["msg_native_next"]
+                assert not any(call.get("order") == "asc" for call in server_client.get_calls)
+            sdk_ids = await send("msg_sdk", harness_override="codex")
+            assert sdk_ids == [item["id"] for item in history[:-1] if item["role"] == "user"]
+    finally:
+        runner_app_mod._session_histories_ref.pop(session_id, None)
 
 
 @pytest.mark.asyncio
