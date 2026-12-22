@@ -10341,10 +10341,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         usage_by_id: dict[str, str | None] = (
             {str(row.id): row.session_usage for row in members} if joined else {}
         )
-        light = [stored for public, _parent, stored in tree if public not in full_row_ids]
-        if light and not joined:
+        if members and not joined:
             with self._session("list_spawn_tree_for_policy_page") as session:
-                for batch in batched(light, _METADATA_ID_BATCH_SIZE):
+                for batch in batched((row.id for row in members), _METADATA_ID_BATCH_SIZE):
                     usage_by_id.update(
                         {
                             str(row.id): row.session_usage
@@ -10371,16 +10370,19 @@ class SqlAlchemyConversationStore(ConversationStore):
         }
         rows: list[Conversation | SpawnTreeUsage] = []
         for public, parent, stored in tree:
+            usage = usage_by_id.get(str(stored))
+            projected_usage = json.loads(usage) if usage else {}
             if public in full_row_ids:
                 if (full := full_rows.get(public)) is not None:
-                    rows.append(full)
+                    # Refresh identity and policy fields, but do not mix a newer
+                    # root or child total into the walk's earlier usage projection.
+                    rows.append(replace(full, session_usage=projected_usage))
                 continue
-            usage = usage_by_id.get(str(stored))
             rows.append(
                 SpawnTreeUsage(
                     id=public,
                     parent_conversation_id=parent,
-                    session_usage=json.loads(usage) if usage else {},
+                    session_usage=projected_usage,
                 )
             )
         return PagedList(

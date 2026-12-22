@@ -92,6 +92,35 @@ def test_policy_tree_page_holds_the_tree_listings_members(tmp_path: Path, split:
 
 
 @_SPLIT
+def test_policy_tree_uses_one_usage_projection(
+    tmp_path: Path, split: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A later identity refresh must not splice newer totals into the earlier walk."""
+    store = _store(tmp_path, split)
+    root = store.create_conversation()
+    child = store.create_conversation(kind="sub_agent", parent_conversation_id=root.id)
+    store.set_session_usage(root.id, {"total_cost_usd": 1.0})
+    store.set_session_usage(child.id, {"total_cost_usd": 2.0})
+    read = store.get_conversations
+
+    def refresh(ids: list[str]) -> dict[str, Conversation]:
+        store.set_session_usage(child.id, {"total_cost_usd": 20.0})
+        store.set_session_usage(root.id, {"total_cost_usd": 10.0})
+        return read(ids)
+
+    monkeypatch.setattr(store, "get_conversations", refresh)
+    page = store.list_spawn_tree_for_policy_page(
+        root.id, full_row_ids=frozenset({root.id}), limit=100
+    )
+    assert page is not None
+    assert {r.id: r.session_usage["total_cost_usd"] for r in page.data} == {
+        root.id: 1.0,
+        child.id: 2.0,
+    }
+    assert read([root.id])[root.id].session_usage["total_cost_usd"] == 10.0
+
+
+@_SPLIT
 def test_policy_tree_page_pages_by_id(tmp_path: Path, split: bool) -> None:
     """Small pages cover the tree once each, with the last member as the cursor."""
     store = _store(tmp_path, split)

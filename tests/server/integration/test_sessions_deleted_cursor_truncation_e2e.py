@@ -141,11 +141,9 @@ class _DeleteCursorBetweenPages:
         page = self._inner.list_spawn_tree_usage_page(*args, **kwargs)
         if self.deleted_id is None and page.has_more and page.last_id is not None:
             # A leaf child: deleting the root would take its unread children with it.
-            leaf = next(
-                row.id for row in reversed(page.data) if row.parent_conversation_id is not None
-            )
-            self.deleted_id = leaf
-            assert asyncio.run(self._inner.delete_conversation(leaf))
+            assert page.data[-1].parent_conversation_id is not None
+            self.deleted_id = page.last_id
+            assert asyncio.run(self._inner.delete_conversation(page.last_id))
         return page
 
 
@@ -166,13 +164,14 @@ def test_policy_usage_seed_not_silently_truncated_by_concurrent_delete(
     can allow an over-budget tool call.
     """
     store = SqlAlchemyConversationStore(db_uri)
-    root = store.create_conversation(title="usage-root")
+    root = store.create_conversation(title="usage-root", conversation_id=f"{1:032x}")
     store.set_session_usage(root.id, {"total_cost_usd": 1.0})
     # Small pages keep the tree a couple of pages long without thousands of rows.
     monkeypatch.setattr(builder, "_SUBTREE_USAGE_PAGE_SIZE", 25)
     n_children = builder._SUBTREE_USAGE_PAGE_SIZE + 4
     for i in range(n_children):
         child = store.create_conversation(
+            conversation_id=f"{i + 2:032x}",
             kind="sub_agent",
             parent_conversation_id=root.id,
             sub_agent_name=f"worker-{i}",
@@ -182,7 +181,7 @@ def test_policy_usage_seed_not_silently_truncated_by_concurrent_delete(
     proxy = _DeleteCursorBetweenPages(store)
     usage = load_session_usage(root.id, proxy)
 
-    assert proxy.deleted_id is not None, "test setup: tree never paged"
+    assert proxy.deleted_id == f"{builder._SUBTREE_USAGE_PAGE_SIZE:032x}"
     # 1 root + n_children rows at $1 each. The deleted cursor row was read on
     # page 1, before the delete, so it is still counted; nothing else is lost.
     assert store.get_conversation(proxy.deleted_id) is None
