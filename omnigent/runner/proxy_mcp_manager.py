@@ -59,6 +59,8 @@ _DISCOVERY_REUSE_S = 60.0
 
 # Small runner-wide active request budget for discovery across sessions and routes,
 # including the uncached session gateway; ordinary passes keep their slowest-service cost.
+# Registry listings leave one global slot for gateways and admit each session before the
+# global queue so one session cannot occupy the budget or queue all its work ahead of others.
 _DISCOVERY_CONCURRENCY_LIMIT = 4
 
 _DiscoveryKey = tuple[str, str, str | None]
@@ -70,7 +72,8 @@ class McpDiscoveryCache:
     Only successful listings are reused, so an unavailable service is retried by the
     next pass. The session gateway route is never cached because it reports a failed
     runner-local server as a clean empty listing. All discovery requests share a small
-    active-request cap so bursts cannot open unbounded upstream connections.
+    active-request cap; registry listings also use bounded per-session and registry
+    admission so one session cannot fill the cap or block gateways.
 
     :param reuse_s: Seconds a successful listing is reused, e.g. ``60.0``.
     :param max_concurrent: Runner-wide cap on active discovery requests, e.g. ``4``.
@@ -81,6 +84,8 @@ class McpDiscoveryCache:
         reuse_s: float = _DISCOVERY_REUSE_S,
         max_concurrent: int = _DISCOVERY_CONCURRENCY_LIMIT,
     ) -> None:
+        if max_concurrent < 1:
+            raise ValueError("max_concurrent must be at least 1")
         self._reuse_s = reuse_s
         self._listed: dict[_DiscoveryKey, tuple[float, McpSchemasResult, int]] = {}
         self._expiry: list[tuple[float, int, _DiscoveryKey]] = []
@@ -88,11 +93,39 @@ class McpDiscoveryCache:
         self._pending: dict[_DiscoveryKey, asyncio.Future[McpSchemasResult]] = {}
         self._waiters: dict[asyncio.Future[McpSchemasResult], int] = {}
         self._slots = asyncio.Semaphore(max_concurrent)
+        self._registry_slots = asyncio.Semaphore(max(1, max_concurrent - 1))
+        self._session_registry_limit = max(1, max_concurrent // 2)
+        self._session_registry_slots: dict[str, asyncio.Semaphore] = {}
+        self._session_registry_users: dict[str, int] = {}
 
-    async def run(self, list_route: Callable[[], Awaitable[McpSchemasResult]]) -> McpSchemasResult:
-        """Run one discovery request under the shared active-request cap."""
-        async with self._slots:
-            return await list_route()
+    async def run(
+        self,
+        list_route: Callable[[], Awaitable[McpSchemasResult]],
+        *,
+        session_id: str | None = None,
+    ) -> McpSchemasResult:
+        """Run one discovery request under the shared cap and registry admission."""
+        if session_id is None:
+            async with self._slots:
+                return await list_route()
+        session_slots = self._session_registry_slots.get(session_id)
+        if session_slots is None:
+            session_slots = asyncio.Semaphore(self._session_registry_limit)
+            self._session_registry_slots[session_id] = session_slots
+        self._session_registry_users[session_id] = (
+            self._session_registry_users.get(session_id, 0) + 1
+        )
+        try:
+            async with session_slots, self._registry_slots, self._slots:
+                return await list_route()
+        finally:
+            remaining = self._session_registry_users.get(session_id, 1) - 1
+            if remaining > 0:
+                self._session_registry_users[session_id] = remaining
+            else:
+                self._session_registry_users.pop(session_id, None)
+                if self._session_registry_slots.get(session_id) is session_slots:
+                    del self._session_registry_slots[session_id]
 
     async def listing(
         self, key: _DiscoveryKey, list_route: Callable[[], Awaitable[McpSchemasResult]]
@@ -105,7 +138,7 @@ class McpDiscoveryCache:
             return listed[1]
         pending = self._pending.get(key)
         if pending is None:
-            pending = asyncio.ensure_future(self.run(list_route))
+            pending = asyncio.ensure_future(self.run(list_route, session_id=key[0]))
             self._pending[key] = pending
             pending.add_done_callback(lambda done, key=key: self._settle(key, done))
         self._waiters[pending] = self._waiters.get(pending, 0) + 1
