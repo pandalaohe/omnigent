@@ -4,23 +4,29 @@ with the session access projects confer."""
 from __future__ import annotations
 
 import asyncio
+import threading
 import uuid
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from starlette.datastructures import Headers
 
 from omnigent.entities import MessageData, NewConversationItem
+from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT
+from omnigent.runtime import pending_inputs
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.permissions import project_session_levels
+from omnigent.server.routes._sessions import orchestration
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     ManagedStartupInputs,
     StartupInputContext,
     deliver_turn,
+    wake_session_drain,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests._helpers.polling import poll_until_async
@@ -356,3 +362,215 @@ async def test_saved_inputs_are_delivered_with_the_access_projects_confer(
     # The turn is the member's own, with the session access their project gives them.
     levels = {session.id: LEVEL_EDIT} if projects else {}
     assert seen == [("editor@example.com", levels)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["shutdown", "enqueue", "receipt_wake"])
+async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    """Guard shutdown and late saves/receipts while a final queue read is waiting to resume."""
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation(agent_id=uuid.uuid4().hex, runner_id=RUNNER)
+    inputs = ManagedStartupInputs(conversations, HostRegistry())
+    app = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: object()}))
+    loop = asyncio.get_running_loop()
+    read_ready, release_read = asyncio.Event(), threading.Event()
+    list_pending = conversations.list_pending_inputs
+    reads = 0
+    sent: list[str] = []
+
+    def pause_final_read(session_id: str):
+        nonlocal reads
+        items = list_pending(session_id)
+        reads += 1
+        if reads == 2:
+            loop.call_soon_threadsafe(read_ready.set)
+            release_read.wait()
+        return items
+
+    async def dispatch(context: StartupInputContext, session_id: str, event: SessionEventInput):
+        assert await context.claim(conversations, session_id)
+        sent.append(event.data["content"][0]["text"])
+        return {"queued": True}
+
+    monkeypatch.setattr(conversations, "list_pending_inputs", pause_final_read)
+    inputs.dispatch = dispatch
+    assert await inputs.deliver_pending(app, session.id)
+    drain = next(iter(inputs._drains.values()))[0]
+    drains = {drain}
+    try:
+        await read_ready.wait()
+        if action == "shutdown":
+            await inputs.shutdown()
+            assert drain.done()
+        elif action == "enqueue":
+            assert await deliver_turn(
+                app, inputs, session, "Two", user_id=None, stable_id="b" * 32
+            )
+            drains.update(task for task, _wake in inputs._drains.values())
+            release_read.set()
+            await asyncio.gather(*drains)
+            assert sent == ["Two"]
+            assert conversations.list_pending_inputs(session.id) == []
+        else:
+            await inputs.enqueue(
+                session.id,
+                SessionEventInput(
+                    type="message",
+                    data={
+                        "role": "user",
+                        "stable_id": "c" * 32,
+                        "content": [{"type": "input_text", "text": "Late receipt"}],
+                    },
+                ),
+                user_id=None,
+                headers=Headers(),
+                first=False,
+            )
+            assert wake_session_drain(session.id) is True
+            release_read.set()
+            await asyncio.gather(*drains)
+            assert sent == ["Late receipt"]
+            assert conversations.list_pending_inputs(session.id) == []
+    finally:
+        release_read.set()
+        await inputs.shutdown()
+        await asyncio.gather(*drains, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_reconnect_receipt_wakes_new_drain_with_session_access(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After disconnect and reconnect, a receipt wakes the new drain and keeps access checks."""
+    from omnigent.server import startup_inputs
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation(
+        agent_id=uuid.uuid4().hex,
+        runner_id=RUNNER,
+        labels={"omnigent.wrapper": CLAUDE_NATIVE_CODING_AGENT.wrapper_label},
+    )
+    inputs = ManagedStartupInputs(conversations, HostRegistry())
+    inputs.session_access = _Projects("editor@example.com")
+    seen: list[tuple[str | None, dict[str, int], str]] = []
+    sent_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+
+    async def dispatch(
+        context: StartupInputContext, session_id: str, event: SessionEventInput
+    ) -> dict[str, bool | str]:
+        assert await context.claim(conversations, session_id, wait_for_receipt=True)
+        stable_id = event.data["stable_id"]
+        text = event.data["content"][0]["text"]
+        seen.append(
+            (context.user_id, project_session_levels(context.user_id, [session]), stable_id)
+        )
+        pending_id = pending_inputs.record(session_id, event.data["content"], stable_id=stable_id)
+        sent_queue.put_nowait((stable_id, text))
+        return {"queued": True, "pending_id": pending_id}
+
+    inputs.dispatch = dispatch
+    app = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: object()}))
+    m1, m2 = "1" * 32, "2" * 32
+    orig_wait_for = asyncio.wait_for
+    backoff_reached = asyncio.Event()
+    measuring = False
+    drain_timeouts = 0
+    drain_events = 0
+
+    async def tracked_wait_for(coro: Any, timeout: float | None, *args: Any, **kwargs: Any) -> Any:
+        nonlocal drain_timeouts, drain_events
+        task = asyncio.current_task()
+        if (
+            task is None
+            or task.get_name() != f"session-inputs-{session.id}"
+            or getattr(coro, "cr_code", None) is not asyncio.Event.wait.__code__
+        ):
+            return await orig_wait_for(coro, timeout, *args, **kwargs)
+        if timeout is not None and timeout >= 2.0:
+            backoff_reached.set()
+        timed_out = False
+        try:
+            return await orig_wait_for(coro, timeout, *args, **kwargs)
+        except TimeoutError:
+            timed_out = True
+            raise
+        finally:
+            if measuring:
+                if timed_out:
+                    drain_timeouts += 1
+                else:
+                    drain_events += 1
+
+    monkeypatch.setattr(
+        startup_inputs,
+        "asyncio",
+        SimpleNamespace(**{**vars(asyncio), "wait_for": tracked_wait_for}),
+    )
+    try:
+        # Save two turns, disconnect so the first drain exits, then reconnect.
+        assert await deliver_turn(
+            app, inputs, session, "First", user_id="editor@example.com", stable_id=m1
+        )
+        got1, txt1 = await orig_wait_for(sent_queue.get(), timeout=5)
+        assert got1 == m1
+        assert await deliver_turn(
+            app, inputs, session, "Second", user_id="editor@example.com", stable_id=m2
+        )
+        app.state.tunnel_registry.pop(RUNNER)
+        await _settled(inputs)
+        app.state.tunnel_registry[RUNNER] = object()
+        inputs.runner_changed(app, RUNNER)
+        await poll_until_async(lambda: bool(inputs._drains), timeout_s=5)
+        await orig_wait_for(backoff_reached.wait(), timeout=10)
+
+        measuring = True
+        live_conv = conversations.get_conversation(session.id)
+        assert live_conv is not None
+        await orchestration._persist_external_conversation_item(
+            session.id,
+            live_conv,
+            SessionEventInput(
+                type="external_conversation_item",
+                data={
+                    "item_type": "message",
+                    "item_data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": txt1}],
+                    },
+                    "response_id": "resp_reconnect_echo",
+                },
+            ),
+            conversations,
+        )
+        got2, txt2 = await orig_wait_for(sent_queue.get(), timeout=5)
+        measuring = False
+        assert got2 == m2
+        assert drain_timeouts == 0
+        assert drain_events >= 1
+        await orchestration._persist_external_conversation_item(
+            session.id,
+            live_conv,
+            SessionEventInput(
+                type="external_conversation_item",
+                data={
+                    "item_type": "message",
+                    "item_data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": txt2}],
+                    },
+                    "response_id": "resp_reconnect_echo_2",
+                },
+            ),
+            conversations,
+        )
+        await _settled(inputs)
+    finally:
+        await inputs.shutdown()
+        pending_inputs.reset_for_tests()
+    assert seen == [
+        ("editor@example.com", {session.id: LEVEL_EDIT}, m1),
+        ("editor@example.com", {session.id: LEVEL_EDIT}, m2),
+    ]
+    assert conversations.list_pending_inputs(session.id) == []
