@@ -541,6 +541,7 @@ from omnigent.server.startup_inputs import (
     StartupInputContext,
     restore_pending_inputs,
     session_inputs,
+    wake_session_drain,
     wake_startup_worker,
 )
 from omnigent.server.subagent_activity import (
@@ -7441,9 +7442,12 @@ async def _persist_external_conversation_item_unlocked(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
-    if item.replaces_pending_id is not None and conv.host_id is not None:
+    if item.replaces_pending_id is not None or any(
+        skipped.stable_id is not None for skipped in skipped_pending
+    ):
         # A saved startup input's receipt frees the next one queued behind it.
-        wake_startup_worker(conv.host_id)
+        if not wake_session_drain(session_id) and conv.host_id is not None:
+            wake_startup_worker(conv.host_id)
     # Not a duplicate: publish side effects for each skipped pair. Items are
     # [user0, error0, user1, error1, ...]; 2 per skipped entry. The consumed
     # event names each skipped entry so clients settle those bubbles in order
@@ -8260,6 +8264,11 @@ async def _settle_undelivered_native_input(
     )
     if delivery_error is not None:
         _publish_error_event(session_id, delivery_error)
+    if not annotation and item.replaces_pending_id is not None and not persisted[0].deduplicated:
+        if not wake_session_drain(session_id):
+            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if conv is not None and conv.host_id is not None:
+                wake_startup_worker(conv.host_id)
     return True
 
 
@@ -8481,6 +8490,11 @@ async def _commit_undelivered_input_content(
     _publish_input_consumed(
         session_id, persisted[0], cleared_pending_id=pending_id, delivery_confirmed=False
     )
+    if item.replaces_pending_id is not None and not persisted[0].deduplicated:
+        if not wake_session_drain(session_id):
+            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            if conv is not None and conv.host_id is not None:
+                wake_startup_worker(conv.host_id)
 
 
 def _restore_drained_inputs(

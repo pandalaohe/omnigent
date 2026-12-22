@@ -38,6 +38,7 @@ from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     ManagedStartupInputs,
     StartupInputContext,
+    wake_session_drain,
     wake_startup_worker,
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -3021,3 +3022,566 @@ async def test_saved_delivery_identifies_failed_boundary(
             if getattr(r, "event_name", None) == "scheduled_run_prompt_sent"
         ]
     ) == int(reported_stage == "post_delivery")
+
+
+@pytest.mark.parametrize("with_host", [True, False], ids=["ordinary-host", "hostless"])
+async def test_native_receipt_wakes_only_target_drain_without_host_scan(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, with_host: bool
+) -> None:
+    """A receipt wakes the target session's drain directly without waking host scans."""
+    from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+    from omnigent.server import startup_inputs
+    from omnigent.server.routes._sessions import orchestration
+
+    env = startup_env
+    startup = env.app.state.startup_inputs
+    agent = await create_test_agent(env.client, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    host_id = uuid4().hex if with_host else None
+    conv = env.conv_store.create_conversation(
+        agent_id=agent["id"],
+        host_id=host_id,
+        workspace="/opt/work/omnigent/fork/wt-fixture" if with_host else None,
+    )
+    session_id = conv.id
+    assert env.conv_store.set_runner_id(session_id, session_id)
+    if with_host and host_id is not None:
+        for idx in range(2):
+            env.conv_store.create_conversation(
+                agent_id=agent["id"],
+                title=f"sibling-{idx}",
+                host_id=host_id,
+                workspace="/opt/work/omnigent/fork/wt-fixture",
+            )
+        env.app.state.host_registry.register(
+            host_id,
+            AsyncMock(),
+            HostHelloFrame(
+                version="test",
+                frame_protocol_version=1,
+                name="ordinary-host",
+                runners=[],
+            ),
+            owner=None,
+            registered_with_managed_token=False,
+        )
+    env.app.state.tunnel_registry.register(
+        session_id, Mock(), HelloFrame("1.0.0", 1, harnesses=["claude-native"])
+    )
+    sent_ids: list[str] = []
+    sent_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+
+    async def dispatch(context: StartupInputContext, target_sid: str, event: SessionEventInput):
+        assert await context.claim(env.conv_store, target_sid, wait_for_receipt=True)
+        stable_id = event.data["stable_id"]
+        sent_ids.append(stable_id)
+        pending_id = pending_inputs.record(target_sid, event.data["content"], stable_id=stable_id)
+        sent_queue.put_nowait((stable_id, event.data["content"][0]["text"]))
+        return {"queued": True, "pending_id": pending_id}
+
+    startup.dispatch = dispatch
+    m1, m2, m3 = uuid4().hex, uuid4().hex, uuid4().hex
+    for stable_id, text in (
+        (m1, f"queued 1 {m1[:8]}"),
+        (m2, f"queued 2 {m2[:8]}"),
+        (m3, f"queued 3 {m3[:8]}"),
+    ):
+        await startup.enqueue(
+            session_id,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "stable_id": stable_id,
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            ),
+            user_id=None,
+            headers=Headers(),
+            first=False,
+        )
+
+    orig_wait_for = asyncio.wait_for
+    orig_recover = startup._recover_session
+    orig_wake_host = orchestration.wake_startup_worker
+    host_worker_idle = asyncio.Event()
+    backoff_reached = asyncio.Event()
+    measuring = False
+    drain_timeouts = 0
+    drain_events = 0
+    host_wakes: list[str] = []
+    sibling_recovers: list[str] = []
+
+    async def tracked_wait_for(coro: Any, timeout: float | None, *args: Any, **kwargs: Any) -> Any:
+        nonlocal drain_timeouts, drain_events
+        task = asyncio.current_task()
+        name = task.get_name() if task is not None else ""
+        if (
+            host_id is not None
+            and name == f"startup-inputs-{host_id}"
+            and getattr(coro, "cr_code", None) is asyncio.Event.wait.__code__
+        ):
+            host_worker_idle.set()
+            return await orig_wait_for(coro, 30.0, *args, **kwargs)
+        if (
+            name != f"session-inputs-{session_id}"
+            or getattr(coro, "cr_code", None) is not asyncio.Event.wait.__code__
+        ):
+            return await orig_wait_for(coro, timeout, *args, **kwargs)
+        if timeout is not None and timeout >= 2.0:
+            backoff_reached.set()
+        timed_out = False
+        try:
+            return await orig_wait_for(coro, timeout, *args, **kwargs)
+        except TimeoutError:
+            timed_out = True
+            raise
+        finally:
+            if measuring:
+                if timed_out:
+                    drain_timeouts += 1
+                else:
+                    drain_events += 1
+
+    async def tracked_recover(app: Any, sid: str, connection: Any) -> bool:
+        if measuring and sid != session_id:
+            sibling_recovers.append(sid)
+        return await orig_recover(app, sid, connection)
+
+    def tracked_wake_host(hid: str) -> None:
+        if measuring:
+            host_wakes.append(hid)
+        orig_wake_host(hid)
+
+    monkeypatch.setattr(
+        startup_inputs,
+        "asyncio",
+        SimpleNamespace(**{**vars(asyncio), "wait_for": tracked_wait_for}),
+    )
+    monkeypatch.setattr(startup, "_recover_session", tracked_recover)
+    monkeypatch.setattr(orchestration, "wake_startup_worker", tracked_wake_host)
+
+    if with_host and host_id is not None:
+        startup.host_changed(env.app, host_id)
+        await orig_wait_for(host_worker_idle.wait(), timeout=5)
+    assert await startup.deliver_pending(env.app, session_id)
+    got_id1, got_txt1 = await orig_wait_for(sent_queue.get(), timeout=5)
+    assert got_id1 == m1
+    await orig_wait_for(backoff_reached.wait(), timeout=10)
+
+    measuring = True
+    await _simulate_transcript_forwarder_echo(env.client, session_id, got_txt1)
+    got_id2, got_txt2 = await orig_wait_for(sent_queue.get(), timeout=5)
+    measuring = False
+
+    assert got_id2 == m2
+    assert drain_timeouts == 0
+    assert drain_events >= 1
+    assert host_wakes == []
+    assert sibling_recovers == []
+
+    await _simulate_transcript_forwarder_echo(env.client, session_id, got_txt2)
+    got_id3, got_txt3 = await orig_wait_for(sent_queue.get(), timeout=5)
+    assert got_id3 == m3
+    await _simulate_transcript_forwarder_echo(env.client, session_id, got_txt3)
+    await poll_until_async(lambda: not startup._drains, timeout_s=5)
+    assert sent_ids == [m1, m2, m3]
+    assert env.conv_store.list_pending_inputs(session_id) == []
+
+
+async def test_duplicate_native_receipt_does_not_wake_again(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replaying the same transcript echo idempotently triggers no second wake."""
+    from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+    from omnigent.server.routes._sessions import orchestration
+
+    env = startup_env
+    startup = env.app.state.startup_inputs
+    agent = await create_test_agent(env.client, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    conv = env.conv_store.create_conversation(agent_id=agent["id"])
+    session_id = conv.id
+    assert env.conv_store.set_runner_id(session_id, session_id)
+    env.app.state.tunnel_registry.register(
+        session_id, Mock(), HelloFrame("1.0.0", 1, harnesses=["claude-native"])
+    )
+    sent_ids: list[str] = []
+    sent_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+
+    async def dispatch(context: StartupInputContext, target_sid: str, event: SessionEventInput):
+        assert await context.claim(env.conv_store, target_sid, wait_for_receipt=True)
+        stable_id = event.data["stable_id"]
+        sent_ids.append(stable_id)
+        pending_id = pending_inputs.record(target_sid, event.data["content"], stable_id=stable_id)
+        sent_queue.put_nowait((stable_id, event.data["content"][0]["text"]))
+        return {"queued": True, "pending_id": pending_id}
+
+    startup.dispatch = dispatch
+    m1, m2 = uuid4().hex, uuid4().hex
+    for stable_id, text in ((m1, f"dup 1 {m1[:8]}"), (m2, f"dup 2 {m2[:8]}")):
+        await startup.enqueue(
+            session_id,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "stable_id": stable_id,
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            ),
+            user_id=None,
+            headers=Headers(),
+            first=False,
+        )
+    assert await startup.deliver_pending(env.app, session_id)
+    got_id1, got_txt1 = await asyncio.wait_for(sent_queue.get(), timeout=5)
+    assert got_id1 == m1
+
+    drain_wakes: list[str] = []
+    host_wakes: list[str] = []
+    orig_wake_drain = orchestration.wake_session_drain
+
+    def spy_drain(sid: str) -> bool:
+        drain_wakes.append(sid)
+        return orig_wake_drain(sid)
+
+    monkeypatch.setattr(orchestration, "wake_session_drain", spy_drain)
+    monkeypatch.setattr(orchestration, "wake_startup_worker", host_wakes.append)
+
+    source_id = f"src-{uuid4().hex}:0:user"
+    echo_payload = {
+        "type": "external_conversation_item",
+        "data": {
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": got_txt1}],
+            },
+            "response_id": "resp_claude_echo",
+            "source_id": source_id,
+        },
+    }
+    first_resp = await env.client.post(f"/v1/sessions/{session_id}/events", json=echo_payload)
+    assert first_resp.status_code in (200, 201, 202), first_resp.text
+    got_id2, got_txt2 = await asyncio.wait_for(sent_queue.get(), timeout=5)
+    assert got_id2 == m2
+    assert drain_wakes == [session_id]
+    assert host_wakes == []
+
+    second_resp = await env.client.post(f"/v1/sessions/{session_id}/events", json=echo_payload)
+    assert second_resp.status_code in (200, 201, 202), second_resp.text
+    assert drain_wakes == [session_id]
+    assert host_wakes == []
+
+    await _simulate_transcript_forwarder_echo(env.client, session_id, got_txt2)
+    await poll_until_async(lambda: not startup._drains, timeout_s=5)
+    assert sent_ids == [m1, m2]
+    assert env.conv_store.list_pending_inputs(session_id) == []
+
+
+async def test_managed_host_receipt_falls_back_to_host_worker(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When no per-session drain owns a managed session, receipts fall back to the host worker."""
+    from omnigent.server.routes._sessions import orchestration
+
+    env = startup_env
+    startup = env.app.state.startup_inputs
+    agent = await create_test_agent(env.client, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    host_id = uuid4().hex
+    conv = env.conv_store.create_conversation(
+        agent_id=agent["id"],
+        host_id=host_id,
+        workspace="/opt/work/omnigent/fork/wt-fixture",
+    )
+    session_id = conv.id
+    env.app.state.host_registry.register(
+        host_id,
+        Mock(),
+        HostHelloFrame(version="1.0.0", frame_protocol_version=1, name="managed-host"),
+        owner=None,
+        registered_with_managed_token=True,
+    )
+    sent_ids: list[str] = []
+    sent_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+
+    async def dispatch(context: StartupInputContext, target_sid: str, event: SessionEventInput):
+        assert await context.claim(env.conv_store, target_sid, wait_for_receipt=True)
+        stable_id = event.data["stable_id"]
+        sent_ids.append(stable_id)
+        pending_id = pending_inputs.record(target_sid, event.data["content"], stable_id=stable_id)
+        sent_queue.put_nowait((stable_id, event.data["content"][0]["text"]))
+        return {"queued": True, "pending_id": pending_id}
+
+    startup.dispatch = dispatch
+    m1, m2 = uuid4().hex, uuid4().hex
+    for stable_id, text in ((m1, f"managed 1 {m1[:8]}"), (m2, f"managed 2 {m2[:8]}")):
+        await startup.enqueue(
+            session_id,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "stable_id": stable_id,
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            ),
+            user_id=None,
+            headers=Headers(),
+            first=False,
+        )
+    startup.host_changed(env.app, host_id)
+    got_id1, got_txt1 = await asyncio.wait_for(sent_queue.get(), timeout=5)
+    assert got_id1 == m1
+    assert (current_workspace_id(), session_id) not in startup._drains
+
+    host_wakes: list[str] = []
+    orig_wake_host = orchestration.wake_startup_worker
+
+    def spy_host(hid: str) -> None:
+        host_wakes.append(hid)
+        orig_wake_host(hid)
+
+    monkeypatch.setattr(orchestration, "wake_startup_worker", spy_host)
+    await _simulate_transcript_forwarder_echo(env.client, session_id, got_txt1)
+    got_id2, got_txt2 = await asyncio.wait_for(sent_queue.get(), timeout=5)
+    assert got_id2 == m2
+    assert host_wakes == [host_id]
+    await _simulate_transcript_forwarder_echo(env.client, session_id, got_txt2)
+    assert sent_ids == [m1, m2]
+
+
+async def test_wake_session_drain_isolation_and_done_task_guard(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """wake_session_drain targets one live workspace/session and suppresses host wake on expiry."""
+    from omnigent.db.db_models import workspace_scope
+
+    env = startup_env
+    startup = env.app.state.startup_inputs
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    entry = _bind(env, session_id)
+    other_session = uuid4().hex
+    ws = current_workspace_id()
+
+    async def noop() -> None:
+        await asyncio.Future()
+
+    live_task = asyncio.create_task(noop())
+    other_task = asyncio.create_task(noop())
+    done_task = asyncio.create_task(asyncio.sleep(0))
+    await done_task
+    live_wake = asyncio.Event()
+    other_wake = asyncio.Event()
+    done_wake = asyncio.Event()
+    done_session = uuid4().hex
+    startup._drains[(ws, session_id)] = (live_task, live_wake)
+    startup._drains[(ws, other_session)] = (other_task, other_wake)
+    startup._drains[(ws, done_session)] = (done_task, done_wake)
+    try:
+        assert wake_session_drain(session_id) is True
+        assert live_wake.is_set()
+        assert not other_wake.is_set()
+        assert not done_wake.is_set()
+        assert wake_session_drain(done_session) is False
+        assert not done_wake.is_set()
+        with workspace_scope(ws + 1):
+            assert wake_session_drain(session_id) is False
+
+        live_wake.clear()
+        pending_id = pending_inputs.record(
+            session_id, [{"type": "input_text", "text": _TEXT}], stable_id=entry.id
+        )
+        context = StartupInputContext(env.app, Headers(), entry.created_by, entry.id)
+        assert await context.claim(env.conv_store, session_id, wait_for_receipt=True)
+        host_wakes: list[str] = []
+        monkeypatch.setattr(
+            "omnigent.server.startup_inputs.wake_startup_worker", host_wakes.append
+        )
+        assert await startup._settle_unconfirmed(
+            session_id, entry.id, pending_id, expected_deadline=context.receipt_deadline
+        )
+        assert live_wake.is_set()
+        assert host_wakes == []
+    finally:
+        for task in (live_task, other_task):
+            task.cancel()
+        await asyncio.gather(live_task, other_task, return_exceptions=True)
+        startup._drains.clear()
+
+
+async def test_receipt_wake_preserves_cancel_pause_and_undelivered_settlement(
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real drain wakes keep cancel/host-load holds intact; undelivered wakes fall back."""
+    from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+    from omnigent.server.host_load_queue import LABEL as HOST_LOAD_LABEL
+    from omnigent.server.routes._sessions import orchestration
+
+    env = startup_env
+    startup = env.app.state.startup_inputs
+    agent = await create_test_agent(env.client, name=CLAUDE_NATIVE_CODING_AGENT.agent_name)
+    conv = env.conv_store.create_conversation(agent_id=agent["id"])
+    session_id = conv.id
+    assert env.conv_store.set_runner_id(session_id, session_id)
+    env.app.state.tunnel_registry.register(
+        session_id, Mock(), HelloFrame("1.0.0", 1, harnesses=["claude-native"])
+    )
+    dispatched: list[str] = []
+    sent_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+
+    async def dispatch(context: StartupInputContext, target_sid: str, event: SessionEventInput):
+        assert await context.claim(env.conv_store, target_sid, wait_for_receipt=True)
+        stable_id = event.data["stable_id"]
+        dispatched.append(stable_id)
+        pending_id = pending_inputs.record(target_sid, event.data["content"], stable_id=stable_id)
+        sent_queue.put_nowait((stable_id, event.data["content"][0]["text"]))
+        return {"queued": True, "pending_id": pending_id}
+
+    startup.dispatch = dispatch
+    drain_wakes: list[tuple[str, bool]] = []
+    host_wakes: list[str] = []
+    orig_wake_drain = orchestration.wake_session_drain
+
+    def spy_drain(sid: str) -> bool:
+        woke = orig_wake_drain(sid)
+        drain_wakes.append((sid, woke))
+        return woke
+
+    monkeypatch.setattr(orchestration, "wake_session_drain", spy_drain)
+    monkeypatch.setattr(orchestration, "wake_startup_worker", host_wakes.append)
+
+    hold_refused = asyncio.Event()
+    orig_deliver = startup._deliver
+
+    async def spy_deliver(app: Any, sid: str, item: Any, **kwargs: Any) -> Any:
+        outcome = await orig_deliver(app, sid, item, **kwargs)
+        if sid == session_id and item.id == m2 and outcome == "not_dispatched":
+            hold_refused.set()
+        return outcome
+
+    monkeypatch.setattr(startup, "_deliver", spy_deliver)
+
+    m1, m2, m3 = uuid4().hex, uuid4().hex, uuid4().hex
+    for stable_id, text in (
+        (m1, f"hold 1 {m1[:8]}"),
+        (m2, f"cancel 2 {m2[:8]}"),
+        (m3, f"cancel 3 {m3[:8]}"),
+    ):
+        await startup.enqueue(
+            session_id,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "stable_id": stable_id,
+                    "content": [{"type": "input_text", "text": text}],
+                },
+            ),
+            user_id=None,
+            headers=Headers(),
+            first=False,
+        )
+
+    assert await startup.deliver_pending(env.app, session_id)
+    got1, txt1 = await asyncio.wait_for(sent_queue.get(), timeout=5)
+    assert got1 == m1
+
+    # Host-load hold: real receipt wakes the live drain, and m2 stays queued until release.
+    hold_value = f"queued@{uuid4().hex}"
+    env.conv_store.set_labels(session_id, {HOST_LOAD_LABEL: hold_value})
+    drain_wakes.clear()
+    hold_refused.clear()
+    await _simulate_transcript_forwarder_echo(env.client, session_id, txt1)
+    await asyncio.wait_for(hold_refused.wait(), timeout=5)
+    assert drain_wakes == [(session_id, True)]
+    assert host_wakes == []
+    assert dispatched == [m1]
+    assert env.conv_store.compare_and_set_label(session_id, HOST_LOAD_LABEL, hold_value, None)
+    assert orig_wake_drain(session_id) is True
+
+    got2, txt2 = await asyncio.wait_for(sent_queue.get(), timeout=5)
+    assert got2 == m2
+
+    # Cancelled session: real receipt wakes the live drain, which finishes without sending m3.
+    await startup.cancel(session_id)
+    assert [item.id for item in env.conv_store.list_pending_inputs(session_id)] == [m2]
+    drain_wakes.clear()
+    await _simulate_transcript_forwarder_echo(env.client, session_id, txt2)
+    await poll_until_async(lambda: not startup._drains, timeout_s=5)
+    assert drain_wakes == [(session_id, True)]
+    assert host_wakes == []
+    assert dispatched == [m1, m2]
+
+    # Runner-reported undelivered settlement wakes once on first commit and skips dedup retries.
+    u1, u2 = uuid4().hex, uuid4().hex
+    u1_content = [{"type": "input_text", "text": f"undelivered 1 {u1[:8]}"}]
+    u2_content = [{"type": "input_text", "text": f"undelivered 2 {u2[:8]}"}]
+    await startup.enqueue(
+        session_id,
+        SessionEventInput(
+            type="message", data={"role": "user", "stable_id": u1, "content": u1_content}
+        ),
+        user_id=None,
+        headers=Headers(),
+        first=False,
+    )
+    drain_wakes.clear()
+    host_wakes.clear()
+    pid1 = pending_inputs.record(session_id, u1_content, stable_id=u1)
+    assert await orchestration._settle_undelivered_native_input(
+        env.conv_store, session_id, "resp_undeliv_u1", u1, pending_id=pid1
+    )
+    assert drain_wakes == [(session_id, False)]
+    assert host_wakes == []
+    drain_wakes.clear()
+    pid1_retry = pending_inputs.record(session_id, u1_content, stable_id=u1)
+    assert await orchestration._settle_undelivered_native_input(
+        env.conv_store, session_id, "resp_undeliv_u1", u1, pending_id=pid1_retry
+    )
+    assert drain_wakes == []
+    assert host_wakes == []
+
+    # Managed-host undelivered settlement with no drain falls back to wake_startup_worker once.
+    managed_host_id = uuid4().hex
+    managed_conv = env.conv_store.create_conversation(
+        agent_id=agent["id"],
+        host_id=managed_host_id,
+        workspace="/opt/work/omnigent/fork/wt-fixture",
+    )
+    managed_sid = managed_conv.id
+    drain_wakes.clear()
+    host_wakes.clear()
+    await orchestration._commit_undelivered_input_content(
+        env.conv_store,
+        managed_sid,
+        "resp_undeliv_u2",
+        u2_content,
+        input_stable_id=u2,
+        pending_id=f"pending-{u2}",
+    )
+    assert drain_wakes == [(managed_sid, False)]
+    assert host_wakes == [managed_host_id]
+    drain_wakes.clear()
+    host_wakes.clear()
+    await orchestration._commit_undelivered_input_content(
+        env.conv_store,
+        managed_sid,
+        "resp_undeliv_u2",
+        u2_content,
+        input_stable_id=u2,
+        pending_id=f"pending-{u2}",
+    )
+    assert drain_wakes == []
+    assert host_wakes == []
+
+    # _settle_undelivered_native_input also falls back to wake_startup_worker on managed hosts.
+    u3 = uuid4().hex
+    u3_content = [{"type": "input_text", "text": f"undelivered 3 {u3[:8]}"}]
+    pid3 = pending_inputs.record(managed_sid, u3_content, stable_id=u3)
+    drain_wakes.clear()
+    host_wakes.clear()
+    assert await orchestration._settle_undelivered_native_input(
+        env.conv_store, managed_sid, "resp_undeliv_u3", u3, pending_id=pid3
+    )
+    assert drain_wakes == [(managed_sid, False)]
+    assert host_wakes == [managed_host_id]
