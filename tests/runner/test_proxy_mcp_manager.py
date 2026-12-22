@@ -744,14 +744,14 @@ async def test_discovery_cache_cancels_gateway_waiting_for_cap_slot() -> None:
         holder = discover("conv_a")
         await asyncio.wait_for(started.wait(), timeout=2)
         waiter = discover("conv_b")
-        await poll_until_async(lambda: len(cache._slots._waiters) == 1, timeout_s=2)
+        await poll_until_async(lambda: bool(cache._slots._waiters), timeout_s=2)
         waiter.cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiter
 
         assert sends == ["/v1/sessions/conv_a/mcp"]
         assert in_flight == 1
-        assert len(cache._slots._waiters) == 0
+        assert not cache._slots._waiters
         assert not holder.done()
         release.set()
         assert (await holder).tool_names == {"github__get_me"}
@@ -759,6 +759,7 @@ async def test_discovery_cache_cancels_gateway_waiting_for_cap_slot() -> None:
         assert next_result.tool_names == {"github__get_me"}
         assert sends == ["/v1/sessions/conv_a/mcp", "/v1/sessions/conv_b/mcp"]
         assert in_flight == 0
+        assert not cache._slots._waiters
 
 
 @pytest.mark.asyncio
