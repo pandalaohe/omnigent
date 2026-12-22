@@ -1147,3 +1147,4 @@ class QuotaResolution(BaseModel):
     matched_claim: bool = False
     claim_source: Literal["router", "user", "import", "account", "native"] | None = None
     hold_state: Literal["active", "cleared", "none"] = "none"
+    _clear_evidence_at: float | None = PrivateAttr(default=None)

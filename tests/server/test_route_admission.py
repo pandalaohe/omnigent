@@ -542,7 +542,7 @@ async def test_prelaunch_cxrouter_admission_and_ordinary_resume_clear_only_relay
     )
     assert state.route_holds.get(owner, r_outer).blocks(t0 + 15)
 
-    # Routed admission clears the hold.
+    # Enumeration via with_resolved_quotas stays read-only until actual admission.
     req_live = ChoiceRequest(
         owner,
         host,
@@ -552,21 +552,21 @@ async def test_prelaunch_cxrouter_admission_and_ordinary_resume_clear_only_relay
         host_routes=routes_map,
     )
     resolved = with_resolved_quotas(
-        app, settings, req_live, {}, t0 + 15, work_type="work", extra_links=(link,)
+        app,
+        settings,
+        req_live,
+        {},
+        t0 + 15,
+        work_type="work",
+        extra_links=(link,),
+        check_recoverable_holds=True,
     )
-    assert resolved.quota_resolutions[(agent, model)].hold_state == "cleared"
-    assert not state.route_holds.get(owner, r_outer).blocks(t0 + 15)
+    assert resolved.quota_resolutions[(agent, model)].hold_state == "active"
+    assert (agent, model, "pool-a", r_outer) in resolved.recoverable_route_holds
+    assert state.route_holds.get(owner, r_outer).blocks(t0 + 15)
 
-    # Named admit_create clears eligible relay_limit hold.
-    state.route_holds.record(
-        owner,
-        RouteHold(
-            route=r_outer, state="limited", until=t0 + 600, code="relay_limit", observed_at=t0 + 16
-        ),
-        store,
-    )
-    _report_recovery_claim(service, owner, host, observed_at=t0 + 20, model_prefixes=["cxrouter"])
-    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: t0 + 25)
+    # Named admit_create clears eligible relay_limit hold on actual admission.
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: t0 + 15)
     monkeypatch.setattr(
         "omnigent.server.session_collab.collab_owner_for", lambda *_a, **_kw: owner
     )
@@ -610,7 +610,8 @@ async def test_prelaunch_cxrouter_admission_and_ordinary_resume_clear_only_relay
         app, _FakeCreateBody(parent_session_id=caller.id), caller, owner
     ) as chosen:
         assert chosen is not None
-    assert not state.route_holds.get(owner, r_outer).blocks(t0 + 25)
+    # Named admit_create clears eligible relay_limit hold on actual admission.
+    assert not state.route_holds.get(owner, r_outer).blocks(t0 + 15)
 
     # Ordinary resume admission clears eligible relay_limit hold on R_outer.
     state.route_holds.record(
@@ -655,7 +656,7 @@ async def test_postlaunch_endpoint_clear_and_pinned_prefix_rejection(
     ep = "ep-222222222222"
     r_ep = json.dumps([host, agent, ep])
 
-    # Unpinned cxrouter postlaunch endpoint clears on exact endpoint or unpinned prefix claim.
+    # Known runner endpoint requires exact endpoint evidence even without hello or pin.
     for claim_kind in ("endpoint", "prefix"):
         app, service, store, _convs, _prefs, settings, _routes = _make_recovery_env(
             f"sqlite:///{tmp_path / f'{claim_kind}.db'}", mode="meter"
@@ -714,8 +715,14 @@ async def test_postlaunch_endpoint_clear_and_pinned_prefix_rejection(
             runner_id="runner-example",
             labels={CHOICE_LABEL: json.dumps({"pool": "pool-a"})},
         )
-        await admit_launched_endpoint(app, sess, ep)
-        assert not state.route_holds.get(owner, r_ep).blocks(t0 + 15)
+        if claim_kind == "endpoint":
+            await admit_launched_endpoint(app, sess, ep)
+            assert not state.route_holds.get(owner, r_ep).blocks(t0 + 15)
+        else:
+            with pytest.raises(HTTPException) as pref_exc:
+                await admit_launched_endpoint(app, sess, ep)
+            assert pref_exc.value.status_code == 409
+            assert state.route_holds.get(owner, r_ep).blocks(t0 + 15)
 
     # Host-pinned cxrouter endpoint rejects prefix-only recovery on admit_ordinary_route.
     pinned_routes = {
@@ -839,15 +846,17 @@ async def test_postlaunch_endpoint_clear_and_pinned_prefix_rejection(
     await admit_launched_endpoint(app_sp, sess_saved_pin, ep)
     assert not state_sp.route_holds.get(owner, r_ep).blocks(t0 + 25)
 
-    # Unknown-endpoint host with saved explicit endpoint pin on with_resolved_quotas
-    # rejects prefix-only recovery and clears only on a fresh exact-endpoint claim.
-    from omnigent.server.session_choice import ChoiceRequest, Link
-    from omnigent.server.session_choice_runtime import with_resolved_quotas
+    # Unknown-endpoint host with saved explicit endpoint pin keeps with_resolved_quotas
+    # read-only, populates recovery evidence only for exact endpoint claims, and clears
+    # only during actual release_choice admission.
+    from omnigent.server.session_choice import SLOT_LABEL, ChoiceRequest, Link
+    from omnigent.server.session_choice_runtime import release_choice, with_resolved_quotas
 
     ep_saved = "ep-444444444444"
-    r_saved_pin = json.dumps([host, agent, ep_saved])
-    app_up, service_up, store_up, _convs_up, _prefs_up, settings_up, routes_up = (
-        _make_recovery_env(f"sqlite:///{tmp_path / 'unknown_saved_pin.db'}", mode="meter")
+    agent_up = "c" * 32
+    r_saved_pin = json.dumps([host, agent_up, ep_saved])
+    app_up, service_up, store_up, convs_up, _prefs_up, settings_up, routes_up = _make_recovery_env(
+        f"sqlite:///{tmp_path / 'unknown_saved_pin.db'}", mode="meter", agent=agent_up
     )
     state_up = state_for(app_up)
     state_up.route_holds.record(
@@ -865,14 +874,14 @@ async def test_postlaunch_endpoint_clear_and_pinned_prefix_rejection(
         model_prefixes=["cxrouter"],
         group_id="grp-pref-only",
     )
-    link_saved = Link(agent=agent, model=model, meter="pool-a")
+    link_saved = Link(agent=agent_up, model=model, meter="pool-a")
     object.__setattr__(link_saved, "_bound_routes", (r_saved_pin,))
     req_up = ChoiceRequest(
         owner,
         host,
         preview=False,
-        products={agent: "codex"},
-        harnesses={agent: "codex-native"},
+        products={agent_up: "codex"},
+        harnesses={agent_up: "codex-native"},
         host_routes=routes_up,
     )
     res_pref = with_resolved_quotas(
@@ -884,9 +893,64 @@ async def test_postlaunch_endpoint_clear_and_pinned_prefix_rejection(
         work_type="work",
         extra_links=(link_saved,),
         saved_route=r_saved_pin,
-        allow_hold_clear=True,
+        check_recoverable_holds=True,
     )
-    assert res_pref.quota_resolutions[(agent, model)].hold_state == "active"
+    assert res_pref.quota_resolutions[(agent_up, model)].hold_state == "active"
+    assert not any(k[3] == r_saved_pin for k in res_pref.recoverable_route_holds)
+    assert state_up.route_holds.get(owner, r_saved_pin).blocks(t0 + 15)
+
+    queued_up = convs_up.create_conversation(
+        host_id=host,
+        agent_id=agent_up,
+        model_override=model,
+        workspace="/opt/work/project",
+        labels={
+            SLOT_LABEL: f"queued@{host}@pool-a",
+            CHOICE_LABEL: json.dumps(
+                {
+                    "agent": agent_up,
+                    "model": model,
+                    "meter": "pool-a",
+                    "pool": "pool-a",
+                    "poolRoute": r_saved_pin,
+                    "work_type": "work",
+                }
+            ),
+        },
+    )
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: t0 + 15)
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.choice_settings_snapshot",
+        lambda _a, _o: (settings_up, SimpleNamespace(revision="rev-1", locks={})),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.choice_settings", lambda _a, _o: settings_up
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.session_identity",
+        lambda _a, s, *_args, **_kw: RunningIdentity(s.id, agent_up, host, model, product="codex"),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
+        lambda *_a, **_kw: "codex-native",
+    )
+
+    async def _ctx_up(*_a, **_kw):
+        return ChoiceRequest(
+            owner,
+            host,
+            preview=bool(_kw.get("preview", False)),
+            products={agent_up: "codex"},
+            harnesses={agent_up: "codex-native"},
+            host_routes=routes_up,
+        )
+
+    async def _auth_up(_a, r):
+        return r
+
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.context_request", _ctx_up)
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.authorize_agents", _auth_up)
+    assert await release_choice(app_up, queued_up, host) is False
     assert state_up.route_holds.get(owner, r_saved_pin).blocks(t0 + 15)
 
     _report_recovery_claim(
@@ -906,9 +970,14 @@ async def test_postlaunch_endpoint_clear_and_pinned_prefix_rejection(
         work_type="work",
         extra_links=(link_saved,),
         saved_route=r_saved_pin,
-        allow_hold_clear=True,
+        check_recoverable_holds=True,
     )
-    assert res_exact.quota_resolutions[(agent, model)].hold_state == "cleared"
+    assert res_exact.quota_resolutions[(agent_up, model)].hold_state == "active"
+    assert (agent_up, model, "pool-a", r_saved_pin) in res_exact.recoverable_route_holds
+    assert state_up.route_holds.get(owner, r_saved_pin).blocks(t0 + 25)
+
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: t0 + 25)
+    assert await release_choice(app_up, queued_up, host) is True
     assert not state_up.route_holds.get(owner, r_saved_pin).blocks(t0 + 25)
 
 
@@ -1500,3 +1569,1500 @@ async def test_child_idle_checkin_readonly_never_clears_route_hold(
     finally:
         pending_elicitations.reset_for_tests()
         turn_activity.reset_for_tests()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["unrelated_release", "unrelated_create", "bound_and_live"])
+async def test_release_and_create_keep_enumeration_readonly_and_check_live_blocker(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    import json
+
+    from pydantic import BaseModel
+
+    from omnigent.server.session_choice import (
+        CHOICE_LABEL,
+        SLOT_LABEL,
+        ChoiceRequest,
+        SessionChoice,
+    )
+    from omnigent.server.session_choice_runtime import admit_create, release_choice
+    from omnigent.usage.routes import HarnessRoutes
+
+    class _FakeCreateBody(BaseModel):
+        parent_session_id: str | None = None
+        work_type: str | None = "work"
+        agent_id: str | None = None
+        user_named: bool = False
+        choice_reason: str | None = None
+        model_override: str | None = None
+        reasoning_effort: str | None = None
+        permission_tier: str | None = None
+        permission_mode: str | None = None
+        host_id: str | None = "a" * 32
+        host_type: str = "host"
+        project_id: str | None = None
+        sandbox_provider: str | None = None
+        sub_agent_name: str | None = None
+        harness_override: str | None = None
+        exclude: list[str] = []
+        differ_from: str | None = None
+        require_work_type: bool = False
+
+    t0 = 1_800_000_000.0
+    owner = "owner@example.test"
+    host = "a" * 32
+    agent_a = "c" * 32
+    agent_b = "d" * 32
+    model_a = "cxrouter/model"
+    model_b = "otherrouter/model"
+
+    if case in {"unrelated_release", "unrelated_create"}:
+        app, service, store, convs, prefs, _settings, routes_map = _make_recovery_env(
+            f"sqlite:///{tmp_path / f'{case}.db'}", mode="meter", agent=agent_a, model=model_a
+        )
+        multi = SessionChoice.model_validate(
+            {
+                "schemaVersion": 1,
+                "enabled": True,
+                "workTypes": [{"id": "work", "label": "Work"}],
+                "hosts": {
+                    host: {
+                        "work": [
+                            [{"links": [{"agent": agent_a, "model": model_a, "meter": "pool-a"}]}],
+                            [{"links": [{"agent": agent_b, "model": model_b, "meter": "pool-b"}]}],
+                        ]
+                    }
+                },
+            }
+        )
+        prefs.replace_session_choice(
+            owner,
+            multi.model_dump(mode="json", by_alias=True, exclude_none=True),
+            prefs.session_choice(owner)["revision"],
+        )
+        r_a = provider_route(host, agent_a, model_a, product="codex", host_routes=routes_map)
+        r_b = provider_route(host, agent_b, model_b, product="codex", host_routes=routes_map)
+        state = state_for(app)
+        state.route_holds.record(
+            owner,
+            RouteHold(
+                route=r_a,
+                state="limited",
+                until=t0 + 600,
+                code="provider_quota_reached",
+                observed_at=t0,
+            ),
+            store,
+        )
+        state.route_holds.record(
+            owner,
+            RouteHold(
+                route=r_b, state="limited", until=t0 + 600, code="relay_limit", observed_at=t0
+            ),
+            store,
+        )
+        _report_recovery_claim(
+            service,
+            owner,
+            host,
+            observed_at=t0 + 10,
+            model_prefixes=["otherrouter"],
+            group_id="grp-other",
+            member_id="m-other",
+        )
+        monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: t0 + 15)
+        monkeypatch.setattr(
+            "omnigent.server.session_collab.collab_owner_for", lambda *_a, **_kw: owner
+        )
+        monkeypatch.setattr(
+            "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
+            lambda *_a, **_kw: "codex-native",
+        )
+        monkeypatch.setattr(
+            "omnigent.server.session_choice_runtime.session_identity",
+            lambda _a, s, *_args, **_kw: RunningIdentity(
+                s.id, s.agent_id, host, s.model_override, product="codex"
+            ),
+        )
+        monkeypatch.setattr(
+            "omnigent.server.session_choice_runtime.choice_settings_snapshot",
+            lambda _a, _o: (multi, SimpleNamespace(revision="rev-1", locks={})),
+        )
+        monkeypatch.setattr(
+            "omnigent.server.session_choice_runtime.choice_settings", lambda _a, _o: multi
+        )
+        monkeypatch.setattr(
+            "omnigent.server.session_choice_runtime.read_provider_groups", lambda *_a, **_kw: {}
+        )
+
+        async def _ctx(*_a, **_kw):
+            return ChoiceRequest(
+                owner,
+                host,
+                preview=bool(_kw.get("preview", False)),
+                products={agent_a: "codex", agent_b: "codex"},
+                harnesses={agent_a: "codex-native", agent_b: "codex-native"},
+                host_routes=routes_map,
+            )
+
+        async def _auth(_a, r):
+            return r
+
+        monkeypatch.setattr("omnigent.server.session_choice_runtime.context_request", _ctx)
+        monkeypatch.setattr("omnigent.server.session_choice_runtime.authorize_agents", _auth)
+
+        if case == "unrelated_release":
+            queued = convs.create_conversation(
+                host_id=host,
+                agent_id=agent_a,
+                model_override=model_a,
+                workspace="/opt/work/project",
+                labels={
+                    SLOT_LABEL: f"queued@{host}@pool-a",
+                    CHOICE_LABEL: json.dumps(
+                        {
+                            "agent": agent_a,
+                            "model": model_a,
+                            "meter": "pool-a",
+                            "pool": "pool-a",
+                            "poolRoute": r_a,
+                            "work_type": "work",
+                        }
+                    ),
+                },
+            )
+            assert await release_choice(app, queued, host) is False
+            assert state.route_holds.get(owner, r_a).blocks(t0 + 15)
+            assert state.route_holds.get(owner, r_b).blocks(t0 + 15)
+        else:
+            # Tier 1 candidate A is healthy; unrelated Tier 2 candidate B stays blocked.
+            state.route_holds.record(
+                owner,
+                RouteHold(route=r_a, observed_at=t0 + 11, last_success_at=t0 + 11),
+                store,
+            )
+            caller = convs.create_conversation(host_id=host, workspace="/opt/work/project")
+            async with admit_create(
+                app, _FakeCreateBody(parent_session_id=caller.id), caller, owner
+            ) as chosen:
+                assert chosen.body.agent_id == agent_a
+            assert state.route_holds.get(owner, r_b).blocks(t0 + 15)
+        return
+
+    # case == "bound_and_live": both saved bound_route and live ep- route are blocked.
+    ep_live = "ep-222222222222"
+    live_routes = {
+        "codex": HarnessRoutes(
+            default_provider="openai",
+            providers={"openai": "ep-111111111111", "cxrouter": ep_live},
+            launcher=False,
+            official=False,
+        )
+    }
+    app, service, store, convs, _prefs, settings, routes_map = _make_recovery_env(
+        f"sqlite:///{tmp_path / 'both.db'}",
+        mode="meter",
+        host_routes=live_routes,
+        agent=agent_a,
+        model=model_a,
+    )
+    bound_route = json.dumps([host, agent_a, "cxrouter"])
+    live_route = json.dumps([host, agent_a, ep_live])
+    state = state_for(app)
+    for route_key in (bound_route, live_route):
+        state.route_holds.record(
+            owner,
+            RouteHold(
+                route=route_key,
+                state="limited",
+                until=t0 + 600,
+                code="relay_limit",
+                observed_at=t0,
+            ),
+            store,
+        )
+    _report_recovery_claim(service, owner, host, observed_at=t0 + 10, model_prefixes=["cxrouter"])
+    queued = convs.create_conversation(
+        host_id=host,
+        agent_id=agent_a,
+        model_override=model_a,
+        workspace="/opt/work/project",
+        labels={
+            SLOT_LABEL: f"queued@{host}@pool-a",
+            CHOICE_LABEL: json.dumps(
+                {
+                    "agent": agent_a,
+                    "model": model_a,
+                    "meter": "pool-a",
+                    "pool": "pool-a",
+                    "poolRoute": bound_route,
+                    "work_type": "work",
+                }
+            ),
+        },
+    )
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: t0 + 15)
+    monkeypatch.setattr(
+        "omnigent.server.session_collab.collab_owner_for", lambda *_a, **_kw: owner
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
+        lambda *_a, **_kw: "codex-native",
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.session_identity",
+        lambda _a, s, *_args, **_kw: RunningIdentity(
+            s.id, agent_a, host, model_a, product="codex"
+        ),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.choice_settings_snapshot",
+        lambda _a, _o: (settings, SimpleNamespace(revision="rev-1", locks={})),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.choice_settings", lambda _a, _o: settings
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.read_provider_groups", lambda *_a, **_kw: {}
+    )
+
+    async def _ctx_both(*_a, **_kw):
+        return ChoiceRequest(
+            owner,
+            host,
+            preview=bool(_kw.get("preview", False)),
+            products={agent_a: "codex"},
+            harnesses={agent_a: "codex-native"},
+            host_routes=routes_map,
+        )
+
+    async def _auth_both(_a, r):
+        return r
+
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.context_request", _ctx_both)
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.authorize_agents", _auth_both)
+
+    # Prefix-only claim must leave BOTH bound_route and live_route blocked.
+    assert await release_choice(app, queued, host) is False
+    assert state.route_holds.get(owner, bound_route).blocks(t0 + 15)
+    assert state.route_holds.get(owner, live_route).blocks(t0 + 15)
+
+    # Adding independent exact-endpoint evidence for live_route admits and clears both.
+    _report_recovery_claim(
+        service,
+        owner,
+        host,
+        observed_at=t0 + 12,
+        endpoint=ep_live,
+        group_id="grp-ep-live",
+        member_id="m-ep-live",
+    )
+    assert await release_choice(app, queued, host) is True
+    assert not state.route_holds.get(owner, bound_route).blocks(t0 + 15)
+    assert not state.route_holds.get(owner, live_route).blocks(t0 + 15)
+
+
+@pytest.mark.asyncio
+async def test_known_runner_endpoint_without_hello_or_pin_rejects_prefix_only(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from omnigent.server.session_choice import CHOICE_LABEL
+    from omnigent.server.session_choice_runtime import admit_launched_endpoint
+
+    t0 = 1_800_000_000.0
+    owner = "owner@example.test"
+    host = "a" * 32
+    agent = "codex-native"
+    model = "cxrouter/model"
+    ep = "ep-222222222222"
+    r_ep = json.dumps([host, agent, ep])
+
+    app, service, store, _convs, _prefs, settings, _routes = _make_recovery_env(
+        f"sqlite:///{tmp_path / 'no_hello_no_pin.db'}", mode="meter"
+    )
+    state = state_for(app)
+    state.route_holds.record(
+        owner,
+        RouteHold(route=r_ep, state="limited", until=t0 + 600, code="relay_limit", observed_at=t0),
+        store,
+    )
+    _report_recovery_claim(service, owner, host, observed_at=t0 + 10, model_prefixes=["cxrouter"])
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: t0 + 15)
+    monkeypatch.setattr(
+        "omnigent.server.session_collab.collab_owner_for", lambda *_a, **_kw: owner
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.choice_settings", lambda _a, _o: settings
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.read_provider_groups", lambda *_a, **_kw: {}
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.session_identity",
+        lambda _a, s, *_args, **_kw: RunningIdentity(s.id, agent, host, model, product="codex"),
+    )
+    sess = Conversation(
+        id="conv_ep_only",
+        root_conversation_id="conv_ep_only",
+        created_at=0,
+        updated_at=0,
+        agent_id=agent,
+        host_id=host,
+        model_override=model,
+        runner_id="runner-example",
+        labels={CHOICE_LABEL: json.dumps({"pool": "pool-a"})},
+    )
+    with pytest.raises(HTTPException) as exc:
+        await admit_launched_endpoint(app, sess, ep)
+    assert exc.value.status_code == 409
+    assert state.route_holds.get(owner, r_ep).blocks(t0 + 15)
+
+    _report_recovery_claim(
+        service,
+        owner,
+        host,
+        observed_at=t0 + 20,
+        endpoint=ep,
+        group_id="grp-ep-exact",
+        member_id="m-ep-exact",
+    )
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: t0 + 25)
+    await admit_launched_endpoint(app, sess, ep)
+    assert not state.route_holds.get(owner, r_ep).blocks(t0 + 25)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "period_only_ordinary",
+        "period_only_postlaunch",
+        "unreadable_settings_ordinary",
+        "unreadable_settings_postlaunch",
+    ],
+)
+async def test_ordinary_and_postlaunch_honor_period_and_unreadable_settings(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    import json
+
+    from omnigent.server.session_choice import CHOICE_LABEL
+    from omnigent.server.session_choice_runtime import admit_launched_endpoint
+    from omnigent.usage.contract import UsageReportV2
+
+    t0 = 1_800_000_000.0
+    owner = "owner@example.test"
+    host = "a" * 32
+    agent = "codex-native"
+    model = "cxrouter/gpt-5"
+    ep = "ep-222222222222"
+    is_postlaunch = case.endswith("postlaunch")
+    is_period = case.startswith("period_only")
+    target_route = (
+        json.dumps([host, agent, ep]) if is_postlaunch else json.dumps([host, agent, "cxrouter"])
+    )
+
+    limit_rules = (
+        [
+            {
+                "id": "stop-period",
+                "agent": agent,
+                "host": host,
+                "model": model,
+                "reserve": {"mode": "total", "window": "7d-spark", "stopPct": 20},
+            }
+        ]
+        if is_period
+        else None
+    )
+    app, service, store, _convs, prefs, settings, _routes = _make_recovery_env(
+        f"sqlite:///{tmp_path / f'{case}.db'}",
+        mode="meter",
+        schema_version=2 if is_period else 1,
+        limit_rules=limit_rules,
+        model=model,
+    )
+    state = state_for(app)
+    state.route_holds.record(
+        owner,
+        RouteHold(
+            route=target_route,
+            state="limited",
+            until=t0 + 600,
+            code="relay_limit",
+            observed_at=t0,
+        ),
+        store,
+    )
+    if is_period:
+        prefs.patch_namespace(
+            owner,
+            "session_collab",
+            {"quotaPeriodRules": [{"agent": agent, "period": "7d-spark"}]},
+        )
+        service.report_account(
+            owner,
+            "m-period",
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": t0 + 10,
+                    "fresh_until": t0 + 3600,
+                    "source": "pool-a",
+                    "product": "codex",
+                    "host_id": host,
+                    "windows": [
+                        {
+                            "id": "5h",
+                            "kind": "session",
+                            "percent_used": 10.0,
+                            "window_minutes": 300,
+                            "resets_at": t0 + 3600,
+                        },
+                        {
+                            "id": "7d-spark",
+                            "kind": "weekly_model",
+                            "models": ["spark"],
+                            "percent_used": 90.0,
+                            "window_minutes": 10080,
+                            "resets_at": t0 + 86400,
+                        },
+                    ],
+                }
+            ),
+            now=t0 + 10,
+        )
+        service.report_account(
+            owner,
+            "grp-period",
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": t0 + 10,
+                    "fresh_until": t0 + 610,
+                    "source": "cx-router",
+                    "product": "codex",
+                    "host_id": host,
+                    "account_group": {
+                        "members": [{"account_id": "m-period"}],
+                        "pick": "m-period",
+                        "bucket": "pool-a",
+                    },
+                }
+            ),
+            now=t0 + 10,
+        )
+        claim: dict[str, object] = {"product": "codex", "host_id": host}
+        if is_postlaunch:
+            claim["endpoint"] = ep
+        else:
+            claim["model_prefixes"] = ["cxrouter"]
+        service.report_account(
+            owner,
+            "grp-period",
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": t0 + 10,
+                    "fresh_until": t0 + 610,
+                    "source": "cx-router",
+                    "product": "codex",
+                    "host_id": host,
+                    "route": claim,
+                }
+            ),
+            now=t0 + 10,
+        )
+        monkeypatch.setattr(
+            "omnigent.server.session_choice_runtime.choice_settings", lambda _a, _o: settings
+        )
+    else:
+        _report_recovery_claim(
+            service,
+            owner,
+            host,
+            observed_at=t0 + 10,
+            endpoint=ep if is_postlaunch else None,
+            model_prefixes=None if is_postlaunch else ["cxrouter"],
+        )
+
+        def _unreadable(_a, _o):
+            raise HTTPException(409, {"code": "session_choice_configuration"})
+
+        monkeypatch.setattr("omnigent.server.session_choice_runtime.choice_settings", _unreadable)
+
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: t0 + 15)
+    monkeypatch.setattr(
+        "omnigent.server.session_collab.collab_owner_for", lambda *_a, **_kw: owner
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.read_provider_groups", lambda *_a, **_kw: {}
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.session_identity",
+        lambda _a, s, *_args, **_kw: RunningIdentity(s.id, agent, host, model, product="codex"),
+    )
+    sess = Conversation(
+        id=f"conv_{case}",
+        root_conversation_id=f"conv_{case}",
+        created_at=0,
+        updated_at=0,
+        agent_id=agent,
+        host_id=host,
+        model_override=model,
+        runner_id="runner-example",
+        labels={CHOICE_LABEL: json.dumps({"pool": "pool-a"})},
+    )
+    with pytest.raises(HTTPException) as exc:
+        if is_postlaunch:
+            await admit_launched_endpoint(app, sess, ep)
+        else:
+            await admit_ordinary_route(app, sess, host)
+    assert exc.value.status_code == 409
+    assert state.route_holds.get(owner, target_route).blocks(t0 + 15)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "cas_false",
+        "cas_raises",
+        "late_hold_on_second_route",
+        "admit_create_raises",
+        "admit_create_cancelled",
+        "admit_create_succeeds",
+    ],
+)
+async def test_r2_f1_atomic_dual_route_cas_and_admit_create_rollback(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    import json
+
+    from pydantic import BaseModel
+
+    from omnigent.server.session_choice import CHOICE_LABEL, SLOT_LABEL, ChoiceRequest
+    from omnigent.server.session_choice_runtime import admit_create, release_choice
+    from omnigent.usage.route_holds import RouteHolds
+    from omnigent.usage.routes import HarnessRoutes
+
+    class _FakeCreateBody(BaseModel):
+        parent_session_id: str | None = None
+        work_type: str | None = "work"
+        agent_id: str | None = "c" * 32
+        user_named: bool = False
+        choice_reason: str | None = "probe"
+        model_override: str | None = "cxrouter/model"
+        reasoning_effort: str | None = None
+        permission_tier: str | None = None
+        permission_mode: str | None = None
+        host_id: str | None = "a" * 32
+        host_type: str = "host"
+        project_id: str | None = None
+        sandbox_provider: str | None = None
+        sub_agent_name: str | None = None
+        harness_override: str | None = None
+        exclude: list[str] = []
+        differ_from: str | None = None
+        require_work_type: bool = False
+
+    t0 = 1_800_000_000.0
+    owner = "owner@example.test"
+    host = "a" * 32
+    agent = "c" * 32
+    model = "cxrouter/model"
+    ep_live = "ep-222222222222"
+    live_routes = {
+        "codex": HarnessRoutes(
+            default_provider="openai",
+            providers={"openai": "ep-111111111111", "cxrouter": ep_live},
+            launcher=False,
+            official=False,
+        )
+    }
+    app, service, store, convs, _prefs, settings, routes_map = _make_recovery_env(
+        f"sqlite:///{tmp_path / f'{case}.db'}",
+        mode="meter",
+        host_routes=live_routes,
+        agent=agent,
+        model=model,
+    )
+    bound_route = json.dumps([host, agent, "cxrouter"])
+    live_route = json.dumps([host, agent, ep_live])
+    state = state_for(app)
+    for route_key in (bound_route, live_route):
+        state.route_holds.record(
+            owner,
+            RouteHold(
+                route=route_key,
+                state="limited",
+                until=t0 + 600,
+                code="relay_limit",
+                observed_at=t0,
+            ),
+            store,
+        )
+    _report_recovery_claim(service, owner, host, observed_at=t0 + 10, model_prefixes=["cxrouter"])
+    _report_recovery_claim(
+        service,
+        owner,
+        host,
+        observed_at=t0 + 12,
+        endpoint=ep_live,
+        group_id="grp-ep-live",
+        member_id="m-ep-live",
+    )
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: t0 + 15)
+    monkeypatch.setattr(
+        "omnigent.server.session_collab.collab_owner_for", lambda *_a, **_kw: owner
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
+        lambda *_a, **_kw: "codex-native",
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.session_identity",
+        lambda _a, s, *_args, **_kw: RunningIdentity(s.id, agent, host, model, product="codex"),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.choice_settings_snapshot",
+        lambda _a, _o: (settings, SimpleNamespace(revision="rev-1", locks={})),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.choice_settings", lambda _a, _o: settings
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.read_provider_groups", lambda *_a, **_kw: {}
+    )
+
+    async def _ctx(*_a, **_kw):
+        return ChoiceRequest(
+            owner,
+            host,
+            preview=bool(_kw.get("preview", False)),
+            products={agent: "codex"},
+            harnesses={agent: "codex-native"},
+            host_routes=routes_map,
+        )
+
+    async def _auth(_a, r):
+        return r
+
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.context_request", _ctx)
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.authorize_agents", _auth)
+
+    def _fresh_holds() -> RouteHolds:
+        hydrated = RouteHolds()
+        hydrated.hydrate(owner, store, t0 + 15)
+        return hydrated
+
+    if case.startswith("admit_create_"):
+        caller = convs.create_conversation(host_id=host, workspace="/opt/work/project")
+        if case == "admit_create_raises":
+            with pytest.raises(RuntimeError, match="create failed"):
+                async with admit_create(
+                    app, _FakeCreateBody(parent_session_id=caller.id), caller, owner
+                ) as chosen:
+                    assert chosen is not None
+                    raise RuntimeError("create failed")
+            assert state.route_holds.get(owner, live_route).blocks(t0 + 15)
+            assert _fresh_holds().get(owner, live_route).blocks(t0 + 15)
+        elif case == "admit_create_cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                async with admit_create(
+                    app, _FakeCreateBody(parent_session_id=caller.id), caller, owner
+                ) as chosen:
+                    assert chosen is not None
+                    raise asyncio.CancelledError()
+            assert state.route_holds.get(owner, live_route).blocks(t0 + 15)
+            assert _fresh_holds().get(owner, live_route).blocks(t0 + 15)
+        else:
+            async with admit_create(
+                app, _FakeCreateBody(parent_session_id=caller.id), caller, owner
+            ) as chosen:
+                assert chosen is not None
+            assert not state.route_holds.get(owner, live_route).blocks(t0 + 15)
+            assert not _fresh_holds().get(owner, live_route).blocks(t0 + 15)
+        return
+
+    queued = convs.create_conversation(
+        host_id=host,
+        agent_id=agent,
+        model_override=model,
+        workspace="/opt/work/project",
+        labels={
+            SLOT_LABEL: f"queued@{host}@pool-a",
+            CHOICE_LABEL: json.dumps(
+                {
+                    "agent": agent,
+                    "model": model,
+                    "meter": "pool-a",
+                    "pool": "pool-a",
+                    "poolRoute": bound_route,
+                    "work_type": "work",
+                }
+            ),
+        },
+    )
+    orig_cas = convs.compare_and_set_label
+    if case == "cas_false":
+        monkeypatch.setattr(convs, "compare_and_set_label", lambda *_a, **_kw: False)
+        assert await release_choice(app, queued, host) is False
+    elif case == "cas_raises":
+
+        def _boom(*_a, **_kw):
+            raise RuntimeError("cas boom")
+
+        monkeypatch.setattr(convs, "compare_and_set_label", _boom)
+        with pytest.raises(RuntimeError, match="cas boom"):
+            await release_choice(app, queued, host)
+    else:
+
+        def _late_hold(*args, **kwargs):
+            ok = orig_cas(*args, **kwargs)
+            other = RouteHolds()
+            other.record(
+                owner,
+                RouteHold(
+                    route=live_route,
+                    state="limited",
+                    until=t0 + 900,
+                    code="relay_limit",
+                    observed_at=t0 + 14,
+                ),
+                store,
+            )
+            return ok
+
+        monkeypatch.setattr(convs, "compare_and_set_label", _late_hold)
+        assert await release_choice(app, queued, host) is False
+        reloaded = convs.get_conversation(queued.id)
+        assert reloaded is not None
+        assert reloaded.labels.get(SLOT_LABEL) == f"queued@{host}@pool-a"
+
+    fresh = _fresh_holds()
+    assert state.route_holds.get(owner, bound_route).blocks(t0 + 15)
+    assert state.route_holds.get(owner, live_route).blocks(t0 + 15)
+    assert fresh.get(owner, bound_route).blocks(t0 + 15)
+    assert fresh.get(owner, live_route).blocks(t0 + 15)
+
+
+@pytest.mark.asyncio
+async def test_r2_f2_candidate_b_evidence_cannot_admit_candidate_a(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from pydantic import BaseModel
+
+    from omnigent.server.session_choice import ChoiceRequest, SessionChoice
+    from omnigent.server.session_choice_runtime import admit_create
+    from omnigent.usage.contract import UsageReportV2
+    from omnigent.usage.routes import HarnessRoutes
+
+    class _FakeCreateBody(BaseModel):
+        parent_session_id: str | None = None
+        work_type: str | None = "work"
+        agent_id: str | None = None
+        user_named: bool = False
+        choice_reason: str | None = None
+        model_override: str | None = None
+        reasoning_effort: str | None = None
+        permission_tier: str | None = None
+        permission_mode: str | None = None
+        host_id: str | None = "a" * 32
+        host_type: str = "host"
+        project_id: str | None = None
+        sandbox_provider: str | None = None
+        sub_agent_name: str | None = None
+        harness_override: str | None = None
+        exclude: list[str] = []
+        differ_from: str | None = None
+        require_work_type: bool = False
+
+    t0 = 1_800_000_000.0
+    owner = "owner@example.test"
+    host = "a" * 32
+    agent = "codex-native"
+    model_a = "cxrouter/alpha-1"
+    model_b = "cxrouter/beta-1"
+    ep_shared = "ep-222222222222"
+    routes_map = {
+        "codex": HarnessRoutes(
+            default_provider="openai",
+            providers={"openai": "ep-111111111111", "cxrouter": ep_shared},
+            launcher=False,
+            official=False,
+        )
+    }
+    app, service, store, convs, prefs, _settings, _ = _make_recovery_env(
+        f"sqlite:///{tmp_path / 'f2.db'}",
+        mode="meter",
+        host_routes=routes_map,
+        agent=agent,
+        model=model_a,
+    )
+    settings = SessionChoice.model_validate(
+        {
+            "schemaVersion": 1,
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "hosts": {
+                host: {
+                    "work": [
+                        [{"links": [{"agent": agent, "model": model_a, "meter": "pool-a"}]}],
+                        [{"links": [{"agent": agent, "model": model_b, "meter": "pool-b"}]}],
+                    ]
+                }
+            },
+        }
+    )
+    prefs.replace_session_choice(
+        owner,
+        settings.model_dump(mode="json", by_alias=True, exclude_none=True),
+        prefs.session_choice(owner)["revision"],
+    )
+    shared_route = json.dumps([host, agent, ep_shared])
+    state = state_for(app)
+    state.route_holds.record(
+        owner,
+        RouteHold(
+            route=shared_route,
+            state="limited",
+            until=t0 + 600,
+            code="relay_limit",
+            observed_at=t0,
+        ),
+        store,
+    )
+    # Candidate B matches the model-scoped claim; Candidate A does not.
+    service.report_account(
+        owner,
+        "m-beta",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": t0 + 10,
+                "fresh_until": t0 + 3600,
+                "source": "pool-b",
+                "product": "codex",
+                "host_id": host,
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 10.0,
+                        "window_minutes": 10080,
+                        "resets_at": t0 + 86400,
+                    }
+                ],
+            }
+        ),
+        now=t0 + 10,
+    )
+    service.report_account(
+        owner,
+        "grp-beta",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": t0 + 10,
+                "fresh_until": t0 + 610,
+                "source": "cx-router",
+                "product": "codex",
+                "host_id": host,
+                "account_group": {
+                    "members": [{"account_id": "m-beta"}],
+                    "pick": "m-beta",
+                    "bucket": "pool-b",
+                },
+            }
+        ),
+        now=t0 + 10,
+    )
+    service.report_account(
+        owner,
+        "grp-beta",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": t0 + 10,
+                "fresh_until": t0 + 610,
+                "source": "cx-router",
+                "product": "codex",
+                "host_id": host,
+                "route": {
+                    "product": "codex",
+                    "host_id": host,
+                    "endpoint": ep_shared,
+                    "models": ["beta-"],
+                },
+            }
+        ),
+        now=t0 + 10,
+    )
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: t0 + 15)
+    monkeypatch.setattr(
+        "omnigent.server.session_collab.collab_owner_for", lambda *_a, **_kw: owner
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.choice_settings_snapshot",
+        lambda _a, _o: (settings, SimpleNamespace(revision="rev-1", locks={})),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.choice_settings", lambda _a, _o: settings
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.read_provider_groups", lambda *_a, **_kw: {}
+    )
+
+    async def _ctx(*_a, **_kw):
+        return ChoiceRequest(
+            owner,
+            host,
+            preview=bool(_kw.get("preview", False)),
+            products={agent: "codex"},
+            harnesses={agent: "codex-native"},
+            host_routes=routes_map,
+        )
+
+    async def _auth(_a, r):
+        return r
+
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.context_request", _ctx)
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.authorize_agents", _auth)
+
+    caller = convs.create_conversation(host_id=host, workspace="/opt/work/project")
+    # Named candidate A must be refused 409 without clearing the shared route hold.
+    with pytest.raises(HTTPException) as exc_a:
+        async with admit_create(
+            app,
+            _FakeCreateBody(
+                parent_session_id=caller.id,
+                agent_id=agent,
+                model_override=model_a,
+                user_named=True,
+                choice_reason="named-a",
+            ),
+            caller,
+            owner,
+        ):
+            pass
+    assert exc_a.value.status_code == 409
+    assert state.route_holds.get(owner, shared_route).blocks(t0 + 15)
+    # Tier 1 candidate A lacks matching evidence; selector must skip A and pick B.
+    async with admit_create(
+        app, _FakeCreateBody(parent_session_id=caller.id), caller, owner
+    ) as chosen:
+        assert chosen is not None
+        assert chosen.choice.link is not None
+        assert chosen.choice.link.model == model_b
+
+
+@pytest.mark.asyncio
+async def test_r2_f4_prefs_read_failure_fails_closed_while_missing_allows_clear(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from omnigent.server.session_choice import CHOICE_LABEL
+    from omnigent.usage.contract import UsageReportV2
+    from omnigent.usage.route_holds import RouteHolds
+
+    t0 = 1_800_000_000.0
+    owner = "owner@example.test"
+    missing_owner = "missing@example.test"
+    host = "a" * 32
+    agent = "codex-native"
+    model = "cxrouter/gpt-5"
+    target_route = json.dumps([host, agent, "cxrouter"])
+
+    limit_rules = [
+        {
+            "id": "stop-period",
+            "agent": agent,
+            "host": host,
+            "model": model,
+            "reserve": {"mode": "total", "window": "7d-spark", "stopPct": 20},
+        }
+    ]
+    app, service, store, _convs, prefs, settings, _routes = _make_recovery_env(
+        f"sqlite:///{tmp_path / 'f4.db'}",
+        mode="meter",
+        schema_version=2,
+        limit_rules=limit_rules,
+        model=model,
+    )
+    prefs.patch_namespace(
+        owner,
+        "session_collab",
+        {"quotaPeriodRules": [{"agent": agent, "period": "7d-spark"}]},
+    )
+    state = state_for(app)
+    state.route_holds.record(
+        owner,
+        RouteHold(
+            route=target_route,
+            state="limited",
+            until=t0 + 600,
+            code="relay_limit",
+            observed_at=t0,
+        ),
+        store,
+    )
+    service.report_account(
+        owner,
+        "m-period",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": t0 + 10,
+                "fresh_until": t0 + 3600,
+                "source": "pool-a",
+                "product": "codex",
+                "host_id": host,
+                "windows": [
+                    {
+                        "id": "5h",
+                        "kind": "session",
+                        "percent_used": 10.0,
+                        "window_minutes": 300,
+                        "resets_at": t0 + 3600,
+                    },
+                    {
+                        "id": "7d-spark",
+                        "kind": "weekly_model",
+                        "models": ["spark"],
+                        "percent_used": 90.0,
+                        "window_minutes": 10080,
+                        "resets_at": t0 + 86400,
+                    },
+                ],
+            }
+        ),
+        now=t0 + 10,
+    )
+    service.report_account(
+        owner,
+        "grp-period",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": t0 + 10,
+                "fresh_until": t0 + 610,
+                "source": "cx-router",
+                "product": "codex",
+                "host_id": host,
+                "account_group": {
+                    "members": [{"account_id": "m-period"}],
+                    "pick": "m-period",
+                    "bucket": "pool-a",
+                },
+            }
+        ),
+        now=t0 + 10,
+    )
+    service.report_account(
+        owner,
+        "grp-period",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": t0 + 10,
+                "fresh_until": t0 + 610,
+                "source": "cx-router",
+                "product": "codex",
+                "host_id": host,
+                "route": {"product": "codex", "host_id": host, "model_prefixes": ["cxrouter"]},
+            }
+        ),
+        now=t0 + 10,
+    )
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: t0 + 15)
+    monkeypatch.setattr(
+        "omnigent.server.session_collab.collab_owner_for", lambda *_a, **_kw: owner
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.choice_settings", lambda _a, _o: settings
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.read_provider_groups", lambda *_a, **_kw: {}
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.session_identity",
+        lambda _a, s, *_args, **_kw: RunningIdentity(s.id, agent, host, model, product="codex"),
+    )
+
+    def _fail_get(_user_id):
+        raise SQLAlchemyError("db unavailable")
+
+    monkeypatch.setattr(prefs, "get", _fail_get)
+
+    # (a) admit_ordinary_route: choice_settings succeeds, prefs.get fails -> must fail closed.
+    sess = Conversation(
+        id="conv_f4",
+        root_conversation_id="conv_f4",
+        created_at=0,
+        updated_at=0,
+        agent_id=agent,
+        host_id=host,
+        model_override=model,
+        runner_id="runner-example",
+        labels={CHOICE_LABEL: json.dumps({"pool": "pool-a"})},
+    )
+    with pytest.raises(HTTPException) as exc:
+        await admit_ordinary_route(app, sess, host)
+    assert exc.value.status_code == 409
+    assert state.route_holds.get(owner, target_route).blocks(t0 + 15)
+
+    # (b) Direct resolve_quota with unreadable prefs -> must fail closed.
+    res_fail = service.resolve_quota(
+        owner,
+        "pool-a",
+        target_route,
+        t0 + 15,
+        host_id=host,
+        product="codex",
+        endpoint=None,
+        infer_endpoint=False,
+        is_launcher=False,
+        model=model,
+        route_holds=state.route_holds,
+    )
+    assert res_fail.hold_state == "active"
+    assert state.route_holds.get(owner, target_route).blocks(t0 + 15)
+
+    # (c) Genuinely missing preferences row (no error) still clears eligible relay_limit hold.
+    monkeypatch.undo()
+    assert prefs.get(missing_owner) is None
+    missing_holds = RouteHolds()
+    missing_holds.record(
+        missing_owner,
+        RouteHold(
+            route=target_route,
+            state="limited",
+            until=t0 + 600,
+            code="relay_limit",
+            observed_at=t0,
+        ),
+        store,
+    )
+    _report_recovery_claim(
+        service, missing_owner, host, observed_at=t0 + 10, model_prefixes=["cxrouter"]
+    )
+    res_missing = service.resolve_quota(
+        missing_owner,
+        "pool-a",
+        target_route,
+        t0 + 15,
+        host_id=host,
+        product="codex",
+        endpoint=None,
+        infer_endpoint=False,
+        is_launcher=False,
+        model=model,
+        route_holds=missing_holds,
+    )
+    assert res_missing.hold_state == "cleared"
+    assert not missing_holds.get(missing_owner, target_route).blocks(t0 + 15)
+
+
+def _setup_dual_route_release_env(tmp_path, monkeypatch: pytest.MonkeyPatch, name: str):
+    import json
+
+    from omnigent.server.session_choice import CHOICE_LABEL, SLOT_LABEL, ChoiceRequest
+    from omnigent.usage.route_holds import RouteHolds
+    from omnigent.usage.routes import HarnessRoutes
+
+    t0 = 1_800_000_000.0
+    owner = "owner@example.test"
+    host = "a" * 32
+    agent = "c" * 32
+    model = "cxrouter/model"
+    ep_live = "ep-222222222222"
+    live_routes = {
+        "codex": HarnessRoutes(
+            default_provider="openai",
+            providers={"openai": "ep-111111111111", "cxrouter": ep_live},
+            launcher=False,
+            official=False,
+        )
+    }
+    app, service, store, convs, _prefs, settings, routes_map = _make_recovery_env(
+        f"sqlite:///{tmp_path / f'{name}.db'}",
+        mode="meter",
+        host_routes=live_routes,
+        agent=agent,
+        model=model,
+    )
+    bound_route = json.dumps([host, agent, "cxrouter"])
+    live_route = json.dumps([host, agent, ep_live])
+    state = state_for(app)
+    for route_key in (bound_route, live_route):
+        state.route_holds.record(
+            owner,
+            RouteHold(
+                route=route_key,
+                state="limited",
+                until=t0 + 600,
+                code="relay_limit",
+                observed_at=t0,
+            ),
+            store,
+        )
+    _report_recovery_claim(service, owner, host, observed_at=t0 + 10, model_prefixes=["cxrouter"])
+    _report_recovery_claim(
+        service,
+        owner,
+        host,
+        observed_at=t0 + 12,
+        endpoint=ep_live,
+        group_id="grp-ep-live",
+        member_id="m-ep-live",
+    )
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: t0 + 15)
+    monkeypatch.setattr(
+        "omnigent.server.session_collab.collab_owner_for", lambda *_a, **_kw: owner
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
+        lambda *_a, **_kw: "codex-native",
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.session_identity",
+        lambda _a, s, *_args, **_kw: RunningIdentity(s.id, agent, host, model, product="codex"),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.choice_settings_snapshot",
+        lambda _a, _o: (settings, SimpleNamespace(revision="rev-1", locks={})),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.choice_settings", lambda _a, _o: settings
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.read_provider_groups", lambda *_a, **_kw: {}
+    )
+
+    async def _ctx(*_a, **_kw):
+        return ChoiceRequest(
+            owner,
+            host,
+            preview=bool(_kw.get("preview", False)),
+            products={agent: "codex"},
+            harnesses={agent: "codex-native"},
+            host_routes=routes_map,
+        )
+
+    async def _auth(_a, r):
+        return r
+
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.context_request", _ctx)
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.authorize_agents", _auth)
+    queued = convs.create_conversation(
+        host_id=host,
+        agent_id=agent,
+        model_override=model,
+        workspace="/opt/work/project",
+        labels={
+            SLOT_LABEL: f"queued@{host}@pool-a",
+            CHOICE_LABEL: json.dumps(
+                {
+                    "agent": agent,
+                    "model": model,
+                    "meter": "pool-a",
+                    "pool": "pool-a",
+                    "poolRoute": bound_route,
+                    "work_type": "work",
+                }
+            ),
+        },
+    )
+
+    def _fresh_holds() -> RouteHolds:
+        hydrated = RouteHolds()
+        hydrated.hydrate(owner, store, t0 + 15)
+        return hydrated
+
+    return (
+        app,
+        store,
+        convs,
+        queued,
+        owner,
+        host,
+        t0,
+        bound_route,
+        live_route,
+        state,
+        _fresh_holds,
+    )
+
+
+@pytest.mark.asyncio
+async def test_r2_f1_cancel_during_release_cas_settles_and_reverts_label(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from omnigent.server.session_choice import SLOT_LABEL
+    from omnigent.server.session_choice_runtime import release_choice
+
+    (
+        app,
+        _store,
+        convs,
+        queued,
+        owner,
+        host,
+        t0,
+        bound_route,
+        live_route,
+        _state,
+        fresh_holds,
+    ) = _setup_dual_route_release_env(tmp_path, monkeypatch, "cancel_cas")
+    entered_cas = threading.Event()
+    allow_cas_finish = threading.Event()
+    cas_settled = threading.Event()
+    orig_cas = convs.compare_and_set_label
+    first_call = True
+
+    def _blocking_cas(*args, **kwargs):
+        nonlocal first_call
+        if first_call:
+            first_call = False
+            entered_cas.set()
+            assert allow_cas_finish.wait(5.0)
+            try:
+                return orig_cas(*args, **kwargs)
+            finally:
+                cas_settled.set()
+        return orig_cas(*args, **kwargs)
+
+    monkeypatch.setattr(convs, "compare_and_set_label", _blocking_cas)
+    task = asyncio.create_task(release_choice(app, queued, host))
+    assert await asyncio.to_thread(entered_cas.wait, 5.0)
+    task.cancel()
+    await asyncio.sleep(0)
+    allow_cas_finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await asyncio.to_thread(cas_settled.wait, 5.0)
+
+    reloaded = convs.get_conversation(queued.id)
+    assert reloaded is not None
+    assert reloaded.labels.get(SLOT_LABEL) == f"queued@{host}@pool-a"
+    fresh = fresh_holds()
+    assert fresh.get(owner, bound_route).blocks(t0 + 15)
+    assert fresh.get(owner, live_route).blocks(t0 + 15)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "phase", ["before_commit", "after_commit", "after_commit_newer_failure", "after_noop"]
+)
+async def test_r2_f1_cancel_during_admit_routes_waits_and_stays_consistent(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    import threading
+
+    from omnigent.server.session_choice import SLOT_LABEL
+    from omnigent.server.session_choice_runtime import release_choice
+    from omnigent.usage.route_holds import RouteHolds
+
+    (
+        app,
+        store,
+        convs,
+        queued,
+        owner,
+        host,
+        t0,
+        bound_route,
+        live_route,
+        state,
+        fresh_holds,
+    ) = _setup_dual_route_release_env(tmp_path, monkeypatch, f"cancel_admit_{phase}")
+    if phase == "after_noop":
+        for route in (bound_route, live_route):
+            state.route_holds.record(
+                owner, RouteHold(route=route, observed_at=t0 + 14, last_success_at=t0 + 14), store
+            )
+    entered = threading.Event()
+    allow_finish = threading.Event()
+    settled = threading.Event()
+    admit_calls = 0
+    orig_admit = state.route_holds.admit_routes
+
+    def _blocking_admit(*args, **kwargs):
+        nonlocal admit_calls
+        admit_calls += 1
+        try:
+            if phase != "before_commit":
+                result = orig_admit(*args, **kwargs)
+                entered.set()
+                assert allow_finish.wait(5.0)
+                return result
+            entered.set()
+            assert allow_finish.wait(5.0)
+            return orig_admit(*args, **kwargs)
+        finally:
+            settled.set()
+
+    monkeypatch.setattr(state.route_holds, "admit_routes", _blocking_admit)
+    task = asyncio.create_task(release_choice(app, queued, host))
+    assert await asyncio.to_thread(entered.wait, 5.0)
+    task.cancel()
+    await asyncio.sleep(0)
+    # Must NOT roll back the label before the admit_routes worker has actually settled.
+    mid = convs.get_conversation(queued.id)
+    assert mid is not None
+    assert (mid.labels.get(SLOT_LABEL) or "").startswith("releasing@")
+    if phase == "after_commit_newer_failure":
+        RouteHolds().record(
+            owner,
+            RouteHold(
+                route=live_route,
+                state="stopped",
+                code="newer_stop",
+                observed_at=t0 + 20,
+            ),
+            store,
+        )
+
+    allow_finish.set()
+    if phase in ("before_commit", "after_noop"):
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        assert await task is True
+    assert await asyncio.to_thread(settled.wait, 5.0)
+    assert admit_calls == 1
+
+    reloaded = convs.get_conversation(queued.id)
+    assert reloaded is not None
+    fresh = fresh_holds()
+    if phase == "before_commit":
+        assert reloaded.labels.get(SLOT_LABEL) == f"queued@{host}@pool-a"
+        assert fresh.get(owner, bound_route).blocks(t0 + 15)
+        assert fresh.get(owner, live_route).blocks(t0 + 15)
+    elif phase == "after_noop":
+        assert reloaded.labels.get(SLOT_LABEL) == f"queued@{host}@pool-a"
+        for route in (bound_route, live_route):
+            assert fresh.get(owner, route).last_success_at == t0 + 14
+    elif phase == "after_commit":
+        assert (reloaded.labels.get(SLOT_LABEL) or "").startswith("releasing@")
+        assert not fresh.get(owner, bound_route).blocks(t0 + 15)
+        assert not fresh.get(owner, live_route).blocks(t0 + 15)
+    else:
+        assert (reloaded.labels.get(SLOT_LABEL) or "").startswith("releasing@")
+        assert not fresh.get(owner, bound_route).blocks(t0 + 15)
+        newer = fresh.get(owner, live_route)
+        assert newer is not None
+        assert newer.state == "stopped"
+        assert newer.code == "newer_stop"
+        assert newer.blocks(t0 + 25)

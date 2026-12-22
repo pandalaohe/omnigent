@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import threading
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Literal
+from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, FiniteFloat, ValidationError
 
@@ -18,6 +19,7 @@ _PREFIX = "usage.route."
 _DAY = 86400
 _RETENTION_SWEEP = 3600
 ROUTE_PROBE_INTERVAL = 600
+RouteAdmission = Literal["blocked", "admitted", "committed"]
 
 
 class RouteHold(BaseModel):
@@ -63,6 +65,45 @@ def _same_expired_hold(payload: dict[str, object], expected: RouteHold) -> bool:
 
 def _route_storage_key(route: str) -> str:
     return _PREFIX + hashlib.sha256(route.encode()).hexdigest()
+
+
+def _plan_route_admission(
+    existing: RouteHold | None,
+    route: str,
+    now: float,
+    recoverable: Mapping[str, float],
+) -> tuple[Literal["ok", "write", "blocked"], RouteHold | None]:
+    if existing is None or not existing.active(now):
+        return "ok", None
+    if existing.blocks(now):
+        evidence_at = recoverable.get(route)
+        if evidence_at is None:
+            return "blocked", None
+        merged = RouteHolds._merge_hold(
+            existing,
+            RouteHold(
+                route=route,
+                state=None,
+                observed_at=evidence_at,
+                last_success_at=evidence_at,
+            ),
+            require_state="limited",
+            require_code="relay_limit",
+        )
+        if merged is None:
+            return "blocked", None
+        return "write", merged
+    return "write", existing.model_copy(update={"probe_after": now + ROUTE_PROBE_INTERVAL})
+
+
+def _decode_route_hold_row(raw: bytes | str) -> RouteHold:
+    from omnigent.db.compression import decode
+
+    text = decode(raw, max_decoded_bytes=4 * 1024 * 1024) if isinstance(raw, bytes) else raw
+    parsed = json.loads(text or "")
+    if not isinstance(parsed, dict):
+        raise ValueError("usage route hold snapshot is not an object")
+    return RouteHold.model_validate(parsed)
 
 
 class RouteHolds:
@@ -302,3 +343,217 @@ class RouteHolds:
             else:
                 owner_holds[route] = hold
             return claimed or hold is None or not hold.active(now)
+
+    def can_admit_routes(
+        self,
+        owner: str,
+        routes: Sequence[str],
+        store: UsageSnapshotStore | None,
+        now: float,
+        *,
+        recoverable: Mapping[str, float] | None = None,
+    ) -> bool:
+        """Read-only check confirming every route is clear, due for probe, or recoverable."""
+        unique_routes = list(dict.fromkeys(routes))
+        if not unique_routes:
+            return True
+        recovery_map = recoverable or {}
+        if store is None:
+            with self._lock:
+                owner_holds = self._holds.get(owner, {})
+                return all(
+                    _plan_route_admission(owner_holds.get(route), route, now, recovery_map)[0]
+                    != "blocked"
+                    for route in unique_routes
+                )
+        key_by_route = {route: _route_storage_key(route) for route in unique_routes}
+        route_by_key = {key: route for route, key in key_by_route.items()}
+        existing_by_route: dict[str, RouteHold] = {}
+        try:
+            read_session = getattr(store, "_read_session", None)
+            if callable(read_session):
+                from sqlalchemy import LargeBinary, select, type_coerce
+
+                from omnigent.db.db_models import SqlPreference, current_workspace_id
+
+                with cast("Any", read_session)()("check_usage_routes") as session:
+                    rows = session.execute(
+                        select(
+                            SqlPreference.key,
+                            type_coerce(SqlPreference.value, LargeBinary),
+                        ).where(
+                            SqlPreference.workspace_id == current_workspace_id(),
+                            SqlPreference.user_id == owner,
+                            SqlPreference.key.in_(tuple(key_by_route.values())),
+                        )
+                    ).all()
+                for key, raw in rows:
+                    route = route_by_key.get(key)
+                    if route is not None:
+                        existing_by_route[route] = _decode_route_hold_row(raw)
+            else:
+                rows_map = store.read(owner, prefix=_PREFIX)
+                for route, key in key_by_route.items():
+                    payload = rows_map.get(key)
+                    if payload is not None:
+                        existing_by_route[route] = RouteHold.model_validate(payload)
+        except Exception:
+            _logger.warning("Could not read usage route holds for admission check", exc_info=True)
+            return False
+        return all(
+            _plan_route_admission(existing_by_route.get(route), route, now, recovery_map)[0]
+            != "blocked"
+            for route in unique_routes
+        )
+
+    def admit_routes(
+        self,
+        owner: str,
+        routes: Sequence[str],
+        store: UsageSnapshotStore | None,
+        now: float,
+        *,
+        recoverable: Mapping[str, float] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> RouteAdmission:
+        """Admit all routes atomically, returning 'committed' when holds changed."""
+        unique_routes = list(dict.fromkeys(routes))
+        if not unique_routes:
+            return "admitted"
+        recovery_map = recoverable or {}
+        key_by_route = {route: _route_storage_key(route) for route in unique_routes}
+        ordered_routes = sorted(unique_routes, key=lambda route: key_by_route[route])
+        ordered_keys = tuple(key_by_route[route] for route in ordered_routes)
+        route_by_key = {key: route for route, key in key_by_route.items()}
+
+        with self._lock:
+            owner_holds = self._holds.setdefault(owner, {})
+            if store is None:
+                planned: list[tuple[str, RouteHold]] = []
+                for route in ordered_routes:
+                    action, target = _plan_route_admission(
+                        owner_holds.get(route), route, now, recovery_map
+                    )
+                    if action == "blocked":
+                        return "blocked"
+                    if action == "write" and target is not None:
+                        planned.append((route, target))
+                if cancel_event is not None and cancel_event.is_set():
+                    return "blocked"
+                for route, target in planned:
+                    owner_holds[route] = target
+                return "committed" if planned else "admitted"
+
+            write_session = getattr(store, "_write_session", None)
+            if callable(write_session):
+                from sqlalchemy import LargeBinary, select, type_coerce
+
+                from omnigent.db.db_models import SqlPreference, current_workspace_id
+                from omnigent.db.utils import run_write_transaction
+
+                def apply(
+                    session,
+                ) -> tuple[RouteAdmission, dict[str, RouteHold]]:
+                    rows = session.execute(
+                        select(
+                            SqlPreference.key,
+                            type_coerce(SqlPreference.value, LargeBinary),
+                        )
+                        .where(
+                            SqlPreference.workspace_id == current_workspace_id(),
+                            SqlPreference.user_id == owner,
+                            SqlPreference.key.in_(ordered_keys),
+                        )
+                        .order_by(SqlPreference.key)
+                        .with_for_update()
+                    ).all()
+                    existing_by_route: dict[str, RouteHold] = {}
+                    for key, raw in rows:
+                        route = route_by_key.get(key)
+                        if route is not None:
+                            existing_by_route[route] = _decode_route_hold_row(raw)
+                    planned_writes: list[tuple[str, RouteHold]] = []
+                    for route in ordered_routes:
+                        action, target = _plan_route_admission(
+                            existing_by_route.get(route), route, now, recovery_map
+                        )
+                        if action == "blocked":
+                            return "blocked", existing_by_route
+                        if action == "write" and target is not None:
+                            planned_writes.append((route, target))
+                    if cancel_event is not None and cancel_event.is_set():
+                        return "blocked", existing_by_route
+                    final_by_route = dict(existing_by_route)
+                    for route, target in planned_writes:
+                        store.write_in_session(
+                            session, owner, key_by_route[route], target.model_dump()
+                        )
+                        final_by_route[route] = target
+                    return ("committed" if planned_writes else "admitted"), final_by_route
+
+                try:
+                    outcome, final_by_route = run_write_transaction(
+                        cast("Any", write_session)(), "admit_usage_routes", apply
+                    )
+                except Exception:
+                    _logger.warning("Could not commit atomic usage route admission", exc_info=True)
+                    return "blocked"
+                expired = self._expired.get(owner, {})
+                for route in ordered_routes:
+                    updated = final_by_route.get(route)
+                    if updated is None:
+                        owner_holds.pop(route, None)
+                    else:
+                        owner_holds[route] = updated
+                    if outcome != "blocked":
+                        expired.pop(key_by_route[route], None)
+                return outcome
+
+            # Fallback for custom mock stores without SQLAlchemy session hooks.
+            if not self.can_admit_routes(
+                owner, ordered_routes, store, now, recoverable=recovery_map
+            ):
+                return "blocked"
+            prior_db: dict[str, dict | None] = {}
+            prior_mem: dict[str, RouteHold | None] = {}
+            written: list[str] = []
+            try:
+                rows_map = store.read(owner, prefix=_PREFIX)
+                planned_fallback: list[tuple[str, RouteHold]] = []
+                for route in ordered_routes:
+                    key = key_by_route[route]
+                    raw_payload = rows_map.get(key)
+                    existing = (
+                        RouteHold.model_validate(raw_payload) if raw_payload is not None else None
+                    )
+                    action, target = _plan_route_admission(existing, route, now, recovery_map)
+                    if action == "blocked":
+                        return "blocked"
+                    if action == "write" and target is not None:
+                        prior_db[route] = raw_payload
+                        prior_mem[route] = owner_holds.get(route)
+                        planned_fallback.append((route, target))
+                if cancel_event is not None and cancel_event.is_set():
+                    return "blocked"
+                for route, target in planned_fallback:
+                    store.write(owner, key_by_route[route], target.model_dump())
+                    written.append(route)
+                    owner_holds[route] = target
+                return "committed" if written else "admitted"
+            except Exception:
+                _logger.warning("Could not persist usage route admission", exc_info=True)
+                for route in reversed(written):
+                    prev_payload = prior_db.get(route)
+                    try:
+                        if prev_payload is None:
+                            store.delete(owner, key_by_route[route])
+                        else:
+                            store.write(owner, key_by_route[route], prev_payload)
+                    except Exception:
+                        _logger.warning("Could not restore route hold %s", route, exc_info=True)
+                    prev_hold = prior_mem.get(route)
+                    if prev_hold is None:
+                        owner_holds.pop(route, None)
+                    else:
+                        owner_holds[route] = prev_hold
+                return "blocked"

@@ -5,7 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    MutableMapping,
+    Sequence,
+)
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, overload
@@ -1386,6 +1394,9 @@ class ChoiceRequest:
     quota_resolutions: Mapping[tuple[str, str | None], QuotaResolution] = field(
         default_factory=dict
     )
+    recoverable_route_holds: Mapping[tuple[str, str | None, str, str], float] = field(
+        default_factory=dict
+    )
     check_running: bool = True
     discussion_seat: bool = False
 
@@ -1549,13 +1560,19 @@ def _readings_for_candidate(
         if clear_native
         else readings
     )
-    scoped = source_readings.for_routes(routes, pool)
+    ignore_holds = {
+        route
+        for route in routes
+        if (link.agent_id, link.model, pool, route) in request.recoverable_route_holds
+    }
+    scoped = source_readings.for_routes(routes, pool, ignore_holds=ignore_holds)
     if injected_view is not None:
         hold = max(
             (
                 saved
                 for route in routes
-                if (saved := readings.state.route_holds.get(readings.owner, route)) is not None
+                if route not in ignore_holds
+                and (saved := readings.state.route_holds.get(readings.owner, route)) is not None
                 and saved.blocks(readings.now)
             ),
             key=lambda item: (item.state == "stopped", item.observed_at),
@@ -1603,6 +1620,22 @@ def _matched_admission_block_key(
     return None
 
 
+def effective_floor_off(
+    reading: UsageAccountView | None,
+    floor_off: Mapping[str, FloorOff] | None,
+    pool: str | None,
+) -> FloorOff | None:
+    """Resolve FloorOff consistently with candidate selection (pool or direct group pick)."""
+    if not floor_off:
+        return None
+    effective = floor_off.get(pool) if pool else None
+    if reading is not None and reading.group is not None:
+        pick_id = reading.group.pick
+        if pick_id and floor_off.get(pick_id) is not None:
+            effective = floor_off[pick_id]
+    return effective
+
+
 def candidate_lines(
     settings,
     link,
@@ -1648,11 +1681,9 @@ def candidate_lines(
             )[0]
         )
     reading = readings.get(pool)
-    effective_floor = floor_off.get(pool)
+    effective_floor = effective_floor_off(reading, floor_off, pool)
     if reading is not None and reading.group is not None:
         pick_id = reading.group.pick
-        if pick_id and floor_off.get(pick_id) is not None:
-            effective_floor = floor_off[pick_id]
         group_member_ids = {m.id for m in reading.group.members}
         if limits[0].reserve is not None and (
             pool in group_member_ids
@@ -2163,6 +2194,187 @@ def _v2_cap_skip(
     return None
 
 
+def _has_unresolved_missing_model_rule(
+    settings: SessionChoice,
+    agent: str,
+    host: str | None,
+    *,
+    user_named: bool = False,
+) -> bool:
+    return any(
+        rule.unresolved_for_missing_model(agent, host)
+        and (
+            bool(rule.model_fields_set & {"max_running", "reserve_exempt"})
+            or (rule.reserve is not None and bool(rule.reserve.model_fields_set))
+            or (rule.reserve is None and "reserve" in rule.model_fields_set)
+        )
+        and (
+            not user_named
+            or rule.max_running == 0
+            or (
+                rule.reserve is not None
+                and bool(rule.reserve.model_fields_set & {"mode", "window", "stop_pct"})
+            )
+            or (rule.reserve is None and "reserve" in rule.model_fields_set)
+        )
+        for rule in settings.limit_rules
+    )
+
+
+def route_hold_clear_blocked_by_policy(
+    settings: SessionChoice,
+    chosen_view: UsageAccountView,
+    now: float,
+    *,
+    pool: str,
+    raw_pool: str | None = None,
+    host: str | None = None,
+    agent_id: str | None = None,
+    product: str | None = None,
+    model: str | None = None,
+    groups: ProviderGroups | None = None,
+    floor_off: Mapping[str, Any] | None = None,
+    member_limits: Mapping[str, Any] | None = None,
+    work_type_id: str | None = None,
+    candidate_period: str | None = None,
+    user_named: bool = False,
+    link: Link | None = None,
+) -> bool:
+    """Return whether selection policy (pause, reserve, stop, floor, period) blocks clearing."""
+    groups_map = groups or {}
+    canon_pool = canonical_pool(pool, groups_map)
+    effective_settings = settings
+    extra_limits: dict[str, TileLimits] = {}
+    if member_limits:
+        for limit_key, raw_limit in member_limits.items():
+            if raw_limit is None:
+                continue
+            extra_limits[limit_key] = (
+                raw_limit
+                if isinstance(raw_limit, TileLimits)
+                else TileLimits.model_validate(raw_limit)
+            )
+        if extra_limits:
+            effective_settings = settings.model_copy(
+                update={"limits": {**settings.limits, **extra_limits}}
+            )
+    floors_map: dict[str, FloorOff] = {}
+    if floor_off:
+        floors_map = {**canonical_pool_values(floor_off, groups_map), **floor_off}
+    wt = WorkType(id=work_type_id or "work", label=work_type_id or "work")
+    effective_floor = effective_floor_off(chosen_view, floors_map, canon_pool)
+    if agent_id:
+        if link is not None:
+            eval_link = link
+        else:
+            eval_link = Link(agent=agent_id, model=model)
+            object.__setattr__(eval_link, "_bound_pool", pool)
+            if raw_pool is not None:
+                object.__setattr__(eval_link, "_bound_raw_pool", raw_pool)
+        req = ChoiceRequest(
+            owner="",
+            host=host or "",
+            products={agent_id: product or agent_id},
+            provider_groups=groups_map,
+            quota_periods=(
+                {(agent_id, eval_link.model): candidate_period}
+                if candidate_period is not None
+                else {}
+            ),
+        )
+        if _paused_skip_v2(effective_settings, eval_link, req, running=None) is not None:
+            return True
+        if (
+            _legacy_max_running(
+                effective_settings,
+                eval_link,
+                product or agent_id,
+                groups_map,
+                pool_override=canon_pool,
+                raw_pool_override=raw_pool,
+            )
+            == 0
+        ):
+            return True
+        if eval_link.model is None and _has_unresolved_missing_model_rule(
+            effective_settings, agent_id, host, user_named=user_named
+        ):
+            return True
+        lines = candidate_lines(
+            effective_settings,
+            eval_link,
+            req,
+            {canon_pool: chosen_view},
+            floors_map,
+            now,
+            pool_override=canon_pool,
+            raw_pool_override=raw_pool,
+        )
+        if (
+            _quota_failure_from_lines(
+                eval_link, wt, lines, user_named=user_named, pool=canon_pool, raw_pool=raw_pool
+            )
+            is not None
+        ):
+            return True
+        if chosen_view.id not in {pool, canon_pool} and chosen_view.id in extra_limits:
+            view_limit = extra_limits[chosen_view.id]
+            if view_limit.max_running == 0:
+                return True
+            view_line = tile_line(
+                view_limit,
+                chosen_view,
+                effective_floor,
+                now,
+                candidate_model=eval_link.model,
+                candidate_period=candidate_period,
+                work_type_id=wt.id,
+            )
+            if (
+                _quota_failure_from_lines(
+                    eval_link,
+                    wt,
+                    ((view_limit, view_line),),
+                    user_named=user_named,
+                    pool=canon_pool,
+                    raw_pool=raw_pool,
+                )
+                is not None
+            ):
+                return True
+        return False
+    canon_limits = canonical_pool_values(effective_settings.limits, groups_map)
+    view_limits: list[TileLimits] = []
+    for key in (canon_pool, pool, chosen_view.id):
+        found = effective_settings.limits.get(key) or canon_limits.get(key)
+        if found is not None:
+            view_limits.append(found)
+    if any(limit.max_running == 0 for limit in view_limits):
+        return True
+    fallback_link = Link(agent=product or "unknown", model=model)
+    lines = tuple(
+        (
+            limit,
+            tile_line(
+                limit,
+                chosen_view,
+                effective_floor,
+                now,
+                candidate_model=model,
+                candidate_period=candidate_period,
+                work_type_id=wt.id,
+            ),
+        )
+        for limit in view_limits
+    )
+    return (
+        _quota_failure_from_lines(
+            fallback_link, wt, lines, user_named=user_named, pool=canon_pool, raw_pool=raw_pool
+        )
+        is not None
+    )
+
+
 def _evaluate_candidate_limits(
     settings: SessionChoice,
     work_type: WorkType,
@@ -2222,23 +2434,8 @@ def _evaluate_candidate_limits(
     if (
         settings.schema_version == 2
         and link.model is None
-        and any(
-            rule.unresolved_for_missing_model(link.agent_id, request.host)
-            and (
-                bool(rule.model_fields_set & {"max_running", "reserve_exempt"})
-                or (rule.reserve is not None and bool(rule.reserve.model_fields_set))
-                or (rule.reserve is None and "reserve" in rule.model_fields_set)
-            )
-            and (
-                not user_named
-                or rule.max_running == 0
-                or (
-                    rule.reserve is not None
-                    and bool(rule.reserve.model_fields_set & {"mode", "window", "stop_pct"})
-                )
-                or (rule.reserve is None and "reserve" in rule.model_fields_set)
-            )
-            for rule in settings.limit_rules
+        and _has_unresolved_missing_model_rule(
+            settings, link.agent_id, request.host, user_named=user_named
         )
     ):
         return (
@@ -2416,18 +2613,28 @@ def _effective_model(settings: SessionChoice, link: Link, request: ChoiceRequest
     return link.model
 
 
-def candidate_period(request: ChoiceRequest, agent: str, model: str | None) -> str | None:
+def candidate_period_for(
+    quota_periods: Mapping[tuple[str, str | None], str],
+    groups: ProviderGroups,
+    agent: str,
+    model: str | None,
+) -> str | None:
     """Alias-equivalent model exceptions precede the unchanged agent-wide fallback."""
     if model is not None:
-        identity = canonical_model(model, request.provider_groups)
-        for (rule_agent, rule_model), period in request.quota_periods.items():
+        identity = canonical_model(model, groups)
+        for (rule_agent, rule_model), period in quota_periods.items():
             if (
                 rule_agent == agent
                 and rule_model is not None
-                and canonical_model(rule_model, request.provider_groups) == identity
+                and canonical_model(rule_model, groups) == identity
             ):
                 return period
-    return request.quota_periods.get((agent, None))
+    return quota_periods.get((agent, None))
+
+
+def candidate_period(request: ChoiceRequest, agent: str, model: str | None) -> str | None:
+    """Alias-equivalent model exceptions precede the unchanged agent-wide fallback."""
+    return candidate_period_for(request.quota_periods, request.provider_groups, agent, model)
 
 
 def candidate_quota(
@@ -4379,7 +4586,9 @@ class EffectiveQuotaReadings(dict):
         self.now = now
         self.groups = groups
 
-    def for_routes(self, routes: tuple[str, ...], pool: str) -> dict:
+    def for_routes(
+        self, routes: tuple[str, ...], pool: str, *, ignore_holds: Collection[str] = ()
+    ) -> dict:
         from omnigent.usage.contract import UsageAccountView
 
         result = self.state.quota_readings(
@@ -4389,7 +4598,8 @@ class EffectiveQuotaReadings(dict):
             (
                 saved
                 for route in routes
-                if (saved := self.state.route_holds.get(self.owner, route)) is not None
+                if route not in ignore_holds
+                and (saved := self.state.route_holds.get(self.owner, route)) is not None
                 and saved.blocks(self.now)
             ),
             key=lambda item: (item.state == "stopped", item.observed_at),

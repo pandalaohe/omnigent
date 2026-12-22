@@ -1900,6 +1900,13 @@ class _UnreturnedCreate:
         )
         self.remove_worktree = remove_worktree
 
+    def committed(self) -> None:
+        """Disarm undo once an irreversible durable admission has committed."""
+        self.session_id = None
+        self.runner_routing = None
+        self.remove_worktree = None
+        self.terminal_pending = False
+
 
 def register_core_routes(
     router: APIRouter,
@@ -4544,6 +4551,7 @@ def register_core_routes(
                         launching_task is not None and not launching_task.notifications
                     ),
                     on_persisted=unreturned.persisted,
+                    on_committed=unreturned.committed,
                     identity_source_session_id=identity_source,
                     discussion_seat_id=discussion_seat_id,
                 )

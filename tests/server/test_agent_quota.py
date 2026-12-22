@@ -6556,3 +6556,525 @@ def test_route_hold_conditional_clear_protects_competing_failure(db_uri):
         # Reset durable row back to initial limited/relay_limit for next competing case.
         store_a.write(OWNER, initial.storage_key(), initial.model_dump())
         holds_a.hydrate(OWNER, store_a, t0 + 1)
+
+
+@pytest.mark.parametrize("case", ["skew_replay", "two_replicas", "prehold_ttl_leaf"])
+def test_clock_skew_replay_two_replicas_and_prehold_ttl_leaf(db_uri, case: str):
+    import json
+
+    from omnigent.usage.route_holds import RouteHold, RouteHolds
+
+    t0 = float(NOW)
+    route = json.dumps([HOST, "codex-native", "cxrouter"])
+
+    def report_bundle(
+        svc: AgentQuotaService, *, claim_obs: float, recv_now: float, group_id: str = "grp-cx"
+    ) -> None:
+        svc.report_account(
+            OWNER,
+            "m-ok",
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": claim_obs,
+                    "fresh_until": claim_obs + 3600,
+                    "source": "pool-a",
+                    "product": "codex",
+                    "host_id": HOST,
+                    "windows": [
+                        {
+                            "id": "7d",
+                            "kind": "weekly",
+                            "percent_used": 10.0,
+                            "window_minutes": 10080,
+                            "resets_at": recv_now + 86400,
+                        }
+                    ],
+                }
+            ),
+            now=recv_now,
+        )
+        svc.report_account(
+            OWNER,
+            group_id,
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": claim_obs,
+                    "fresh_until": claim_obs + 600,
+                    "source": "cx-router",
+                    "product": "codex",
+                    "host_id": HOST,
+                    "account_group": {
+                        "members": [{"account_id": "m-ok"}],
+                        "pick": "m-ok",
+                        "bucket": "pool-a",
+                    },
+                }
+            ),
+            now=recv_now,
+        )
+        svc.report_account(
+            OWNER,
+            group_id,
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": claim_obs,
+                    "fresh_until": claim_obs + 600,
+                    "source": "cx-router",
+                    "product": "codex",
+                    "host_id": HOST,
+                    "route": {
+                        "product": "codex",
+                        "host_id": HOST,
+                        "model_prefixes": ["cxrouter"],
+                    },
+                }
+            ),
+            now=recv_now,
+        )
+
+    def resolve(svc: AgentQuotaService, holds: RouteHolds, eval_ts: float):
+        return svc.resolve_quota(
+            OWNER,
+            "pool-a",
+            route,
+            eval_ts,
+            host_id=HOST,
+            product="codex",
+            endpoint=None,
+            infer_endpoint=False,
+            is_launcher=False,
+            model="cxrouter/model",
+            route_holds=holds,
+        )
+
+    if case == "prehold_ttl_leaf":
+        svc = service_with_store(db_uri)
+        holds = RouteHolds()
+        _report_codex_member(svc, "m-ok", observed_at=t0 - 60, fresh_until=t0 + 3540)
+        holds.record(
+            OWNER,
+            RouteHold(
+                route=route,
+                state="limited",
+                until=t0 + 600,
+                code="relay_limit",
+                observed_at=t0,
+            ),
+            svc.snapshot_store,
+        )
+        _report_group_and_route(
+            svc, "grp-cx", "m-ok", observed_at=t0 + 20, model_prefixes=["cxrouter"]
+        )
+        stale_leaf_res = resolve(svc, holds, t0 + 25)
+        assert stale_leaf_res.view is not None and stale_leaf_res.view.freshness == "fresh"
+        assert stale_leaf_res.hold_state == "active"
+
+        _report_codex_member(svc, "m-ok", observed_at=t0 + 26, fresh_until=t0 + 3626)
+        assert resolve(svc, holds, t0 + 27).hold_state == "cleared"
+        return
+
+    svc_a = service_with_store(db_uri)
+    holds_a = RouteHolds()
+    svc_b = service_with_store(db_uri) if case == "two_replicas" else svc_a
+    holds_b = RouteHolds() if case == "two_replicas" else holds_a
+    if case == "two_replicas":
+        # Hydrate replica B early so OWNER is already cached before replica A writes.
+        svc_b._hydrate(OWNER)
+
+    # Skewed report (+210s ahead of receipt) received BEFORE hold at t0 - 10.
+    report_bundle(svc_a, claim_obs=t0 + 200, recv_now=t0 - 10)
+    holds_a.record(
+        OWNER,
+        RouteHold(
+            route=route,
+            state="limited",
+            until=t0 + 600,
+            code="relay_limit",
+            observed_at=t0,
+        ),
+        svc_a.snapshot_store,
+    )
+    if case == "two_replicas":
+        holds_b.hydrate(OWNER, svc_b.snapshot_store, t0 + 15)
+    assert resolve(svc_b, holds_b, t0 + 15).hold_state == "active"
+
+    # Replaying the exact same observed_at=t0+200 report must NOT promote first receipt.
+    report_bundle(svc_b, claim_obs=t0 + 200, recv_now=t0 + 20)
+    assert resolve(svc_b, holds_b, t0 + 25).hold_state == "active"
+    if case == "two_replicas":
+        assert resolve(svc_a, holds_a, t0 + 25).hold_state == "active"
+
+    # Genuinely newer skewed report clears using first receipt (<= t0+30), never t0+230.
+    report_bundle(svc_a, claim_obs=t0 + 230, recv_now=t0 + 30)
+    if case == "two_replicas":
+        holds_b.hydrate(OWNER, svc_b.snapshot_store, t0 + 35)
+    cleared_res = resolve(svc_b, holds_b, t0 + 35)
+    assert cleared_res.hold_state == "cleared"
+    cleared_hold = holds_b.get(OWNER, route)
+    assert cleared_hold is not None and cleared_hold.last_success_at is not None
+    assert cleared_hold.last_success_at <= t0 + 30
+
+    competing = RouteHold(
+        route=route,
+        state="limited",
+        until=t0 + 700,
+        code="relay_limit",
+        observed_at=t0 + 35,
+    )
+    assert holds_a.record(OWNER, competing, svc_a.snapshot_store, attempt_started_at=t0 + 35)
+    assert holds_a.get(OWNER, route) == competing.model_copy(
+        update={"last_success_at": cleared_hold.last_success_at}
+    )
+    assert holds_a.get(OWNER, route).blocks(t0 + 35)
+
+
+def test_nested_floor_off_matches_outer_selector_scoped_stop(tmp_path):
+    import json
+
+    from omnigent.server.session_choice import (
+        ChoiceRequest,
+        FloorOff,
+        Link,
+        SessionChoice,
+        candidate_lines,
+    )
+    from omnigent.usage.route_holds import RouteHold, RouteHolds
+
+    t0 = float(NOW)
+    agent = "codex-native"
+    model = "cxrouter/model"
+    route = json.dumps([HOST, agent, "cxrouter"])
+    service = service_with_store(f"sqlite:///{tmp_path / 'nested_floor.db'}")
+    v2_settings = SessionChoice.model_validate(
+        {
+            "schemaVersion": 2,
+            "enabled": True,
+            "limitRules": [
+                {
+                    "id": "rule-stop",
+                    "agent": agent,
+                    "host": HOST,
+                    "model": model,
+                    "reserve": {"mode": "total", "window": "7d", "stopPct": 20},
+                }
+            ],
+        }
+    )
+    service.preferences.replace_session_choice(
+        OWNER,
+        v2_settings.model_dump(mode="json", by_alias=True, exclude_none=True),
+        service.preferences.session_choice(OWNER)["revision"],
+    )
+    holds = RouteHolds()
+    holds.record(
+        OWNER,
+        RouteHold(
+            route=route,
+            state="limited",
+            until=t0 + 600,
+            code="relay_limit",
+            observed_at=t0,
+        ),
+        service.snapshot_store,
+    )
+    _report_codex_member(service, "m-leaf", observed_at=t0 + 10, percent_used=90.0)
+    service.report_account(
+        OWNER,
+        "inner-grp",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": t0 + 10,
+                "fresh_until": t0 + 610,
+                "source": "cx-router",
+                "product": "codex",
+                "host_id": HOST,
+                "account_group": {"members": [{"account_id": "m-leaf"}], "pick": "m-leaf"},
+            }
+        ),
+        now=t0 + 10,
+    )
+    _report_group_and_route(
+        service, "outer-grp", "inner-grp", observed_at=t0 + 10, model_prefixes=["cxrouter"]
+    )
+
+    deep_floors = {"m-leaf": FloorOff(until="manual")}
+    res_deep = service.resolve_quota(
+        OWNER,
+        "pool-a",
+        route,
+        t0 + 15,
+        host_id=HOST,
+        product="codex",
+        endpoint=None,
+        infer_endpoint=False,
+        is_launcher=False,
+        model=model,
+        member_floors=deep_floors,
+        route_holds=holds,
+    )
+    assert res_deep.view is not None
+    outer_req = ChoiceRequest(owner=OWNER, host=HOST, products={agent: "codex"})
+    outer_lines = candidate_lines(
+        v2_settings,
+        Link(agent=agent, model=model, meter="pool-a"),
+        outer_req,
+        {"pool-a": res_deep.view},
+        deep_floors,
+        t0 + 15,
+    )
+    assert any(line.state == "stop" for _, line in outer_lines)
+    assert res_deep.hold_state == "active"
+
+    # Direct pick FloorOff releases both outer selector and hold recovery.
+    direct_floors = {"inner-grp": FloorOff(until="manual")}
+    direct_lines = candidate_lines(
+        v2_settings,
+        Link(agent=agent, model=model, meter="pool-a"),
+        outer_req,
+        {"pool-a": res_deep.view},
+        direct_floors,
+        t0 + 15,
+    )
+    assert all(line.state != "stop" for _, line in direct_lines)
+    res_direct = service.resolve_quota(
+        OWNER,
+        "pool-a",
+        route,
+        t0 + 15,
+        host_id=HOST,
+        product="codex",
+        endpoint=None,
+        infer_endpoint=False,
+        is_launcher=False,
+        model=model,
+        member_floors=direct_floors,
+        route_holds=holds,
+    )
+    assert res_direct.hold_state == "cleared"
+
+
+def test_r2_f3_unstamped_legacy_fails_closed_and_v1_flush_preserves_order(tmp_path):
+    import json
+
+    from omnigent.usage.route_holds import RouteHold, RouteHolds
+
+    t0 = float(NOW)
+    route = json.dumps([HOST, "codex-native", "cxrouter"])
+    db_uri = f"sqlite:///{tmp_path / 'f3.db'}"
+    service_a = service_with_store(db_uri)
+    service_b = service_with_store(db_uri)
+    holds = RouteHolds()
+    holds.record(
+        OWNER,
+        RouteHold(
+            route=route,
+            state="limited",
+            until=t0 + 600,
+            code="relay_limit",
+            observed_at=t0 + 10,
+        ),
+        service_a.snapshot_store,
+    )
+
+    # (a) Unstamped legacy route/group/window row with skewed observed_at: display ok, no clear.
+    legacy_member = {
+        "schema_version": 1,
+        "account_id": "m-leg",
+        "product": "codex",
+        "host_id": HOST,
+        "read_at": t0 + 120,
+        "fresh_until": t0 + 3600,
+        "last_attempt_at": t0 + 120,
+        "last_attempt_status": "available",
+        "report": {
+            "schema_version": 2,
+            "observed_at": t0 + 120,
+            "fresh_until": t0 + 3600,
+            "status": "available",
+            "source": "pool-a",
+            "product": "codex",
+            "host_id": HOST,
+            "windows": [
+                {
+                    "id": "7d",
+                    "kind": "weekly",
+                    "percent_used": 10.0,
+                    "window_minutes": 10080,
+                    "resets_at": t0 + 86400,
+                }
+            ],
+            "balances": [],
+        },
+        "sections": {
+            "windows": {
+                "read_at": t0 + 120,
+                "fresh_until": t0 + 3600,
+                "last_attempt_at": t0 + 120,
+                "last_attempt_status": "available",
+                "host_id": HOST,
+            }
+        },
+    }
+    legacy_group = {
+        "schema_version": 1,
+        "account_id": "grp-leg",
+        "product": "codex",
+        "host_id": HOST,
+        "read_at": t0 + 120,
+        "fresh_until": t0 + 600,
+        "last_attempt_at": t0 + 120,
+        "last_attempt_status": "available",
+        "report": {
+            "schema_version": 2,
+            "observed_at": t0 + 120,
+            "fresh_until": t0 + 600,
+            "status": "available",
+            "source": "cx-router",
+            "product": "codex",
+            "host_id": HOST,
+            "windows": [],
+            "balances": [],
+            "account_group": {"members": [{"account_id": "m-leg"}], "pick": "m-leg"},
+            "route": {"product": "codex", "host_id": HOST, "model_prefixes": ["cxrouter"]},
+        },
+        "sections": {
+            "account_group": {
+                "observed_at": t0 + 120,
+                "last_attempt_at": t0 + 120,
+                "fresh_until": t0 + 600,
+                "host_id": HOST,
+                "source": "cx-router",
+            },
+            "route": {
+                "observed_at": t0 + 120,
+                "last_attempt_at": t0 + 120,
+                "fresh_until": t0 + 600,
+                "host_id": HOST,
+                "source": "cx-router",
+            },
+        },
+    }
+    service_a.snapshot_store.write(OWNER, "usage.account.m-leg", legacy_member)
+    service_a.snapshot_store.write(OWNER, "usage.account.grp-leg", legacy_group)
+    res_leg = service_a.resolve_quota(
+        OWNER,
+        "pool-a",
+        route,
+        t0 + 20,
+        host_id=HOST,
+        product="codex",
+        endpoint=None,
+        infer_endpoint=False,
+        is_launcher=False,
+        model="cxrouter/model",
+        route_holds=holds,
+    )
+    assert res_leg.view is not None
+    assert res_leg.hold_state == "active"
+    assert holds.get(OWNER, route).blocks(t0 + 20)
+
+    # (b) Replaying unstamped legacy route/group must not stamp first_received_at or clear.
+    service_a.report_account(
+        OWNER,
+        "grp-leg",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": t0 + 120,
+                "fresh_until": t0 + 600,
+                "source": "cx-router",
+                "product": "codex",
+                "host_id": HOST,
+                "account_group": {"members": [{"account_id": "m-leg"}], "pick": "m-leg"},
+            }
+        ),
+        now=t0 + 25,
+    )
+    service_a.report_account(
+        OWNER,
+        "grp-leg",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": t0 + 120,
+                "fresh_until": t0 + 600,
+                "source": "cx-router",
+                "product": "codex",
+                "host_id": HOST,
+                "route": {"product": "codex", "host_id": HOST, "model_prefixes": ["cxrouter"]},
+            }
+        ),
+        now=t0 + 25,
+    )
+    res_replay = service_a.resolve_quota(
+        OWNER,
+        "pool-a",
+        route,
+        t0 + 25,
+        host_id=HOST,
+        product="codex",
+        endpoint=None,
+        infer_endpoint=False,
+        is_launcher=False,
+        model="cxrouter/model",
+        route_holds=holds,
+    )
+    assert res_replay.hold_state == "active"
+    assert holds.get(OWNER, route).blocks(t0 + 25)
+
+    # (c) v1 leaf report replay and stale flush must preserve earliest first_received_at.
+    v1_report = usage_report(
+        account_product="codex",
+        observed_at=t0 + 120,
+        fresh_until=t0 + 3600,
+        host_id=HOST,
+        windows=[
+            {
+                "id": "7d",
+                "kind": "weekly",
+                "percent_used": 10.0,
+                "window_minutes": 10080,
+                "resets_at": t0 + 86400,
+            }
+        ],
+    )
+    service_a.report_account(OWNER, "v1-leaf", v1_report, now=t0 + 5)
+    service_a.flush(force=True, now=t0 + 5)
+    service_b.report_account(OWNER, "v1-leaf", v1_report, now=t0 + 20)
+    service_b.flush(force=True, now=t0 + 20)
+    persisted_v1 = service_a.snapshot_store.read(OWNER, prefix="usage.account.v1-leaf")[
+        "usage.account.v1-leaf"
+    ]
+    assert persisted_v1.get("first_received_at") == t0 + 5
+
+    # (d) Stale cached flush from service_b must not overwrite newer v2 section from service_a.
+    _report_group_and_route(
+        service_a, "grp-order", "v1-leaf", observed_at=t0 + 20, model_prefixes=["otherrouter"]
+    )
+    service_b.invalidate_read_cache(OWNER)
+    # Seed service_b cache with an older route observation (t0 + 10) and force flush.
+    older_route_rec = service_b.snapshot_store.read(OWNER, prefix="usage.account.grp-order")[
+        "usage.account.grp-order"
+    ]
+    stale = dict(older_route_rec)
+    stale_sections = dict(stale["sections"])
+    stale_sections["route"] = {
+        **stale_sections["route"],
+        "observed_at": t0 + 10,
+        "last_attempt_at": t0 + 10,
+    }
+    stale["sections"] = stale_sections
+    stale["last_report_at"] = t0 + 10
+    stale["last_attempt_at"] = t0 + 10
+    key = (current_workspace_id(), OWNER, "grp-order")
+    service_b._accounts[key] = stale
+    service_b._dirty[(current_workspace_id(), OWNER, "usage.account.grp-order")] = stale
+    service_b.flush(force=True, now=t0 + 30)
+    persisted_grp = service_a.snapshot_store.read(OWNER, prefix="usage.account.grp-order")[
+        "usage.account.grp-order"
+    ]
+    assert persisted_grp["sections"]["route"]["observed_at"] == t0 + 20
