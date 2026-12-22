@@ -4302,9 +4302,140 @@ async def test_r2_3_scoped_get_reports_pinned_refusal_matching_strict_admission(
             assert body["resolvedRow"] is None
 
 
+@pytest.mark.parametrize(
+    "reported_config",
+    [None, {}, {"openai_base_url": "https://default.example.test/v1"}],
+    ids=["no-route-report", "empty-codex-config", "default-provider-only"],
+)
+def test_qualified_codex_pools_keep_distinct_keys_without_reported_endpoints(reported_config):
+    import json
+
+    from omnigent.server.session_choice import provider_route
+    from omnigent.server.session_choice_runtime import _quota_route_query_params
+    from omnigent.usage.routes import codex_routes_from_config
+
+    host_routes = (
+        {} if reported_config is None else {"codex": codex_routes_from_config(reported_config)}
+    )
+    route_pools = {
+        "route-a": "pool-a",
+        "route-b": "pool-b",
+        "krill": "pool-c",
+        "cxrouter": "pool-d",
+    }
+    for prefix, pool in route_pools.items():
+        model = f"{prefix}/example-model"
+        route = provider_route(
+            "host-a",
+            "codex-native",
+            model,
+            route_pools=route_pools,
+            product="codex",
+            host_routes=host_routes,
+        )
+        assert json.loads(route) == ["host-a", "codex-native", pool]
+        query = _quota_route_query_params(
+            host="host-a",
+            agent_id="codex-native",
+            product="codex",
+            model=model,
+            pool=pool,
+            raw_pool=pool,
+            route=route,
+            groups={},
+            host_routes=host_routes,
+        )
+        assert query["endpoint"] is None
+        assert query["require_exact_endpoint_for_clear"] is False
+        assert query["is_official"] is False
+
+
+@pytest.mark.parametrize(
+    "advertise_provider", [False, True], ids=["default-only", "named-provider"]
+)
+def test_codex_predispatch_claim_uses_decoded_host_route_and_exact_zone(
+    advertise_provider, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from omnigent.host.frames import HostHelloFrame, decode_host_frame, encode_host_frame
+    from omnigent.inner.codex_config_sync import apply_codex_omnigent_zone
+    from omnigent.server.agent_quota import AgentQuotaService
+    from omnigent.server.session_choice_runtime import with_resolved_quotas
+    from omnigent.usage.contract import UsageReportV2
+    from omnigent.usage.routes import codex_routes_from_config, endpoint_id
+
+    user_zone = "http://127.0.0.1:7312/codex"
+    launch_config = {"openai_base_url": user_zone}
+    monkeypatch.setattr(
+        "omnigent.inner.codex_config_sync._read_codex_route_file",
+        lambda _filename: b"port = 7312\n",
+    )
+    assert apply_codex_omnigent_zone(launch_config)
+    launch_zone = launch_config["openai_base_url"]
+    assert launch_zone == f"{user_zone}/omnigent"
+    user_endpoint, launch_endpoint = endpoint_id(user_zone), endpoint_id(launch_zone)
+    assert user_endpoint and launch_endpoint and user_endpoint != launch_endpoint
+
+    config = {"openai_base_url": user_zone}
+    if advertise_provider:
+        config["model_providers"] = {"example": {"base_url": launch_zone}}
+    host_routes = {"codex": codex_routes_from_config(config)}
+    hello = decode_host_frame(
+        encode_host_frame(HostHelloFrame("0.1.0", 1, "Example host", routes=host_routes))
+    )
+    assert isinstance(hello, HostHelloFrame)
+
+    service = AgentQuotaService(SimpleNamespace(), None, None, None, None)
+    app = SimpleNamespace(state=SimpleNamespace(agent_quota_service=service))
+    settings = parse_session_choice({"codexRoutePools": {"example": "pool-a"}})
+    link = Link(agent="codex-native", model="example/model")
+    request = ChoiceRequest(
+        OWNER,
+        "host-a",
+        products={"codex-native": "codex"},
+        host_routes=hello.routes,
+    )
+
+    def report_claim(account, **scope):
+        service.report_account(
+            OWNER,
+            account,
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": NOW,
+                    "source": "router",
+                    "product": "codex",
+                    "host_id": "host-a",
+                    "route": {"product": "codex", "model_prefixes": ["example"], **scope},
+                }
+            ),
+            now=NOW,
+        )
+
+    report_claim("prefix-claim", host_id="host-a")
+    report_claim("default-zone-claim", host_id="host-a", endpoint=user_endpoint)
+    report_claim("other-host-claim", host_id="host-b", endpoint=launch_endpoint)
+    key = (link.agent_id, link.model)
+
+    initial = with_resolved_quotas(
+        app, settings, request, {}, NOW, extra_links=(link,)
+    ).quota_resolutions[key]
+    assert initial.matched_claim and initial.view is not None
+    assert initial.view.id == "prefix-claim"
+
+    report_claim("launch-zone-claim", host_id="host-a", endpoint=launch_endpoint)
+    resolved = with_resolved_quotas(
+        app, settings, request, {}, NOW, extra_links=(link,)
+    ).quota_resolutions[key]
+    assert resolved.matched_claim and resolved.view is not None
+    assert resolved.view.id == ("launch-zone-claim" if advertise_provider else "prefix-claim")
+
+
 def test_cxrouter_live_route_meters_on_official_and_falls_back_to_krill():
     from omnigent.host.cxrouter_live_route import LiveRoute
-    from omnigent.server.session_choice import link_closed
+    from omnigent.server.session_choice import evaluate_candidate_limits, link_closed
 
     settings = parse_session_choice(
         {
@@ -4486,6 +4617,21 @@ def test_cxrouter_live_route_meters_on_official_and_falls_back_to_krill():
         now=NOW,
     )
     assert (fallback_admit.outcome, fallback_admit.pool) == ("pick", "krill")
+
+    # The explicitly qualified link keeps its own reserve when the live pool is healthy.
+    explicit = Link(agent="codex-native", model="official/gpt-6.2-sol")
+    skipped, pool, _, _ = evaluate_candidate_limits(
+        settings,
+        work,
+        explicit,
+        replace(base_req, codex_relay_route=replace(live, route="krill")),
+        {"krill": krill_ok, "codex-pro": official_at_line},
+        {},
+        {},
+        NOW,
+    )
+    assert skipped is not None
+    assert (skipped.why, pool) == ("reserve", "codex-pro")
 
     # 4. Stale/unknown or unmapped live route -> today's behaviour (judges krill).
     for req in (
