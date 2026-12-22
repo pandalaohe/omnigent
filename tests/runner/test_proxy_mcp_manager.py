@@ -35,6 +35,7 @@ from omnigent.runner.mcp_execution_registry import (
 from omnigent.runner.mcp_manager import McpSchemasResult
 from omnigent.runner.proxy_mcp_manager import McpDiscoveryCache, ProxyMcpManager
 from omnigent.spec.types import DEFAULT_ASK_TIMEOUT, AgentSpec, MCPServerConfig
+from tests._helpers.polling import poll_until_async
 
 
 @pytest.mark.asyncio
@@ -796,6 +797,194 @@ async def test_discovery_cache_relists_session_gateway_but_reuses_registry() -> 
         "/v1/sessions/conv_test/mcp",
         "/v1/sessions/conv_test/mcp",
     ]
+
+
+@pytest.mark.asyncio
+async def test_discovery_cache_caps_shared_active_requests_including_gateway() -> None:
+    """The shared cap bounds active discovery across sessions and counts the gateway route."""
+    in_flight = 0
+    peak = 0
+
+    class _Slow(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            try:
+                await asyncio.sleep(0.02)
+                if request.url.path.endswith("/mcp"):
+                    tool = "github__get_me"
+                else:
+                    tool = "ping"
+                return _json_resp(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {"tools": [{"name": tool}]},
+                    }
+                )
+            finally:
+                in_flight -= 1
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name="github", transport="http", url="https://mcp.example.com"),
+            MCPServerConfig(name="jira", transport="registry"),
+            MCPServerConfig(name="tracker", transport="registry"),
+        ],
+    )
+    cache = McpDiscoveryCache(max_concurrent=2)
+    async with httpx.AsyncClient(transport=_Slow(), base_url="http://ap-server") as client:
+
+        async def discover(session_id: str) -> McpSchemasResult:
+            manager = ProxyMcpManager(session_id, client, discovery_cache=cache)
+            return await manager.schemas_for(spec)
+
+        results = await asyncio.gather(discover("conv_a"), discover("conv_b"))
+
+    assert peak == 2
+    assert all(
+        result.tool_names == {"github__get_me", "jira__ping", "tracker__ping"}
+        for result in results
+    )
+
+
+@pytest.mark.asyncio
+async def test_default_discovery_cap_bounds_high_service_multi_session_burst() -> None:
+    """Default cap holds active discovery to four requests across a multi-session burst."""
+    names = [f"svc{i:02d}" for i in range(12)]
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name="github", transport="http", url="https://mcp.example.com"),
+            *[MCPServerConfig(name=name, transport="registry") for name in names],
+        ],
+    )
+    in_flight = 0
+    peak = 0
+    started = 0
+    four_active = asyncio.Event()
+    release = asyncio.Event()
+
+    class _Burst(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal in_flight, peak, started
+            in_flight += 1
+            peak = max(peak, in_flight)
+            started += 1
+            if started >= 4:
+                four_active.set()
+            try:
+                await release.wait()
+                tool = "github__get_me" if request.url.path.endswith("/mcp") else "ping"
+                return _json_resp(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {"tools": [{"name": tool}]},
+                    }
+                )
+            finally:
+                in_flight -= 1
+
+    cache = McpDiscoveryCache()
+    async with httpx.AsyncClient(transport=_Burst(), base_url="http://ap-server") as client:
+        tasks = [
+            asyncio.create_task(
+                ProxyMcpManager(f"conv_{i}", client, discovery_cache=cache).schemas_for(spec)
+            )
+            for i in range(3)
+        ]
+        await asyncio.wait_for(four_active.wait(), timeout=2)
+        await asyncio.sleep(0)
+        assert in_flight == 4
+        release.set()
+        results = await asyncio.gather(*tasks)
+
+    expected = {"github__get_me"} | {f"{name}__ping" for name in names}
+    assert peak == 4
+    assert all(result.tool_names == expected for result in results)
+    assert [schema["name"] for schema in results[0].schemas] == ["github__get_me"] + [
+        f"{name}__ping" for name in names
+    ]
+
+
+@pytest.mark.asyncio
+async def test_discovery_cache_cancels_caller_waiting_for_cap_slot() -> None:
+    """Cancelling a pass while one route waits for the cap stops the running request cleanly."""
+    sends: list[str] = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+    cancelled_requests = 0
+
+    class _Held(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal cancelled_requests
+            sends.append(request.url.path)
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled_requests += 1
+                raise
+            return _json_resp(_PING_LISTING)
+
+    cache = McpDiscoveryCache(max_concurrent=1)
+    async with httpx.AsyncClient(transport=_Held(), base_url="http://ap-server") as client:
+        manager = ProxyMcpManager("conv_test", client, discovery_cache=cache)
+        task = asyncio.ensure_future(manager.schemas_for(_registry_spec("jira", "tracker")))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await poll_until_async(lambda: len(cache._pending) == 2, timeout_s=2)
+        assert len(sends) == 1
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert cancelled_requests == 1
+    assert len(sends) == 1
+
+    release.set()
+    async with httpx.AsyncClient(transport=_Held(), base_url="http://ap-server") as client:
+        result = await ProxyMcpManager("conv_test", client, discovery_cache=cache).schemas_for(
+            _registry_spec("jira", "tracker")
+        )
+    assert result.tool_names == {"jira__ping", "tracker__ping"}
+    assert len(sends) == 3
+
+
+@pytest.mark.asyncio
+async def test_discovery_cache_prunes_expired_entries_incrementally(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expiry maintenance removes only expired entries and keeps the heap bounded."""
+    clock = {"now": 0.0}
+    monkeypatch.setattr("omnigent.runner.proxy_mcp_manager.monotonic", lambda: clock["now"])
+    sends: list[str] = []
+
+    class _Registry(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            sends.append(request.url.path)
+            return _json_resp(_PING_LISTING)
+
+    cache = McpDiscoveryCache(reuse_s=10.0)
+    async with httpx.AsyncClient(transport=_Registry(), base_url="http://ap-server") as client:
+
+        async def discover(session_id: str) -> McpSchemasResult:
+            manager = ProxyMcpManager(session_id, client, discovery_cache=cache)
+            return await manager.schemas_for(_registry_spec("jira"))
+
+        await discover("conv_a")
+        await discover("conv_b")
+        assert len(cache._listed) == 2
+        clock["now"] = 10.0
+        await discover("conv_a")
+
+    assert len(sends) == 3
+    assert len(cache._listed) == 1
+    assert next(iter(cache._listed))[0] == "conv_a"
+    assert len(cache._expiry) == 1
 
 
 # ── call_tool ──────────────────────────────────────────────────────────────

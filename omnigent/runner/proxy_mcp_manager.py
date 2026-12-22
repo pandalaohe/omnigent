@@ -23,6 +23,7 @@ When to use each implementation:
 from __future__ import annotations
 
 import asyncio
+import heapq
 import json
 import logging
 import uuid
@@ -56,6 +57,10 @@ _SERVER_RECONNECT_WAIT_S = 120.0
 # that a changed tool list shows up promptly.
 _DISCOVERY_REUSE_S = 60.0
 
+# Small runner-wide active request budget for discovery across sessions and routes,
+# including the uncached session gateway; ordinary passes keep their slowest-service cost.
+_DISCOVERY_CONCURRENCY_LIMIT = 4
+
 _DiscoveryKey = tuple[str, str, str | None]
 
 
@@ -64,27 +69,43 @@ class McpDiscoveryCache:
 
     Only successful listings are reused, so an unavailable service is retried by the
     next pass. The session gateway route is never cached because it reports a failed
-    runner-local server as a clean empty listing.
+    runner-local server as a clean empty listing. All discovery requests share a small
+    active-request cap so bursts cannot open unbounded upstream connections.
 
     :param reuse_s: Seconds a successful listing is reused, e.g. ``60.0``.
+    :param max_concurrent: Runner-wide cap on active discovery requests, e.g. ``4``.
     """
 
-    def __init__(self, reuse_s: float = _DISCOVERY_REUSE_S) -> None:
+    def __init__(
+        self,
+        reuse_s: float = _DISCOVERY_REUSE_S,
+        max_concurrent: int = _DISCOVERY_CONCURRENCY_LIMIT,
+    ) -> None:
         self._reuse_s = reuse_s
-        self._listed: dict[_DiscoveryKey, tuple[float, McpSchemasResult]] = {}
+        self._listed: dict[_DiscoveryKey, tuple[float, McpSchemasResult, int]] = {}
+        self._expiry: list[tuple[float, int, _DiscoveryKey]] = []
+        self._sequence = 0
         self._pending: dict[_DiscoveryKey, asyncio.Future[McpSchemasResult]] = {}
         self._waiters: dict[asyncio.Future[McpSchemasResult], int] = {}
+        self._slots = asyncio.Semaphore(max_concurrent)
+
+    async def run(self, list_route: Callable[[], Awaitable[McpSchemasResult]]) -> McpSchemasResult:
+        """Run one discovery request under the shared active-request cap."""
+        async with self._slots:
+            return await list_route()
 
     async def listing(
         self, key: _DiscoveryKey, list_route: Callable[[], Awaitable[McpSchemasResult]]
     ) -> McpSchemasResult:
         """Return a recent listing for *key*, join one in flight, or start *list_route*."""
+        now = monotonic()
+        self._prune_expired(now)
         listed = self._listed.get(key)
-        if listed is not None and monotonic() - listed[0] < self._reuse_s:
+        if listed is not None and now - listed[0] < self._reuse_s:
             return listed[1]
         pending = self._pending.get(key)
         if pending is None:
-            pending = asyncio.ensure_future(list_route())
+            pending = asyncio.ensure_future(self.run(list_route))
             self._pending[key] = pending
             pending.add_done_callback(lambda done, key=key: self._settle(key, done))
         self._waiters[pending] = self._waiters.get(pending, 0) + 1
@@ -118,12 +139,17 @@ class McpDiscoveryCache:
         if result.failures:
             return
         now = monotonic()
-        self._listed = {
-            listed_key: listed
-            for listed_key, listed in self._listed.items()
-            if now - listed[0] < self._reuse_s
-        }
-        self._listed[key] = (now, result)
+        self._prune_expired(now)
+        self._sequence += 1
+        self._listed[key] = (now, result, self._sequence)
+        heapq.heappush(self._expiry, (now + self._reuse_s, self._sequence, key))
+
+    def _prune_expired(self, now: float) -> None:
+        while self._expiry and self._expiry[0][0] <= now:
+            _expires_at, sequence, listed_key = heapq.heappop(self._expiry)
+            entry = self._listed.get(listed_key)
+            if entry is not None and entry[2] == sequence:
+                del self._listed[listed_key]
 
     def forget(self, session_id: str) -> None:
         """Drop a session's listings, including any still in flight, e.g. on delete."""
@@ -292,8 +318,10 @@ class ProxyMcpManager:
 
         async def list_route(service: str | None) -> McpSchemasResult:
             # The session gateway reports runner-local connection failures as a clean listing.
-            if cache is None or service is None:
+            if cache is None:
                 return await self._schemas_at(service)
+            if service is None:
+                return await cache.run(lambda: self._schemas_at(service))
             return await cache.listing(
                 (self._session_id, spec_hash, service),
                 lambda: self._schemas_at(service),
