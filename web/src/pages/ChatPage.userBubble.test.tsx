@@ -39,6 +39,7 @@ const FILE_VIEWER_NOOP = {
   workspaceRoot: null,
   workspaceHome: null,
 };
+const NOOP_EDIT_SENT_MESSAGE = () => {};
 
 function userBubble(text: string, overrides: Partial<Extract<Bubble, { kind: "user" }>> = {}) {
   return {
@@ -1014,7 +1015,19 @@ describe("UserBubble replayed queued delivery", () => {
       ],
       null,
     );
-    renderBubble(queued!);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+          <SessionSharedContext.Provider value={false}>
+            <EditSentMessageContext.Provider value={NOOP_EDIT_SENT_MESSAGE}>
+              <TooltipProvider>
+                <BubbleView bubble={queued!} />
+              </TooltipProvider>
+            </EditSentMessageContext.Provider>
+          </SessionSharedContext.Provider>
+        </FileViewerContext.Provider>
+      </QueryClientProvider>,
+    );
     const indicator = screen.getByTestId("message-still-sending");
     expect(indicator).toHaveTextContent("Queued · Waiting for delivery to the agent");
     expect(indicator.textContent).not.toMatch(/\d{2}:\d{2}/);

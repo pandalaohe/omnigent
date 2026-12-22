@@ -9232,7 +9232,7 @@ describe("chatStore — delivered-but-unacked send", () => {
       "slash command",
       () => useChatStore.getState().sendSlashCommand("grill-me", "review this", "agent_xyz"),
     ],
-  ])("marks a %s as still sending while its POST goes unanswered", async (_kind, sendInput) => {
+  ])("marks a %s as still sending while its POST goes unanswered", async (kind, sendInput) => {
     vi.useFakeTimers();
     onTestFinished(() => {
       vi.useRealTimers();
@@ -9268,8 +9268,9 @@ describe("chatStore — delivered-but-unacked send", () => {
     expect(bubble).toMatchObject({
       pending: true,
       accepted: true,
-      serverPending: true,
+      ...(kind === "message" ? { serverPending: true } : {}),
     });
+    if (kind === "slash command") expect(bubble).not.toHaveProperty("serverPending");
     expect(bubble).not.toHaveProperty("queuedForDelivery");
     expect(bubble).not.toHaveProperty("sendingSinceMs");
     expect(bubble).not.toHaveProperty("awaitingAgent");

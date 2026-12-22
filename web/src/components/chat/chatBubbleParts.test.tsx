@@ -301,6 +301,29 @@ it("shows server acceptance for a posted non-native send without elapsed time or
   expect(screen.queryByTestId("message-awaiting-agent")).toBeNull();
 });
 
+it("keeps a posted standalone skill echo free of the server-received indicator", () => {
+  const [bubble] = buildPendingBubbles(
+    [
+      {
+        tempId: "pending_skill",
+        content: [{ type: "input_text", text: "/team" }],
+        standaloneSkill: true,
+        posted: true,
+      },
+    ],
+    null,
+  );
+  expect(bubble).toMatchObject({ pending: true, accepted: true });
+  expect(bubble).not.toHaveProperty("serverPending");
+  expect(bubble).not.toHaveProperty("queuedForDelivery");
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <BubbleView bubble={bubble!} isLastAssistant={false} sessionId="conv_retry" />
+    </QueryClientProvider>,
+  );
+  expect(screen.queryByTestId("message-still-sending")).toBeNull();
+});
+
 it("names the host reconnect wait in the pending row and resumes the same timer", () => {
   const hostOnline = vi.spyOn(runnerHealth, "useSessionHostOnline").mockReturnValue(false);
   vi.useFakeTimers();

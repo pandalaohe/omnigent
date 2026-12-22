@@ -359,8 +359,12 @@ export function buildPendingBubbles(
     // An input the agent accepted is no longer sending, though a turn may still queue it;
     // every device shows that from the server's flag, not this client's send-time status.
     const sendingSinceMs = p.received ? undefined : (p.nativeSendStartedAtMs ?? p.sendingSinceMs);
-    const queuedForDelivery = !p.received && sendingSinceMs === undefined && p.replayed === true;
+    // A standalone skill echo is cleared by its slash-command receipt, not agent delivery.
+    const standaloneSkill = p.standaloneSkill === true;
+    const queuedForDelivery =
+      !standaloneSkill && !p.received && sendingSinceMs === undefined && p.replayed === true;
     const serverPending = Boolean(
+      !standaloneSkill &&
       !p.received &&
       ((sendingSinceMs !== undefined &&
         (p.posted === true || p.replayed === true || p.sendingSinceMs !== undefined)) ||

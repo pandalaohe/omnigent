@@ -358,6 +358,90 @@ describe("useSessionJournal", () => {
     expect(new Set(positions).size).toBe(positions.length);
   });
 
+  it("aligns relinked fallback pages after a partial shared scan", async () => {
+    const steps = ["s0", "s1", "s2", "s3", "relinkme"];
+    const plan = journalPlan(0, ...steps.map((id): [string] => [id]));
+    const relink = journalEntry(2000, {
+      kind: "status",
+      step: "relinkme",
+      content: { status: "started", linked_sessions: ["manual"] },
+    });
+    const rows: ReturnType<typeof journalEntry>[] = [plan, relink];
+    for (let i = 0; i < 50; i += 1) {
+      rows.push(
+        journalEntry(3001 + i, {
+          kind: "dispatch",
+          step: "relinkme",
+          content: { session_id: `shared-${i}` },
+        }),
+      );
+    }
+    for (let i = 0; i < 600; i += 1) {
+      rows.push(
+        journalEntry(3051 + i, { kind: "dispatch", step: "s0", content: { session_id: "s0" } }),
+      );
+    }
+    for (let i = 0; i < 600; i += 1) {
+      rows.push(
+        journalEntry(3651 + i, { kind: "dispatch", step: "s1", content: { session_id: "s1" } }),
+      );
+    }
+    for (let i = 0; i < 450; i += 1) {
+      rows.push(
+        journalEntry(4251 + i, { kind: "dispatch", step: "s2", content: { session_id: "s2" } }),
+      );
+    }
+    for (let i = 0; i < 80; i += 1) {
+      rows.push(
+        journalEntry(2001 + i, {
+          kind: "dispatch",
+          step: "relinkme",
+          content: { session_id: `above-${i}` },
+        }),
+      );
+    }
+    for (let i = 0; i < 120; i += 1) {
+      rows.push(
+        journalEntry(1999 - i, {
+          kind: "dispatch",
+          step: "relinkme",
+          content: { session_id: `below-${i}` },
+        }),
+      );
+    }
+    rows.sort((a, b) => b.position - a.position);
+    vi.mocked(authenticatedFetch).mockImplementation(async (url) => {
+      const q = new URL(String(url), "http://test").searchParams;
+      const kind = q.get("kind");
+      if (!kind) {
+        return new Response(JSON.stringify(journalPage([journalEntry(10000)], { has_more: true })));
+      }
+      if (kind === "plan") return new Response(JSON.stringify(journalPage([plan])));
+      const step = q.get("step");
+      const cut = rows.find((entry) => entry.id === q.get("after"))?.position ?? Infinity;
+      const limit = Number(q.get("limit"));
+      const matches = rows.filter(
+        (entry) => entry.position < cut && entry.kind === kind && (!step || entry.step === step),
+      );
+      const data = matches.slice(0, limit);
+      return new Response(
+        JSON.stringify(journalPage(data, { has_more: matches.length > data.length })),
+      );
+    });
+    const { result } = renderHook(() => useSessionJournal(SESSION, true), { wrapper });
+    await waitFor(() => expect(result.current.hydrated).toBe(true));
+    const relinked = result.current.entries.filter(
+      (entry) => entry.kind === "dispatch" && entry.step === "relinkme",
+    );
+    expect(relinked).toHaveLength(200);
+    expect(relinked[0]?.position).toBe(1930);
+    expect(
+      requestedQueries()
+        .filter((q) => q.get("kind") === "dispatch" && q.get("step") === "relinkme")
+        .map((q) => q.get("limit")),
+    ).toEqual(["50", "100"]);
+  });
+
   it("frees a fallback lane when a step finishes instead of waiting for a slow sibling", async () => {
     const steps = ["hot", "s1", "s2", "s3", "s4", "s5"];
     const plan = journalPlan(0, ...steps.map((id): [string] => [id]));

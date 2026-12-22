@@ -192,12 +192,13 @@ async function readStepPages(
   let failed = false;
   const readFallback = async ([step, quota]: [string | undefined, number]) => {
     const collected: JournalPage[] = [];
-    // Relinked steps keep their 100-row stop boundary so a crossing page selects
-    // the same history as the original per-step read.
-    const pageLimit = step && relinks?.has(step) ? Number(PAGE_SIZE) : maxPageRows;
+    // Relinked steps align each page to their 100-row stop boundary so a
+    // crossing page selects the same history as the original per-step read.
+    const pageSize = Number(PAGE_SIZE);
     let left = quota;
     let cursor = after;
     for (let n = 0; n < DISPATCH_MAX_PAGES && left > 0; n++) {
+      const pageLimit = step && relinks?.has(step) ? left % pageSize || pageSize : maxPageRows;
       const page = await fetchJournalPage(conversationId, {
         kind,
         ...(step ? { step } : {}),
