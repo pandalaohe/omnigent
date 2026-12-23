@@ -392,6 +392,7 @@ def _report_recovery_claim(
     observed_at: float,
     endpoint: str | None = None,
     model_prefixes: list[str] | None = None,
+    models: list[str] | None = None,
     group_id: str = "grp-cx",
     member_id: str = "m-ok",
     percent_used: float = 10.0,
@@ -448,6 +449,8 @@ def _report_recovery_claim(
         claim["endpoint"] = endpoint
     if model_prefixes is not None:
         claim["model_prefixes"] = model_prefixes
+    if models is not None:
+        claim["models"] = models
     service.report_account(
         owner,
         group_id,
@@ -678,6 +681,7 @@ def _make_four_prefix_dispatch_env(
     host_routes: dict[str, object],
     tiers: list[list[dict[str, object]]],
     now_ref: list[float],
+    route_pools: dict[str, str] | None = None,
 ):
     from omnigent.server.session_choice import ChoiceRequest, SessionChoice
 
@@ -686,7 +690,7 @@ def _make_four_prefix_dispatch_env(
         db_uri,
         mode="mapped",
         host_routes=host_routes,
-        route_pools=_DEFAULT_ROUTE_POOLS,
+        route_pools=_DEFAULT_ROUTE_POOLS if route_pools is None else route_pools,
     )
     raw = base_settings.model_dump(mode="json", by_alias=True, exclude_none=True)
     raw["hosts"][host]["work"] = tiers
@@ -1266,6 +1270,994 @@ async def test_repro_shared_endpoint_single_prefix_keeps_peers_blocked(
         ):
             raise AssertionError("unrecovered route-b must remain blocked after route-a clears")
     assert post_b.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_shared_endpoint_model_scoped_claim_does_not_clear_peers(
+    db_uri, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exact endpoint plus models must remain model-scoped even with empty model_prefixes."""
+    import json
+
+    from omnigent.server.session_choice import ChoiceRequest
+    from omnigent.server.session_choice_runtime import admit_create, with_resolved_quotas
+    from omnigent.usage.routes import endpoint_id
+
+    owner, host, agent = "owner@example.test", "a" * 32, "codex-native"
+    t0 = 1_800_000_000.0
+    now_ref = [t0 + 30]
+    launch_ep = endpoint_id(_LAUNCH_ZONE)
+    assert launch_ep
+    hello_routes = _decode_codex_host_hello(
+        {
+            "openai_base_url": _USER_ZONE,
+            "model_providers": {p: {"base_url": _LAUNCH_ZONE} for p in _DEFAULT_ROUTE_POOLS},
+        }
+    )
+    model_names = {
+        "route-a": "alpha",
+        "route-b": "beta",
+        "krill": "gamma",
+        "cxrouter": "delta",
+    }
+    tiers = [
+        [{"links": [{"agent": agent, "model": f"{prefix}/{model_names[prefix]}"}]}]
+        for prefix in _DEFAULT_ROUTE_POOLS
+    ]
+    app, service, store, convs, _prefs, settings, routes_map, _batches = (
+        _make_four_prefix_dispatch_env(
+            db_uri, monkeypatch, host_routes=hello_routes, tiers=tiers, now_ref=now_ref
+        )
+    )
+    shared_route = provider_route(
+        host,
+        agent,
+        "route-a/alpha",
+        route_pools=settings.codex_route_pools,
+        product="codex",
+        host_routes=routes_map,
+    )
+    assert shared_route == json.dumps([host, agent, launch_ep])
+    holds = state_for(app).route_holds
+    assert holds.record(
+        owner,
+        RouteHold(route=shared_route, state="limited", code="relay_limit", observed_at=t0),
+        store,
+    )
+    _report_recovery_claim(
+        service,
+        owner,
+        host,
+        observed_at=t0 + 20,
+        endpoint=launch_ep,
+        model_prefixes=[],
+        models=["alpha"],
+        group_id="grp-pool-a",
+        member_id="m-pool-a",
+        pool="pool-a",
+    )
+    clean_req = ChoiceRequest(
+        owner,
+        host,
+        products={agent: "codex"},
+        harnesses={agent: "codex-native"},
+        host_routes=routes_map,
+    )
+    resolved = with_resolved_quotas(
+        app,
+        settings,
+        clean_req,
+        {},
+        now_ref[0],
+        work_type="work",
+        check_recoverable_holds=True,
+    )
+    res_a = resolved.quota_resolutions[(agent, "route-a/alpha")]
+    assert res_a.matched_claim and res_a.hold_state == "active"
+    assert set(resolved.recoverable_route_holds) == {
+        (agent, "route-a/alpha", "pool-a", shared_route)
+    }
+    assert resolved.recoverable_endpoint_wide == frozenset()
+    matrix = {
+        (agent, f"{prefix}/{model_names[prefix]}", pool, shared_route)
+        for prefix, pool in _DEFAULT_ROUTE_POOLS.items()
+    }
+    assert not (resolved.recoverable_endpoint_wide & matrix)
+
+    caller = convs.create_conversation(host_id=host, workspace="/opt/work/project")
+    async with admit_create(
+        app,
+        _dispatch_create_body(
+            parent_session_id=caller.id,
+            agent_id=agent,
+            model_override="route-a/alpha",
+            choice_reason="probe",
+        ),
+        caller,
+        owner,
+    ) as chosen_a:
+        assert chosen_a is not None and chosen_a.body.model_override == "route-a/alpha"
+    after_a = _fresh_holds(owner, store, now_ref[0])
+    assert after_a.get(owner, shared_route).blocks(now_ref[0])
+    with pytest.raises(HTTPException) as exc_b:
+        async with admit_create(
+            app,
+            _dispatch_create_body(
+                parent_session_id=caller.id,
+                agent_id=agent,
+                model_override="route-b/beta",
+                choice_reason="probe",
+            ),
+            caller,
+            owner,
+        ):
+            raise AssertionError("route-b must stay blocked after model-scoped route-a admission")
+    assert exc_b.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_shared_endpoint_same_prefix_different_models_stay_isolated(
+    db_uri, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A model-scoped claim must not clear another model sharing the same route prefix."""
+    import json
+
+    from omnigent.server.session_choice import ChoiceRequest
+    from omnigent.server.session_choice_runtime import admit_create, with_resolved_quotas
+    from omnigent.usage.routes import endpoint_id
+
+    owner, host, agent = "owner@example.test", "a" * 32, "codex-native"
+    t0 = 1_800_000_000.0
+    now_ref = [t0 + 30]
+    launch_ep = endpoint_id(_LAUNCH_ZONE)
+    assert launch_ep
+    hello_routes = _decode_codex_host_hello(
+        {
+            "openai_base_url": _USER_ZONE,
+            "model_providers": {"route-a": {"base_url": _LAUNCH_ZONE}},
+        }
+    )
+    tiers = [
+        [{"links": [{"agent": agent, "model": "route-a/model-one"}]}],
+        [{"links": [{"agent": agent, "model": "route-a/model-two"}]}],
+    ]
+    app, service, store, convs, _prefs, settings, routes_map, _batches = (
+        _make_four_prefix_dispatch_env(
+            db_uri,
+            monkeypatch,
+            host_routes=hello_routes,
+            tiers=tiers,
+            now_ref=now_ref,
+            route_pools={"route-a": "pool-a"},
+        )
+    )
+    shared_route = provider_route(
+        host,
+        agent,
+        "route-a/model-one",
+        route_pools=settings.codex_route_pools,
+        product="codex",
+        host_routes=routes_map,
+    )
+    assert shared_route == json.dumps([host, agent, launch_ep])
+    holds = state_for(app).route_holds
+    assert holds.record(
+        owner,
+        RouteHold(route=shared_route, state="limited", code="relay_limit", observed_at=t0),
+        store,
+    )
+    _report_recovery_claim(
+        service,
+        owner,
+        host,
+        observed_at=t0 + 20,
+        endpoint=launch_ep,
+        model_prefixes=[],
+        models=["model-one"],
+        group_id="grp-pool-a",
+        member_id="m-pool-a",
+        pool="pool-a",
+    )
+    clean_req = ChoiceRequest(
+        owner,
+        host,
+        products={agent: "codex"},
+        harnesses={agent: "codex-native"},
+        host_routes=routes_map,
+    )
+    resolved = with_resolved_quotas(
+        app,
+        settings,
+        clean_req,
+        {},
+        now_ref[0],
+        work_type="work",
+        check_recoverable_holds=True,
+    )
+    assert (agent, "route-a/model-one") in resolved.quota_resolutions
+    assert (agent, "route-a/model-two") in resolved.quota_resolutions
+    res_one = resolved.quota_resolutions[(agent, "route-a/model-one")]
+    res_two = resolved.quota_resolutions[(agent, "route-a/model-two")]
+    assert res_one.matched_claim and res_one.hold_state == "active"
+    assert not res_two.matched_claim and res_two.hold_state == "active"
+    assert set(resolved.recoverable_route_holds) == {
+        (agent, "route-a/model-one", "pool-a", shared_route)
+    }
+    assert resolved.recoverable_endpoint_wide == frozenset()
+
+    caller = convs.create_conversation(host_id=host, workspace="/opt/work/project")
+    async with admit_create(
+        app,
+        _dispatch_create_body(
+            parent_session_id=caller.id,
+            agent_id=agent,
+            model_override="route-a/model-one",
+            choice_reason="probe",
+        ),
+        caller,
+        owner,
+    ) as chosen_one:
+        assert chosen_one is not None and chosen_one.body.model_override == "route-a/model-one"
+    after_one = _fresh_holds(owner, store, now_ref[0])
+    assert after_one.get(owner, shared_route).blocks(now_ref[0])
+    with pytest.raises(HTTPException) as exc_two:
+        async with admit_create(
+            app,
+            _dispatch_create_body(
+                parent_session_id=caller.id,
+                agent_id=agent,
+                model_override="route-a/model-two",
+                choice_reason="probe",
+            ),
+            caller,
+            owner,
+        ):
+            raise AssertionError("route-a/model-two must stay blocked after model-one admission")
+    assert exc_two.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_shared_endpoint_full_prefix_coverage_clears_with_oldest_evidence(
+    db_uri, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Full prefix coverage newer than the hold clears the route at oldest evidence."""
+    import json
+
+    from omnigent.server.session_choice import ChoiceRequest
+    from omnigent.server.session_choice_runtime import admit_create, with_resolved_quotas
+    from omnigent.usage.routes import endpoint_id
+
+    owner, host, agent = "owner@example.test", "a" * 32, "codex-native"
+    t0 = 1_800_000_000.0
+    now_ref = [t0 + 30]
+    launch_ep = endpoint_id(_LAUNCH_ZONE)
+    assert launch_ep
+    hello_routes = _decode_codex_host_hello(
+        {
+            "openai_base_url": _USER_ZONE,
+            "model_providers": {p: {"base_url": _LAUNCH_ZONE} for p in _DEFAULT_ROUTE_POOLS},
+        }
+    )
+    tiers = [
+        [{"links": [{"agent": agent, "model": f"{prefix}/example-model"}]}]
+        for prefix in _DEFAULT_ROUTE_POOLS
+    ]
+    app, service, store, convs, _prefs, settings, routes_map, _batches = (
+        _make_four_prefix_dispatch_env(
+            db_uri, monkeypatch, host_routes=hello_routes, tiers=tiers, now_ref=now_ref
+        )
+    )
+    shared_route = provider_route(
+        host,
+        agent,
+        "route-a/example-model",
+        route_pools=settings.codex_route_pools,
+        product="codex",
+        host_routes=routes_map,
+    )
+    assert shared_route == json.dumps([host, agent, launch_ep])
+    holds = state_for(app).route_holds
+    assert holds.record(
+        owner,
+        RouteHold(route=shared_route, state="limited", code="relay_limit", observed_at=t0),
+        store,
+    )
+    observed = {
+        "route-a": t0 + 22,
+        "route-b": t0 + 20,
+        "krill": t0 + 23,
+        "cxrouter": t0 + 24,
+    }
+    for prefix, pool in _DEFAULT_ROUTE_POOLS.items():
+        _report_recovery_claim(
+            service,
+            owner,
+            host,
+            observed_at=observed[prefix],
+            endpoint=launch_ep,
+            model_prefixes=[prefix],
+            group_id=f"grp-{pool}",
+            member_id=f"m-{pool}",
+            pool=pool,
+        )
+    clean_req = ChoiceRequest(
+        owner,
+        host,
+        products={agent: "codex"},
+        harnesses={agent: "codex-native"},
+        host_routes=routes_map,
+    )
+    resolved = with_resolved_quotas(
+        app,
+        settings,
+        clean_req,
+        {},
+        now_ref[0],
+        work_type="work",
+        check_recoverable_holds=True,
+    )
+    expected_keys = {
+        (agent, f"{prefix}/example-model", pool, shared_route)
+        for prefix, pool in _DEFAULT_ROUTE_POOLS.items()
+    }
+    assert set(resolved.recoverable_route_holds) == expected_keys
+    assert resolved.recoverable_endpoint_wide == frozenset()
+
+    caller = convs.create_conversation(host_id=host, workspace="/opt/work/project")
+    async with admit_create(
+        app, _dispatch_create_body(parent_session_id=caller.id), caller, owner
+    ) as chosen:
+        assert chosen is not None and chosen.body.model_override == "route-a/example-model"
+    cleared = _fresh_holds(owner, store, now_ref[0]).get(owner, shared_route)
+    assert not cleared.blocks(now_ref[0])
+    assert cleared.status(now_ref[0]) == "usable"
+    assert cleared.last_success_at == observed["route-b"]
+
+
+@pytest.mark.asyncio
+async def test_shared_endpoint_stale_peer_evidence_does_not_clear_newer_replica_denial(
+    db_uri, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A peer claim older than a replica denial keeps the hold after fresh route-a admission."""
+    import json
+
+    from omnigent.server.session_choice import ChoiceRequest
+    from omnigent.server.session_choice_runtime import admit_create, with_resolved_quotas
+    from omnigent.usage.route_holds import RouteHolds
+    from omnigent.usage.routes import endpoint_id
+
+    owner, host, agent = "owner@example.test", "a" * 32, "codex-native"
+    t0 = 1_800_000_000.0
+    now_ref = [t0 + 30]
+    launch_ep = endpoint_id(_LAUNCH_ZONE)
+    assert launch_ep
+    hello_routes = _decode_codex_host_hello(
+        {
+            "openai_base_url": _USER_ZONE,
+            "model_providers": {p: {"base_url": _LAUNCH_ZONE} for p in _DEFAULT_ROUTE_POOLS},
+        }
+    )
+    tiers = [
+        [{"links": [{"agent": agent, "model": f"{prefix}/example-model"}]}]
+        for prefix in _DEFAULT_ROUTE_POOLS
+    ]
+    app, service, store, convs, _prefs, settings, routes_map, _batches = (
+        _make_four_prefix_dispatch_env(
+            db_uri, monkeypatch, host_routes=hello_routes, tiers=tiers, now_ref=now_ref
+        )
+    )
+    shared_route = provider_route(
+        host,
+        agent,
+        "route-a/example-model",
+        route_pools=settings.codex_route_pools,
+        product="codex",
+        host_routes=routes_map,
+    )
+    assert shared_route == json.dumps([host, agent, launch_ep])
+    holds = state_for(app).route_holds
+    assert holds.record(
+        owner,
+        RouteHold(route=shared_route, state="limited", code="relay_limit", observed_at=t0),
+        store,
+    )
+    observed = {
+        "route-a": t0 + 20,
+        "route-b": t0 + 10,
+        "krill": t0 + 20,
+        "cxrouter": t0 + 20,
+    }
+    for prefix, pool in _DEFAULT_ROUTE_POOLS.items():
+        _report_recovery_claim(
+            service,
+            owner,
+            host,
+            observed_at=observed[prefix],
+            endpoint=launch_ep,
+            model_prefixes=[prefix],
+            group_id=f"grp-{pool}",
+            member_id=f"m-{pool}",
+            pool=pool,
+        )
+    denial_at = t0 + 15
+    clean_req = ChoiceRequest(
+        owner,
+        host,
+        products={agent: "codex"},
+        harnesses={agent: "codex-native"},
+        host_routes=routes_map,
+    )
+    stale = with_resolved_quotas(
+        app,
+        settings,
+        clean_req,
+        {},
+        now_ref[0],
+        work_type="work",
+        check_recoverable_holds=True,
+    )
+    assert set(stale.recoverable_route_holds) == {
+        (agent, f"{prefix}/example-model", pool, shared_route)
+        for prefix, pool in _DEFAULT_ROUTE_POOLS.items()
+    }
+    orig_admit = holds.admit_routes
+    inserted = False
+
+    def insert_newer_replica_denial(*args, **kwargs):
+        nonlocal inserted
+        if not inserted:
+            inserted = True
+            assert RouteHolds().record(
+                owner,
+                RouteHold(
+                    route=shared_route,
+                    state="limited",
+                    code="relay_limit",
+                    observed_at=denial_at,
+                ),
+                store,
+            )
+        return orig_admit(*args, **kwargs)
+
+    monkeypatch.setattr(holds, "admit_routes", insert_newer_replica_denial)
+    caller = convs.create_conversation(host_id=host, workspace="/opt/work/project")
+    async with admit_create(
+        app, _dispatch_create_body(parent_session_id=caller.id), caller, owner
+    ) as chosen:
+        assert chosen is not None and chosen.body.model_override == "route-a/example-model"
+    durable = _fresh_holds(owner, store, now_ref[0]).get(owner, shared_route)
+    assert durable.blocks(now_ref[0])
+    assert durable.state == "limited" and durable.code == "relay_limit"
+    assert durable.observed_at == denial_at
+    with pytest.raises(HTTPException) as exc_b:
+        async with admit_create(
+            app,
+            _dispatch_create_body(
+                parent_session_id=caller.id,
+                agent_id=agent,
+                model_override="route-b/example-model",
+                choice_reason="probe",
+            ),
+            caller,
+            owner,
+        ):
+            raise AssertionError(
+                "stale route-b evidence must not admit after newer replica denial"
+            )
+    assert exc_b.value.status_code == 409
+    durable_after = _fresh_holds(owner, store, now_ref[0]).get(owner, shared_route)
+    assert durable_after.blocks(now_ref[0]) and durable_after.observed_at == denial_at
+
+
+@pytest.mark.asyncio
+async def test_shared_endpoint_genuine_endpoint_wide_clears_and_stops_remain(
+    db_uri, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unrestricted exact-endpoint claim may clear all prefixes; a manual stop may not."""
+    import json
+
+    from omnigent.server.session_choice import ChoiceRequest
+    from omnigent.server.session_choice_runtime import admit_create, with_resolved_quotas
+    from omnigent.usage.routes import endpoint_id
+
+    owner, host, agent = "owner@example.test", "a" * 32, "codex-native"
+    t0 = 1_800_000_000.0
+    now_ref = [t0 + 30]
+    launch_ep = endpoint_id(_LAUNCH_ZONE)
+    assert launch_ep
+    hello_routes = _decode_codex_host_hello(
+        {
+            "openai_base_url": _USER_ZONE,
+            "model_providers": {p: {"base_url": _LAUNCH_ZONE} for p in _DEFAULT_ROUTE_POOLS},
+        }
+    )
+    tiers = [
+        [{"links": [{"agent": agent, "model": f"{prefix}/example-model"}]}]
+        for prefix in _DEFAULT_ROUTE_POOLS
+    ]
+    same_pool = dict.fromkeys(_DEFAULT_ROUTE_POOLS, "pool-a")
+    app, service, store, convs, _prefs, settings, routes_map, _batches = (
+        _make_four_prefix_dispatch_env(
+            db_uri,
+            monkeypatch,
+            host_routes=hello_routes,
+            tiers=tiers,
+            now_ref=now_ref,
+            route_pools=same_pool,
+        )
+    )
+    shared_route = provider_route(
+        host,
+        agent,
+        "route-a/example-model",
+        route_pools=settings.codex_route_pools,
+        product="codex",
+        host_routes=routes_map,
+    )
+    assert shared_route == json.dumps([host, agent, launch_ep])
+    holds = state_for(app).route_holds
+    assert holds.record(
+        owner,
+        RouteHold(route=shared_route, state="limited", code="relay_limit", observed_at=t0),
+        store,
+    )
+    _report_recovery_claim(
+        service,
+        owner,
+        host,
+        observed_at=t0 + 20,
+        endpoint=launch_ep,
+        model_prefixes=[],
+        models=[],
+        group_id="grp-pool-a",
+        member_id="m-pool-a",
+        pool="pool-a",
+    )
+    clean_req = ChoiceRequest(
+        owner,
+        host,
+        products={agent: "codex"},
+        harnesses={agent: "codex-native"},
+        host_routes=routes_map,
+    )
+    resolved = with_resolved_quotas(
+        app,
+        settings,
+        clean_req,
+        {},
+        now_ref[0],
+        work_type="work",
+        check_recoverable_holds=True,
+    )
+    expected_keys = {
+        (agent, f"{prefix}/example-model", "pool-a", shared_route)
+        for prefix in _DEFAULT_ROUTE_POOLS
+    }
+    assert resolved.recoverable_endpoint_wide == frozenset(expected_keys)
+    assert set(resolved.recoverable_route_holds) == expected_keys
+
+    caller = convs.create_conversation(host_id=host, workspace="/opt/work/project")
+    async with admit_create(
+        app,
+        _dispatch_create_body(
+            parent_session_id=caller.id,
+            agent_id=agent,
+            model_override="route-a/example-model",
+            choice_reason="probe",
+        ),
+        caller,
+        owner,
+    ) as chosen_a:
+        assert chosen_a is not None and chosen_a.body.model_override == "route-a/example-model"
+    cleared = _fresh_holds(owner, store, now_ref[0]).get(owner, shared_route)
+    assert not cleared.blocks(now_ref[0])
+    assert cleared.status(now_ref[0]) == "usable"
+    assert cleared.last_success_at == t0 + 20
+    async with admit_create(
+        app,
+        _dispatch_create_body(
+            parent_session_id=caller.id,
+            agent_id=agent,
+            model_override="route-b/example-model",
+            choice_reason="probe",
+        ),
+        caller,
+        owner,
+    ) as chosen_b:
+        assert chosen_b is not None and chosen_b.body.model_override == "route-b/example-model"
+
+    assert holds.record(
+        owner,
+        RouteHold(
+            route=shared_route,
+            state="stopped",
+            code="billing_disabled",
+            observed_at=t0 + 30,
+        ),
+        store,
+    )
+    with pytest.raises(HTTPException) as stopped_exc:
+        async with admit_create(
+            app,
+            _dispatch_create_body(
+                parent_session_id=caller.id,
+                agent_id=agent,
+                model_override="route-a/example-model",
+                choice_reason="probe",
+            ),
+            caller,
+            owner,
+        ):
+            raise AssertionError("endpoint-wide recovery must not clear a manual route stop")
+    assert stopped_exc.value.status_code == 409
+    stopped = _fresh_holds(owner, store, now_ref[0]).get(owner, shared_route)
+    assert stopped.blocks(now_ref[0]) and stopped.state == "stopped"
+
+
+@pytest.mark.asyncio
+async def test_shared_endpoint_model_scoped_prefix_blocks_full_coverage_clear(
+    db_uri, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Model-scoped evidence on one prefix must not complete shared-endpoint coverage."""
+    import json
+
+    from omnigent.server.session_choice import ChoiceRequest
+    from omnigent.server.session_choice_runtime import admit_create, with_resolved_quotas
+    from omnigent.usage.routes import endpoint_id
+
+    owner, host, agent = "owner@example.test", "a" * 32, "codex-native"
+    t0 = 1_800_000_000.0
+    now_ref = [t0 + 30]
+    launch_ep = endpoint_id(_LAUNCH_ZONE)
+    assert launch_ep
+    hello_routes = _decode_codex_host_hello(
+        {
+            "openai_base_url": _USER_ZONE,
+            "model_providers": {p: {"base_url": _LAUNCH_ZONE} for p in _DEFAULT_ROUTE_POOLS},
+        }
+    )
+    model_names = {
+        "route-a": "alpha",
+        "route-b": "beta",
+        "krill": "gamma",
+        "cxrouter": "delta",
+    }
+    tiers = [
+        [{"links": [{"agent": agent, "model": f"{prefix}/{model_names[prefix]}"}]}]
+        for prefix in _DEFAULT_ROUTE_POOLS
+    ]
+    app, service, store, convs, _prefs, settings, routes_map, _batches = (
+        _make_four_prefix_dispatch_env(
+            db_uri, monkeypatch, host_routes=hello_routes, tiers=tiers, now_ref=now_ref
+        )
+    )
+    shared_route = provider_route(
+        host,
+        agent,
+        "route-a/alpha",
+        route_pools=settings.codex_route_pools,
+        product="codex",
+        host_routes=routes_map,
+    )
+    assert shared_route == json.dumps([host, agent, launch_ep])
+    holds = state_for(app).route_holds
+    assert holds.record(
+        owner,
+        RouteHold(route=shared_route, state="limited", code="relay_limit", observed_at=t0),
+        store,
+    )
+    _report_recovery_claim(
+        service,
+        owner,
+        host,
+        observed_at=t0 + 20,
+        endpoint=launch_ep,
+        model_prefixes=[],
+        models=["alpha"],
+        group_id="grp-pool-a",
+        member_id="m-pool-a",
+        pool="pool-a",
+    )
+    for prefix, pool in _DEFAULT_ROUTE_POOLS.items():
+        if prefix == "route-a":
+            continue
+        _report_recovery_claim(
+            service,
+            owner,
+            host,
+            observed_at=t0 + 20,
+            endpoint=launch_ep,
+            model_prefixes=[prefix],
+            group_id=f"grp-{pool}",
+            member_id=f"m-{pool}",
+            pool=pool,
+        )
+    clean_req = ChoiceRequest(
+        owner,
+        host,
+        products={agent: "codex"},
+        harnesses={agent: "codex-native"},
+        host_routes=routes_map,
+    )
+    resolved = with_resolved_quotas(
+        app,
+        settings,
+        clean_req,
+        {},
+        now_ref[0],
+        work_type="work",
+        check_recoverable_holds=True,
+    )
+    expected_keys = {
+        (agent, f"{prefix}/{model_names[prefix]}", pool, shared_route)
+        for prefix, pool in _DEFAULT_ROUTE_POOLS.items()
+    }
+    assert set(resolved.recoverable_route_holds) == expected_keys
+    assert resolved.recoverable_endpoint_wide == frozenset()
+
+    caller = convs.create_conversation(host_id=host, workspace="/opt/work/project")
+    async with admit_create(
+        app, _dispatch_create_body(parent_session_id=caller.id), caller, owner
+    ) as chosen:
+        assert chosen is not None and chosen.body.model_override == "route-a/alpha"
+    durable = _fresh_holds(owner, store, now_ref[0]).get(owner, shared_route)
+    assert durable.blocks(now_ref[0])
+    with pytest.raises(HTTPException) as exc_unlisted:
+        async with admit_create(
+            app,
+            _dispatch_create_body(
+                parent_session_id=caller.id,
+                agent_id=agent,
+                model_override="route-a/model-two",
+                choice_reason="probe",
+            ),
+            caller,
+            owner,
+        ):
+            raise AssertionError(
+                "unlisted route-a model must stay blocked after model-scoped clear"
+            )
+    assert exc_unlisted.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_ordinary_model_scoped_recovery_does_not_clear_route_hold(
+    db_uri, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ordinary reconcile must not durably clear a pool route on model-scoped evidence."""
+    import json
+
+    from omnigent.server.session_choice import CHOICE_LABEL
+    from omnigent.server.session_choice_runtime import admit_ordinary_route
+
+    owner, host, agent = "owner@example.test", "a" * 32, "codex-native"
+    t0 = 1_800_000_000.0
+    model = "cxrouter/model"
+    app, service, store, _convs, _prefs, settings, routes_map = _make_recovery_env(
+        db_uri, mode="meter"
+    )
+    route = provider_route(
+        host,
+        agent,
+        model,
+        route_pools=settings.codex_route_pools,
+        product="codex",
+        host_routes=routes_map,
+    )
+    state = state_for(app)
+    assert state.route_holds.record(
+        owner,
+        RouteHold(
+            route=route,
+            state="limited",
+            until=t0 + 600,
+            code="relay_limit",
+            observed_at=t0,
+        ),
+        store,
+    )
+    _report_recovery_claim(
+        service,
+        owner,
+        host,
+        observed_at=t0 + 10,
+        model_prefixes=["cxrouter"],
+        models=["model"],
+        group_id="grp-pool-a",
+        member_id="m-pool-a",
+        pool="pool-a",
+    )
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: t0 + 15)
+    monkeypatch.setattr(
+        "omnigent.server.session_collab.collab_owner_for", lambda *_a, **_kw: owner
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.choice_settings", lambda _a, _o: settings
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.read_provider_groups", lambda *_a, **_kw: {}
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.session_identity",
+        lambda _a, s, *_args, **_kw: RunningIdentity(s.id, agent, host, model, product="codex"),
+    )
+    sess = Conversation(
+        id="conv_model_scoped_resume",
+        root_conversation_id="conv_model_scoped_resume",
+        created_at=0,
+        updated_at=0,
+        agent_id=agent,
+        host_id=host,
+        model_override=model,
+        runner_id="runner-example",
+        labels={CHOICE_LABEL: json.dumps({"pool": "pool-a"})},
+    )
+    await admit_ordinary_route(app, sess, host)
+    assert state.route_holds.get(owner, route).blocks(t0 + 15)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["ordinary", "launched"])
+@pytest.mark.parametrize("denial", ["limited", "stopped"])
+async def test_ordinary_and_launched_race_replica_newer_denial(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, path: str, denial: str
+) -> None:
+    """Newer durable replica denials block prefix-scoped ordinary/launched bypass transactions."""
+    import json
+
+    from omnigent.server.session_choice import CHOICE_LABEL
+    from omnigent.server.session_choice_runtime import (
+        admit_launched_endpoint,
+        admit_ordinary_route,
+    )
+    from omnigent.usage.route_holds import RouteHolds
+
+    owner, host, agent = "owner@example.test", "a" * 32, "codex-native"
+    t0 = 1_800_000_000.0
+    now = t0 + 30
+    denial_state = "stopped" if denial == "stopped" else "limited"
+    denial_code = "billing_disabled" if denial == "stopped" else "relay_limit"
+    db_uri = f"sqlite:///{tmp_path / f'race-{path}-{denial}.db'}"
+
+    if path == "ordinary":
+        from omnigent.usage.routes import endpoint_id
+
+        now_ref = [now]
+        launch_ep = endpoint_id(_LAUNCH_ZONE)
+        assert launch_ep
+        hello_routes = _decode_codex_host_hello(
+            {
+                "openai_base_url": _USER_ZONE,
+                "model_providers": {p: {"base_url": _LAUNCH_ZONE} for p in _DEFAULT_ROUTE_POOLS},
+            }
+        )
+        tiers = [
+            [{"links": [{"agent": agent, "model": f"{prefix}/example-model"}]}]
+            for prefix in _DEFAULT_ROUTE_POOLS
+        ]
+        app, service, store, _convs, _prefs, settings, routes_map, _batches = (
+            _make_four_prefix_dispatch_env(
+                db_uri, monkeypatch, host_routes=hello_routes, tiers=tiers, now_ref=now_ref
+            )
+        )
+        target_route = provider_route(
+            host,
+            agent,
+            "route-a/example-model",
+            route_pools=settings.codex_route_pools,
+            product="codex",
+            host_routes=routes_map,
+        )
+        assert target_route == json.dumps([host, agent, launch_ep])
+        _report_recovery_claim(
+            service,
+            owner,
+            host,
+            observed_at=t0 + 20,
+            endpoint=launch_ep,
+            model_prefixes=["route-a"],
+            group_id="grp-pool-a",
+            member_id="m-pool-a",
+            pool="pool-a",
+        )
+        holds = state_for(app).route_holds
+        assert holds.record(
+            owner,
+            RouteHold(route=target_route, state="limited", code="relay_limit", observed_at=t0),
+            store,
+        )
+        session = Conversation(
+            id=f"conv-ordinary-{denial}",
+            root_conversation_id=f"conv-ordinary-{denial}",
+            created_at=0,
+            updated_at=0,
+            agent_id=agent,
+            host_id=host,
+            model_override="route-a/example-model",
+            labels={CHOICE_LABEL: json.dumps({"pool": "pool-a"})},
+        )
+
+        async def admit():
+            await admit_ordinary_route(app, session, host)
+    else:
+        app, service, store, _convs, _prefs, settings, _routes = _make_recovery_env(
+            db_uri, mode="meter"
+        )
+        ep = "ep-222222222222"
+        target_route = json.dumps([host, agent, ep])
+        model = "cxrouter/model"
+        monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: now)
+        monkeypatch.setattr(
+            "omnigent.server.session_collab.collab_owner_for", lambda *_a, **_kw: owner
+        )
+        monkeypatch.setattr(
+            "omnigent.server.session_choice_runtime.choice_settings",
+            lambda _a, _o, s=settings: s,
+        )
+        monkeypatch.setattr(
+            "omnigent.server.session_choice_runtime.read_provider_groups", lambda *_a, **_kw: {}
+        )
+        monkeypatch.setattr(
+            "omnigent.server.session_choice_runtime.session_identity",
+            lambda _a, s, *_args, **_kw: RunningIdentity(
+                s.id, agent, host, model, product="codex"
+            ),
+        )
+        _report_recovery_claim(
+            service,
+            owner,
+            host,
+            observed_at=t0 + 20,
+            endpoint=ep,
+            model_prefixes=["cxrouter"],
+            group_id="grp-pool-a",
+            member_id="m-pool-a",
+            pool="pool-a",
+        )
+        holds = state_for(app).route_holds
+        assert holds.record(
+            owner,
+            RouteHold(route=target_route, state="limited", code="relay_limit", observed_at=t0),
+            store,
+        )
+        session = Conversation(
+            id=f"conv-launched-{denial}",
+            root_conversation_id=f"conv-launched-{denial}",
+            created_at=0,
+            updated_at=0,
+            agent_id=agent,
+            host_id=host,
+            model_override=model,
+            runner_id="runner-example",
+            labels={CHOICE_LABEL: json.dumps({"pool": "pool-a"})},
+        )
+
+        async def admit():
+            await admit_launched_endpoint(app, session, ep)
+
+    orig_admit = holds.admit_routes
+
+    def race_newer_denial(*args, **kwargs):
+        assert RouteHolds().record(
+            owner,
+            RouteHold(
+                route=target_route,
+                state=denial_state,
+                code=denial_code,
+                observed_at=t0 + 25,
+            ),
+            store,
+        )
+        return orig_admit(*args, **kwargs)
+
+    monkeypatch.setattr(holds, "admit_routes", race_newer_denial)
+    with pytest.raises(HTTPException) as exc:
+        await admit()
+    assert exc.value.status_code == 409
+    durable = _fresh_holds(owner, store, now).get(owner, target_route)
+    assert durable.blocks(now)
+    assert durable.state == denial_state and durable.code == denial_code
+    assert durable.observed_at == t0 + 25
 
 
 @pytest.mark.asyncio

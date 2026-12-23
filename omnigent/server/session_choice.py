@@ -1398,6 +1398,7 @@ class ChoiceRequest:
         default_factory=dict
     )
     recoverable_endpoint_wide: frozenset[tuple[str, str | None, str, str]] = frozenset()
+    recoverable_model_scoped: frozenset[tuple[str, str | None, str, str]] = frozenset()
     check_running: bool = True
     discussion_seat: bool = False
 

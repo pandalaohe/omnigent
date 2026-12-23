@@ -74,6 +74,7 @@ def _plan_route_admission(
     recoverable: Mapping[str, float],
     *,
     clear_recoverable: bool = True,
+    clear_evidence: Mapping[str, float] | None = None,
 ) -> tuple[Literal["ok", "write", "blocked"], RouteHold | None]:
     if existing is None or not existing.active(now):
         return "ok", None
@@ -96,6 +97,24 @@ def _plan_route_admission(
             return "blocked", None
         if not clear_recoverable:
             return "ok", None
+        clear_at = evidence_at if clear_evidence is None else clear_evidence.get(route)
+        if clear_at is None:
+            return "ok", None
+        if clear_at != evidence_at:
+            clear_merged = RouteHolds._merge_hold(
+                existing,
+                RouteHold(
+                    route=route,
+                    state=None,
+                    observed_at=clear_at,
+                    last_success_at=clear_at,
+                ),
+                require_state="limited",
+                require_code="relay_limit",
+            )
+            if clear_merged is None:
+                return "ok", None
+            return "write", clear_merged
         return "write", merged
     return "write", existing.model_copy(update={"probe_after": now + ROUTE_PROBE_INTERVAL})
 
@@ -357,6 +376,7 @@ class RouteHolds:
         *,
         recoverable: Mapping[str, float] | None = None,
         clear_recoverable: bool = True,
+        clear_evidence: Mapping[str, float] | None = None,
     ) -> bool:
         """Read-only check confirming every route is clear, due for probe, or recoverable."""
         unique_routes = list(dict.fromkeys(routes))
@@ -373,6 +393,7 @@ class RouteHolds:
                         now,
                         recovery_map,
                         clear_recoverable=clear_recoverable,
+                        clear_evidence=clear_evidence,
                     )[0]
                     != "blocked"
                     for route in unique_routes
@@ -418,6 +439,7 @@ class RouteHolds:
                 now,
                 recovery_map,
                 clear_recoverable=clear_recoverable,
+                clear_evidence=clear_evidence,
             )[0]
             != "blocked"
             for route in unique_routes
@@ -433,6 +455,7 @@ class RouteHolds:
         recoverable: Mapping[str, float] | None = None,
         cancel_event: threading.Event | None = None,
         clear_recoverable: bool = True,
+        clear_evidence: Mapping[str, float] | None = None,
     ) -> RouteAdmission:
         """Admit all routes atomically, returning 'committed' when holds changed."""
         unique_routes = list(dict.fromkeys(routes))
@@ -455,6 +478,7 @@ class RouteHolds:
                         now,
                         recovery_map,
                         clear_recoverable=clear_recoverable,
+                        clear_evidence=clear_evidence,
                     )
                     if action == "blocked":
                         return "blocked"
@@ -502,6 +526,7 @@ class RouteHolds:
                             now,
                             recovery_map,
                             clear_recoverable=clear_recoverable,
+                            clear_evidence=clear_evidence,
                         )
                         if action == "blocked":
                             return "blocked", existing_by_route
@@ -543,6 +568,7 @@ class RouteHolds:
                 now,
                 recoverable=recovery_map,
                 clear_recoverable=clear_recoverable,
+                clear_evidence=clear_evidence,
             ):
                 return "blocked"
             prior_db: dict[str, dict | None] = {}
@@ -563,6 +589,7 @@ class RouteHolds:
                         now,
                         recovery_map,
                         clear_recoverable=clear_recoverable,
+                        clear_evidence=clear_evidence,
                     )
                     if action == "blocked":
                         return "blocked"
