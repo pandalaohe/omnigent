@@ -14,6 +14,9 @@ from omnigent.db.db_models import current_workspace_id
 
 T = TypeVar("T")
 
+# Only foreground chart reads renew the window for write-triggered prewarming.
+_REWARM_WINDOW_S = 60.0
+
 
 @dataclass
 class _CacheEntry:
@@ -43,7 +46,7 @@ class UsageReadCache:
         self._entries: OrderedDict[Any, _CacheEntry] = OrderedDict()
         self._inflight: dict[Any, _Inflight] = {}
         self._recent_tzs: OrderedDict[tuple[int, str], list[str]] = OrderedDict()
-        self._tz_seeded: OrderedDict[tuple[int, str], None] = OrderedDict()
+        self._tz_seeded: OrderedDict[tuple[int, str], float | None] = OrderedDict()
         self._on_bump: Callable[[int, str], None] | None = None
 
     def set_on_bump(self, callback: Callable[[int, str], None] | None) -> None:
@@ -110,7 +113,12 @@ class UsageReadCache:
                 inf = self._inflight.pop(key)
                 inf.superseded = True
             global_ver = self._global_version
-            callback = self._on_bump
+            last_read = self._tz_seeded.get(scope)
+            callback = (
+                self._on_bump
+                if last_read is not None and time.monotonic() - last_read < _REWARM_WINDOW_S
+                else None
+            )
         if callback is not None:
             callback(ws, owner)
         return global_ver + next_ver
@@ -164,7 +172,7 @@ class UsageReadCache:
         scope = (ws, owner)
         cap = max(1, max_tzs)
         with self._lock:
-            self._tz_seeded[scope] = None
+            self._tz_seeded.setdefault(scope, None)
             self._prune_owner_map_locked(self._tz_seeded, scope)
             merged: list[str] = []
             for tz in [*self._recent_tzs.get(scope, ()), *tzs]:
@@ -189,16 +197,14 @@ class UsageReadCache:
         cap = max(1, max_tzs)
         with self._lock:
             cur = self._recent_tzs.get(scope, [])
+            self._tz_seeded[scope] = time.monotonic()
+            self._prune_owner_map_locked(self._tz_seeded, scope)
             if cur and cur[0] == tz:
-                self._tz_seeded[scope] = None
                 self._prune_owner_map_locked(self._recent_tzs, scope)
-                self._prune_owner_map_locked(self._tz_seeded, scope)
                 return list(cur), False
             updated = [tz, *[item for item in cur if item != tz]][:cap]
             self._recent_tzs[scope] = updated
-            self._tz_seeded[scope] = None
             self._prune_owner_map_locked(self._recent_tzs, scope)
-            self._prune_owner_map_locked(self._tz_seeded, scope)
             return list(updated), updated != cur
 
     def recent_tzs(self, owner: str, workspace_id: int | None = None) -> list[str]:
