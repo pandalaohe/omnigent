@@ -1470,6 +1470,10 @@ function mockCustomAgents(rows: CustomAgentDetail[]): void {
   } as unknown as ReturnType<typeof useCustomAgents>);
 }
 
+function expectedCatalogOptions(harness: string, poll: boolean) {
+  return harness === "codex-native" ? { poll, previewOnMiss: true } : { poll };
+}
+
 function mockModelQueries(
   resultForHarness: (harness: string) => Partial<ReturnType<typeof useHostModelOptions>>,
 ) {
@@ -2833,9 +2837,12 @@ describe("NewChatLandingScreen cached picker preview", () => {
           fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
             target: { value: "Host ready" },
           });
-          expect(useHostModelOptionsMock).toHaveBeenCalledWith("host_1", harness, true, {
-            poll: true,
-          });
+          expect(useHostModelOptionsMock).toHaveBeenCalledWith(
+            "host_1",
+            harness,
+            true,
+            expectedCatalogOptions(harness, true),
+          );
           openAgentModels("a1");
           expect(screen.queryByTestId("new-chat-landing-agent-model-cached-model")).toBeNull();
           expect(screen.getByTestId("new-chat-landing-agent-model-live-model")).toBeVisible();
@@ -2880,7 +2887,7 @@ describe("NewChatLandingScreen cached picker preview", () => {
           "host_1",
           harness,
           false,
-          { poll: true },
+          expectedCatalogOptions(harness, true),
         ]);
         fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
         if (!screen.queryByTestId("new-chat-landing-agent-summary-a1")) {
@@ -5524,7 +5531,7 @@ describe("NewChatLandingScreen", () => {
             "host_1",
             harness,
             harness === agent.harness,
-            { poll: harness === agent.harness },
+            expectedCatalogOptions(harness, harness === agent.harness),
           ]);
         }
       }
@@ -5557,7 +5564,12 @@ describe("NewChatLandingScreen", () => {
       fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
         target: { value: "Ready" },
       });
-      expect(calls().at(-1)).toEqual(["host_1", harness, poll, { poll }]);
+      expect(calls().at(-1)).toEqual([
+        "host_1",
+        harness,
+        poll,
+        expectedCatalogOptions(String(harness), Boolean(poll)),
+      ]);
     },
   );
 
@@ -5590,7 +5602,7 @@ describe("NewChatLandingScreen", () => {
           "host_1",
           harness,
           harness === "claude-native",
-          { poll: harness === "claude-native" },
+          expectedCatalogOptions(harness, harness === "claude-native"),
         ]);
       }
     },
@@ -5620,7 +5632,12 @@ describe("NewChatLandingScreen", () => {
       const calls = useHostModelOptionsMock.mock.calls.filter(
         ([, harness]) => harness === agent.harness,
       );
-      expect(calls.at(-1)).toEqual(["host_1", agent.harness, false, { poll: true }]);
+      expect(calls.at(-1)).toEqual([
+        "host_1",
+        agent.harness,
+        false,
+        expectedCatalogOptions(agent.harness!, true),
+      ]);
       expect(screen.getByTestId("new-chat-landing-harness-warning")).toBeVisible();
       expect(screen.queryByTestId("new-chat-landing-agent-model-retained-model")).toBeNull();
       closeMenu();
@@ -6280,6 +6297,60 @@ describe("NewChatLandingScreen", () => {
     );
     expect(picker).not.toHaveTextContent("Models unavailable");
   });
+
+  it.each(["ready", "pending"])(
+    "keeps default launch usable with a %s Codex preview after shared failure",
+    async (state) => {
+      const actual = await vi.importActual<typeof UseHostsModule>("@/hooks/useHosts");
+      useHostModelOptionsMock.mockImplementation(actual.useHostModelOptions);
+      const api = await vi.importActual<typeof CallingDefaultsApiModule>(
+        "@/lib/callingDefaultsApi",
+      );
+      listCallingDefaultCatalogsMock.mockImplementation(api.listCallingDefaultCatalogs);
+      mockReadyDefaultHarnesses();
+      const catalogs = "/v1/calling-defaults/catalogs?cached_only=true";
+      const preview = "/v1/hosts/host_1/harnesses/codex-native/model-options?refresh=auto";
+      authenticatedFetchMock.mockImplementation(async (url) => {
+        if (url === catalogs) {
+          return Response.json({
+            rows: [
+              {
+                host_id: "host_1",
+                harness: "claude-native",
+                models: CLAUDE_MODEL_OPTIONS_RESULT.data,
+              },
+              { host_id: "host_1", harness: "codex-native", models: [], error: "probe failed" },
+            ],
+          });
+        }
+        if (url === preview) {
+          if (state === "pending") return new Promise<Response>(() => {});
+          return Response.json({ models: CODEX_MODEL_OPTIONS_RESULT.data });
+        }
+        if (url === "/v1/sessions") return Response.json({ id: "conv_default_codex" });
+        throw new Error("Unexpected model lookup");
+      });
+      renderLanding();
+      await screen.findByTestId("new-chat-landing-agent-select");
+      expect(authenticatedFetchMock.mock.calls.map(([url]) => url)).toEqual([catalogs]);
+      selectAgent("a2");
+      await waitFor(() =>
+        expect(authenticatedFetchMock.mock.calls.map(([url]) => url)).toContain(preview),
+      );
+      if (state === "pending") {
+        const { body } = await submitAndReadBody();
+        expect(body.agent_id).toBe("a2");
+        expect(body.model_override).toBeUndefined();
+        return;
+      }
+      await waitFor(() =>
+        expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(
+          "Codex, Model GPT-5.5",
+        ),
+      );
+      expect(authenticatedFetchMock.mock.calls.map(([url]) => url)).toEqual([catalogs, preview]);
+    },
+  );
 
   it("allows a default Codex launch after a cold model catalog timeout", async () => {
     mockModelQueries((harness) =>

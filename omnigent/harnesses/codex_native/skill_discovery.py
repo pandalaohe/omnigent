@@ -30,6 +30,9 @@ async def _loaded_skills(
         listen_url=listen_url,
         env={**os.environ, "CODEX_HOME": str(codex_home)},
         cwd=cwd,
+        # A descendant can hold the pipe open past this query's short-lived loop.
+        # Skill errors are reported by skills/list itself.
+        capture_stderr=False,
     )
     client = CodexAppServerClient(ws_url=listen_url, client_name="omnigent-codex-skill-discovery")
     try:

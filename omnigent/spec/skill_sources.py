@@ -137,6 +137,7 @@ class SkillSourceContext:
     claude_portable_skills: bool = True
     warnings: list[str] | None = None
     pi_agent_dir: Path | None = None
+    prefer_loaded_plugins: bool = False
 
 
 SkillSource = Callable[[SkillSourceContext], list[SkillSpec]]
@@ -437,6 +438,8 @@ def _session_skills(
     elif invocable_only:
         host_skills = resolve_harness_skills(ctx, harness)
     elif _harness_family(harness) in ("claude", "codex"):
+        if harness == "codex-native":
+            ctx = replace(ctx, prefer_loaded_plugins=True)
         host_skills = _harness_skills(ctx, harness)
     elif _harness_family(harness) == "pi":
         # Portable skills go through Pi's project trust check. Keep the
@@ -1187,7 +1190,13 @@ def codex_host_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
         out.append(replace(spec, name=name))
     codex_home = host_override if host_override is not None else ctx.home / ".codex"
     out.extend(
-        discover_codex_plugin_skills(codex_home, ctx.skills_filter, cwd=cwd, warnings=ctx.warnings)
+        discover_codex_plugin_skills(
+            codex_home,
+            ctx.skills_filter,
+            cwd=cwd,
+            warnings=ctx.warnings,
+            prefer_loaded=ctx.prefer_loaded_plugins,
+        )
     )
     return out
 

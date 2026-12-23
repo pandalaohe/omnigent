@@ -214,7 +214,9 @@ _CONNECT_TIMEOUT_SECONDS = 10.0
 _SESSION_CONNECT_TIMEOUT_SECONDS = 120.0
 # Initialization and model/list can stall after the listener becomes ready.
 _MODEL_CATALOG_PROBE_TIMEOUT_SECONDS = 30.0
-_PICKER_CATALOG_WAIT_SECONDS = 2.0
+# A cold lookup includes starting the CLI and checking the provider catalog.
+_PICKER_CATALOG_WAIT_SECONDS = 6.0
+_PROBE_HOME_LOCK_TIMEOUT_SECONDS = 2.0
 # Optional attribution gets separate bounds for cold app-server startup and
 # config/read. The request stays short even when the server takes time to start.
 _PROVIDER_PROBE_STARTUP_TIMEOUT_SECONDS = 2.0
@@ -2011,8 +2013,9 @@ async def _start_codex_model_discovery_process(
     config_overrides: Sequence[str] = (),
     launch_args: Sequence[str] = (),
     registry_deadline: float | None = None,
+    capture_stderr: bool = True,
 ) -> _CodexModelDiscoveryProcess:
-    """Start the isolated Codex process used only for model discovery."""
+    """Start an isolated Codex catalog query."""
     # The native launch reconciles independently. A probe must not leave a
     # reconciliation worker holding the registry lock when that launch starts.
     if registry_deadline is None:
@@ -2045,7 +2048,7 @@ async def _start_codex_model_discovery_process(
             *spawn_argv,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE if capture_stderr else asyncio.subprocess.DEVNULL,
             env=env,
             cwd=str(cwd),
             executable=executable if read_fd is None else None,
@@ -2064,7 +2067,6 @@ async def _start_codex_model_discovery_process(
     finally:
         if read_fd is not None:
             os.close(read_fd)
-    assert process.stderr is not None
     stderr_tail = asyncio.create_task(
         _capture_codex_discovery_stderr_tail(process.stderr),
         name="codex-model-discovery-stderr",
@@ -2106,11 +2108,13 @@ async def _start_codex_model_discovery_process(
 
 
 async def _capture_codex_discovery_stderr_tail(
-    stderr: asyncio.StreamReader,
+    stderr: asyncio.StreamReader | None,
     *,
     byte_limit: int = _MODEL_DISCOVERY_STDERR_TAIL_BYTES,
 ) -> str:
     """Drain stderr while retaining only a redacted final line in memory."""
+    if stderr is None:
+        return ""
     tail = bytearray()
     try:
         while chunk := await stderr.read(8192):
@@ -2372,7 +2376,7 @@ def _probe_codex_home(config_overrides: Sequence[str]) -> Path:
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
     # On conflict, defer the probe rather than retrying a whole-file refresh
     # over the competing edit.
-    with home_lock(home / "config.toml", timeout=_PICKER_CATALOG_WAIT_SECONDS):
+    with home_lock(home / "config.toml", timeout=_PROBE_HOME_LOCK_TIMEOUT_SECONDS):
         _refresh_probe_codex_home(home, source_home, route_identity)
     return home
 
@@ -2873,12 +2877,12 @@ async def _codex_launch_catalog(
     allow_empty = not stored
     read = model_catalog_store.reprobe_catalog if reprobe else model_catalog_store.ensure_catalog
     pending = read("codex-native", fingerprint, lambda: _probe(allow_empty=allow_empty))
+    wait_s = _PICKER_CATALOG_WAIT_SECONDS
+    if stored is not None or not reprobe:
+        # A plain lookup also serves routing on the latency-sensitive create path.
+        wait_s = min(wait_s, 2.0)
     try:
-        rows = (
-            await asyncio.wait_for(pending, timeout=_PICKER_CATALOG_WAIT_SECONDS)
-            if preview
-            else await pending
-        )
+        rows = await asyncio.wait_for(pending, timeout=wait_s) if preview else await pending
     except TimeoutError:
         # Store probes are shielded and keep refreshing the exact launch shape.
         return stored_codex_launch_catalog(launch, codex_path=codex_path)
@@ -2909,6 +2913,7 @@ async def codex_launch_catalog(
     """
     if refresh not in {None, "auto", "force"}:
         raise ValueError("refresh must be auto or force")
+    auto_preview = refresh == "auto" and preview
     if refresh == "auto":
         from omnigent.models.model_catalog_store import catalog_age_s
 
@@ -2917,9 +2922,13 @@ async def codex_launch_catalog(
         age = catalog_age_s("codex-native", fingerprint)
         launch = shape
         refresh = "force" if age is None or age > 300 else None
-    return await _codex_launch_catalog(
+    rows = await _codex_launch_catalog(
         codex_path=codex_path, launch=launch, reprobe=refresh == "force", preview=preview
     )
+    if rows is None and auto_preview and launch is not None:
+        # A failed advisory refresh must not hide this launch's last good rows.
+        return stored_codex_launch_catalog(launch, codex_path=codex_path)
+    return rows
 
 
 async def codex_reprobed_launch_catalog(

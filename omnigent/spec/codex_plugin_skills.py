@@ -146,9 +146,12 @@ def discover_codex_plugin_skills(
     *,
     cwd: Path | None = None,
     warnings: list[str] | None = None,
+    prefer_loaded: bool = False,
 ) -> list[SkillSpec]:
     """Ask Codex which plugin versions are installed, then parse their skills.
 
+    Native relay discovery prefers a nonempty, error-free loaded catalog to
+    avoid blocking input on the marketplace query. Menus keep inventory first.
     When the inventory cannot be read, Codex's loaded-skill catalog supplies
     the plugin skills. When that fails too, plugin skills are omitted and, if
     ``warnings`` is given, a user-facing explanation is appended to it so the
@@ -163,18 +166,27 @@ def discover_codex_plugin_skills(
         return []
     if (codex_path := _find_codex_cli()) is None:
         return _without_inventory("`codex` was not found on the host", "", warnings)
+    catalog_errors: list[str] = []
+
+    def query_loaded() -> tuple[list[SkillSpec] | None, str]:
+        try:
+            return _loaded_plugin_skills(
+                codex_path, codex_home, skills_filter, cwd, catalog_errors
+            ), ""
+        except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+            return None, str(exc) or type(exc).__name__
+
+    loaded, catalog_detail = query_loaded() if prefer_loaded else (None, "")
+    if loaded and not catalog_errors:
+        return loaded
     try:
         plugins = _inventory_plugins(codex_path, codex_home, cwd)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         summary, detail = _inventory_failure(exc)
         _log.info("Codex plugin inventory unavailable: %s", detail or summary)
-        catalog_errors: list[str] = []
-        try:
-            loaded = _loaded_plugin_skills(
-                codex_path, codex_home, skills_filter, cwd, catalog_errors
-            )
-        except (OSError, RuntimeError, TimeoutError, ValueError) as catalog_exc:
-            catalog_detail = str(catalog_exc) or type(catalog_exc).__name__
+        if not prefer_loaded:
+            loaded, catalog_detail = query_loaded()
+        if loaded is None:
             return _without_inventory(
                 f"{summary} and `codex app-server` could not list skills",
                 f"{detail}; {catalog_detail}" if detail else catalog_detail,

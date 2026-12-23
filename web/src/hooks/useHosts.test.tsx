@@ -175,6 +175,50 @@ describe("host model catalog", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it.each(["missing", "failed"])(
+    "asks only the selected Codex host on a %s catalog",
+    async (state) => {
+      const failed = row("host/1", "codex-native", [{ id: "old" }], "probe failed");
+      fetchMock
+        .mockResolvedValueOnce(mockResponse({ rows: state === "failed" ? [failed] : [] }))
+        .mockResolvedValueOnce(mockResponse({ models: [{ id: "current" }] }));
+      const { result, rerender } = renderHook(
+        ({ selected }) =>
+          useHostModelOptions("host/1", "codex-native", selected, { previewOnMiss: true }),
+        { wrapper, initialProps: { selected: false } },
+      );
+      expect(fetchMock).not.toHaveBeenCalled();
+      rerender({ selected: true });
+      await waitFor(() => expect(result.current.data).toEqual([{ id: "current" }]));
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[1][0]).toContain(
+        "/v1/hosts/host%2F1/harnesses/codex-native/model-options?refresh=auto",
+      );
+    },
+  );
+
+  it("respects a successful empty Codex catalog and never falls back to failed shared rows", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({
+          rows: [
+            row("empty", "codex-native", []),
+            row("failed", "codex-native", [{ id: "old" }], "probe failed"),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(mockResponse({ detail: "unavailable" }, 502));
+    const { result, rerender } = renderHook(
+      ({ hostId }) => useHostModelOptions(hostId, "codex-native", true, { previewOnMiss: true }),
+      { wrapper, initialProps: { hostId: "empty" } },
+    );
+    await waitFor(() => expect(result.current.data).toEqual([]));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    rerender({ hostId: "failed" });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.data).toBeUndefined();
+  });
+
   it("surfaces a failed refresh and leaves its last successful row in shared storage", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const failed = row("host", "acp:neutral", [{ id: "old" }], "probe failed");

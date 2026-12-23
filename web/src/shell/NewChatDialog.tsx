@@ -4661,13 +4661,20 @@ function NewChatLandingContent({
   } = useHostModelOptions(selectedHostId, "claude-native", canLoadHostModels("claude-native"), {
     poll: selectedNativeHarness === "claude-native",
   });
+  const codexCatalog = useHostModelOptions(
+    selectedHostId,
+    "codex-native",
+    canLoadHostModels("codex-native"),
+    {
+      poll: selectedNativeHarness === "codex-native",
+      previewOnMiss: true,
+    },
+  );
   const {
     data: hostCodexModelOptions,
     isLoading: hostCodexModelsLoading,
     error: hostCodexModelsError,
-  } = useHostModelOptions(selectedHostId, "codex-native", canLoadHostModels("codex-native"), {
-    poll: selectedNativeHarness === "codex-native",
-  });
+  } = codexCatalog;
   const {
     data: hostSdkModelOptions,
     isLoading: hostSdkModelsLoading,
@@ -5379,6 +5386,18 @@ function NewChatLandingContent({
           ? "unknown"
           : "unavailable"
       : undefined;
+  // The default launch does not need the optional host preview. Keep the menu
+  // loading and explicit selections pending until their metadata is available.
+  const waitingForSelection =
+    pickerModelsLoading &&
+    !(
+      selectedNativeHarness === "codex-native" &&
+      "isHostPreview" in codexCatalog &&
+      !sandboxSelected &&
+      !pickedModel &&
+      !pickedEffort &&
+      !pickerEdits?.options.model
+    );
   const pickerDataLoadingBesidesCatalog =
     agentsLoading ||
     (cachedPickerOptions !== null && (hostsLoading || info === "loading")) ||
@@ -5392,7 +5411,7 @@ function NewChatLandingContent({
       !autoRoutingSelected &&
       !routingOn &&
       harnessTriggerDetails.some((row) => row.label === "Model") &&
-      (hostsLoading || info === "loading" || pickerModelsLoading));
+      (hostsLoading || info === "loading" || waitingForSelection));
   const pickerDataLoading = sandboxCatalogPending || pickerDataLoadingBesidesCatalog;
   const pickerTarget = JSON.stringify([
     projectParam,

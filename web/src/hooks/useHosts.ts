@@ -8,6 +8,7 @@ import {
 } from "@tanstack/react-query";
 import { useCallback, useContext, useEffect } from "react";
 import { authenticatedFetch } from "@/lib/identity";
+import { getOmnigentServerIdentity } from "@/lib/host";
 import { isSandboxHostChoice, readLastHostChoice } from "@/lib/hostPreferences";
 import { canonicalNativeHarness, harnessAccountKey } from "@/lib/nativeHarnessModes";
 import {
@@ -655,20 +656,50 @@ export function useHostModelOptions(
   hostId: string | null,
   harness: string,
   enabled = true,
-  { poll = true, includePreview = false }: { poll?: boolean; includePreview?: boolean } = {},
+  {
+    poll = true,
+    includePreview = false,
+    previewOnMiss = false,
+  }: { poll?: boolean; includePreview?: boolean; previewOnMiss?: boolean } = {},
 ) {
   const canonical = canonicalNativeHarness(harness);
-  return useCallingDefaultCatalogs(
+  const canPreview = enabled && hostId !== null && canonical === "codex-native" && previewOnMiss;
+  const catalog = useCallingDefaultCatalogs(
     enabled && hostId !== null,
     (rows) => {
       const row = rows.find(
         (candidate) => candidate.host_id === hostId && candidate.harness === canonical,
       );
+      if (canPreview && (!row || row.error)) return undefined;
       if (row?.error && !includePreview) return [];
       return (includePreview ? row?.preview_models : undefined) ?? row?.models ?? [];
     },
     poll,
   );
+  // Only the host can match a previous catalog to the current launch fingerprint.
+  // Keep advisory results separate from the shared catalog and explicit refresh.
+  const needsPreview = canPreview && catalog.isSuccess && catalog.data === undefined;
+  const preview = useQuery({
+    queryKey: [
+      "codex-launch-preview",
+      getOmnigentServerIdentity(),
+      needsPreview ? hostId : null,
+      needsPreview ? catalog.dataUpdatedAt : null,
+    ],
+    enabled: needsPreview,
+    retry: false,
+    gcTime: 0,
+    queryFn: async ({ signal }) => {
+      const response = await authenticatedFetch(
+        `/v1/hosts/${encodeURIComponent(hostId ?? "")}/harnesses/codex-native/model-options?refresh=auto`,
+        { signal },
+      );
+      if (!response.ok) throw await apiErrorFromResponse(response);
+      const body = (await response.json()) as { models: NativeModelOption[] };
+      return body.models;
+    },
+  });
+  return needsPreview ? { ...preview, isHostPreview: true } : catalog;
 }
 
 export interface InstallHarnessResult {

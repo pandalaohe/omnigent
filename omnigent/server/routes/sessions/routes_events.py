@@ -1907,6 +1907,23 @@ _MCP_APP_MESSAGE_TYPE = "mcp_app_message"
 _IN_FLIGHT_EVENT_TYPES = _TURN_STARTING_EVENT_TYPES | {_COMPACT_TYPE, _MCP_APP_MESSAGE_TYPE}
 
 
+def _ordinary_message(event: SessionEventInput) -> bool:
+    """A typed message that cannot be a redirected wake, command or lone attachment."""
+    if event.type != "message" or event.data.get("role", "user") != "user":
+        return False
+    content = event.data.get("content")
+    if not isinstance(content, list):
+        return False
+    from omnigent.harnesses.codex_native.side_chat import side_chat_text_from_content
+
+    text = side_chat_text_from_content(content).lstrip()
+    return (
+        bool(text)
+        and not text.startswith("/")
+        and not (_message_text(content) or "").startswith(_SUBAGENT_WAKE_PREFIX)
+    )
+
+
 def _legacy_side_chat_attachment(
     content: object,
     session_id: str,
@@ -2248,7 +2265,9 @@ def register_events_routes(
             event.data.pop("_input_approval_wait_seconds", None)
             strip_http_cancel_stamp(event.data)
         await require_session_events(request, session_id, events)
-        if events and (
+        # The retired protocol hook discards the harness. Ordinary sends already
+        # authorize this same session in _post_event_core before any dispatch.
+        if (isinstance(body, list) or not _ordinary_message(body)) and (
             request.headers.get("X-Omnigent-Permission-Tiers") != "1"
             or any(
                 event.type in {"message", "approval", _MCP_APP_MESSAGE_TYPE} for event in events
@@ -2975,9 +2994,10 @@ def register_events_routes(
                 or (isinstance(request, StartupInputContext) and request.notice_turn)
             ):
                 body.data["_runtime_notice"] = True
-        opens_codex_side_chat = body.type == "message" and await _opens_codex_side_chat(conv, body)
+        check_side_chat = body.type == "message" and not _ordinary_message(body)
+        opens_codex_side_chat = check_side_chat and await _opens_codex_side_chat(conv, body)
         if (
-            body.type == "message"
+            check_side_chat
             and isinstance(request, Request)
             and await _native_pane_harness(conv) == "codex-native"
             and not await asyncio.to_thread(
