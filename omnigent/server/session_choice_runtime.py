@@ -1484,6 +1484,7 @@ async def _admit_routes_joined(
     now: float,
     *,
     recoverable: Mapping[str, float],
+    recovery_deadlines: Mapping[str, float],
     clear_recoverable: bool = True,
     clear_evidence: Mapping[str, float] | None = None,
 ) -> RouteAdmission | Literal["cancelled"]:
@@ -1498,6 +1499,7 @@ async def _admit_routes_joined(
             now,
             recoverable=recoverable,
             cancel_event=cancel_event,
+            recovery_deadlines=recovery_deadlines,
             clear_recoverable=clear_recoverable,
             clear_evidence=clear_evidence,
         )
@@ -1510,6 +1512,32 @@ async def _admit_routes_joined(
         return "committed" if admit_task.result() == "committed" else "cancelled"
 
 
+def _session_route_scope(
+    owner: str,
+    session: Conversation,
+    identity: RunningIdentity,
+    groups: ProviderGroups,
+    connection: Any,
+) -> ChoiceRequest:
+    hello = getattr(connection, "hello", None)
+    return ChoiceRequest(
+        owner=owner,
+        host=identity.host or "",
+        products={session.agent_id: identity.product}
+        if session.agent_id and identity.product
+        else {},
+        harnesses={session.agent_id: "codex-native"}
+        if session.agent_id and identity.product == "codex"
+        else {},
+        provider_groups=groups,
+        host_routes=getattr(hello, "routes", {}),
+        host_capabilities=tuple(getattr(hello, "capabilities", ())),
+        effective_models={session.agent_id: identity.model}
+        if session.agent_id and identity.model
+        else {},
+    )
+
+
 def _reconcile_route_hold_with_quota(
     app: Any,
     session: Conversation,
@@ -1520,7 +1548,7 @@ def _reconcile_route_hold_with_quota(
     state: ChoiceState,
     *,
     endpoint_override: Any = _UNSET,
-) -> float | None:
+) -> tuple[float, float, bool] | None:
     hold = state.route_holds.get(owner, route)
     if (
         hold is None
@@ -1607,29 +1635,7 @@ def _reconcile_route_hold_with_quota(
             **canonical_pool_values(settings.limits, groups),
         }
         flags = record.get("flags", ()) if record else ()
-        route_scope_products = (
-            {session.agent_id: identity.product} if session.agent_id and identity.product else {}
-        )
-        route_scope_request = ChoiceRequest(
-            owner=owner,
-            host=host,
-            products=route_scope_products,
-            harnesses=(
-                {session.agent_id: "codex-native"}
-                if session.agent_id and identity.product == "codex"
-                else {}
-            ),
-            provider_groups=groups,
-            host_routes=host_routes,
-            host_capabilities=tuple(
-                getattr(getattr(connection, "hello", None), "capabilities", ())
-            )
-            if connection is not None
-            else (),
-            effective_models={session.agent_id: identity.model}
-            if session.agent_id and identity.model
-            else {},
-        )
+        route_scope_request = _session_route_scope(owner, session, identity, groups, connection)
         clear_recoverable = _recovery_clear_evidence(
             settings,
             route_scope_request,
@@ -1667,25 +1673,16 @@ def _reconcile_route_hold_with_quota(
         )
         resolved = resolve_fn(owner, pool, route, now, **kwargs)
         evidence_at = getattr(resolved, "_clear_evidence_at", None)
-        if evidence_at is None:
+        deadline = getattr(resolved, "_clear_valid_until", None)
+        if evidence_at is None or deadline is None:
             return None
         endpoint_wide = bool(getattr(resolved, "_clear_endpoint_wide", False))
         model_scoped = bool(getattr(resolved, "_clear_model_scoped", False))
-        if endpoint_wide or (clear_recoverable and not model_scoped):
-            state.route_holds.record(
-                owner,
-                RouteHold(
-                    route=route,
-                    state=None,
-                    observed_at=evidence_at,
-                    last_success_at=evidence_at,
-                ),
-                _route_snapshot_store(app),
-                require_state="limited",
-                require_code="relay_limit",
-            )
-            return None
-        return float(evidence_at)
+        return (
+            float(evidence_at),
+            float(deadline),
+            endpoint_wide or (clear_recoverable and not model_scoped),
+        )
     except Exception:
         _logger.warning("Route hold quota reconciliation unavailable", exc_info=True)
         return None
@@ -1710,10 +1707,11 @@ async def admit_ordinary_route(app: Any, session: Conversation, host: str) -> No
         if store is None and not state.route_holds.has_routes(owner):
             return
         route = await asyncio.to_thread(_session_admission_route, app, session, host, owner)
-        evidence_at = await asyncio.to_thread(
+        recovery = await asyncio.to_thread(
             _reconcile_route_hold_with_quota, app, session, host, owner, route, now, state
         )
-        if evidence_at is not None:
+        if recovery is not None:
+            evidence_at, deadline, clear = recovery
             outcome = await asyncio.to_thread(
                 state.route_holds.admit_routes,
                 owner,
@@ -1721,7 +1719,8 @@ async def admit_ordinary_route(app: Any, session: Conversation, host: str) -> No
                 store,
                 now,
                 recoverable={route: evidence_at},
-                clear_recoverable=False,
+                recovery_deadlines={route: deadline},
+                clear_recoverable=clear,
             )
             if outcome == "blocked":
                 raise ProviderRouteLimited()
@@ -1760,7 +1759,7 @@ async def admit_launched_endpoint(app: Any, session: Conversation, endpoint: str
         await asyncio.to_thread(_hydrate_route_holds, app, state, owner, now)
         if store is None and not state.route_holds.has_routes(owner):
             return
-        evidence_at = await asyncio.to_thread(
+        recovery = await asyncio.to_thread(
             _reconcile_route_hold_with_quota,
             app,
             session,
@@ -1771,7 +1770,8 @@ async def admit_launched_endpoint(app: Any, session: Conversation, endpoint: str
             state,
             endpoint_override=endpoint,
         )
-        if evidence_at is not None:
+        if recovery is not None:
+            evidence_at, deadline, clear = recovery
             outcome = await asyncio.to_thread(
                 state.route_holds.admit_routes,
                 owner,
@@ -1779,7 +1779,8 @@ async def admit_launched_endpoint(app: Any, session: Conversation, endpoint: str
                 store,
                 now,
                 recoverable={target_route: evidence_at},
-                clear_recoverable=False,
+                recovery_deadlines={target_route: deadline},
+                clear_recoverable=clear,
             )
             if outcome == "blocked":
                 raise ProviderRouteLimited()
@@ -2283,40 +2284,97 @@ async def record_provider_recovery(
             )
         ):
             return
-        healthy = RouteHold(
-            route=attempt.route, observed_at=now, last_success_at=attempt.started_at
-        )
-        await asyncio.to_thread(
-            state.route_holds.record,
-            owner,
-            healthy,
-            store,
-            attempt_started_at=attempt.started_at,
-        )
-        if attempt.pool:
-            key = (owner, attempt.pool, attempt.route)
-            state.provider_recoveries[key] = attempt.started_at
-            state.refusals.pop(key, None)
-        if attempt.outer_route is not None and attempt.outer_route == (
-            _unknown_endpoint_prelaunch_route(
-                app,
-                session,
-                current,
-                attempt.route_pools,
-                attempt.provider_groups,
-                record.get("poolRoute") if record else None,
-                record.get("model") if record else None,
-                attempt.route,
+        outer = state.route_holds.get(owner, attempt.outer_route) if attempt.outer_route else None
+
+        def needs_scope(hold: RouteHold | None) -> bool:
+            return bool(
+                hold
+                and hold.state == "limited"
+                and hold.code == "relay_limit"
+                and hold.active(now)
+            )
+
+        # Success proves one model worked. It cannot release a peer's live relay hold.
+        clear_primary = not needs_scope(previous)
+        clear_outer = False
+        if not clear_primary or needs_scope(outer):
+            try:
+                settings = await asyncio.to_thread(choice_settings, app, owner)
+            except HTTPException:
+                return
+            registry = getattr(app.state, "host_registry", None)
+            connection = registry.get(current.host) if registry and current.host else None
+            groups = attempt.provider_groups
+            scope = _session_route_scope(owner, session, current, groups, connection)
+            model_key = canonical_model(current.model or "", groups)
+            pool = (
+                attempt.pool
+                or codex_route_pool(settings, current.model, current.product, groups)
+                or f"{current.product or session.agent_id}:{model_key}"
+            )
+
+            def covers(route: str) -> bool:
+                return _recovery_clear_evidence(
+                    settings,
+                    scope,
+                    route,
+                    agent_id=session.agent_id,
+                    model=current.model,
+                    pool=pool,
+                    recoverable=None,
+                    product=current.product,
+                    harness=None,
+                )[0]
+
+            clear_outer = bool(
+                attempt.outer_route and needs_scope(outer) and covers(attempt.outer_route)
+            )
+            # Only a matching outer refusal can identify an undeclared endpoint.
+            # An unrelated hold on that endpoint must survive this model's turn.
+            clear_primary = (
+                clear_primary
+                or covers(attempt.route)
+                or (
+                    clear_outer
+                    and previous is not None
+                    and outer is not None
+                    and previous.observed_at == outer.observed_at
+                    and previous.until == outer.until
+                )
+            )
+        if clear_primary:
+            healthy = RouteHold(
+                route=attempt.route, observed_at=now, last_success_at=attempt.started_at
+            )
+            await asyncio.to_thread(
+                state.route_holds.record,
+                owner,
+                healthy,
+                store,
+                attempt_started_at=attempt.started_at,
+            )
+            if attempt.pool:
+                key = (owner, attempt.pool, attempt.route)
+                state.provider_recoveries[key] = attempt.started_at
+                state.refusals.pop(key, None)
+        if (
+            clear_outer
+            and attempt.outer_route is not None
+            and attempt.outer_route
+            == (
+                _unknown_endpoint_prelaunch_route(
+                    app,
+                    session,
+                    current,
+                    attempt.route_pools,
+                    attempt.provider_groups,
+                    record.get("poolRoute") if record else None,
+                    record.get("model") if record else None,
+                    attempt.route,
+                )
             )
         ):
-            outer_hold = state.route_holds.get(owner, attempt.outer_route)
-            if (
-                outer_hold is not None
-                and outer_hold.active(now)
-                and outer_hold.state == "limited"
-                and outer_hold.code == "relay_limit"
-                and attempt.started_at > outer_hold.observed_at
-            ):
+            if outer is not None and attempt.started_at > outer.observed_at:
                 await asyncio.to_thread(
                     state.route_holds.record,
                     owner,
@@ -3499,6 +3557,7 @@ def with_resolved_quotas(
         recoverable: dict[tuple[str, str | None, str, str], float] = dict(
             request.recoverable_route_holds
         )
+        deadlines = dict(request.recovery_deadlines)
         endpoint_wide_recovery: set[tuple[str, str | None, str, str]] = set(
             request.recoverable_endpoint_wide
         )
@@ -3514,7 +3573,12 @@ def with_resolved_quotas(
                     if raw_link.model != cand.model:
                         resolved[(raw_link.agent_id, raw_link.model)] = res
                 evidence_at = getattr(res, "_clear_evidence_at", None)
-                if evidence_at is not None:
+                valid_until = res._clear_valid_until
+                if evidence_at is not None and valid_until is not None:
+                    # A shared clear is valid only while all contributing claims are fresh.
+                    deadlines[q["route"]] = min(
+                        deadlines.get(q["route"], valid_until), valid_until
+                    )
                     recoverable[(cand.agent_id, cand.model, pool, q["route"])] = float(evidence_at)
                     if raw_link.model != cand.model:
                         recoverable[(raw_link.agent_id, raw_link.model, pool, q["route"])] = float(
@@ -3534,6 +3598,7 @@ def with_resolved_quotas(
                             )
         if (
             resolved == dict(request.quota_resolutions)
+            and deadlines == dict(request.recovery_deadlines)
             and recoverable == dict(request.recoverable_route_holds)
             and endpoint_wide_recovery == set(request.recoverable_endpoint_wide)
             and model_scoped_recovery == set(request.recoverable_model_scoped)
@@ -3543,12 +3608,57 @@ def with_resolved_quotas(
             request,
             quota_resolutions=resolved,
             recoverable_route_holds=recoverable,
+            recovery_deadlines=deadlines,
             recoverable_endpoint_wide=frozenset(endpoint_wide_recovery),
             recoverable_model_scoped=frozenset(model_scoped_recovery),
         )
     except Exception:
         _logger.warning("Session quota resolution unavailable", exc_info=True)
         return request
+
+
+def _route_admission_evidence(
+    settings: SessionChoice,
+    source: ChoiceRequest,
+    link: Link,
+    expected_pool: str,
+    routes_to_admit: Sequence[str],
+    product: str | None,
+) -> tuple[dict[str, float], bool, dict[str, float] | None]:
+    cand_link = _candidate_link(settings, link, source)
+    recoverable = _recoverable_for_candidate(
+        source.recoverable_route_holds,
+        link=cand_link,
+        raw_link=link,
+        pool=expected_pool,
+        routes=routes_to_admit,
+    )
+    if not recoverable:
+        return {}, False, None
+    clear_by_route: dict[str, float] = {}
+    for target_route in routes_to_admit:
+        clear_allowed, clear_at = _recovery_clear_evidence(
+            settings,
+            source,
+            target_route,
+            agent_id=cand_link.agent_id,
+            model=cand_link.model,
+            pool=expected_pool,
+            recoverable=source.recoverable_route_holds,
+            product=product,
+            harness=source.harnesses.get(link.agent_id),
+            endpoint_wide=any(
+                key in source.recoverable_endpoint_wide
+                for key in (
+                    (cand_link.agent_id, cand_link.model, expected_pool, target_route),
+                    (link.agent_id, link.model, expected_pool, target_route),
+                )
+            ),
+        )
+        if clear_allowed and clear_at is not None:
+            clear_by_route[target_route] = clear_at
+    clear = len(clear_by_route) == len(routes_to_admit)
+    return recoverable, clear, (clear_by_route if clear else None)
 
 
 def limit_receipt(
@@ -5079,36 +5189,8 @@ async def admit_create(
                 if choice.pool
                 else pool_of(settings, cand_link, product, request.provider_groups)
             )
-            admit_recoverable = _recoverable_for_candidate(
-                request.recoverable_route_holds,
-                link=cand_link,
-                raw_link=link,
-                pool=admitted_pool,
-                routes=(pool_route,),
-            )
-            clear_allowed, clear_evidence_at = _recovery_clear_evidence(
-                settings,
-                request,
-                pool_route,
-                agent_id=cand_link.agent_id,
-                model=cand_link.model,
-                pool=admitted_pool,
-                recoverable=request.recoverable_route_holds,
-                product=product,
-                harness=request.harnesses.get(link.agent_id),
-                endpoint_wide=any(
-                    key in request.recoverable_endpoint_wide
-                    for key in (
-                        (cand_link.agent_id, cand_link.model, admitted_pool, pool_route),
-                        (link.agent_id, link.model, admitted_pool, pool_route),
-                    )
-                ),
-            )
-            clear_recoverable = clear_allowed and clear_evidence_at is not None
-            clear_evidence = (
-                {pool_route: clear_evidence_at}
-                if clear_recoverable and clear_evidence_at is not None
-                else None
+            admit_recoverable, clear_recoverable, clear_evidence = _route_admission_evidence(
+                settings, request, link, admitted_pool, (pool_route,), product
             )
             if not await asyncio.to_thread(
                 state.route_holds.can_admit_routes,
@@ -5139,6 +5221,7 @@ async def admit_create(
                     store,
                     time.time(),
                     recoverable=admit_recoverable,
+                    recovery_deadlines=request.recovery_deadlines,
                     clear_recoverable=clear_recoverable,
                     clear_evidence=clear_evidence,
                 )
@@ -5540,40 +5623,12 @@ async def release_choice(app: Any, session: Conversation, host: str) -> bool:
             raw_pool_override=bound_raw_pool,
         )
         routes_to_admit = link._bound_routes or (live_route,)
-        cand_link = _candidate_link(settings, link, request)
-        admit_recoverable = _recoverable_for_candidate(
-            request.recoverable_route_holds,
-            link=cand_link,
-            raw_link=link,
-            pool=expected_pool,
-            routes=routes_to_admit,
-        )
         store = _route_snapshot_store(app)
         choice_state = state_for(app)
-        clear_by_route: dict[str, float] = {}
-        for target_route in routes_to_admit:
-            clear_allowed, clear_at = _recovery_clear_evidence(
-                settings,
-                request,
-                target_route,
-                agent_id=cand_link.agent_id,
-                model=cand_link.model,
-                pool=expected_pool,
-                recoverable=request.recoverable_route_holds,
-                product=product,
-                harness=request.harnesses.get(link.agent_id),
-                endpoint_wide=any(
-                    key in request.recoverable_endpoint_wide
-                    for key in (
-                        (cand_link.agent_id, cand_link.model, expected_pool, target_route),
-                        (link.agent_id, link.model, expected_pool, target_route),
-                    )
-                ),
-            )
-            if clear_allowed and clear_at is not None:
-                clear_by_route[target_route] = clear_at
-        clear_recoverable = len(clear_by_route) == len(routes_to_admit)
-        clear_evidence = clear_by_route if clear_recoverable else None
+
+        admit_recoverable, clear_recoverable, clear_evidence = _route_admission_evidence(
+            settings, request, link, expected_pool, routes_to_admit, product
+        )
         if not await asyncio.to_thread(
             choice_state.route_holds.can_admit_routes,
             owner,
@@ -5632,8 +5687,9 @@ async def release_choice(app: Any, session: Conversation, host: str) -> bool:
                 owner,
                 routes_to_admit,
                 store,
-                now,
+                time.time(),
                 recoverable=admit_recoverable,
+                recovery_deadlines=request.recovery_deadlines,
                 clear_recoverable=clear_recoverable,
                 clear_evidence=clear_evidence,
             )

@@ -4882,7 +4882,7 @@ class AgentQuotaService:
         )
 
     @staticmethod
-    def _router_claim_clear_evidence_at(
+    def _router_claim_clear_evidence(
         *,
         hold: Any,
         claimed_id: str | None,
@@ -4907,8 +4907,8 @@ class AgentQuotaService:
         require_exact_endpoint_for_clear: bool,
         link: Any,
         now: float,
-    ) -> float | None:
-        """Return the conservative observation timestamp eligible to clear a relay_limit hold."""
+    ) -> tuple[float, float] | None:
+        """Return the oldest observation and earliest expiry on the selected route."""
         if (
             not matched_claim
             or claim_source != "router"
@@ -4953,6 +4953,7 @@ class AgentQuotaService:
         ):
             return None
 
+        valid_until = float(route_fresh_until)
         min_obs = claimed_route_obs
         cur_gid = claimed_id
         visited: set[str] = set()
@@ -4985,6 +4986,7 @@ class AgentQuotaService:
                 or cur_group_obs <= cur_group_unavail
             ):
                 return None
+            valid_until = min(valid_until, float(group_fresh_until))
             min_obs = min(min_obs, cur_group_obs)
             cur_view = all_views.get(cur_gid)
             decl = group_decls.get(cur_gid)
@@ -5048,6 +5050,13 @@ class AgentQuotaService:
                 if leaf_evidence <= leaf_unavail or leaf_evidence <= hold.observed_at:
                     return None
                 min_obs = min(min_obs, leaf_evidence)
+                leaf_expiry = _finite_number(leaf_windows_sec.get("fresh_until"))
+                if leaf_expiry is None:
+                    leaf_expiry = _finite_number(leaf_rec.get("fresh_until"))
+                # accept_snapshot caps a reading at one hour even without a reported expiry.
+                valid_until = min(valid_until, leaf_read_at + 3600)
+                if leaf_expiry is not None:
+                    valid_until = min(valid_until, leaf_expiry)
             break
         else:
             return None
@@ -5100,7 +5109,7 @@ class AgentQuotaService:
             link=link,
         ):
             return None
-        return min_obs
+        return (min_obs, valid_until) if now <= valid_until else None
 
     def _resolve_from_snapshot(
         self,
@@ -5297,7 +5306,7 @@ class AgentQuotaService:
             *,
             matched_claim: bool,
             claim_source: Literal["router", "user", "import", "account", "native"] | None,
-        ) -> tuple[Literal["active", "cleared", "none"], float | None, bool, bool]:
+        ) -> tuple[Literal["active", "cleared", "none"], tuple[float, float] | None, bool, bool]:
             if route is None or route_holds is None:
                 return "none", None, False, False
             hold = route_holds.get(owner, route)
@@ -5309,7 +5318,7 @@ class AgentQuotaService:
                 return "none", None, False, False
             if snapshot.preferences_unreadable:
                 return "active", None, False, False
-            evidence_at = self._router_claim_clear_evidence_at(
+            evidence = self._router_claim_clear_evidence(
                 hold=hold,
                 claimed_id=claimed_id,
                 chosen_view=chosen_view,
@@ -5334,8 +5343,9 @@ class AgentQuotaService:
                 link=link,
                 now=now,
             )
-            if evidence_at is None:
+            if evidence is None:
                 return "active", None, False, False
+            evidence_at, _ = evidence
             endpoint_wide = False
             model_scoped = True
             claimed_rec = raw_accounts.get(claimed_id) if claimed_id is not None else None
@@ -5353,7 +5363,7 @@ class AgentQuotaService:
                     model_scoped = bool(claim.models)
                     endpoint_wide = bool(not claim.model_prefixes and not claim.models)
             if not mutate_route_holds:
-                return "active", evidence_at, endpoint_wide, model_scoped
+                return "active", evidence, endpoint_wide, model_scoped
             if route_holds.record(
                 owner,
                 RouteHold(
@@ -5366,7 +5376,7 @@ class AgentQuotaService:
                 require_state="limited",
                 require_code="relay_limit",
             ):
-                return "cleared", evidence_at, endpoint_wide, model_scoped
+                return "cleared", evidence, endpoint_wide, model_scoped
             return "active", None, False, False
 
         def _make_resolution(
@@ -5375,7 +5385,7 @@ class AgentQuotaService:
             matched_claim: bool,
             claim_source: Literal["router", "user", "import", "account", "native"] | None,
         ) -> QuotaResolution:
-            hold_state, evidence_at, endpoint_wide, model_scoped = _hold_state_for(
+            hold_state, evidence, endpoint_wide, model_scoped = _hold_state_for(
                 view, matched_claim=matched_claim, claim_source=claim_source
             )
             res = QuotaResolution(
@@ -5384,8 +5394,9 @@ class AgentQuotaService:
                 claim_source=claim_source,
                 hold_state=hold_state,
             )
-            if evidence_at is not None:
-                object.__setattr__(res, "_clear_evidence_at", evidence_at)
+            if evidence is not None:
+                object.__setattr__(res, "_clear_evidence_at", evidence[0])
+                object.__setattr__(res, "_clear_valid_until", evidence[1])
                 if endpoint_wide:
                     object.__setattr__(res, "_clear_endpoint_wide", True)
                 if model_scoped:

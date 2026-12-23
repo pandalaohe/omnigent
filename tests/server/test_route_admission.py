@@ -5228,7 +5228,9 @@ async def test_r2_f4_prefs_read_failure_fails_closed_while_missing_allows_clear(
     assert not missing_holds.get(missing_owner, target_route).blocks(t0 + 15)
 
 
-def _setup_dual_route_release_env(tmp_path, monkeypatch: pytest.MonkeyPatch, name: str):
+def _setup_dual_route_release_env(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, name: str, *, hold_seconds: int = 600
+):
     import json
 
     from omnigent.server.session_choice import CHOICE_LABEL, SLOT_LABEL, ChoiceRequest
@@ -5265,7 +5267,7 @@ def _setup_dual_route_release_env(tmp_path, monkeypatch: pytest.MonkeyPatch, nam
             RouteHold(
                 route=route_key,
                 state="limited",
-                until=t0 + 600,
+                until=t0 + hold_seconds,
                 code="relay_limit",
                 observed_at=t0,
             ),
@@ -5522,3 +5524,361 @@ async def test_r2_f1_cancel_during_admit_routes_waits_and_stays_consistent(
         assert newer.state == "stopped"
         assert newer.code == "newer_stop"
         assert newer.blocks(t0 + 25)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["shared_endpoint", "unknown_outer", "unknown_endpoint"])
+async def test_runner_recovery_does_not_clear_peer_shared_route_holds(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, scope: str
+) -> None:
+    """A model turn on a shared endpoint or outer route leaves peer relay limits intact."""
+    import json
+
+    from omnigent.server.session_choice import CHOICE_LABEL
+    from omnigent.server.session_choice_runtime import record_provider_recovery
+    from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL, endpoint_id
+
+    owner, host, agent = "owner@example.test", "a" * 32, "codex-native"
+    t0 = 1_800_000_000.0
+    now_ref = [t0 + 30]
+    if scope == "shared_endpoint":
+        launch_ep = endpoint_id(_LAUNCH_ZONE)
+        assert launch_ep
+        hello_routes = _decode_codex_host_hello(
+            {
+                "openai_base_url": _USER_ZONE,
+                "model_providers": {"route-a": {"base_url": _LAUNCH_ZONE}},
+            }
+        )
+        tiers = [
+            [{"links": [{"agent": agent, "model": "route-a/model-one"}]}],
+            [{"links": [{"agent": agent, "model": "route-a/model-two"}]}],
+        ]
+        route_pools = {"route-a": "pool-a"}
+        session_model, session_pool = "route-a/model-one", "pool-a"
+        hold_model = "route-a/model-one"
+    else:
+        launch_ep = "ep-222222222222"
+        hello_routes = _decode_codex_host_hello({"openai_base_url": _USER_ZONE})
+        tiers = [
+            [{"links": [{"agent": agent, "model": "cxrouter/model-one"}]}],
+            [{"links": [{"agent": agent, "model": "cxrouter/model-two"}]}],
+        ]
+        route_pools = {"cxrouter": "pool-d"}
+        session_model, session_pool = "cxrouter/model-one", "pool-d"
+        hold_model = "cxrouter/model-one"
+    app, _service, store, _convs, _prefs, settings, routes_map, _batches = (
+        _make_four_prefix_dispatch_env(
+            f"sqlite:///{tmp_path / f'recovery-peer-{scope}.db'}",
+            monkeypatch,
+            host_routes=hello_routes,
+            tiers=tiers,
+            now_ref=now_ref,
+            route_pools=route_pools,
+        )
+    )
+    hold_route = provider_route(
+        host,
+        agent,
+        hold_model,
+        route_pools=settings.codex_route_pools,
+        product="codex",
+        host_routes=routes_map,
+    )
+    if scope == "unknown_endpoint":
+        hold_route = json.dumps([host, agent, launch_ep])
+    holds = state_for(app).route_holds
+    assert holds.record(
+        owner,
+        RouteHold(
+            route=hold_route,
+            state="limited",
+            until=t0 + 3600,
+            code="relay_limit",
+            observed_at=t0,
+        ),
+        store,
+    )
+    session = Conversation(
+        id=f"conv-runner-{scope}",
+        root_conversation_id=f"conv-runner-{scope}",
+        created_at=0,
+        updated_at=0,
+        agent_id=agent,
+        host_id=host,
+        model_override=session_model,
+        runner_id="runner-example",
+        labels={
+            LAUNCHED_ENDPOINT_LABEL: json.dumps(["runner-example", launch_ep]),
+            CHOICE_LABEL: json.dumps({"pool": session_pool, "model": session_model}),
+        },
+    )
+    receipt = {"from_runner": True, "response_id": f"turn-{scope}", "input_generation": 1}
+    await record_provider_recovery(app, session, started=True, **receipt)
+    now_ref[0] = t0 + 40
+    await record_provider_recovery(app, session, **receipt)
+    if scope == "unknown_endpoint":
+        from omnigent.server.session_choice_runtime import admit_launched_endpoint
+
+        peer = Conversation(
+            id="peer",
+            root_conversation_id="peer",
+            created_at=0,
+            updated_at=0,
+            agent_id=agent,
+            host_id=host,
+            model_override="cxrouter/model-two",
+            labels={},
+        )
+        with pytest.raises(HTTPException) as blocked:
+            await admit_launched_endpoint(app, peer, launch_ep)
+        assert blocked.value.status_code == 409
+    reloaded = _fresh_holds(owner, store, now_ref[0]).get(owner, hold_route)
+    assert reloaded is not None
+    assert reloaded.blocks(now_ref[0])
+    assert reloaded.state == "limited" and reloaded.code == "relay_limit"
+    assert reloaded.observed_at == t0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expire_at", ["persist", "lock"])
+async def test_create_rechecks_expired_recovery_before_commit(tmp_path, monkeypatch, expire_at):
+    from omnigent.server.session_choice_runtime import admit_create
+
+    owner, host, agent = "owner@example.test", "a" * 32, "codex-native"
+    t0 = 1_800_000_000.0
+    now_ref = [t0 + 30]
+    hello_routes = _decode_codex_host_hello({"openai_base_url": _USER_ZONE})
+    tiers = [[{"links": [{"agent": agent, "model": "route-a/example-model"}]}]]
+    app, service, store, convs, _prefs, settings, routes_map, _batches = (
+        _make_four_prefix_dispatch_env(
+            f"sqlite:///{tmp_path / 'commit-expiry.db'}",
+            monkeypatch,
+            host_routes=hello_routes,
+            tiers=tiers,
+            now_ref=now_ref,
+        )
+    )
+    route_a = provider_route(
+        host,
+        agent,
+        "route-a/example-model",
+        route_pools=settings.codex_route_pools,
+        product="codex",
+        host_routes=routes_map,
+    )
+    holds = state_for(app).route_holds
+    assert holds.record(
+        owner,
+        RouteHold(
+            route=route_a,
+            state="limited",
+            until=t0 + 3600,
+            code="relay_limit",
+            observed_at=t0,
+        ),
+        store,
+    )
+    _report_recovery_claim(
+        service,
+        owner,
+        host,
+        observed_at=t0 + 20,
+        model_prefixes=["route-a"],
+        group_id="grp-a",
+        member_id="m-a",
+        pool="pool-a",
+    )
+    if expire_at == "lock":
+        original = holds.admit_routes
+
+        def delayed_admission(*args, **kwargs):
+            now_ref[0] = t0 + 621
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(holds, "admit_routes", delayed_admission)
+    caller = convs.create_conversation(host_id=host, workspace="/opt/work/project")
+    with pytest.raises(HTTPException) as exc:
+        async with admit_create(
+            app,
+            _dispatch_create_body(
+                parent_session_id=caller.id,
+                agent_id=agent,
+                model_override="route-a/example-model",
+                choice_reason="probe",
+            ),
+            caller,
+            owner,
+        ) as chosen:
+            assert chosen is not None
+            if expire_at == "persist":
+                now_ref[0] = t0 + 621
+    assert now_ref[0] == t0 + 621
+    assert exc.value.status_code == 409
+    reloaded = _fresh_holds(owner, store, now_ref[0]).get(owner, route_a)
+    assert reloaded is not None
+    assert reloaded.blocks(now_ref[0])
+    assert reloaded.state == "limited" and reloaded.code == "relay_limit"
+    assert reloaded.observed_at == t0
+
+
+@pytest.mark.asyncio
+async def test_release_rechecks_expired_recovery_after_reservation(tmp_path, monkeypatch):
+    from omnigent.server.session_choice import SLOT_LABEL
+    from omnigent.server.session_choice_runtime import release_choice
+
+    app, store, convs, queued, owner, host, t0, bound, live, *_ = _setup_dual_route_release_env(
+        tmp_path, monkeypatch, "expired", hold_seconds=3600
+    )
+    original = convs.compare_and_set_label
+    now = [t0 + 15]
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: now[0])
+
+    def expire_after_reservation(*args, **kwargs):
+        result = original(*args, **kwargs)
+        now[0] = t0 + 621
+        return result
+
+    monkeypatch.setattr(convs, "compare_and_set_label", expire_after_reservation)
+    assert not await release_choice(app, queued, host)
+    assert now[0] == t0 + 621
+    assert convs.get_conversation(queued.id).labels[SLOT_LABEL] == queued.labels[SLOT_LABEL]
+    holds = _fresh_holds(owner, store, now[0])
+    for route in (bound, live):
+        assert holds.get(owner, route).blocks(now[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["new", "resume"])
+@pytest.mark.parametrize("available", [False, True])
+async def test_nested_relay_pick_after_restart(tmp_path, monkeypatch, entry, available) -> None:
+    from datetime import UTC, datetime
+
+    from omnigent.server.session_choice_runtime import admit_create, record_quota_exhaustion
+    from omnigent.usage.contract import UsageReportV2
+
+    host, owner, agent, model = "a" * 32, "owner@example.test", "codex-native", "cxrouter/model"
+    t = 1800000000
+    now = [t]
+    app, service, store, convs, _, settings, routes, _ = _make_four_prefix_dispatch_env(
+        f"sqlite:///{tmp_path / 'nested.db'}",
+        monkeypatch,
+        host_routes=_decode_codex_host_hello({"openai_base_url": _USER_ZONE}),
+        tiers=[[{"links": [{"agent": agent, "model": model}]}]],
+        now_ref=now,
+        route_pools={"cxrouter": "pool-a"},
+    )
+    session = Conversation(
+        id="old",
+        root_conversation_id="old",
+        created_at=0,
+        updated_at=0,
+        agent_id=agent,
+        host_id=host,
+        model_override=model,
+        labels={},
+    )
+    route = provider_route(
+        host,
+        agent,
+        model,
+        route_pools=settings.codex_route_pools,
+        product="codex",
+        host_routes=routes,
+    )
+    until = t + 4 * 86400
+    await record_quota_exhaustion(
+        app,
+        session,
+        "[router-refused:all_closed clears_at="
+        + datetime.fromtimestamp(until, UTC).isoformat()
+        + "]",
+        actor=None,
+        from_runner=True,
+        response_id="r1",
+    )
+    existing = _fresh_holds(owner, store, t + 1).get(owner, route)
+    assert existing and existing.code == "relay_limit" and existing.until == until
+    app.state.session_choice_states = {}
+    now[0] = t + 25
+
+    def report(name, **data):
+        service.report_account(
+            owner,
+            name,
+            UsageReportV2.model_validate(
+                dict(
+                    schema_version=2,
+                    observed_at=t + 20,
+                    fresh_until=t + 620,
+                    source="cx-router",
+                    product="codex",
+                    host_id=host,
+                    **data,
+                )
+            ),
+            now=t + 20,
+        )
+
+    for name in ["first", "leaf", "other"]:
+        report(
+            name,
+            windows=[
+                {
+                    "id": "7d",
+                    "kind": "weekly",
+                    "percent_used": 25,
+                    "window_minutes": 10080,
+                    "resets_at": until,
+                }
+            ],
+        )
+    report(
+        "second",
+        account_group={
+            "members": [
+                {"account_id": "leaf", "available": available},
+                {"account_id": "other", "available": False},
+            ],
+            "pick": "leaf",
+            "bucket": "inner",
+        },
+    )
+    report(
+        "outer",
+        account_group={
+            "members": [
+                {"account_id": "first", "available": False, "available_at": until},
+                {"account_id": "second", "available": available},
+            ],
+            "pick": "second",
+            "bucket": "pool-a",
+            "host_picks": {host: "second"},
+            "hosts": [host],
+        },
+    )
+    report("outer", route={"product": "codex", "host_id": host, "model_prefixes": ["cxrouter"]})
+    caller = convs.create_conversation(host_id=host, workspace="/opt/work/project")
+    try:
+        if entry == "resume":
+            await admit_ordinary_route(app, session, host)
+        else:
+            async with admit_create(
+                app,
+                _dispatch_create_body(
+                    parent_session_id=caller.id,
+                    agent_id=agent,
+                    model_override=model,
+                    choice_reason="test",
+                ),
+                caller,
+                owner,
+            ) as chosen:
+                assert chosen is not None
+        admitted = True
+    except HTTPException as err:
+        assert err.status_code == 409
+        admitted = False
+    assert admitted == available
+    hold = _fresh_holds(owner, store, now[0]).get(owner, route)
+    assert bool(hold and hold.blocks(now[0])) != available

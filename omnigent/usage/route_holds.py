@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -454,6 +455,7 @@ class RouteHolds:
         *,
         recoverable: Mapping[str, float] | None = None,
         cancel_event: threading.Event | None = None,
+        recovery_deadlines: Mapping[str, float] | None = None,
         clear_recoverable: bool = True,
         clear_evidence: Mapping[str, float] | None = None,
     ) -> RouteAdmission:
@@ -462,6 +464,18 @@ class RouteHolds:
         if not unique_routes:
             return "admitted"
         recovery_map = recoverable or {}
+
+        def current_evidence() -> Mapping[str, float]:
+            # A transaction may have waited for another replica's row lock.
+            if not recovery_map or recovery_deadlines is None:
+                return recovery_map
+            checked_at = max(now, time.time())
+            return {
+                route: observed
+                for route, observed in recovery_map.items()
+                if checked_at <= recovery_deadlines.get(route, 0.0)
+            }
+
         key_by_route = {route: _route_storage_key(route) for route in unique_routes}
         ordered_routes = sorted(unique_routes, key=lambda route: key_by_route[route])
         ordered_keys = tuple(key_by_route[route] for route in ordered_routes)
@@ -476,7 +490,7 @@ class RouteHolds:
                         owner_holds.get(route),
                         route,
                         now,
-                        recovery_map,
+                        current_evidence(),
                         clear_recoverable=clear_recoverable,
                         clear_evidence=clear_evidence,
                     )
@@ -524,7 +538,7 @@ class RouteHolds:
                             existing_by_route.get(route),
                             route,
                             now,
-                            recovery_map,
+                            current_evidence(),
                             clear_recoverable=clear_recoverable,
                             clear_evidence=clear_evidence,
                         )
@@ -587,7 +601,7 @@ class RouteHolds:
                         existing,
                         route,
                         now,
-                        recovery_map,
+                        current_evidence(),
                         clear_recoverable=clear_recoverable,
                         clear_evidence=clear_evidence,
                     )
