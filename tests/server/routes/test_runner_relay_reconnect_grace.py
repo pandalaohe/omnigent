@@ -592,7 +592,11 @@ async def test_system_delivery_waits_for_the_runner_outcome(db_uri, monkeypatch,
     monkeypatch.setattr(
         orchestration,
         "_ensure_native_terminal_ready",
-        AsyncMock(return_value=orchestration._NativeTerminalEnsureOutcome(error=None)),
+        AsyncMock(
+            return_value=orchestration._NativeTerminalEnsureOutcome(
+                error=None, confirms_native_input=True
+            )
+        ),
     )
     monkeypatch.setattr(orchestration, "_watch_runner_input_lease", AsyncMock())
     monkeypatch.setattr(orchestration, "_DELIVER_RETRY_MAX_S", 0.0)
@@ -656,7 +660,11 @@ async def replaced_runner_client(
     monkeypatch.setattr(
         orchestration,
         "_ensure_native_terminal_ready",
-        AsyncMock(return_value=orchestration._NativeTerminalEnsureOutcome(error=None)),
+        AsyncMock(
+            return_value=orchestration._NativeTerminalEnsureOutcome(
+                error=None, confirms_native_input=True, runner_generation=original.generation
+            )
+        ),
     )
     async with httpx.AsyncClient(
         base_url="http://runner", transport=WSTunnelTransport(registry, runner_id)

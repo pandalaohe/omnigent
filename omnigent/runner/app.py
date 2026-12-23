@@ -16350,13 +16350,15 @@ def create_runner_app(
                     persisted_item_id = message_body.get("persisted_item_id")
                     # Codex already restored its transcript at launch. Re-reading it here
                     # holds the ingest slot for every page before the first turn can run.
+                    # Even an immediate SDK override needs the bounded history
+                    # restore below dispatch, before any later queued inputs.
                     incoming_override = message_body.get("harness_override")
-                    history_harness = (
-                        canonicalize_harness(incoming_override)
-                        if isinstance(incoming_override, str) and incoming_override != "auto"
-                        else _session_harness_name(conversation_id)
+                    cold_codex = _session_harness_name(
+                        conversation_id
+                    ) == _CODEX_NATIVE_HARNESS or (
+                        isinstance(incoming_override, str)
+                        and canonicalize_harness(incoming_override) == _CODEX_NATIVE_HARNESS
                     )
-                    cold_codex = history_harness == _CODEX_NATIVE_HARNESS
                     loaded = (
                         []
                         if cold_codex

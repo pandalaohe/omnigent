@@ -1842,6 +1842,8 @@ class _FakeServerClient:
         # Session snapshot GET (e.g. /v1/sessions/{id}, no /items suffix).
         if "/items" not in url:
             snapshot = dict(self._session_snapshot)
+            if url.endswith("/labels"):
+                snapshot = {"labels": snapshot.get("labels", {})}
 
             class _SnapshotResp:
                 status_code = 200
