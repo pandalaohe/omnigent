@@ -1666,11 +1666,16 @@ async def test_runner_relay_launch_keeps_new_session_progress_under_slow_registr
     a_id = f"conv_{uuid.uuid4().hex[:12]}"
     b_id = f"conv_{uuid.uuid4().hex[:12]}"
     registry_names = [f"svc{i:02d}" for i in range(5)]
-    a_started = asyncio.Event()
+    a_saturated = asyncio.Event()
     release_a = asyncio.Event()
+    in_flight = 0
+    peak = 0
+    a_active = 0
+    a_peak = 0
 
     class PerSessionClient(_SwitchableServerClient):
         async def post(self, url: str, **kwargs: Any) -> _SwitchableServerClient._Response:
+            nonlocal in_flight, peak, a_active, a_peak
             payload = kwargs.get("json") or {}
             if payload.get("method") != "tools/list":
                 return self._Response({})
@@ -1681,20 +1686,31 @@ async def test_runner_relay_launch_keeps_new_session_progress_under_slow_registr
                     if f"/v1/sessions/{candidate}/mcp" in url:
                         session_id = candidate
                         break
-            if session_id == a_id and url.startswith("/v1/mcp/"):
-                a_started.set()
-                await release_a.wait()
-            if url.startswith("/v1/mcp/"):
+            in_flight += 1
+            peak = max(peak, in_flight)
+            try:
+                if session_id == a_id and url.startswith("/v1/mcp/"):
+                    a_active += 1
+                    a_peak = max(a_peak, a_active)
+                    if a_active >= 2:
+                        a_saturated.set()
+                    try:
+                        await release_a.wait()
+                    finally:
+                        a_active -= 1
+                if url.startswith("/v1/mcp/"):
+                    return self._Response(
+                        {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "ping"}]}}
+                    )
                 return self._Response(
-                    {"jsonrpc": "2.0", "id": 1, "result": {"tools": [{"name": "ping"}]}}
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": {"tools": [{"name": "github__get_me"}]},
+                    }
                 )
-            return self._Response(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "result": {"tools": [{"name": "github__get_me"}]},
-                }
-            )
+            finally:
+                in_flight -= 1
 
     server_client = PerSessionClient("with-mcp")
     spec = AgentSpec(
@@ -1723,22 +1739,22 @@ async def test_runner_relay_launch_keeps_new_session_progress_under_slow_registr
             results: list[object] = []
             try:
                 try:
-                    await asyncio.wait_for(a_started.wait(), timeout=2)
-                    for _ in range(100):
+                    await asyncio.wait_for(a_saturated.wait(), timeout=5.0)
+                    for _ in range(50):
                         await asyncio.sleep(0)
                     b_task = asyncio.create_task(_launch_bridged(client, b_id))
-                    for _ in range(500):
-                        if b_task.done():
-                            break
-                        await asyncio.sleep(0)
-                    assert b_task.done(), (
-                        "second session launch blocked behind first session registry burst"
-                    )
-                    await b_task
+                    try:
+                        await asyncio.wait_for(b_task, timeout=5.0)
+                    except TimeoutError as exc:
+                        raise AssertionError(
+                            "second session launch blocked behind first session registry burst"
+                        ) from exc
                     b_names = _relay_tool_names(b_relay)
                     assert "github__get_me" in b_names
                     assert {f"{name}__ping" for name in registry_names} <= b_names
                     assert not a_task.done()
+                    assert a_peak == 2
+                    assert peak <= 4
                 finally:
                     release_a.set()
                     tasks = [a_task] + ([b_task] if b_task is not None else [])
@@ -1746,6 +1762,8 @@ async def test_runner_relay_launch_keeps_new_session_progress_under_slow_registr
                 for result in results:
                     if isinstance(result, BaseException):
                         raise result
+                assert a_peak == 2
+                assert peak <= 4
                 a_names = _relay_tool_names(a_relay)
                 assert "github__get_me" in a_names
                 assert {f"{name}__ping" for name in registry_names} <= a_names
