@@ -1408,3 +1408,78 @@ async def test_failed_running_publish_is_retried_by_the_next_live_item(
     assert outcomes == [mode, "accepted"]
     assert _running_statuses(client) == ["running"]
     assert state.running_reported_turn_id == "turn_1"
+
+
+@pytest.mark.asyncio
+async def test_slow_running_status_does_not_hold_user_receipt_for_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The input can be recorded while a transient running report is unavailable."""
+    write_bridge_state(
+        tmp_path,
+        CodexNativeBridgeState(
+            session_id="conv_x",
+            socket_path=str(tmp_path / "app-server.sock"),
+            thread_id="thread_1",
+            codex_home=str(tmp_path / "codex-home"),
+        ),
+    )
+    monkeypatch.setattr(fwd, "_sleep", AsyncMock())
+    attempts: list[str] = []
+
+    class SlowStatusClient(_RecordingClient):
+        async def post(
+            self, url: str, *, json: dict[str, Any], timeout: float | None = None
+        ) -> httpx.Response:
+            if json["type"] == "external_session_status":
+                attempts.append(json["data"]["status"])
+                if "message" not in attempts:
+                    raise httpx.ReadTimeout("waiting for status")
+            elif json["type"] == "external_conversation_item":
+                attempts.append(json["data"]["item_type"])
+            return await super().post(url, json=json, timeout=timeout)
+
+    client = SlowStatusClient()
+    state = fwd._CodexForwarderState()
+    coalescer = fwd._SessionUsageCoalescer(client, "conv_x")  # type: ignore[arg-type]
+    user = {
+        "type": "userMessage",
+        "id": "input_1",
+        "content": [{"type": "text", "text": "hello"}],
+    }
+    for method in ("turn/started", "item/started", "item/completed"):
+        params: dict[str, Any] = {"threadId": "thread_1", "turnId": "turn_1"}
+        if method == "turn/started":
+            params["turn"] = {"id": "turn_1", "status": "inProgress"}
+        else:
+            params["item"] = user
+        event = {"method": method, "params": params}
+        await fwd._post_missed_turn_start(
+            client,  # type: ignore[arg-type]
+            session_id="conv_x",
+            bridge_dir=tmp_path,
+            thread_id="thread_1",
+            event=event,
+            forwarder_state=state,
+        )
+        await fwd._handle_event(
+            client,  # type: ignore[arg-type]
+            session_id="conv_x",
+            bridge_dir=tmp_path,
+            event=event,
+            usage_coalescer=coalescer,
+            elicitation_tracker=fwd._CodexElicitationTaskTracker(),
+            expected_thread_id="thread_1",
+            forwarder_state=state,
+        )
+    assert attempts == ["running", "message"]
+    await fwd._post_missed_turn_start(
+        client,  # type: ignore[arg-type]
+        session_id="conv_x",
+        bridge_dir=tmp_path,
+        thread_id="thread_1",
+        event=_live_item("answer"),
+        forwarder_state=state,
+    )
+    assert attempts == ["running", "message", "running"]
+    assert _running_statuses(client) == ["running"]

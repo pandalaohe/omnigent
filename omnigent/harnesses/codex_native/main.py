@@ -2113,7 +2113,9 @@ async def _ensure_local_codex_resume_rollout(
     keeps the server transcript authoritative when a previous local rollout
     has diverged. Before fetching that transcript, we best-effort replay any
     proven-undelivered dead letters so successful recovery is reflected in the
-    same snapshot. If server history is temporarily unavailable, a valid local
+    same snapshot. Once the latest usable compaction and outstanding tool
+    calls are covered, only older messages can supply interruption markers.
+    If server history is temporarily unavailable, a valid local
     rollout remains a best-effort fallback. A successful server fetch wins even
     when its committed history is empty or shorter than the local file;
     local-only records are omitted from the rebuilt rollout, with the previous
@@ -2153,7 +2155,11 @@ async def _ensure_local_codex_resume_rollout(
     from omnigent.inner.native_attachments import restore_session_attachments
 
     try:
-        items = await _fetch_all_session_items_for_codex_resume(client, session_id)
+        items = await _fetch_all_session_items_for_codex_resume(
+            client,
+            session_id,
+            stop_after_latest_compaction=True,
+        )
     except _CodexResumeHistoryUnavailableError:
         existing = _find_codex_rollout(codex_home, external_session_id)
         if existing is not None and _is_resumable_codex_rollout(
@@ -2332,15 +2338,37 @@ async def _codex_history_retry_sleep(delay: float) -> None:
     await asyncio.sleep(delay)
 
 
+def _is_rollout_resetting_compaction_item(item: _JsonObject) -> bool:
+    """
+    Whether a compaction item resets the rebuilt rollout's prior records.
+
+    Rollout synthesis replaces every record before a compaction that carries
+    a non-empty ``compacted_messages`` snapshot. A compaction without one is
+    informational and must not bound a history read, matching the builder.
+
+    :param item: Flat API item dict, e.g.
+        ``{"type": "compaction", "compacted_messages": [...]}``.
+    :returns: ``True`` when the item resets the rollout baseline.
+    """
+    compacted = item.get("compacted_messages")
+    return item.get("type") == "compaction" and isinstance(compacted, list) and bool(compacted)
+
+
 async def _fetch_all_session_items_for_codex_resume(
     client: httpx.AsyncClient,
     session_id: str,
+    *,
+    stop_after_latest_compaction: bool = False,
 ) -> list[_JsonObject]:
     """
     Fetch committed Omnigent session items in chronological order.
 
     :param client: HTTP client pointed at the Omnigent server.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
+    :param stop_after_latest_compaction: Read newest first. After a usable
+        snapshot and the calls for all retained outputs, fetch only older
+        messages to check for interrupted turns. A late replay can belong
+        to a cancelled turn even on a different host or a later restart.
     :returns: Flat API item dicts from
         ``GET /v1/sessions/{id}/items``.
     :raises _CodexResumeHistoryUnavailableError: If transport or server errors,
@@ -2350,8 +2378,21 @@ async def _fetch_all_session_items_for_codex_resume(
     """
     items: list[_JsonObject] = []
     after: str | None = None
+    snapshot: _JsonObject | None = None
+    calls: set[str] = set()
+    missing_calls: set[str] = set()
+    interrupted: set[str] = set()
+    response_ids: set[str] = set()
+    # A message-only probe never advances the full-history cursor.
+    probe_start: str | None = None
+    full_fallback = False
     while True:
-        params: dict[str, str | int] = {"limit": 1000, "order": "asc"}
+        params: dict[str, str | int] = {
+            "limit": 1000,
+            "order": "desc" if stop_after_latest_compaction else "asc",
+        }
+        if probe_start is not None:
+            params["type"] = "message"
         if after is not None:
             params["after"] = after
         resp: httpx.Response | None = None
@@ -2416,8 +2457,45 @@ async def _fetch_all_session_items_for_codex_resume(
                     f"History fetch for {session_id!r} returned a non-object "
                     f"item at index {index}."
                 )
-            items.append(item)
+        if probe_start is not None:
+            # Only assistant messages carry interruption markers. If an
+            # older marker affects the tail, resume unfiltered paging from
+            # the saved boundary: even the snapshot itself may be invalid.
+            cancelled = _interrupted_response_ids_from_session_items(data)
+            if not cancelled.isdisjoint(response_ids):
+                after, probe_start = probe_start, None
+                full_fallback = True
+                continue
+        else:
+            items.extend(data)
+            if stop_after_latest_compaction and not full_fallback:
+                interrupted.update(_interrupted_response_ids_from_session_items(data))
+                if snapshot is not None and _session_item_response_id(snapshot) in interrupted:
+                    full_fallback = True
+                for item in data:
+                    response_id = _session_item_response_id(item)
+                    if response_id is not None:
+                        response_ids.add(response_id)
+                    if (
+                        snapshot is None
+                        and _is_rollout_resetting_compaction_item(item)
+                        and response_id not in interrupted
+                    ):
+                        snapshot = item
+                    call_id = item.get("call_id")
+                    if isinstance(call_id, str) and call_id:
+                        if item.get("type") == "function_call":
+                            calls.add(call_id)
+                            missing_calls.discard(call_id)
+                        elif (
+                            snapshot is None
+                            and item.get("type") == "function_call_output"
+                            and call_id not in calls
+                        ):
+                            missing_calls.add(call_id)
         if not payload.get("has_more"):
+            if stop_after_latest_compaction:
+                items.reverse()
             return items
         last_id = payload.get("last_id")
         if not isinstance(last_id, str) or not last_id:
@@ -2425,6 +2503,13 @@ async def _fetch_all_session_items_for_codex_resume(
                 f"History fetch for {session_id!r} set has_more without last_id."
             )
         after = last_id
+        if (
+            snapshot is not None
+            and not full_fallback
+            and probe_start is None
+            and not missing_calls
+        ):
+            probe_start = last_id
 
 
 def _codex_rollout_records_from_session_items(

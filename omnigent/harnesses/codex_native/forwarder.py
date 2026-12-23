@@ -1196,6 +1196,8 @@ class _CodexForwarderState:
     # Latest turn whose ``running`` edge this connection published, so a turn
     # whose ``turn/started`` was missed publishes it once from its first item.
     running_reported_turn_id: str | None = None
+    # A slow running report must not be retried ahead of the same turn's input.
+    running_attempted_turn_id: str | None = None
     turn_diff_by_turn: dict[str, str] = field(default_factory=dict)
     # Whether model output has already settled the synthesized MCP startup
     # round. The round is seeded once per forwarder connection (never on
@@ -6862,6 +6864,9 @@ async def _maybe_handle_turn_event(
     if method == "turn/started":
         if forwarder_state is not None:
             forwarder_state.turn_stopped_by_hook = False
+            forwarder_state.running_attempted_turn_id = _turn_id_from_payload(
+                params.get("turn")
+            ) or _turn_id_from_payload(params)
         async with _conversation_item_delivery_scope(session_id):
             if delta_coalescer is not None:
                 await delta_coalescer.flush()
@@ -8806,6 +8811,15 @@ async def _post_missed_turn_start(
     turn_id = _turn_id_from_payload(params)
     if turn_id is None or turn_id == forwarder_state.running_reported_turn_id:
         return
+    item = params.get("item")
+    if (
+        turn_id == forwarder_state.running_attempted_turn_id
+        and isinstance(item, dict)
+        and item.get("type") == "userMessage"
+    ):
+        # Let the transcript receipt through first. The next non-input item
+        # can still recover running, subject to the live bridge checks below.
+        return
     # Resume replay may end this turn concurrently; its terminal edge must win.
     async with _conversation_item_delivery_scope(session_id):
         # Resume replay may have published this turn's running while this item waited.
@@ -8824,6 +8838,7 @@ async def _post_missed_turn_start(
             return
         # Only an accepted publish settles this turn's running; a failed one is retried by
         # the next live item, rather than suppressing recovery for the rest of the turn.
+        forwarder_state.running_attempted_turn_id = turn_id
         published = await _post_turn_status_edge(
             client,
             session_id,
@@ -11673,6 +11688,7 @@ async def _post_status(
     native_turn_generation: int | None = None,
     is_current: Callable[[], bool] | None = None,
     failure_context: _JsonObject | None = None,
+    retry_on_next_item: bool = False,
 ) -> bool:
     """
     Publish a native Codex status edge.
@@ -11731,7 +11747,13 @@ async def _post_status(
             event_type="external_session_status",
             data=data,
             # Terminal outcomes survive outages; transient status edges use bounded retries.
-            max_attempts=None if status in {"idle", "failed"} else _POST_MAX_ATTEMPTS,
+            max_attempts=(
+                None
+                if status in {"idle", "failed"}
+                else 1
+                if retry_on_next_item
+                else _POST_MAX_ATTEMPTS
+            ),
             timeout=_DURABLE_ITEM_POST_TIMEOUT_SECONDS,
             **({"is_current": is_current} if is_current is not None else {}),
         )
@@ -11848,6 +11870,12 @@ async def _post_turn_status_edge(
             client,
             session_id,
             edge.status,
+            retry_on_next_item=(
+                bridge_dir is not None
+                and edge.turn_id is not None
+                and edge.status == "running"
+                and edge.source in {"turn/started", "item:recovered"}
+            ),
             response_id=response_id,
             output=output,
             reauth_required=reauth_required,

@@ -392,7 +392,7 @@ class _Entry:
     peer_message_id: str | None = None
     runtime_notice: bool = False
     notice_item: bool = False
-    # The claiming attempt's runner confirmed its terminal holds this input.
+    # A claimed paste or Codex's turn RPC confirmed this exact attempt.
     agent_received: bool = False
     native_harness: str | None = None
     native_handoff_completed: bool = False
@@ -765,7 +765,7 @@ def _agent_received(entry: _Entry) -> bool:
 
 
 def agent_received(conversation_id: str, pending_id: str) -> DrainedInput | None:
-    """Return a claimed input once the native agent accepted its paste, else ``None``."""
+    """Return an input once its native agent confirmed handoff, else ``None``."""
     with _lock:
         entry = _pending.get(conversation_id, {}).get(pending_id)
         return _drained_input(entry) if entry is not None and _agent_received(entry) else None
@@ -1161,6 +1161,18 @@ def mark_lifecycle(
                 and entry.native_harness not in (None, "claude-native")
             ):
                 entry.native_handoff_completed = True
+                # Codex acknowledges turn/start or turn/steer directly, without
+                # a paste claim. Its transcript mirror still settles the input.
+                if (
+                    entry.native_harness == "codex-native"
+                    and not entry.interrupted
+                    and not entry.dismissed
+                    and not entry.retired
+                    and not entry.runtime_notice
+                    and not entry.notice_item
+                    and entry.peer_message_id is None
+                ):
+                    entry.agent_received = True
             return entry.pending_id
     return None
 
