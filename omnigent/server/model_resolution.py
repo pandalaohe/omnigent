@@ -112,14 +112,33 @@ def usable_catalog(record: Mapping[str, Any] | None) -> frozenset[str] | None:
     return ids or None
 
 
-def read_provider_groups(store: Any, owner: str) -> ProviderGroups:
+def read_provider_groups(store: Any, owner: str, *, strict: bool = False) -> ProviderGroups:
     if store is None:
         return {}
     try:
         envelope = store.get(owner)
-        value = (envelope or {}).get("settings", {}).get(ALIASES_NAMESPACE, {"pairs": []})
+    except Exception:
+        if strict:
+            raise
+        _logger.warning("Could not read model provider aliases for %s", owner, exc_info=True)
+        return {}
+    if envelope is None:
+        return {}
+    try:
+        if not isinstance(envelope, Mapping):
+            raise ValueError("Preferences envelope must be an object")
+        settings = envelope.get("settings")
+        if settings is None:
+            return {}
+        if not isinstance(settings, Mapping):
+            raise ValueError("Preferences settings must be an object")
+        value = settings.get(ALIASES_NAMESPACE, {"pairs": []})
+        if value is None:
+            return {}
         return provider_groups(alias_pairs(value))
     except Exception:
+        if strict:
+            raise
         _logger.warning("Could not read model provider aliases for %s", owner, exc_info=True)
         return {}
 

@@ -1401,6 +1401,8 @@ def _parse_collab_settings(value: Any) -> CollabSettings:
 def read_collab_settings(
     store: SqlAlchemyUserPreferencesStore | None,
     owner: str | None,
+    *,
+    strict: bool = False,
 ) -> CollabSettings:
     """
     Read one owner's session-collaboration settings, defaulting on any gap.
@@ -1408,7 +1410,8 @@ def read_collab_settings(
     The collaboration path must never fail on a malformed preference row: a
     missing store / owner / namespace, a non-object value, an invalid field,
     a row that fails store validation, or a database error all resolve to the
-    fail-safe defaults. A boolean field accepts only a JSON boolean; an integer
+    fail-safe defaults unless ``strict=True`` is requested by a fail-closed
+    recovery caller. A boolean field accepts only a JSON boolean; an integer
     field accepts only an integer (not a bool) of at least 1. Unknown keys are
     ignored.
 
@@ -1416,6 +1419,8 @@ def read_collab_settings(
         synced preferences.
     :param owner: Session owner whose settings apply, or ``None`` when the
         session has no resolvable owner.
+    :param strict: When ``True``, propagate read/validation failures while
+        still returning defaults for genuinely missing preferences.
     :returns: The owner's :class:`CollabSettings`, or the defaults.
     """
     if store is None or owner is None:
@@ -1423,18 +1428,83 @@ def read_collab_settings(
     try:
         envelope = store.get(owner)
     except UserPreferencesValidationError:
+        if strict:
+            raise
         return CollabSettings()
     except SQLAlchemyError:
+        if strict:
+            raise
         logger.warning(
             "Failed to read session collaboration preferences for %s", owner, exc_info=True
         )
         return CollabSettings()
+    if envelope is None:
+        return CollabSettings()
     if not isinstance(envelope, dict):
+        if strict:
+            raise UserPreferencesValidationError("Preferences envelope must be an object")
         return CollabSettings()
     settings = envelope.get("settings")
-    if not isinstance(settings, dict):
+    if settings is None:
         return CollabSettings()
-    return _parse_collab_settings(settings.get(SESSION_COLLAB_NAMESPACE))
+    if not isinstance(settings, dict):
+        if strict:
+            raise UserPreferencesValidationError("Preferences settings must be an object")
+        return CollabSettings()
+    raw_collab = settings.get(SESSION_COLLAB_NAMESPACE)
+    if raw_collab is None:
+        return CollabSettings()
+    if not isinstance(raw_collab, dict):
+        if strict:
+            raise UserPreferencesValidationError("session_collab preferences must be an object")
+        return CollabSettings()
+    parsed = _parse_collab_settings(raw_collab)
+    if strict:
+        if parsed.session_choice_error is not None:
+            raise UserPreferencesValidationError("sessionChoice preferences are invalid")
+        rules = raw_collab.get("quotaPeriodRules")
+        if rules is not None and not isinstance(rules, list):
+            raise UserPreferencesValidationError("quotaPeriodRules must be a list")
+    return parsed
+
+
+def read_authoritative_collab_policy(
+    store: SqlAlchemyUserPreferencesStore | None,
+    owner: str | None,
+) -> tuple[CollabSettings, ProviderGroups]:
+    """Read collab settings and provider aliases from one strict envelope snapshot."""
+    if store is None or owner is None:
+        return CollabSettings(), {}
+    envelope = store.get(owner)
+    if envelope is None:
+        return CollabSettings(), {}
+    if not isinstance(envelope, dict):
+        raise UserPreferencesValidationError("Preferences envelope must be an object")
+    settings = envelope.get("settings")
+    if settings is None:
+        return CollabSettings(), {}
+    if not isinstance(settings, dict):
+        raise UserPreferencesValidationError("Preferences settings must be an object")
+    raw_collab = settings.get(SESSION_COLLAB_NAMESPACE)
+    if raw_collab is None:
+        collab = CollabSettings()
+    elif not isinstance(raw_collab, dict):
+        raise UserPreferencesValidationError("session_collab preferences must be an object")
+    else:
+        collab = _parse_collab_settings(raw_collab)
+        if collab.session_choice_error is not None:
+            raise UserPreferencesValidationError("sessionChoice preferences are invalid")
+        rules = raw_collab.get("quotaPeriodRules")
+        if rules is not None and not isinstance(rules, list):
+            raise UserPreferencesValidationError("quotaPeriodRules must be a list")
+    raw_aliases = settings.get(ALIASES_NAMESPACE)
+    if raw_aliases is None:
+        groups: ProviderGroups = {}
+    else:
+        if not isinstance(raw_aliases, dict):
+            raise UserPreferencesValidationError("Provider aliases preferences must be an object")
+        groups = provider_groups(alias_pairs(raw_aliases))
+    return collab, groups
 
 
 KEEP_WARM_NAMESPACE = "keep_warm"

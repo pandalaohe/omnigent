@@ -9038,7 +9038,13 @@ async def test_round1_fixes_visibility_batch_scaling_error_boundary_and_hold_rec
 
     state.route_holds.record(
         owner,
-        RouteHold(route=route_str, state="limited", observed_at=now, until=now + 600),
+        RouteHold(
+            route=route_str,
+            state="limited",
+            code="relay_limit",
+            observed_at=now,
+            until=now + 600,
+        ),
         aq.snapshot_store,
     )
     aq.report_account(
@@ -9098,6 +9104,42 @@ async def test_round1_fixes_visibility_batch_scaling_error_boundary_and_hold_rec
                     "host_id": HOST,
                     "model_prefixes": ["cxrouter"],
                 },
+            }
+        ),
+        now=now + 20,
+    )
+    # Selected leaf reading is still within TTL from `now` (<= hold.observed_at), so it
+    # must not clear the hold until a post-hold member reading arrives.
+    prehold_leaf = aq.resolve_quota(
+        owner,
+        "codex-router",
+        route_str,
+        now + 22,
+        host_id=HOST,
+        product="codex",
+        model="gpt-5",
+        route_holds=state.route_holds,
+    )
+    assert prehold_leaf.hold_state == "active"
+
+    aq.report_account(
+        owner,
+        "codex-backup",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now + 20,
+                "source": "codex",
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 10.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 86400,
+                    }
+                ],
             }
         ),
         now=now + 20,
@@ -10043,3 +10085,586 @@ async def test_agent_create_refuses_missing_effort_and_allows_ag_o_mode(
     assert "claude-opus-4-6" in sub_refused.text
     assert "high" in sub_refused.text
     assert w_json["session_choice"]["effortSource"] == "link"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "grant_fails_no_on_persisted",
+        "drain_fails_no_on_persisted",
+        "admit_fails_with_on_persisted",
+        "admit_fails_no_on_persisted",
+        "cancel_during_admit_route_commit",
+        "cancel_after_admit_route_commit_no_on_persisted",
+        "cancel_after_admit_route_commit_preserves_newer_failure",
+        "cancel_before_admit_route_commit_via_http_caller_cleanup",
+        "cancel_after_admit_route_commit_via_http_caller_cleanup",
+        "cancel_after_noop_admission_via_http_caller_cleanup",
+        "prelaunch_failure_after_noop_admission",
+        "prelaunch_cancel_after_noop_admission",
+        "prelaunch_failure_after_route_commit",
+    ],
+)
+async def test_r2_f1_persisted_failure_and_cancel_cleanup_consistency(
+    choice_env, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    import threading
+
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    from omnigent.server.routes._host_worktree import CreatedWorktree
+    from omnigent.server.routes._sessions import orchestration as orch
+    from omnigent.server.routes._sessions.orchestration import _create_session_from_existing_agent
+    from omnigent.server.schemas import ProjectSessionCreateRequest, SessionGitOptions
+    from omnigent.server.session_choice import state_for
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from omnigent.usage.contract import UsageReportV2
+    from omnigent.usage.route_holds import RouteHold, RouteHolds
+
+    env = choice_env
+    owner = RESERVED_USER_LOCAL
+    codex_agent = await create_test_agent(
+        env.client,
+        name="choice-codex-r2cancel",
+        include_llm=False,
+        executor={
+            "type": "omnigent",
+            "model": "cxrouter/model",
+            "config": {"harness": "codex-native"},
+        },
+    )
+    agent_id = codex_agent["id"]
+    model = "cxrouter/model"
+    link = {"agent": agent_id, "model": model, "meter": "pool-a"}
+    env.settings["presets"] = [{"id": "p0", "name": "Codex", "links": [link]}]
+    env.settings["hosts"][HOST]["work"] = [[{"preset": "p0", "links": [link], "weight": 1}]]
+    env.settings["limits"] = {}
+    env.prefs.replace_session_choice(
+        owner, env.settings, env.prefs.session_choice(owner)["revision"]
+    )
+    permissions = SqlAlchemyPermissionStore(env.store.storage_location)
+    env.app.state.permission_store = permissions
+    aq = env.app.state.agent_quota_service
+    t0 = time.time() - 30.0
+    pool_route = json.dumps([HOST, agent_id, "cxrouter"])
+    state = state_for(env.app)
+    noop_admission = "noop_admission" in case
+    if not noop_admission:
+        state.route_holds.record(
+            owner,
+            RouteHold(
+                route=pool_route,
+                state="limited",
+                code="relay_limit",
+                observed_at=t0,
+                until=t0 + 600,
+            ),
+            aq.snapshot_store,
+        )
+    aq.report_account(
+        owner,
+        "m-r2cancel",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": t0 + 10,
+                "fresh_until": t0 + 3600,
+                "source": "pool-a",
+                "product": "codex",
+                "host_id": HOST,
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 10.0,
+                        "window_minutes": 10080,
+                        "resets_at": t0 + 86400,
+                    }
+                ],
+            }
+        ),
+        now=t0 + 10,
+    )
+    aq.report_account(
+        owner,
+        "grp-r2cancel",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": t0 + 10,
+                "fresh_until": t0 + 600,
+                "source": "cx-router",
+                "product": "codex",
+                "host_id": HOST,
+                "account_group": {
+                    "members": [{"account_id": "m-r2cancel"}],
+                    "pick": "m-r2cancel",
+                    "bucket": "pool-a",
+                },
+            }
+        ),
+        now=t0 + 10,
+    )
+    aq.report_account(
+        owner,
+        "grp-r2cancel",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": t0 + 10,
+                "fresh_until": t0 + 600,
+                "source": "cx-router",
+                "product": "codex",
+                "host_id": HOST,
+                "route": {"product": "codex", "host_id": HOST, "model_prefixes": ["cxrouter"]},
+            }
+        ),
+        now=t0 + 10,
+    )
+
+    removed_worktrees: list[tuple[str, str, str]] = []
+
+    async def _fake_create_wt(**_kwargs):
+        return CreatedWorktree(
+            worktree_path="/opt/work/project-wt",
+            branch="feature/r2cancel",
+            workspace="/opt/work/project-wt",
+        )
+
+    async def _fake_canon_wt(*, worktree_path: str, **_kwargs) -> str:
+        return worktree_path
+
+    async def _spy_remove_wt(*, host_id: str, worktree_path: str, branch: str, **_kwargs) -> bool:
+        removed_worktrees.append((host_id, worktree_path, branch))
+        return True
+
+    async def _fake_validate_ws(*, workspace: str, **_kwargs) -> str:
+        return workspace
+
+    monkeypatch.setattr(orch, "_create_session_worktree", _fake_create_wt)
+    monkeypatch.setattr(orch, "_canonical_worktree_path", _fake_canon_wt)
+    monkeypatch.setattr(orch, "_remove_session_worktree_best_effort", _spy_remove_wt)
+    monkeypatch.setattr(orch, "_validate_session_workspace", _fake_validate_ws)
+
+    delete_calls: list[str] = []
+    orig_delete = env.store.delete_conversation
+
+    async def _spy_delete(conversation_id: str, *args, **kwargs):
+        delete_calls.append(conversation_id)
+        return await orig_delete(conversation_id, *args, **kwargs)
+
+    monkeypatch.setattr(env.store, "delete_conversation", _spy_delete)
+
+    persisted_records: list[tuple[str, object, object]] = []
+
+    def _on_persisted(sid, conv, remove_wt) -> None:
+        persisted_records.append((sid, conv, remove_wt))
+
+    body = ProjectSessionCreateRequest(
+        parent_session_id=env.parent.id,
+        work_type="work",
+        host_id=HOST,
+        workspace="/opt/work/project",
+        git=SessionGitOptions(branch_name="feature/r2cancel"),
+    )
+    req = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/sessions",
+            "headers": [(b"x-omnigent-session-choice", b"1")],
+            "app": env.app,
+        }
+    )
+
+    def _fresh_holds() -> RouteHolds:
+        hydrated = RouteHolds()
+        hydrated.hydrate(owner, aq.snapshot_store, time.time())
+        return hydrated
+
+    def _remaining_ids() -> set[str]:
+        return {row.id for row in env.store.list_conversations(limit=50, kind=None).data}
+
+    before_ids = _remaining_ids()
+
+    if case == "grant_fails_no_on_persisted":
+
+        def _boom_grant(*_args, **_kwargs):
+            raise RuntimeError("grant failed")
+
+        monkeypatch.setattr(permissions, "grant", _boom_grant)
+        with pytest.raises(RuntimeError, match="grant failed"):
+            await _create_session_from_existing_agent(
+                env.store,
+                env.app.state.agent_store,
+                None,
+                body,
+                req,
+                user_id=owner,
+                permission_store=permissions,
+            )
+        assert _fresh_holds().get(owner, pool_route).blocks(time.time())
+        assert len(delete_calls) == 1
+        assert _remaining_ids() == before_ids
+        assert len(removed_worktrees) == 1
+        return
+
+    if case == "drain_fails_no_on_persisted":
+        from dataclasses import replace
+
+        from omnigent.server import session_choice_runtime as scr
+        from omnigent.server.session_choice import DrainLock, Link
+
+        orig_select = state.select
+        saved_rev = env.prefs.session_choice(owner)["revision"]
+
+        def _select_with_drain(*args, **kwargs):
+            plan = orig_select(*args, **kwargs)
+            return replace(
+                plan,
+                lock=DrainLock(
+                    host_id=HOST,
+                    work_type="work",
+                    tier_index=0,
+                    row_position=0,
+                    saved_link=Link(agent=agent_id, model=model, meter="pool-a"),
+                    row_identity="r0",
+                    settings_revision=saved_rev,
+                    since=time.time(),
+                    pool="pool-a",
+                    route=pool_route,
+                ),
+            )
+
+        async def _boom_drain(*_args, **_kwargs):
+            raise RuntimeError("drain failed")
+
+        monkeypatch.setattr(state, "select", _select_with_drain)
+        monkeypatch.setattr(scr, "_persist_admitted_drain", _boom_drain)
+        with pytest.raises(RuntimeError, match="drain failed"):
+            await _create_session_from_existing_agent(
+                env.store,
+                env.app.state.agent_store,
+                None,
+                body,
+                req,
+                user_id=owner,
+                permission_store=permissions,
+            )
+        assert _fresh_holds().get(owner, pool_route).blocks(time.time())
+        assert len(delete_calls) == 1
+        assert _remaining_ids() == before_ids
+        assert len(removed_worktrees) == 1
+        return
+
+    if case in {"admit_fails_with_on_persisted", "admit_fails_no_on_persisted"}:
+        orig_grant = permissions.grant
+
+        def _grant_then_late_hold(*args, **kwargs):
+            orig_grant(*args, **kwargs)
+            other = RouteHolds()
+            other.record(
+                owner,
+                RouteHold(
+                    route=pool_route,
+                    state="limited",
+                    code="relay_limit",
+                    observed_at=time.time(),
+                    until=time.time() + 600,
+                ),
+                aq.snapshot_store,
+            )
+
+        monkeypatch.setattr(permissions, "grant", _grant_then_late_hold)
+        with_cb = case == "admit_fails_with_on_persisted"
+        with pytest.raises(HTTPException) as exc:
+            await _create_session_from_existing_agent(
+                env.store,
+                env.app.state.agent_store,
+                None,
+                body,
+                req,
+                user_id=owner,
+                permission_store=permissions,
+                on_persisted=_on_persisted if with_cb else None,
+            )
+        assert exc.value.status_code == 409
+        assert _fresh_holds().get(owner, pool_route).blocks(time.time())
+        if with_cb:
+            assert len(persisted_records) == 1
+            sid = persisted_records[0][0]
+            assert delete_calls == []
+            assert env.store.get_conversation(sid) is not None
+            assert removed_worktrees == []
+        else:
+            assert len(delete_calls) == 1
+            assert _remaining_ids() == before_ids
+            assert len(removed_worktrees) == 1
+        return
+
+    if case == "cancel_during_admit_route_commit":
+        entered = threading.Event()
+        allow_finish = threading.Event()
+        settled = threading.Event()
+        orig_admit = state.route_holds.admit_routes
+
+        def _blocking_admit(*args, **kwargs):
+            entered.set()
+            assert allow_finish.wait(5.0)
+            try:
+                return orig_admit(*args, **kwargs)
+            finally:
+                settled.set()
+
+        monkeypatch.setattr(state.route_holds, "admit_routes", _blocking_admit)
+        task = asyncio.create_task(
+            _create_session_from_existing_agent(
+                env.store,
+                env.app.state.agent_store,
+                None,
+                body,
+                req,
+                user_id=owner,
+                permission_store=permissions,
+            )
+        )
+        assert await asyncio.to_thread(entered.wait, 5.0)
+        task.cancel()
+        await asyncio.sleep(0)
+        allow_finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await asyncio.to_thread(settled.wait, 5.0)
+        assert _fresh_holds().get(owner, pool_route).blocks(time.time())
+        assert len(delete_calls) == 1
+        assert _remaining_ids() == before_ids
+        assert len(removed_worktrees) == 1
+        return
+
+    if case in {
+        "cancel_after_admit_route_commit_no_on_persisted",
+        "cancel_after_admit_route_commit_preserves_newer_failure",
+    }:
+        from dataclasses import replace
+
+        from omnigent.server import session_choice_runtime as scr
+        from omnigent.server.session_choice import DrainLock, Link
+
+        closed_drains: list[tuple[tuple, dict]] = []
+        orig_close_drain = scr._close_drain_locks
+
+        async def _spy_close_drain(*args, **kwargs):
+            closed_drains.append((args, kwargs))
+            return await orig_close_drain(*args, **kwargs)
+
+        if case == "cancel_after_admit_route_commit_no_on_persisted":
+            orig_select = state.select
+            saved_rev = env.prefs.session_choice(owner)["revision"]
+
+            def _select_with_drain(*args, **kwargs):
+                plan = orig_select(*args, **kwargs)
+                return replace(
+                    plan,
+                    lock=DrainLock(
+                        host_id=HOST,
+                        work_type="work",
+                        tier_index=0,
+                        row_position=0,
+                        saved_link=Link(agent=agent_id, model=model, meter="pool-a"),
+                        row_identity="r0",
+                        settings_revision=saved_rev,
+                        since=time.time(),
+                        pool="pool-a",
+                        route=pool_route,
+                    ),
+                )
+
+            monkeypatch.setattr(state, "select", _select_with_drain)
+            monkeypatch.setattr(scr, "_close_drain_locks", _spy_close_drain)
+
+        entered = threading.Event()
+        allow_finish = threading.Event()
+        settled = threading.Event()
+        admit_calls = 0
+        orig_admit = state.route_holds.admit_routes
+
+        def _post_commit_blocking_admit(*args, **kwargs):
+            nonlocal admit_calls
+            admit_calls += 1
+            try:
+                result = orig_admit(*args, **kwargs)
+                entered.set()
+                assert allow_finish.wait(5.0)
+                return result
+            finally:
+                settled.set()
+
+        monkeypatch.setattr(state.route_holds, "admit_routes", _post_commit_blocking_admit)
+        task = asyncio.create_task(
+            _create_session_from_existing_agent(
+                env.store,
+                env.app.state.agent_store,
+                None,
+                body,
+                req,
+                user_id=owner,
+                permission_store=permissions,
+            )
+        )
+        assert await asyncio.to_thread(entered.wait, 5.0)
+        task.cancel()
+        await asyncio.sleep(0)
+        if case == "cancel_after_admit_route_commit_preserves_newer_failure":
+            RouteHolds().record(
+                owner,
+                RouteHold(
+                    route=pool_route,
+                    state="stopped",
+                    code="newer_stop",
+                    observed_at=time.time() + 1.0,
+                ),
+                aq.snapshot_store,
+            )
+        allow_finish.set()
+        _resp, conv, _resolved = await task
+        assert await asyncio.to_thread(settled.wait, 5.0)
+        assert admit_calls == 1
+        assert delete_calls == []
+        assert removed_worktrees == []
+        assert env.store.get_conversation(conv.id) is not None
+        assert _remaining_ids() == before_ids | {conv.id}
+        if case == "cancel_after_admit_route_commit_no_on_persisted":
+            assert closed_drains == []
+            assert not _fresh_holds().get(owner, pool_route).blocks(time.time())
+        else:
+            newer = _fresh_holds().get(owner, pool_route)
+            assert newer is not None
+            assert newer.state == "stopped"
+            assert newer.code == "newer_stop"
+            assert newer.blocks(time.time() + 2.0)
+        return
+
+    import contextlib
+
+    from omnigent.server.auth import LEVEL_OWNER
+
+    permissions.ensure_user(owner)
+    permissions.grant(owner, env.parent.id, LEVEL_OWNER)
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.routes_core._require_user",
+        lambda *_a, **_kw: owner,
+    )
+    payload = {
+        "parent_session_id": env.parent.id,
+        "work_type": "work",
+        "host_id": HOST,
+        "workspace": "/opt/work/project",
+        "reasoning_effort": "high",
+        "git": {"branch_name": "feature/r2cancel"},
+    }
+
+    if case.startswith("prelaunch_"):
+        from omnigent.server.routes.sessions import routes_core
+
+        lookup_entered = asyncio.Event()
+        lookup_ids: list[str] = []
+
+        async def fail_runner_lookup(session_id, _router, *, conversation):
+            assert conversation.id == session_id
+            lookup_ids.append(session_id)
+            lookup_entered.set()
+            if case == "prelaunch_cancel_after_noop_admission":
+                await asyncio.Future()
+            raise HTTPException(503, "runner lookup failed")
+
+        monkeypatch.setattr(routes_core, "_get_runner_client", fail_runner_lookup)
+        task = asyncio.create_task(env.client.post("/v1/sessions", headers=HEADERS, json=payload))
+        if case == "prelaunch_cancel_after_noop_admission":
+            await asyncio.wait_for(lookup_entered.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            response = await task
+            assert response.status_code == 503, response.text
+            assert "runner lookup failed" in response.text
+        assert len(lookup_ids) == 1
+        session_id = lookup_ids[0]
+        if noop_admission:
+            assert delete_calls == [session_id]
+            assert _remaining_ids() == before_ids
+            assert permissions.get(owner, session_id) is None
+            assert len(removed_worktrees) == 1
+            assert _fresh_holds().get(owner, pool_route) is None
+        else:
+            assert delete_calls == []
+            assert removed_worktrees == []
+            assert _remaining_ids() == before_ids | {session_id}
+            assert not _fresh_holds().get(owner, pool_route).blocks(time.time())
+        return
+
+    before_commit = case == "cancel_before_admit_route_commit_via_http_caller_cleanup"
+    entered = threading.Event()
+    allow_finish = threading.Event()
+    settled = threading.Event()
+    admit_calls = 0
+    orig_admit = state.route_holds.admit_routes
+
+    def _http_blocking_admit(*args, **kwargs):
+        nonlocal admit_calls
+        admit_calls += 1
+        try:
+            if before_commit:
+                entered.set()
+                assert allow_finish.wait(5.0)
+                return orig_admit(*args, **kwargs)
+            result = orig_admit(*args, **kwargs)
+            entered.set()
+            assert allow_finish.wait(5.0)
+            return result
+        finally:
+            settled.set()
+
+    monkeypatch.setattr(state.route_holds, "admit_routes", _http_blocking_admit)
+    task = asyncio.create_task(env.client.post("/v1/sessions", headers=HEADERS, json=payload))
+    waited = await asyncio.to_thread(entered.wait, 5.0)
+    if not waited:
+        resp = task.result() if task.done() and not task.cancelled() else None
+        pytest.fail(
+            f"admit_routes not reached; done={task.done()} "
+            f"status={getattr(resp, 'status_code', None)} body={getattr(resp, 'text', None)}"
+        )
+    task.cancel()
+    await asyncio.sleep(0)
+    allow_finish.set()
+    if before_commit or noop_admission:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await asyncio.to_thread(settled.wait, 5.0)
+        assert admit_calls == 1
+        hold = _fresh_holds().get(owner, pool_route)
+        if noop_admission:
+            assert hold is None
+        else:
+            assert hold.blocks(time.time())
+        assert len(delete_calls) == 1
+        assert _remaining_ids() == before_ids
+        assert len(removed_worktrees) == 1
+    else:
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        assert await asyncio.to_thread(settled.wait, 5.0)
+        await asyncio.sleep(0)
+        assert admit_calls == 1
+        assert not _fresh_holds().get(owner, pool_route).blocks(time.time())
+        assert delete_calls == []
+        assert removed_worktrees == []
+        created_ids = _remaining_ids() - before_ids
+        assert len(created_ids) == 1
+        created_id = next(iter(created_ids))
+        assert env.store.get_conversation(created_id) is not None
+        grant = permissions.get(owner, created_id)
+        assert grant is not None
+        assert grant.level == LEVEL_OWNER

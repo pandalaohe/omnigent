@@ -44,7 +44,9 @@ from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.usage_evidence import run_usage_cleanup
 from omnigent.server.user_preferences_store import (
+    CollabSettings,
     SqlAlchemyUserPreferencesStore,
+    read_authoritative_collab_policy,
     read_collab_settings,
 )
 from omnigent.stores.agent_store import AgentStore
@@ -200,6 +202,7 @@ class _QuotaResolutionSnapshot:
     host_id: str | None
     account_scopes: dict[str, PoolScope | None]
     visible_account_ids: set[str] | None
+    preferences_unreadable: bool = False
 
 
 def _account_sort_ts(record: dict[str, Any]) -> float:
@@ -441,6 +444,171 @@ def _route_allows_native(
     if target.route_prefix is not None and target.route_prefix != target.product:
         return False
     return True
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = float(value)
+        if math.isfinite(number):
+            return number
+    return None
+
+
+def _section_evidence_at(section: Mapping[str, Any] | None, fallback_obs: float) -> float | None:
+    received = _finite_number((section or {}).get("first_received_at"))
+    if received is None:
+        return None
+    obs = _finite_number((section or {}).get("observed_at"))
+    if obs is None:
+        obs = fallback_obs
+    return min(obs, received)
+
+
+def _implicit_windows_section(record: Mapping[str, Any]) -> dict[str, Any] | None:
+    sections = record.get("sections")
+    if isinstance(sections, dict) and isinstance(sections.get("windows"), dict):
+        return sections["windows"]
+    if any(record.get(k) is not None for k in ("read_at", "last_attempt_at")):
+        sec: dict[str, Any] = {
+            k: record.get(k)
+            for k in (
+                "read_at",
+                "fresh_until",
+                "last_attempt_at",
+                "last_attempt_status",
+                "reserve_read_at",
+            )
+            if k in record
+        }
+        if "first_received_at" in record:
+            sec["first_received_at"] = record["first_received_at"]
+        return sec
+    return None
+
+
+def _merge_account_records(
+    in_mem: dict[str, Any] | None,
+    db_row: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Merge cached and durable usage.account records without promoting replay timestamps."""
+    if in_mem is None:
+        return deepcopy(db_row) if db_row is not None else None
+    if db_row is None:
+        return deepcopy(in_mem)
+    db_last = float(db_row.get("last_report_at") or db_row.get("last_attempt_at") or 0.0)
+    in_last = float(in_mem.get("last_report_at") or in_mem.get("last_attempt_at") or 0.0)
+    merged = deepcopy(in_mem if in_last >= db_last else db_row)
+    other = db_row if in_last >= db_last else in_mem
+    for field in (
+        "last_report_at",
+        "last_attempt_at",
+        "last_unavailable_at",
+        "last_activity_read_at",
+    ):
+        m_val = _finite_number(merged.get(field))
+        o_val = _finite_number(other.get(field))
+        if m_val is not None or o_val is not None:
+            merged[field] = max(v for v in (m_val, o_val) if v is not None)
+    m_arch = _finite_number(merged.get("archived_at"))
+    o_arch = _finite_number(other.get("archived_at"))
+    if o_arch is not None and (m_arch is None or o_arch > m_arch):
+        merged_last = _finite_number(merged.get("last_report_at")) or 0.0
+        if o_arch >= merged_last:
+            merged["archived_at"] = o_arch
+            if other.get("archived_reason") is not None:
+                merged["archived_reason"] = deepcopy(other["archived_reason"])
+            merged.setdefault("report", {})["status"] = "archived"
+    merged_sections = dict(merged.get("sections") or {})
+    other_sections = other.get("sections") or {}
+    merged_report = dict(merged.get("report") or {})
+    other_report = other.get("report") or {}
+    for sec_name in ("windows", "balances", "account_group", "route"):
+        m_sec = (
+            _implicit_windows_section(merged)
+            if sec_name == "windows"
+            else merged_sections.get(sec_name)
+        )
+        o_sec = (
+            _implicit_windows_section(other)
+            if sec_name == "windows"
+            else other_sections.get(sec_name)
+        )
+        if not isinstance(m_sec, dict) and not isinstance(o_sec, dict):
+            continue
+        if isinstance(o_sec, dict) and not isinstance(m_sec, dict):
+            merged_sections[sec_name] = deepcopy(o_sec)
+            if o_sec.get("cleared"):
+                merged_report.pop(sec_name, None)
+            elif sec_name in other_report:
+                merged_report[sec_name] = deepcopy(other_report[sec_name])
+            if sec_name == "windows":
+                for field in (
+                    "read_at",
+                    "fresh_until",
+                    "last_attempt_at",
+                    "last_attempt_status",
+                    "reserve_read_at",
+                    "first_received_at",
+                ):
+                    if field in o_sec:
+                        merged[field] = deepcopy(o_sec[field])
+                    elif field == "first_received_at":
+                        merged.pop("first_received_at", None)
+            continue
+        if not isinstance(m_sec, dict) or not isinstance(o_sec, dict):
+            continue
+        if sec_name in ("account_group", "route"):
+            m_ts = float(m_sec.get("last_attempt_at") or m_sec.get("observed_at") or 0.0)
+            o_ts = float(o_sec.get("last_attempt_at") or o_sec.get("observed_at") or 0.0)
+        else:
+            m_ts = float(m_sec.get("last_attempt_at") or m_sec.get("read_at") or 0.0)
+            o_ts = float(o_sec.get("last_attempt_at") or o_sec.get("read_at") or 0.0)
+        if o_ts > m_ts:
+            merged_sections[sec_name] = deepcopy(o_sec)
+            if o_sec.get("cleared"):
+                merged_report.pop(sec_name, None)
+            elif sec_name in other_report:
+                merged_report[sec_name] = deepcopy(other_report[sec_name])
+            if sec_name == "windows":
+                for field in (
+                    "read_at",
+                    "fresh_until",
+                    "last_attempt_at",
+                    "last_attempt_status",
+                    "reserve_read_at",
+                    "first_received_at",
+                ):
+                    if field in o_sec:
+                        merged[field] = deepcopy(o_sec[field])
+                    elif field == "first_received_at":
+                        merged.pop("first_received_at", None)
+        elif o_ts == m_ts:
+            if o_sec.get("cleared") and not m_sec.get("cleared"):
+                merged_sections[sec_name] = deepcopy(o_sec)
+                merged_report.pop(sec_name, None)
+            elif bool(m_sec.get("cleared")) == bool(o_sec.get("cleared")):
+                tie_sec = dict(m_sec)
+                m_recv = _finite_number(m_sec.get("first_received_at"))
+                o_recv = _finite_number(o_sec.get("first_received_at"))
+                if m_recv is not None and o_recv is not None:
+                    tie_sec["first_received_at"] = min(m_recv, o_recv)
+                else:
+                    tie_sec.pop("first_received_at", None)
+                m_fu = _finite_number(m_sec.get("fresh_until"))
+                o_fu = _finite_number(o_sec.get("fresh_until"))
+                if m_fu is not None and o_fu is not None:
+                    tie_sec["fresh_until"] = min(m_fu, o_fu)
+                merged_sections[sec_name] = tie_sec
+                if sec_name == "windows":
+                    if "first_received_at" in tie_sec:
+                        merged["first_received_at"] = tie_sec["first_received_at"]
+                    else:
+                        merged.pop("first_received_at", None)
+                    if "fresh_until" in tie_sec:
+                        merged["fresh_until"] = tie_sec["fresh_until"]
+    merged["sections"] = merged_sections
+    merged["report"] = merged_report
+    return merged
 
 
 def _record_is_active(
@@ -1563,6 +1731,26 @@ class AgentQuotaService:
     def _account_key(account_id: str) -> str:
         return f"usage.account.{account_id}"
 
+    def _persist_account_merged(
+        self, owner: str, storage_key: str, record: dict[str, Any]
+    ) -> dict[str, Any]:
+        store = self.snapshot_store
+        if store is None:
+            return record
+        upsert = getattr(store, "upsert", None)
+        if callable(upsert):
+            stored, _ = cast(
+                "tuple[dict[str, Any] | None, bool]",
+                upsert(
+                    owner,
+                    storage_key,
+                    lambda existing: _merge_account_records(record, existing),
+                ),
+            )
+            return stored if isinstance(stored, dict) else record
+        store.write(owner, storage_key, record)
+        return record
+
     def report_account(
         self,
         owner: str,
@@ -1608,6 +1796,27 @@ class AgentQuotaService:
                             display_name=report.display_name or claim.pool_id,
                             known_parents=self._pool_relation_parents(owner),
                         )
+                    stored_previous: dict[str, Any] | None = None
+                    if self.snapshot_store is not None and isinstance(session, Session):
+                        from sqlalchemy import LargeBinary, select, type_coerce
+
+                        from omnigent.db.compression import decode
+                        from omnigent.db.db_models import SqlPreference
+
+                        raw_row = session.scalar(
+                            select(type_coerce(SqlPreference.value, LargeBinary))
+                            .where(
+                                SqlPreference.workspace_id == current_workspace_id(),
+                                SqlPreference.user_id == owner,
+                                SqlPreference.key == self._account_key(account_id),
+                            )
+                            .with_for_update()
+                        )
+                        if raw_row is not None:
+                            text = decode(raw_row, max_decoded_bytes=4 * 1024 * 1024)
+                            parsed = json.loads(text or "")
+                            if isinstance(parsed, dict):
+                                stored_previous = parsed
                     result = self._report_account_v2(
                         owner,
                         account_id,
@@ -1616,12 +1825,82 @@ class AgentQuotaService:
                         event=event,
                         source=source,
                         session=session,
+                        stored_previous=stored_previous,
                     )
                     if self.snapshot_store is not None:
                         assert session is not None
-                        self.snapshot_store.write_in_session(
-                            session, owner, self._account_key(account_id), result[1]
-                        )
+                        account_key = self._account_key(account_id)
+                        if stored_previous is not None:
+                            self.snapshot_store.write_in_session(
+                                session, owner, account_key, result[1]
+                            )
+                        else:
+                            from sqlalchemy import LargeBinary, select, type_coerce
+                            from sqlalchemy.dialects.mysql import insert as mysql_insert
+                            from sqlalchemy.dialects.postgresql import insert as pg_insert
+                            from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+                            from omnigent.db.compression import decode
+                            from omnigent.db.db_models import SqlPreference
+
+                            values = {
+                                "workspace_id": current_workspace_id(),
+                                "user_id": owner,
+                                "key": account_key,
+                                "value": "{}",
+                            }
+                            dialect = session.get_bind().dialect.name
+                            if dialect == "mysql":
+                                insert_stmt = (
+                                    mysql_insert(SqlPreference)
+                                    .values(**values)
+                                    .prefix_with("IGNORE")
+                                )
+                            elif dialect == "sqlite":
+                                insert_stmt = (
+                                    sqlite_insert(SqlPreference)
+                                    .values(**values)
+                                    .on_conflict_do_nothing(
+                                        index_elements=["workspace_id", "user_id", "key"]
+                                    )
+                                )
+                            else:
+                                insert_stmt = (
+                                    pg_insert(SqlPreference)
+                                    .values(**values)
+                                    .on_conflict_do_nothing(
+                                        index_elements=["workspace_id", "user_id", "key"]
+                                    )
+                                )
+                            insert_res = session.execute(insert_stmt)
+                            if getattr(insert_res, "rowcount", None) == 1:
+                                self.snapshot_store.write_in_session(
+                                    session, owner, account_key, result[1]
+                                )
+                            else:
+                                winner_raw = session.scalar(
+                                    select(type_coerce(SqlPreference.value, LargeBinary))
+                                    .where(
+                                        SqlPreference.workspace_id == current_workspace_id(),
+                                        SqlPreference.user_id == owner,
+                                        SqlPreference.key == account_key,
+                                    )
+                                    .with_for_update()
+                                )
+                                if winner_raw is not None:
+                                    winner_text = decode(
+                                        winner_raw, max_decoded_bytes=4 * 1024 * 1024
+                                    )
+                                    winner_parsed = json.loads(winner_text or "")
+                                    if isinstance(winner_parsed, dict):
+                                        merged_rec = _merge_account_records(
+                                            result[1], winner_parsed
+                                        )
+                                        if merged_rec is not None:
+                                            self.snapshot_store.write_in_session(
+                                                session, owner, account_key, merged_rec
+                                            )
+                                            result = (result[0], merged_rec, result[2])
                     if self.quota_closing_store is not None and report.status == "available":
                         assert session is not None
                         retirements = result[1].get("quota_lockout_retirements") or {}
@@ -1696,15 +1975,20 @@ class AgentQuotaService:
                         )
                         record["source"] = event["source"][:64]
                         record["source_at"] = report.observed_at
-            if (
-                not isinstance(report, UsageReportV2)
-                and report.activity is not None
-                and self.snapshot_store is not None
-            ):
+            if not isinstance(report, UsageReportV2) and self.snapshot_store is not None:
                 key = (current_workspace_id(), owner, account_id)
-                with self._lock:
-                    record = deepcopy(self._accounts[key])
-                self.snapshot_store.write(owner, self._account_key(account_id), record)
+                storage_key = self._account_key(account_id)
+                if callable(getattr(self.snapshot_store, "upsert", None)):
+                    with self._lock:
+                        record = deepcopy(self._accounts[key])
+                    committed = self._persist_account_merged(owner, storage_key, record)
+                    with self._lock:
+                        self._accounts[key] = committed
+                        self._dirty[(key[0], owner, storage_key)] = committed
+                elif report.activity is not None:
+                    with self._lock:
+                        record = deepcopy(self._accounts[key])
+                    self.snapshot_store.write(owner, storage_key, record)
         self.invalidate_read_cache(owner)
         self._record_quota_tiers_best_effort(owner, time.time() if now is None else now)
         return outcome
@@ -1940,6 +2224,7 @@ class AgentQuotaService:
         event: dict[str, Any] | None,
         source: str | None,
         session: Session | None,
+        stored_previous: dict[str, Any] | None = None,
     ) -> tuple[WriteOutcome, dict[str, Any], dict[str, Any] | None]:
         effective_parent = report.parent_account_id or (
             report.pool_relation.parent_account_id if report.pool_relation is not None else None
@@ -1973,7 +2258,7 @@ class AgentQuotaService:
         key = (current_workspace_id(), owner, account_id)
         observed = float(report.observed_at)
         with self._lock:
-            previous = deepcopy(self._accounts.get(key))
+            previous = _merge_account_records(self._accounts.get(key), stored_previous)
             was_archived = previous is not None and _record_is_archived(previous)
             if (
                 (previous is None or was_archived)
@@ -2061,6 +2346,10 @@ class AgentQuotaService:
         windows_changed = False
         windows_retracted = False
         windows_written: list[UsageWindow] = []
+        if report.status == "unavailable":
+            record["last_unavailable_at"] = max(
+                float(record.get("last_unavailable_at") or 0.0), min(observed, now)
+            )
         if report.status == "archived":
             if not older_report:
                 record["archived_at"] = observed
@@ -2072,7 +2361,7 @@ class AgentQuotaService:
                 record.pop("archived_at", None)
                 record.pop("archived_reason", None)
                 stored["status"] = "available"
-        elif not _record_is_archived(record):
+        elif not _record_is_archived(record) and not older_report:
             stored["status"] = report.status
         if (previous is None or was_archived) and report.status != "archived":
             merged_candidate = {
@@ -2159,14 +2448,39 @@ class AgentQuotaService:
                             (record.get("last_windows") or {}).pop(retired_window, None)
                     previous_reading = record if name == "windows" else section
                     section["reserve_read_at"] = _reserve_read_at(previous_reading, observed, now)
+                    prev_read_at = _finite_number(section.get("read_at"))
+                    prev_received = _finite_number(section.get("first_received_at"))
+                    prev_fresh_until = _finite_number(section.get("fresh_until"))
+                    is_win_replay = prev_read_at is not None and observed == prev_read_at
+                    if is_win_replay:
+                        win_received = prev_received
+                        win_fresh_until = (
+                            min(prev_fresh_until, float(report.fresh_until))
+                            if prev_fresh_until is not None and report.fresh_until is not None
+                            else (
+                                prev_fresh_until
+                                if prev_fresh_until is not None
+                                else report.fresh_until
+                            )
+                        )
+                    elif older:
+                        win_received = prev_received
+                        win_fresh_until = report.fresh_until
+                    else:
+                        win_received = now
+                        win_fresh_until = report.fresh_until
                     # The stored report obeys the wire limit. Mixed projections can also
                     # contain independently accepted windows from a previous report.
                     stored[name] = section_data[:16] if name == "windows" else section_data
                     section.update(
                         read_at=observed,
-                        fresh_until=report.fresh_until,
+                        fresh_until=win_fresh_until,
                         host_id=report.host_id or previous_host,
                     )
+                    if win_received is not None:
+                        section["first_received_at"] = win_received
+                    else:
+                        section.pop("first_received_at", None)
             else:
                 self._append_log(
                     owner, record, "read_failed", observed, section=name, session=session
@@ -2180,9 +2494,12 @@ class AgentQuotaService:
                     "last_attempt_at",
                     "last_attempt_status",
                     "reserve_read_at",
+                    "first_received_at",
                 ):
                     if field_name in section:
                         record[field_name] = section[field_name]
+                    elif field_name == "first_received_at":
+                        record.pop("first_received_at", None)
         for name in ("account_group", "route"):
             if name not in fields:
                 continue
@@ -2200,40 +2517,52 @@ class AgentQuotaService:
                 sections[name] = {
                     "observed_at": observed,
                     "last_attempt_at": observed,
+                    "first_received_at": now,
                     "cleared": True,
                 }
                 continue
-            section_fresh_until = (
-                min(float(report.fresh_until), observed + 600.0)
-                if report.fresh_until is not None
-                else observed + 600.0
+            is_replay = (not section.get("cleared")) and bool(section) and observed == last_attempt
+            prev_recv = _finite_number(section.get("first_received_at"))
+            if is_replay:
+                first_received_at = prev_recv
+            else:
+                first_received_at = now
+            evidence_base = (
+                min(observed, first_received_at)
+                if first_received_at is not None
+                else min(observed, now)
             )
+            section_fresh_until = (
+                min(float(report.fresh_until), evidence_base + 600.0)
+                if report.fresh_until is not None
+                else evidence_base + 600.0
+            )
+            prev_sec_fresh_until = _finite_number(section.get("fresh_until"))
+            if is_replay and prev_sec_fresh_until is not None:
+                section_fresh_until = min(section_fresh_until, prev_sec_fresh_until)
             publisher = (
                 str(publisher_source)[:64]
                 if publisher_source is not None
                 else section.get("source", source)
             )
+            sec_entry: dict[str, Any] = {
+                "observed_at": observed,
+                "last_attempt_at": observed,
+                "fresh_until": section_fresh_until,
+                "host_id": report.host_id or previous_host,
+                "source": publisher,
+            }
+            if first_received_at is not None:
+                sec_entry["first_received_at"] = first_received_at
             if name == "account_group":
                 assert isinstance(value, AccountGroupSection)
                 self._check_account_group_hierarchy(key[:2], account_id, value)
-                sections[name] = {
-                    "observed_at": observed,
-                    "last_attempt_at": observed,
-                    "fresh_until": section_fresh_until,
-                    "host_id": report.host_id or previous_host,
-                    "source": publisher,
-                }
+                sections[name] = sec_entry
             else:
                 assert isinstance(value, RouteClaim)
                 if now <= section_fresh_until:
                     self._check_route_claim_uniqueness(key[:2], account_id, value, publisher, now)
-                sections[name] = {
-                    "observed_at": observed,
-                    "last_attempt_at": observed,
-                    "fresh_until": section_fresh_until,
-                    "host_id": report.host_id or previous_host,
-                    "source": publisher,
-                }
+                sections[name] = sec_entry
             stored[name] = value.model_dump(mode="json", exclude_none=True)
         record["sections"] = sections
         stored.setdefault("windows", [])
@@ -2485,6 +2814,19 @@ class AgentQuotaService:
                         previous.get("read_at"),
                         now,
                     )
+                    prev_read_at = _finite_number(previous.get("read_at"))
+                    prev_received = _finite_number(previous.get("first_received_at"))
+                    if prev_read_at is not None and observed == prev_read_at:
+                        if prev_received is not None:
+                            record["first_received_at"] = prev_received
+                        else:
+                            record.pop("first_received_at", None)
+                    elif not older:
+                        record["first_received_at"] = now
+                    elif prev_received is not None:
+                        record["first_received_at"] = prev_received
+                    else:
+                        record.pop("first_received_at", None)
                     record["report"] = updated_report
                     record["reserve_read_at"] = _reserve_read_at(record, observed, now)
                     record["read_at"] = observed
@@ -2528,6 +2870,11 @@ class AgentQuotaService:
                                 "last_attempt_status",
                             )
                         },
+                        **(
+                            {"first_received_at": record["first_received_at"]}
+                            if "first_received_at" in record
+                            else {}
+                        ),
                     },
                 }
             self._accounts[key] = record
@@ -4321,7 +4668,7 @@ class AgentQuotaService:
         *,
         visible_account_ids: set[str] | None = None,
     ) -> str | None:
-        best: tuple[tuple[int, int, int, int, float, str], str] | None = None
+        best: tuple[tuple[int, int, int, int, int, float, str], str] | None = None
         for account_id, record in account_records:
             if _record_is_archived(record):
                 continue
@@ -4347,6 +4694,7 @@ class AgentQuotaService:
             if not target.product or claim.product != target.product:
                 continue
             specificity = 0
+            exact_endpoint = 0
             exact_host = 0
             claim_hosts = list(
                 dict.fromkeys(([claim.host_id] if claim.host_id else []) + list(claim.host_ids))
@@ -4361,6 +4709,7 @@ class AgentQuotaService:
                 if target.endpoint != claim.endpoint:
                     continue
                 specificity += 1
+                exact_endpoint = 1
             if claim.model_prefixes:
                 if target.route_prefix is None or target.route_prefix not in claim.model_prefixes:
                     continue
@@ -4379,7 +4728,15 @@ class AgentQuotaService:
                 bucket_flag = 0
                 bucket_len = 0
             obs = float(route_sec.get("observed_at") or 0)
-            score = (specificity, exact_host, bucket_flag, bucket_len, obs, account_id)
+            score = (
+                exact_endpoint,
+                specificity,
+                exact_host,
+                bucket_flag,
+                bucket_len,
+                obs,
+                account_id,
+            )
             if best is None or score > best[0]:
                 best = (score, account_id)
         return best[1] if best is not None else None
@@ -4415,12 +4772,50 @@ class AgentQuotaService:
         *,
         host_id: str | None,
         now: float,
+        refresh_accounts: bool = False,
+        collab_settings: Any = None,
+        model_groups: Any = None,
+        strict_preferences: bool = False,
     ) -> _QuotaResolutionSnapshot:
         from omnigent.server.model_resolution import read_provider_groups
 
         self._hydrate(owner)
-        settings = read_collab_settings(self.preferences, owner)
-        model_groups = read_provider_groups(self.preferences, owner)
+        refreshed_rows: dict[str, dict[str, Any]] | None = None
+        if refresh_accounts and self.snapshot_store is not None:
+            refreshed_rows = self.snapshot_store.read(owner, prefix="usage.account.")
+        preferences_unreadable = False
+        if collab_settings is not None and model_groups is not None:
+            settings = collab_settings
+            resolved_groups = model_groups
+        elif strict_preferences:
+            try:
+                strict_collab, strict_groups = read_authoritative_collab_policy(
+                    self.preferences, owner
+                )
+            except Exception:
+                _logger.warning(
+                    "Authoritative preferences unavailable for route-hold recovery (%s)",
+                    owner,
+                    exc_info=True,
+                )
+                preferences_unreadable = True
+                settings = collab_settings if collab_settings is not None else CollabSettings()
+                resolved_groups = model_groups if model_groups is not None else {}
+            else:
+                settings = collab_settings if collab_settings is not None else strict_collab
+                resolved_groups = model_groups if model_groups is not None else strict_groups
+        else:
+            settings = (
+                collab_settings
+                if collab_settings is not None
+                else read_collab_settings(self.preferences, owner)
+            )
+            resolved_groups = (
+                model_groups
+                if model_groups is not None
+                else read_provider_groups(self.preferences, owner)
+            )
+        model_groups = resolved_groups
         tiers = QuotaTiers(
             settings.quota_tight_below_pct,
             settings.quota_low_below_pct,
@@ -4428,16 +4823,24 @@ class AgentQuotaService:
         )
         workspace = current_workspace_id()
         with self._lock:
-            owner_records = [
-                (key[2], record)
+            owner_records: dict[str, dict[str, Any]] = {
+                key[2]: deepcopy(record)
                 for key, record in self._accounts.items()
                 if key[:2] == (workspace, owner)
-            ]
+            }
+            if refreshed_rows is not None:
+                for storage_key, db_record in refreshed_rows.items():
+                    if db_record.get("schema_version") != 1:
+                        continue
+                    aid = db_record.get("account_id") or storage_key.removeprefix("usage.account.")
+                    merged = _merge_account_records(owner_records.get(aid), db_record)
+                    if merged is not None:
+                        owner_records[aid] = merged
             archived_ids = frozenset(
-                aid for aid, record in owner_records if _record_is_archived(record)
+                aid for aid, record in owner_records.items() if _record_is_archived(record)
             )
             raw_accounts = {
-                aid: deepcopy(record) for aid, record in owner_records if aid not in archived_ids
+                aid: record for aid, record in owner_records.items() if aid not in archived_ids
             }
             group_decls: dict[str, AccountGroupSection] = {}
             for aid, rec in raw_accounts.items():
@@ -4475,17 +4878,242 @@ class AgentQuotaService:
             host_id=host_id,
             account_scopes=account_scopes,
             visible_account_ids=visible_account_ids,
+            preferences_unreadable=preferences_unreadable,
         )
+
+    @staticmethod
+    def _router_claim_clear_evidence_at(
+        *,
+        hold: Any,
+        claimed_id: str | None,
+        chosen_view: UsageAccountView | None,
+        matched_claim: bool,
+        claim_source: Literal["router", "user", "import", "account", "native"] | None,
+        raw_accounts: Mapping[str, dict[str, Any]],
+        group_decls: Mapping[str, AccountGroupSection],
+        all_views: Mapping[str, UsageAccountView],
+        target: _RouteTarget,
+        route: str,
+        pool: str,
+        raw_pool: str | None,
+        model: str | None,
+        settings: Any,
+        model_groups: Any,
+        candidate_period: str | None,
+        member_limits: Mapping[str, Any] | None,
+        member_floors: Mapping[str, Any] | None,
+        work_type_id: str | None,
+        user_named: bool,
+        require_exact_endpoint_for_clear: bool,
+        link: Any,
+        now: float,
+    ) -> float | None:
+        """Return the conservative observation timestamp eligible to clear a relay_limit hold."""
+        if (
+            not matched_claim
+            or claim_source != "router"
+            or hold.state != "limited"
+            or hold.code != "relay_limit"
+            or claimed_id is None
+            or claimed_id not in raw_accounts
+            or chosen_view is None
+        ):
+            return None
+        claimed_rec = raw_accounts[claimed_id]
+        if require_exact_endpoint_for_clear or target.endpoint is not None:
+            raw_route = (claimed_rec.get("report") or {}).get("route")
+            try:
+                claim = (
+                    RouteClaim.model_validate(raw_route) if isinstance(raw_route, dict) else None
+                )
+            except ValidationError:
+                claim = None
+            if claim is None or claim.endpoint is None or claim.endpoint != target.endpoint:
+                return None
+        claimed_route_sec = (claimed_rec.get("sections") or {}).get("route") or {}
+        if claimed_route_sec.get("cleared"):
+            return None
+        route_fresh_until = claimed_route_sec.get("fresh_until")
+        if (
+            not isinstance(route_fresh_until, (int, float))
+            or isinstance(route_fresh_until, bool)
+            or now > float(route_fresh_until)
+        ):
+            return None
+        claimed_route_obs = _section_evidence_at(
+            claimed_route_sec, float(claimed_route_sec.get("observed_at") or 0.0)
+        )
+        claimed_unavail_at = float(claimed_rec.get("last_unavailable_at") or 0.0)
+        if (claimed_rec.get("report") or {}).get("status", "available") != "available":
+            return None
+        if (
+            claimed_route_obs is None
+            or claimed_route_obs <= hold.observed_at
+            or claimed_route_obs <= claimed_unavail_at
+        ):
+            return None
+
+        min_obs = claimed_route_obs
+        cur_gid = claimed_id
+        visited: set[str] = set()
+        for _ in range(8):
+            if cur_gid in visited or cur_gid not in raw_accounts:
+                return None
+            visited.add(cur_gid)
+            cur_rec = raw_accounts[cur_gid]
+            if _record_is_archived(cur_rec) or _silent_account(cur_rec, now):
+                return None
+            if (cur_rec.get("report") or {}).get("status", "available") != "available":
+                return None
+            cur_group_sec = (cur_rec.get("sections") or {}).get("account_group") or {}
+            if cur_group_sec.get("cleared"):
+                return None
+            group_fresh_until = cur_group_sec.get("fresh_until")
+            if (
+                not isinstance(group_fresh_until, (int, float))
+                or isinstance(group_fresh_until, bool)
+                or now > float(group_fresh_until)
+            ):
+                return None
+            cur_group_obs = _section_evidence_at(
+                cur_group_sec, float(cur_group_sec.get("observed_at") or 0.0)
+            )
+            cur_group_unavail = float(cur_rec.get("last_unavailable_at") or 0.0)
+            if (
+                cur_group_obs is None
+                or cur_group_obs <= hold.observed_at
+                or cur_group_obs <= cur_group_unavail
+            ):
+                return None
+            min_obs = min(min_obs, cur_group_obs)
+            cur_view = all_views.get(cur_gid)
+            decl = group_decls.get(cur_gid)
+            if (
+                cur_view is None
+                or decl is None
+                or cur_view.state in {"exhausted", "stopped", "disabled", "unknown"}
+                or cur_view.group is None
+                or cur_view.group.usable <= 0
+                or cur_view.group.pick is None
+                or cur_view.group.pick_source != "router"
+                or cur_view.group.pick_disagrees
+            ):
+                return None
+            declared_pick = (
+                decl.host_picks.get(target.host_id) if target.host_id else None
+            ) or decl.pick
+            if declared_pick != cur_view.group.pick:
+                return None
+            if not any(
+                member.id == cur_view.group.pick and member.status == "available"
+                for member in cur_view.group.members
+            ):
+                return None
+            member_decl = next(
+                (member for member in decl.members if member.member_id == cur_view.group.pick),
+                None,
+            )
+            if member_decl is None or member_decl.available is False:
+                return None
+            if member_decl.account_id is not None:
+                if member_decl.account_id in group_decls:
+                    cur_gid = member_decl.account_id
+                    continue
+                leaf_id = member_decl.account_id
+                leaf_view = all_views.get(leaf_id)
+                leaf_rec = raw_accounts.get(leaf_id)
+                if (
+                    leaf_view is None
+                    or leaf_rec is None
+                    or leaf_view.freshness != "fresh"
+                    or leaf_view.state in {"exhausted", "stopped", "disabled", "unknown"}
+                    or (leaf_rec.get("report") or {}).get("status", "available") != "available"
+                ):
+                    return None
+                leaf_unavail = float(leaf_rec.get("last_unavailable_at") or 0.0)
+                leaf_windows_sec = (leaf_rec.get("sections") or {}).get("windows") or {}
+                leaf_read_at = float(
+                    leaf_view.read_at
+                    if leaf_view.read_at is not None
+                    else (leaf_rec.get("read_at") or 0.0)
+                )
+                leaf_recv = _finite_number(
+                    leaf_windows_sec.get("first_received_at")
+                    if "first_received_at" in leaf_windows_sec
+                    else leaf_rec.get("first_received_at")
+                )
+                if leaf_recv is None:
+                    return None
+                leaf_evidence = min(leaf_read_at, leaf_recv)
+                if leaf_evidence <= leaf_unavail or leaf_evidence <= hold.observed_at:
+                    return None
+                min_obs = min(min_obs, leaf_evidence)
+            break
+        else:
+            return None
+
+        from omnigent.server.session_choice import (
+            SessionChoice,
+            candidate_period_for,
+            route_hold_clear_blocked_by_policy,
+        )
+
+        choice_cfg = getattr(settings, "session_choice", None)
+        if not isinstance(choice_cfg, SessionChoice):
+            choice_cfg = SessionChoice()
+        route_agent: str | None = None
+        try:
+            parsed_route = json.loads(route)
+        except (ValueError, TypeError):
+            parsed_route = None
+        if (
+            isinstance(parsed_route, list)
+            and len(parsed_route) >= 3
+            and isinstance(parsed_route[1], str)
+        ):
+            route_agent = parsed_route[1]
+        effective_period = candidate_period
+        if effective_period is None and route_agent:
+            period_rules: dict[tuple[str, str | None], str] = {}
+            for rule in getattr(settings, "quota_period_rules", ()) or ():
+                period_rules.setdefault((rule["agent"], rule.get("model")), rule["period"])
+            if period_rules:
+                effective_period = candidate_period_for(
+                    period_rules, model_groups, route_agent, model
+                )
+        if route_hold_clear_blocked_by_policy(
+            choice_cfg,
+            chosen_view,
+            now,
+            pool=pool,
+            raw_pool=raw_pool,
+            host=target.host_id,
+            agent_id=route_agent,
+            product=target.product,
+            model=model,
+            groups=model_groups,
+            floor_off=member_floors,
+            member_limits=member_limits,
+            work_type_id=work_type_id,
+            candidate_period=effective_period,
+            user_named=user_named,
+            link=link,
+        ):
+            return None
+        return min_obs
 
     def _resolve_from_snapshot(
         self,
         snapshot: _QuotaResolutionSnapshot,
         *,
         pool: str,
+        raw_pool: str | None = None,
         route: str | None,
         host_id: str | None = None,
         product: str | None = None,
         endpoint: str | None = None,
+        infer_endpoint: bool = True,
+        require_exact_endpoint_for_clear: bool = False,
         is_launcher: bool | None = None,
         is_official: bool | None = None,
         model: str | None = None,
@@ -4493,7 +5121,10 @@ class AgentQuotaService:
         member_limits: Mapping[str, Any] | None = None,
         member_floors: Mapping[str, Any] | None = None,
         work_type_id: str | None = None,
+        user_named: bool = False,
         route_holds: Any = None,
+        mutate_route_holds: bool = True,
+        link: Any = None,
     ) -> QuotaResolution:
         from omnigent.models.model_reference import canonical_pool
         from omnigent.usage.route_holds import RouteHold
@@ -4547,7 +5178,7 @@ class AgentQuotaService:
             target,
             host_id=effective_host,
             product=resolved_product,
-            endpoint=endpoint if endpoint is not None else target.endpoint,
+            endpoint=target.endpoint if infer_endpoint and endpoint is None else endpoint,
             is_launcher=is_launcher if is_launcher is not None else target.is_launcher,
             model=effective_model,
             route_prefix=effective_prefix,
@@ -4579,12 +5210,6 @@ class AgentQuotaService:
             if can_match_claim
             else None
         )
-        claimed_route_sec = (
-            (raw_accounts[claimed_id].get("sections") or {}).get("route") or {}
-            if claimed_id is not None and claimed_id in raw_accounts
-            else {}
-        )
-        claimed_route_observed_at = float(claimed_route_sec.get("observed_at") or 0.0)
         seed_ids = (
             {claimed_id}
             if claimed_id is not None and claimed_id in raw_accounts
@@ -4672,49 +5297,105 @@ class AgentQuotaService:
             *,
             matched_claim: bool,
             claim_source: Literal["router", "user", "import", "account", "native"] | None,
-        ) -> Literal["active", "cleared", "none"]:
+        ) -> tuple[Literal["active", "cleared", "none"], float | None, bool, bool]:
             if route is None or route_holds is None:
-                return "none"
+                return "none", None, False, False
             hold = route_holds.get(owner, route)
             if hold is None:
-                return "none"
+                return "none", None, False, False
             if not hold.blocks(now):
                 if hold.last_success_at is not None and hold.last_success_at > hold.observed_at:
-                    return "cleared"
-                return "none"
-            if (
-                matched_claim
-                and claim_source == "router"
-                and chosen_view is not None
-                and chosen_view.group is not None
-                and chosen_view.group.usable > 0
-                and chosen_view.group.pick is not None
-                and chosen_view.group.pick_source == "router"
-                and not chosen_view.group.pick_disagrees
-                and any(
-                    member.id == chosen_view.group.pick and member.status == "available"
-                    for member in chosen_view.group.members
-                )
-                and claimed_route_observed_at > hold.observed_at
+                    return "cleared", None, False, False
+                return "none", None, False, False
+            if snapshot.preferences_unreadable:
+                return "active", None, False, False
+            evidence_at = self._router_claim_clear_evidence_at(
+                hold=hold,
+                claimed_id=claimed_id,
+                chosen_view=chosen_view,
+                matched_claim=matched_claim,
+                claim_source=claim_source,
+                raw_accounts=raw_accounts,
+                group_decls=group_decls,
+                all_views=all_views,
+                target=target,
+                route=route,
+                pool=pool,
+                raw_pool=raw_pool,
+                model=model,
+                settings=settings,
+                model_groups=model_groups,
+                candidate_period=candidate_period,
+                member_limits=member_limits,
+                member_floors=member_floors,
+                work_type_id=work_type_id,
+                user_named=user_named,
+                require_exact_endpoint_for_clear=require_exact_endpoint_for_clear,
+                link=link,
+                now=now,
+            )
+            if evidence_at is None:
+                return "active", None, False, False
+            endpoint_wide = False
+            model_scoped = True
+            claimed_rec = raw_accounts.get(claimed_id) if claimed_id is not None else None
+            raw_route = (
+                (claimed_rec.get("report") or {}).get("route")
+                if isinstance(claimed_rec, dict)
+                else None
+            )
+            if isinstance(raw_route, dict):
+                try:
+                    claim = RouteClaim.model_validate(raw_route)
+                except ValidationError:
+                    claim = None
+                if claim is not None:
+                    model_scoped = bool(claim.models)
+                    endpoint_wide = bool(not claim.model_prefixes and not claim.models)
+            if not mutate_route_holds:
+                return "active", evidence_at, endpoint_wide, model_scoped
+            if route_holds.record(
+                owner,
+                RouteHold(
+                    route=route,
+                    state=None,
+                    observed_at=evidence_at,
+                    last_success_at=evidence_at,
+                ),
+                store=self.snapshot_store,
+                require_state="limited",
+                require_code="relay_limit",
             ):
-                if route_holds.record(
-                    owner,
-                    RouteHold(
-                        route=route,
-                        state=None,
-                        observed_at=claimed_route_observed_at,
-                        last_success_at=claimed_route_observed_at,
-                    ),
-                    store=self.snapshot_store,
-                ):
-                    return "cleared"
-            return "active"
+                return "cleared", evidence_at, endpoint_wide, model_scoped
+            return "active", None, False, False
+
+        def _make_resolution(
+            view: UsageAccountView | None,
+            *,
+            matched_claim: bool,
+            claim_source: Literal["router", "user", "import", "account", "native"] | None,
+        ) -> QuotaResolution:
+            hold_state, evidence_at, endpoint_wide, model_scoped = _hold_state_for(
+                view, matched_claim=matched_claim, claim_source=claim_source
+            )
+            res = QuotaResolution(
+                view=view,
+                matched_claim=matched_claim,
+                claim_source=claim_source,
+                hold_state=hold_state,
+            )
+            if evidence_at is not None:
+                object.__setattr__(res, "_clear_evidence_at", evidence_at)
+                if endpoint_wide:
+                    object.__setattr__(res, "_clear_endpoint_wide", True)
+                if model_scoped:
+                    object.__setattr__(res, "_clear_model_scoped", True)
+            return res
 
         if claimed_id is not None and claimed_id in all_views:
             claimed_view = all_views[claimed_id]
-            hold_state = _hold_state_for(claimed_view, matched_claim=True, claim_source="router")
-            return QuotaResolution(
-                view=claimed_view.model_copy(
+            return _make_resolution(
+                claimed_view.model_copy(
                     update={
                         "route": RouteView(
                             label=claimed_view.display_name,
@@ -4725,7 +5406,6 @@ class AgentQuotaService:
                 ),
                 matched_claim=True,
                 claim_source="router",
-                hold_state=hold_state,
             )
 
         records_by_id = dict(projection_records)
@@ -4787,12 +5467,7 @@ class AgentQuotaService:
                         )
                     }
                 )
-            return QuotaResolution(
-                view=chosen,
-                matched_claim=False,
-                claim_source=source_kind,
-                hold_state=_hold_state_for(chosen, matched_claim=False, claim_source=source_kind),
-            )
+            return _make_resolution(chosen, matched_claim=False, claim_source=source_kind)
 
         native_product = (
             "codex"
@@ -4854,20 +5529,8 @@ class AgentQuotaService:
                             )
                         }
                     )
-                return QuotaResolution(
-                    view=native_view,
-                    matched_claim=False,
-                    claim_source="native",
-                    hold_state=_hold_state_for(
-                        native_view, matched_claim=False, claim_source="native"
-                    ),
-                )
-        return QuotaResolution(
-            view=None,
-            matched_claim=False,
-            claim_source=None,
-            hold_state=_hold_state_for(None, matched_claim=False, claim_source=None),
-        )
+                return _make_resolution(native_view, matched_claim=False, claim_source="native")
+        return _make_resolution(None, matched_claim=False, claim_source=None)
 
     def resolve_quotas_batch(
         self,
@@ -4879,20 +5542,41 @@ class AgentQuotaService:
         member_limits: Mapping[str, Any] | None = None,
         member_floors: Mapping[str, Any] | None = None,
         work_type_id: str | None = None,
+        user_named: bool = False,
         route_holds: Any = None,
+        mutate_route_holds: bool = True,
+        collab_settings: Any = None,
+        model_groups: Any = None,
     ) -> list[QuotaResolution]:
         """Resolve multiple pool/route quota queries using one owner-scoped snapshot."""
         if not queries:
             return []
-        snapshot = self._resolve_quota_snapshot(owner, host_id=host_id, now=now)
+        refresh_accounts = route_holds is not None or any(
+            q.get("route_holds") is not None for q in queries
+        )
+        snapshot = self._resolve_quota_snapshot(
+            owner,
+            host_id=host_id,
+            now=now,
+            refresh_accounts=refresh_accounts,
+            collab_settings=collab_settings,
+            model_groups=model_groups,
+            strict_preferences=refresh_accounts,
+        )
         return [
             self._resolve_from_snapshot(
                 snapshot,
                 pool=q["pool"],
+                raw_pool=q.get("raw_pool"),
                 route=q.get("route"),
                 host_id=q.get("host_id"),
                 product=q.get("product"),
                 endpoint=q.get("endpoint"),
+                # Explicit unknown from the selector must survive parsing the hold key.
+                infer_endpoint="endpoint" not in q,
+                require_exact_endpoint_for_clear=bool(
+                    q.get("require_exact_endpoint_for_clear", False)
+                ),
                 is_launcher=q.get("is_launcher"),
                 is_official=q.get("is_official"),
                 model=q.get("model"),
@@ -4900,7 +5584,10 @@ class AgentQuotaService:
                 member_limits=q.get("member_limits", member_limits),
                 member_floors=q.get("member_floors", member_floors),
                 work_type_id=q.get("work_type_id", work_type_id),
+                user_named=bool(q.get("user_named", user_named)),
                 route_holds=q.get("route_holds", route_holds),
+                mutate_route_holds=bool(q.get("mutate_route_holds", mutate_route_holds)),
+                link=q.get("link"),
             )
             for q in queries
         ]
@@ -4915,30 +5602,54 @@ class AgentQuotaService:
         host_id: str | None = None,
         product: str | None = None,
         endpoint: str | None = None,
+        infer_endpoint: bool = True,
+        require_exact_endpoint_for_clear: bool = False,
         is_launcher: bool | None = None,
         is_official: bool | None = None,
         model: str | None = None,
+        candidate_period: str | None = None,
         member_limits: Mapping[str, Any] | None = None,
         member_floors: Mapping[str, Any] | None = None,
+        raw_pool: str | None = None,
         work_type_id: str | None = None,
+        user_named: bool = False,
         route_holds: Any = None,
+        mutate_route_holds: bool = True,
+        link: Any = None,
+        collab_settings: Any = None,
+        model_groups: Any = None,
     ) -> QuotaResolution:
         """Resolve one pool/route quota view via route claims, groups, or native fallback."""
-        snapshot = self._resolve_quota_snapshot(owner, host_id=host_id, now=now)
+        snapshot = self._resolve_quota_snapshot(
+            owner,
+            host_id=host_id,
+            now=now,
+            refresh_accounts=route_holds is not None,
+            collab_settings=collab_settings,
+            model_groups=model_groups,
+            strict_preferences=route_holds is not None,
+        )
         return self._resolve_from_snapshot(
             snapshot,
             pool=pool,
+            raw_pool=raw_pool,
             route=route,
             host_id=host_id,
             product=product,
             endpoint=endpoint,
+            infer_endpoint=infer_endpoint,
+            require_exact_endpoint_for_clear=require_exact_endpoint_for_clear,
             is_launcher=is_launcher,
             is_official=is_official,
             model=model,
+            candidate_period=candidate_period,
             member_limits=member_limits,
             member_floors=member_floors,
             work_type_id=work_type_id,
+            user_named=user_named,
             route_holds=route_holds,
+            mutate_route_holds=mutate_route_holds,
+            link=link,
         )
 
     def resolve_quota_view(
@@ -6691,18 +7402,9 @@ class AgentQuotaService:
                         "usage.account."
                     )
                     key = (scope[0], owner, account_id)
-                    self._accounts[key] = self._merge_hydrated_record(
-                        self._accounts.get(key),
-                        record,
-                        (
-                            "report",
-                            "read_at",
-                            "reserve_read_at",
-                            "fresh_until",
-                            "pinned_window",
-                            "reset_marks",
-                        ),
-                    )
+                    merged_account = _merge_account_records(self._accounts.get(key), record)
+                    if merged_account is not None:
+                        self._accounts[key] = merged_account
                     continue
                 if not storage_key.startswith("usage.agent."):
                     continue
@@ -6784,6 +7486,16 @@ class AgentQuotaService:
                 with workspace_scope(workspace):
                     if record is _DELETE:
                         self.snapshot_store.delete(owner, storage_key)
+                    elif storage_key.startswith("usage.account."):
+                        stored = self._persist_account_merged(
+                            owner, storage_key, cast("dict[str, Any]", record)
+                        )
+                        if stored != record:
+                            aid = stored.get("account_id") or storage_key.removeprefix(
+                                "usage.account."
+                            )
+                            with self._lock:
+                                self._accounts[(workspace, owner, aid)] = stored
                     else:
                         self.snapshot_store.write(
                             owner, storage_key, cast("dict[str, Any]", record)

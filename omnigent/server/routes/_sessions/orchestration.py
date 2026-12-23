@@ -88,7 +88,11 @@ from omnigent.host.frames import (
 from omnigent.host.frames import (
     workspace_missing_message as _workspace_missing_message,
 )
-from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
+from omnigent.inner._subprocess_lifecycle import (
+    await_cleanup_task,
+    await_joined,
+    to_thread_joined,
+)
 from omnigent.llms.context_window import resolve_effective_context_window
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
 from omnigent.models.model_metadata import concrete_reported_model
@@ -20579,6 +20583,7 @@ async def _create_session_from_existing_agent_impl(
     on_persisted: (
         Callable[[str, Conversation | None, Callable[[], Awaitable[None]] | None], None] | None
     ) = None,
+    on_committed: Callable[[], None] | None = None,
     identity_source_session_id: str | None = None,
     discussion_seat_id: str | None = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
@@ -22656,36 +22661,36 @@ async def _create_session_from_existing_agent_impl(
                             "Identity changed before its session could bind",
                             code=ErrorCode.CONFLICT,
                         )
+        # Keep persisted() inside create rollback so grant/drain/route failures
+        # and cancellations reuse the single caller or orchestration cleanup path.
+        if choice_admission is not None and (taken_by is None or taken_by == conv.id):
+            await choice_admission.persisted(request.app, conv, on_committed=on_committed)
     except NameAlreadyExistsError as exc:
         await remove_created_worktree()
         raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
-    except Exception:
+    except BaseException:
         if persisted is not None and on_persisted is not None:
             # The caller's undo removes the session and its worktree.
             raise
-        # A step after the insert failed, so leave no session behind for a retry to
-        # duplicate.
-        if persisted is not None:
-            try:
-                await conversation_store.delete_conversation(persisted.id)
-            except Exception:  # noqa: BLE001 — best effort; the create's own error propagates
-                _logger.warning(
-                    "Failed to delete conversation during failed create: session=%s",
-                    persisted.id,
-                    exc_info=True,
-                )
-        # Broad catch is intentional: ANY create_conversation failure
-        # (integrity error, name clash, ...) must trigger orphan-worktree
-        # cleanup before the error propagates. We re-raise unchanged
-        # below, so nothing is swallowed.
-        await remove_created_worktree()
+
+        async def _cleanup_failed_create() -> None:
+            if persisted is not None:
+                try:
+                    await conversation_store.delete_conversation(persisted.id)
+                except Exception:  # noqa: BLE001 — best effort; the create's own error propagates
+                    _logger.warning(
+                        "Failed to delete conversation during failed create: session=%s",
+                        persisted.id,
+                        exc_info=True,
+                    )
+            await remove_created_worktree()
+
+        await await_cleanup_task(asyncio.ensure_future(_cleanup_failed_create()))
         raise
 
     # The create request has no conv id in its URL, so the path-based
     # FastAPI hook can't tag it — stamp the minted id so the create span
     # joins the session's session.id group.
-    if choice_admission is not None:
-        await choice_admission.persisted(request.app, conv)
 
     from omnigent.runtime import telemetry
 
