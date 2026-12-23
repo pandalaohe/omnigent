@@ -797,6 +797,17 @@ _RUNNER_TURN_CONTEXT_DESYNC_CODE = "runner_turn_context_desync"
 # final long round covers a server that is reachable but slow to become ready;
 # rounds cost nothing once no parent is stranded (the loop exits early).
 _STRANDED_WAKE_RETRY_DELAYS_S = (2.0, 5.0, 10.0, 30.0)
+_TURN_SETUP_RETRY_DELAYS_S: tuple[float, ...] = (0.5, 1.0, 2.0, 4.0)
+
+
+def _is_retryable_turn_setup_error(exc: Exception) -> bool:
+    """Return whether a pre-handoff turn-setup error is transient and safe to retry."""
+    if isinstance(exc, _native_runtime._NonRetryableSessionLabelsError):
+        return False
+    return (isinstance(exc, HTTPException) and exc.status_code in {502, 503, 504}) or isinstance(
+        exc, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
+    )
+
 
 # Cadence for ``session.heartbeat`` keepalive events on the runner's
 # ``GET /v1/sessions/{id}/stream`` endpoint. Between turns the event
@@ -7315,7 +7326,19 @@ def create_runner_app(
         :param conv_id: Conversation id, e.g. ``"conv_abc123"``.
         :returns: The session's bridge directory.
         """
-        from omnigent.harnesses.codex_native.bridge import CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
+        if (known_dir := _native_runtime._AUTO_CODEX_BRIDGE_DIRS.get(conv_id)) is not None:
+            return known_dir
+        from omnigent.harnesses.codex_native.bridge import (
+            CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
+        )
+        from omnigent.harnesses.codex_native.bridge import (
+            bridge_root as codex_bridge_root,
+        )
+
+        if (binding := _session_comment_relays.get(conv_id)) is not None:
+            with contextlib.suppress(ValueError):
+                if binding.bridge_dir.is_relative_to(codex_bridge_root()):
+                    return binding.bridge_dir
 
         labels = await _session_labels_for_runner_spawn(
             server_client=server_client,
@@ -8501,7 +8524,125 @@ def create_runner_app(
     _start_sign_in_watch = _sign_in_watch.start_sign_in_watch
     _post_sign_in_hold_notice = _sign_in_watch.post_sign_in_hold_notice
 
+    def _authoritative_turn_labels(
+        conv: str, msg_body: Mapping[str, object]
+    ) -> dict[str, str] | None:
+        """Return authoritative turn-setup labels from the request or fresh init envelope."""
+        raw = msg_body.get("native_turn_labels")
+        if isinstance(raw, Mapping) and all(
+            isinstance(key, str) and isinstance(value, str) for key, value in raw.items()
+        ):
+            return dict(raw)
+        startup_envelope = _fresh_session_init_envelope(conv)
+        if startup_envelope is not None:
+            return startup_envelope.snapshot.labels
+        return None
+
+    async def _prepare_native_turn_relay_and_settings(
+        conv: str,
+        harness_name: str | None,
+        *,
+        turn_labels: dict[str, str] | None,
+    ) -> dict[str, str] | None:
+        """Ensure native relay/settings using authoritative labels without duplicate reads."""
+        resolved_labels = turn_labels
+        if harness_name == "claude-native":
+            await _ensure_comment_relay_started(
+                conv,
+                await_notify=False,
+                session_labels=turn_labels,
+            )
+        elif harness_name == "codex-native":
+            from omnigent.harnesses.codex_native.bridge import (
+                CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
+                write_mcp_bridge_config,
+            )
+
+            codex_labels = (
+                turn_labels
+                if turn_labels is not None
+                else await _session_labels_for_runner_spawn(
+                    server_client=server_client,
+                    session_id=conv,
+                    required=True,
+                )
+            )
+            resolved_labels = codex_labels
+            speed = codex_labels.get(SPEED_TIER_LABEL_KEY)
+            if valid_speed_tier(speed, "codex-native"):
+                from omnigent.session_default_modes import codex_service_tier
+
+                response = await _handle_codex_native_settings_update(
+                    conv, {"serviceTier": codex_service_tier(str(speed))}
+                )
+                if response.status_code >= 300:
+                    raise RuntimeError("Codex could not apply the selected speed before this turn")
+            codex_bid = codex_labels.get(CODEX_NATIVE_BRIDGE_ID_LABEL_KEY)
+            codex_bdir = _native_runtime.codex_native_bridge_dir(conv, bridge_id=codex_bid)
+            write_mcp_bridge_config(codex_bdir)
+            await _ensure_comment_relay_started(
+                conv,
+                explicit_bridge_dir=codex_bdir,
+                await_notify=False,
+                session_labels=codex_labels,
+            )
+        elif harness_name == "antigravity-native":
+            from omnigent.runner.native.orchestration import (
+                _ensure_antigravity_comment_relay,
+            )
+
+            antigravity_labels = (
+                turn_labels
+                if turn_labels is not None
+                else await _session_labels_for_runner_spawn(
+                    server_client=server_client,
+                    session_id=conv,
+                    required=True,
+                )
+            )
+            resolved_labels = antigravity_labels
+            await _ensure_antigravity_comment_relay(
+                conv, antigravity_labels, _ensure_comment_relay_started
+            )
+        elif harness_name == "hermes":
+            from omnigent.harnesses.hermes_native.bridge import (
+                bridge_dir_for_session_id as hermes_bridge_dir_for_session,
+            )
+
+            await _ensure_comment_relay_started(
+                conv,
+                explicit_bridge_dir=hermes_bridge_dir_for_session(conv),
+                await_notify=False,
+            )
+        elif binding := _session_comment_relays.get(conv):
+            await _ensure_comment_relay_started(
+                conv, explicit_bridge_dir=binding.bridge_dir, await_notify=False
+            )
+
+        # A stable spec can still have an incomplete relay after a gateway outage.
+        # Retry on a new turn without making repeated terminal launches rediscover tools.
+        if (binding := _session_comment_relays.get(conv)) and binding.mcp_discovery_failed:
+            await _ensure_comment_relay_started(
+                conv,
+                explicit_bridge_dir=binding.bridge_dir,
+                retry_mcp_discovery=True,
+            )
+        return resolved_labels
+
     _admission_history_entries: dict[str, list[_JsonObject]] = {}
+    _turn_history_entries: dict[str, list[_JsonObject]] = {}
+
+    def _rollback_unrun_turn_history(conv_id: str) -> None:
+        """Remove only this unrun turn's appended history entries by identity."""
+        entries = _turn_history_entries.pop(conv_id, None)
+        if not entries:
+            return
+        history = _session_histories.get(conv_id)
+        if history is None:
+            return
+        removed_ids = {id(entry) for entry in entries}
+        history[:] = [item for item in history if id(item) not in removed_ids]
+
     _credential_turns: dict[str, tuple[str, int, str | None]] = {}
     _agy_running_during_input: set[str] = set()
     _agy_queued_pane_checks: dict[str, Path] = {}
@@ -8549,6 +8690,10 @@ def create_runner_app(
             _codex_mirror_inputs[conv_id] = history_entries or []
         source = body or {}
         _admission_history_entries.pop(conv_id, None)
+        if history_entries is not None:
+            _turn_history_entries[conv_id] = history_entries
+        else:
+            _turn_history_entries.pop(conv_id, None)
         if history_entries is not None and (
             source.get("input_admission_required") is True
             or source.get("workflow_run_id") is not None
@@ -8636,13 +8781,27 @@ def create_runner_app(
                         else "input_identity_conflict"
                     )
         pending_id = body.get("pending_id")
-        if not isinstance(pending_id, str):
-            return None
-        if (conv_id in _active_turns and pending_id in _turn_pending_ids.get(conv_id, ())) or any(
-            queued.get("pending_id") == pending_id
-            for queued in _session_message_buffers.get(conv_id, ())
+        if isinstance(pending_id, str) and (
+            (conv_id in _active_turns and pending_id in _turn_pending_ids.get(conv_id, ()))
+            or any(
+                queued.get("pending_id") == pending_id
+                for queued in _session_message_buffers.get(conv_id, ())
+            )
         ):
             return "duplicate"
+        stable_id = body.get("stable_id")
+        if isinstance(stable_id, str) and re.fullmatch(r"[0-9a-f]{32}", stable_id):
+            persisted_item_id = body.get("persisted_item_id")
+
+            def matches(other: Mapping[str, object]) -> bool:
+                return other.get("stable_id") == stable_id and (
+                    persisted_item_id == other.get("persisted_item_id")
+                )
+
+            if (
+                conv_id in _active_turns and matches(_turn_message_bodies.get(conv_id, {}))
+            ) or any(matches(queued) for queued in _session_message_buffers.get(conv_id, ())):
+                return "duplicate"
         return None
 
     def _release_live_turn_markers(conv_id: str) -> None:
@@ -8654,6 +8813,7 @@ def create_runner_app(
         _turn_occurrences.pop(conv_id, None)
         _session_discussion_capabilities.pop(conv_id, None)
         _admission_history_entries.pop(conv_id, None)
+        _turn_history_entries.pop(conv_id, None)
         _agy_running_during_input.discard(conv_id)
         _credential_turns.pop(conv_id, None)
         if process_manager is not None:
@@ -8668,6 +8828,7 @@ def create_runner_app(
             return False
         _active_turns.pop(conv_id, None)
         _turn_pending_ids.pop(conv_id, None)
+        _turn_history_entries.pop(conv_id, None)
         _release_live_turn_markers(conv_id)
         _interrupted_sessions.discard(conv_id)
         return True
@@ -9065,6 +9226,10 @@ def create_runner_app(
         _unknown_sdk_peers(conv_id, "runner_turn_ended")
         _active_turns.pop(conv_id, None)
         _turn_pending_ids.pop(conv_id, None)
+        if error is not None and error.get("undelivered") is True:
+            _rollback_unrun_turn_history(conv_id)
+        else:
+            _turn_history_entries.pop(conv_id, None)
         _release_live_turn_markers(conv_id)
         # A claude-sdk `/compact` turn that ended without emitting
         # `response.compaction.completed` produced no compaction (nothing to
@@ -11198,7 +11363,8 @@ def create_runner_app(
                 session_labels.get(BRIDGE_ID_LABEL_KEY) or session_id
             )
 
-        # Same agent and no bridge hint to check against: skip the lookup that
+        # A matching explicit bridge also needs no skill discovery. Without a
+        # bridge hint, skip the lookup that
         # would cost a server round trip. This rests on a bridge id only ever
         # being reassigned alongside the agent (a native-harness-family
         # switch), which the spec comparison already caught. The callers that
@@ -11217,7 +11383,7 @@ def create_runner_app(
             and current.allow_terminals == allow_terminals_for_relay
             and current.workflows_enabled == workflows_enabled
             and current.routing_available == routing_stamp()
-            and known_bridge_dir is None
+            and (known_bridge_dir is None or current.bridge_dir == known_bridge_dir)
             and not (retry_mcp_discovery and current.mcp_discovery_failed)
         ):
             return
@@ -11670,6 +11836,8 @@ def create_runner_app(
         _desynced_sessions.discard(conv)
         _desync_terminalized.pop(conv, None)
         handed_off = [False]
+        approval_claimed = False
+        lifecycle_marked = live_client is not None
         # Locate any uncoded exception logged below in the turn phase (this task's
         # context carries it for its lifetime). Coded errors keep their own phase.
         with (
@@ -11677,56 +11845,117 @@ def create_runner_app(
             phase_scope(ErrorPhase.TURN),
         ):
             try:
-                # Shared for the whole stream: a reclaim waits the turn out (it
-                # cancels first, which is what makes the wait short), while a
-                # handshake arriving mid-turn is answered rather than queued.
-                async with _cli_runtime_lock(conv).shared():
-                    if live_client is not None:
-                        warm = warm_runtime_state(
-                            _cli_runtime_lifecycle,
-                            process_manager,
-                            conv,
-                            expected_runtime_token=live_runtime_token,
+                for setup_attempt in range(len(_TURN_SETUP_RETRY_DELAYS_S) + 1):
+                    # Shared for the whole stream: a reclaim waits the turn out (it
+                    # cancels first, which is what makes the wait short), while a
+                    # handshake arriving mid-turn is answered rather than queued.
+                    retry_delay: float | None = None
+                    try:
+                        async with _cli_runtime_lock(conv).shared():
+                            if live_client is not None:
+                                warm = warm_runtime_state(
+                                    _cli_runtime_lifecycle,
+                                    process_manager,
+                                    conv,
+                                    expected_runtime_token=live_runtime_token,
+                                )
+                                if warm.status != "ready" or warm.client is not live_client:
+                                    if live_guard is not None and not live_guard.done():
+                                        live_guard.set_result("cold")
+                                    return
+                            stale_cancel = _is_stale_for_cancel(conv, msg_body)
+                            start_error = _cli_runtime_lifecycle.turn_start_error(
+                                conv, expected_turn_token
+                            )
+                            if stale_cancel or start_error is not None:
+                                if live_guard is not None and not live_guard.done():
+                                    live_guard.set_result("cold")
+                                if stale_cancel or (
+                                    _cli_runtime_lifecycle.turn_superseded_by_cancel(
+                                        conv, expected_turn_token
+                                    )
+                                ):
+                                    _rollback_unrun_turn_history(conv)
+                                    _on_proxy_stream_end(
+                                        conv, cancelled=True, admission_refused=True
+                                    )
+                                else:
+                                    _rollback_unrun_turn_history(conv)
+                                    _on_proxy_stream_end(conv, error={"message": start_error})
+                                return
+                            if not approval_claimed and _should_claim_approval_notice(
+                                conv, msg_body
+                            ):
+                                if not await _claim_queued_approval_notice(conv, msg_body):
+                                    if live_guard is not None and not live_guard.done():
+                                        live_guard.set_result("refused")
+                                    _rollback_unrun_turn_history(conv)
+                                    _refuse_approval_notice_claim(conv, msg_body)
+                                    return
+                                approval_claimed = True
+                            _turn_stamp[conv] = _record_input_stamp(conv, msg_body)
+                            if _own_task is not None:
+                                _setup_phase_turns[conv] = _own_task
+                            if not lifecycle_marked:
+                                _cli_runtime_lifecycle.mark_starting(conv)
+                                _cli_runtime_lifecycle.mark_live(conv)
+                                lifecycle_marked = True
+                            await _run_turn_bg_setup_and_stream(
+                                msg_body,
+                                conv,
+                                handed_off,
+                                live_client=live_client,
+                                live_runtime_token=live_runtime_token,
+                                live_guard=live_guard,
+                            )
+                        break
+                    except Exception as exc:
+                        can_retry = (
+                            not handed_off[0]
+                            and live_client is None
+                            and _is_retryable_turn_setup_error(exc)
+                            and setup_attempt < len(_TURN_SETUP_RETRY_DELAYS_S)
+                            and owns_turn()
+                            and not _shutting_down.is_set()
+                            and conv not in _interrupted_sessions
+                            and conv not in _cancel_hold
+                            and not _is_stale_for_cancel(conv, msg_body)
+                            and _cli_runtime_lifecycle.turn_start_error(conv, expected_turn_token)
+                            is None
                         )
-                        if warm.status != "ready" or warm.client is not live_client:
-                            if live_guard is not None and not live_guard.done():
-                                live_guard.set_result("cold")
-                            return
-                    stale_cancel = _is_stale_for_cancel(conv, msg_body)
-                    start_error = _cli_runtime_lifecycle.turn_start_error(
-                        conv, expected_turn_token
-                    )
-                    if stale_cancel or start_error is not None:
-                        if live_guard is not None and not live_guard.done():
-                            live_guard.set_result("cold")
-                        if stale_cancel or _cli_runtime_lifecycle.turn_superseded_by_cancel(
-                            conv, expected_turn_token
-                        ):
-                            _on_proxy_stream_end(conv, cancelled=True, admission_refused=True)
-                        else:
-                            _on_proxy_stream_end(conv, error={"message": start_error})
-                        return
-                    if _should_claim_approval_notice(
-                        conv, msg_body
-                    ) and not await _claim_queued_approval_notice(conv, msg_body):
-                        if live_guard is not None and not live_guard.done():
-                            live_guard.set_result("refused")
-                        _refuse_approval_notice_claim(conv, msg_body)
-                        return
-                    _turn_stamp[conv] = _record_input_stamp(conv, msg_body)
-                    if _own_task is not None:
-                        _setup_phase_turns[conv] = _own_task
-                    if live_client is None:
-                        _cli_runtime_lifecycle.mark_starting(conv)
-                        _cli_runtime_lifecycle.mark_live(conv)
-                    await _run_turn_bg_setup_and_stream(
-                        msg_body,
-                        conv,
-                        handed_off,
-                        live_client=live_client,
-                        live_runtime_token=live_runtime_token,
-                        live_guard=live_guard,
-                    )
+                        if can_retry:
+                            delay = _TURN_SETUP_RETRY_DELAYS_S[setup_attempt]
+                            deadline = msg_body.get("input_admission_deadline")
+                            if (
+                                isinstance(deadline, (int, float))
+                                and not isinstance(deadline, bool)
+                                and time.time() + delay >= deadline
+                            ):
+                                can_retry = False
+                            else:
+                                retry_delay = delay
+                        if retry_delay is None:
+                            raise
+                        _logger.warning(
+                            "turn setup transient failure for %s "
+                            "(attempt %d/%d); retrying in %.1fs: %s",
+                            conv,
+                            setup_attempt + 1,
+                            len(_TURN_SETUP_RETRY_DELAYS_S),
+                            retry_delay,
+                            type(exc).__name__,
+                            extra={
+                                "session_id": conv,
+                                "event_name": "runner_turn_setup_retry",
+                                "attributes": {
+                                    "attempt": setup_attempt + 1,
+                                    "delay_s": retry_delay,
+                                    **_input_identity(msg_body),
+                                },
+                            },
+                        )
+                    if retry_delay is not None:
+                        await asyncio.sleep(retry_delay)
             except _ContextWindowOverflow:
                 # Re-raise so the streaming-phase handler (which publishes the
                 # error event) is never shadowed by the generic except below.
@@ -11755,6 +11984,8 @@ def create_runner_app(
                     ),
                 )
                 if owns_active_turn:
+                    if not handed_off[0]:
+                        _rollback_unrun_turn_history(conv)
                     if _is_stale_for_cancel(conv, msg_body):
                         _on_proxy_stream_end(
                             conv, cancelled=True, admission_refused=not handed_off[0]
@@ -11780,6 +12011,7 @@ def create_runner_app(
                 error: dict[str, object] = {"message": f"turn setup failed: {detail}"}
                 identity = _input_identity(msg_body)
                 if not handed_off[0]:
+                    _rollback_unrun_turn_history(conv)
                     if identity:
                         error["undelivered"] = True
                         _publish_event(
@@ -11843,6 +12075,7 @@ def create_runner_app(
         live_runtime_token: str | None = None,
         live_guard: asyncio.Future[str] | None = None,
     ) -> None:
+        setup_started = time.monotonic()
         _dispatched_agent_id = cast(
             str | None, msg_body.get("agent_id")
         ) or _session_agent_ids.get(conv)
@@ -11933,6 +12166,7 @@ def create_runner_app(
                 _session_spec_cache[conv] = cached_spec_entry
                 _session_spec_start_harness[conv] = (cached_spec_entry, harness_name)
 
+        spec_ready = time.monotonic()
         if conv in _codex_mirror_inputs and not is_native_harness(harness_name):
             # Resolve the actual agent and override first. A queued turn may
             # contain several inputs, some already persisted by the server.
@@ -12309,12 +12543,18 @@ def create_runner_app(
                     return builtin_tools, epoch_before
             return builtin_tools, None
 
-        builtin_tools, builtin_epoch = await _ensure_session_builtin_tool_schemas(
-            check_routing=True
-        )
+        # CodexNativeExecutor discards per-request tools. The persistent relay
+        # below owns discovery, including retries after an incomplete listing.
+        relay_only = harness_name == _CODEX_NATIVE_HARNESS and not msg_body.get("tools")
+        if relay_only:
+            builtin_tools, builtin_epoch = [], None
+        else:
+            builtin_tools, builtin_epoch = await _ensure_session_builtin_tool_schemas(
+                check_routing=True
+            )
 
         mcp_tools: list[_JsonObject] = []
-        if cached_spec and cached_spec.mcp_servers:
+        if not relay_only and cached_spec and cached_spec.mcp_servers:
             from omnigent.runner.mcp_manager import compute_spec_hash
 
             _mcp_hash = compute_spec_hash(list(cached_spec.mcp_servers))
@@ -12454,85 +12694,29 @@ def create_runner_app(
             and name not in _spec_names
         )
 
+        tools_ready = time.monotonic()
         if live_client is None:
             await _ensure_native_terminal_for_turn(conv, harness_name, lifecycle_locked=True)
 
-        startup_envelope = _fresh_session_init_envelope(conv)
-        startup_labels = startup_envelope.snapshot.labels if startup_envelope is not None else None
+        terminal_ready = time.monotonic()
+        turn_labels = _authoritative_turn_labels(conv, msg_body)
+        if live_client is None:
+            turn_labels = await _prepare_native_turn_relay_and_settings(
+                conv, harness_name, turn_labels=turn_labels
+            )
+        if turn_labels is not None:
+            harness_body["native_turn_labels"] = turn_labels
 
-        if live_client is None and harness_name == "claude-native":
-            await _ensure_comment_relay_started(
+        if harness_name == _CODEX_NATIVE_HARNESS:
+            _logger.info(
+                "Codex turn preparation session=%s spec_ms=%.1f input_tools_ms=%.1f "
+                "terminal_ms=%.1f relay_settings_ms=%.1f",
                 conv,
-                await_notify=False,
-                session_labels=startup_labels,
-            )
-        elif live_client is None and harness_name == "codex-native":
-            from omnigent.harnesses.codex_native.bridge import (
-                CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
-                write_mcp_bridge_config,
-            )
-
-            codex_labels = await _session_labels_for_runner_spawn(
-                server_client=server_client,
-                session_id=conv,
-                required=True,
-            )
-            speed = codex_labels.get(SPEED_TIER_LABEL_KEY)
-            if valid_speed_tier(speed, "codex-native"):
-                from omnigent.session_default_modes import codex_service_tier
-
-                response = await _handle_codex_native_settings_update(
-                    conv, {"serviceTier": codex_service_tier(str(speed))}
-                )
-                if response.status_code >= 300:
-                    raise RuntimeError("Codex could not apply the selected speed before this turn")
-            codex_bid = codex_labels.get(CODEX_NATIVE_BRIDGE_ID_LABEL_KEY)
-            codex_bdir = _native_runtime.codex_native_bridge_dir(conv, bridge_id=codex_bid)
-            write_mcp_bridge_config(codex_bdir)
-            await _ensure_comment_relay_started(
-                conv,
-                explicit_bridge_dir=codex_bdir,
-                await_notify=False,
-            )
-        elif live_client is None and harness_name == "antigravity-native":
-            from omnigent.runner.native.orchestration import (
-                _ensure_antigravity_comment_relay,
-            )
-
-            antigravity_labels = await _session_labels_for_runner_spawn(
-                server_client=server_client,
-                session_id=conv,
-                required=True,
-            )
-            await _ensure_antigravity_comment_relay(
-                conv, antigravity_labels, _ensure_comment_relay_started
-            )
-        elif live_client is None and harness_name == "hermes":
-            from omnigent.harnesses.hermes_native.bridge import (
-                bridge_dir_for_session_id as hermes_bridge_dir_for_session,
-            )
-
-            await _ensure_comment_relay_started(
-                conv,
-                explicit_bridge_dir=hermes_bridge_dir_for_session(conv),
-                await_notify=False,
-            )
-        elif live_client is None and (binding := _session_comment_relays.get(conv)):
-            await _ensure_comment_relay_started(
-                conv, explicit_bridge_dir=binding.bridge_dir, await_notify=False
-            )
-
-        # A stable spec can still have an incomplete relay after a gateway outage.
-        # Retry on a new turn without making repeated terminal launches rediscover tools.
-        if (
-            live_client is None
-            and (binding := _session_comment_relays.get(conv))
-            and binding.mcp_discovery_failed
-        ):
-            await _ensure_comment_relay_started(
-                conv,
-                explicit_bridge_dir=binding.bridge_dir,
-                retry_mcp_discovery=True,
+                (spec_ready - setup_started) * 1000,
+                (tools_ready - spec_ready) * 1000,
+                (terminal_ready - tools_ready) * 1000,
+                (time.monotonic() - terminal_ready) * 1000,
+                extra={"session_id": conv},
             )
 
         try:
@@ -12707,8 +12891,7 @@ def create_runner_app(
                 _ds_agent_id,
                 None if dispatch else cast(str | None, body.get("agent_revision")),
             )
-        startup_envelope = _fresh_session_init_envelope(conv_id)
-        startup_labels = startup_envelope.snapshot.labels if startup_envelope is not None else None
+        startup_labels = _authoritative_turn_labels(conv_id, body)
         if not harness_name or (dispatch is None and spec_resolver is not None):
             from omnigent.runner.policy import AgentStartPolicyError
 
@@ -12835,6 +13018,17 @@ def create_runner_app(
             except ValueError as exc:
                 return _copy_on_write_setup_failure(conv_id, exc)
 
+        if (
+            live_client is None
+            and dispatch is None
+            and startup_labels is None
+            and harness_name in {"codex-native", "antigravity-native"}
+        ):
+            startup_labels = await _session_labels_for_runner_spawn(
+                server_client=server_client,
+                session_id=conv_id,
+                required=True,
+            )
         if spawn_env is None:
             spawn_env = await _resolve_native_spawn_env(
                 harness_name,
@@ -12865,6 +13059,9 @@ def create_runner_app(
                         ),
                     },
                 )
+            startup_labels = await _prepare_native_turn_relay_and_settings(
+                conv_id, harness_name, turn_labels=startup_labels
+            )
 
         agent_version = (
             dispatch.agent_version if dispatch else cast(int | None, body.get("agent_version"))
@@ -12959,7 +13156,11 @@ def create_runner_app(
         _mcp_schemas: list[_JsonObject] = []
         _mcp_tool_names: set[str] = set()
         _eager_spec_error: tuple[str, str] | None = None
-        if _has_mcp_hint is True and _turn_agent_id:
+        if (
+            _has_mcp_hint is True
+            and _turn_agent_id
+            and not (harness_name == _CODEX_NATIVE_HARNESS and not body.get("tools"))
+        ):
             if _turn_spec_entry is None:
                 _turn_spec_entry = _session_spec_cache.get(
                     conv_id
@@ -14385,6 +14586,8 @@ def create_runner_app(
                     and conv_id in _active_turns
                     and _turn_bind_epoch.get(conv_id) == stream_epoch
                 ):
+                    if _response_id is None:
+                        _rollback_unrun_turn_history(conv_id)
                     _on_proxy_stream_end(conv_id, owner_response_id=_response_id)
                 raise
 
@@ -14392,6 +14595,15 @@ def create_runner_app(
             proxy_stream(),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    def _runner_busy_response() -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": "runner_busy",
+                "detail": "Runner is busy processing another turn; retry confirmed delivery.",
+            },
         )
 
     @app.post("/v1/sessions/{conversation_id}/events")
@@ -15642,11 +15854,8 @@ def create_runner_app(
                                     "No active Pi turn identity to steer.",
                                 )
                             _native_steer_body["expected_native_turn_id"] = _pi_turn_id
-                        _steer_startup_env = _fresh_session_init_envelope(conversation_id)
-                        _steer_startup_labels = (
-                            _steer_startup_env.snapshot.labels
-                            if _steer_startup_env is not None
-                            else None
+                        _steer_startup_labels = _authoritative_turn_labels(
+                            conversation_id, message_body
                         )
                         _steer_spawn_env = await _resolve_native_spawn_env(
                             _steer_harness,
@@ -15895,7 +16104,10 @@ def create_runner_app(
                         },
                     )
 
+                _confirmed_stream = stream and message_body.get("confirm_delivery") is True
                 if conversation_id in _active_turns:
+                    if _confirmed_stream:
+                        return _runner_busy_response()
                     if live_only:
                         return JSONResponse(status_code=409, content={"error": "busy"})
                     if _is_stale_for_cancel(conversation_id, message_body):
@@ -16006,6 +16218,8 @@ def create_runner_app(
                     and _is_native_harness(conversation_id)
                     and _native_pane_status.get(conversation_id) in _IN_FLIGHT_SESSION_STATUSES
                 ):
+                    if _confirmed_stream:
+                        return _runner_busy_response()
                     _session_message_buffers.setdefault(conversation_id, []).append(message_body)
                     return JSONResponse(
                         status_code=202,
@@ -16016,27 +16230,30 @@ def create_runner_app(
                         },
                     )
 
-                if (
-                    not stream
-                    and _session_harness_name(conversation_id) == "antigravity-native"
-                    and _agy_observed_running(conversation_id)
-                ):
-                    if live_only:
-                        return JSONResponse(status_code=409, content={"error": "busy"})
-                    if conversation_id not in _session_histories:
-                        _session_histories[conversation_id] = await _load_history_as_input(
-                            conversation_id, drop_item_id=message_body.get("persisted_item_id")
+                if _session_harness_name(
+                    conversation_id
+                ) == "antigravity-native" and _agy_observed_running(conversation_id):
+                    if _confirmed_stream:
+                        return _runner_busy_response()
+                    if not stream:
+                        if live_only:
+                            return JSONResponse(status_code=409, content={"error": "busy"})
+                        if conversation_id not in _session_histories:
+                            _session_histories[conversation_id] = await _load_history_as_input(
+                                conversation_id, drop_item_id=message_body.get("persisted_item_id")
+                            )
+                        _session_message_buffers.setdefault(conversation_id, []).append(
+                            message_body
                         )
-                    _session_message_buffers.setdefault(conversation_id, []).append(message_body)
-                    _start_claude_prompt_waiter(conversation_id)
-                    return JSONResponse(
-                        status_code=202,
-                        content={
-                            "status": "buffered",
-                            "delivery_outcome": "queued",
-                            "detail": "Antigravity is still working.",
-                        },
-                    )
+                        _start_claude_prompt_waiter(conversation_id)
+                        return JSONResponse(
+                            status_code=202,
+                            content={
+                                "status": "buffered",
+                                "delivery_outcome": "queued",
+                                "detail": "Antigravity is still working.",
+                            },
+                        )
 
                 if _session_harness_name(conversation_id) == "claude-native":
                     pending_bridge_dir = None
@@ -16046,6 +16263,8 @@ def create_runner_app(
                             conversation_id, message_body
                         )
                     if has_queued_messages or pending_bridge_dir is not None:
+                        if _confirmed_stream:
+                            return _runner_busy_response()
                         if live_only:
                             return JSONResponse(status_code=409, content={"error": "busy"})
                         loaded_claude_history: list[_JsonObject] | None = None
@@ -16085,6 +16304,8 @@ def create_runner_app(
                 if _peer_delivery is None and (
                     queued := _session_message_buffers.get(conversation_id)
                 ):
+                    if _confirmed_stream:
+                        return _runner_busy_response()
                     if live_only:
                         return JSONResponse(status_code=409, content={"error": "busy"})
                     if _is_stale_for_cancel(conversation_id, message_body):
@@ -16129,7 +16350,13 @@ def create_runner_app(
                     persisted_item_id = message_body.get("persisted_item_id")
                     # Codex already restored its transcript at launch. Re-reading it here
                     # holds the ingest slot for every page before the first turn can run.
-                    cold_codex = _session_harness_name(conversation_id) == _CODEX_NATIVE_HARNESS
+                    incoming_override = message_body.get("harness_override")
+                    history_harness = (
+                        canonicalize_harness(incoming_override)
+                        if isinstance(incoming_override, str) and incoming_override != "auto"
+                        else _session_harness_name(conversation_id)
+                    )
+                    cold_codex = history_harness == _CODEX_NATIVE_HARNESS
                     loaded = (
                         []
                         if cold_codex
@@ -16224,10 +16451,12 @@ def create_runner_app(
                                         conversation_id, expected_turn_token
                                     )
                                 ):
+                                    _rollback_unrun_turn_history(conversation_id)
                                     _on_proxy_stream_end(
                                         conversation_id, cancelled=True, admission_refused=True
                                     )
                                     return _stale_cancel_response()
+                                _rollback_unrun_turn_history(conversation_id)
                                 _on_proxy_stream_end(
                                     conversation_id, error={"message": start_error}
                                 )
@@ -16250,9 +16479,11 @@ def create_runner_app(
                             conversation_id in _active_turns
                             and _turn_bind_epoch.get(conversation_id) == stream_epoch
                         ):
+                            _rollback_unrun_turn_history(conversation_id)
                             _on_proxy_stream_end(conversation_id)
                         raise
                     if not isinstance(response, StreamingResponse):
+                        _rollback_unrun_turn_history(conversation_id)
                         _on_proxy_stream_end(
                             conversation_id,
                             error=_harness_error_response_error(response),
@@ -16527,6 +16758,40 @@ def create_runner_app(
                     _drain_after_settlement = True
                     return Response(status_code=204)
                 if status in ("idle", "completed", "failed", "stopped", "killed"):
+                    if not peer_copy and get_subagent_work(conversation_id) is None:
+                        try:
+                            _terminal_snapshot = await _session_snapshot(conversation_id)
+                        except Exception:  # noqa: BLE001 — keep existing delivery on snapshot error
+                            _terminal_snapshot = None
+                        if _terminal_snapshot is not None and _terminal_snapshot.ok:
+                            if (
+                                _terminal_snapshot.wrapper_label
+                                == CLAUDE_NATIVE_CODING_AGENT.subagent_wrapper_label
+                            ):
+                                _drain_after_settlement = True
+                                return Response(status_code=204)
+                            if (
+                                not _terminal_snapshot.parent_session_id
+                                or _terminal_snapshot.parent_session_id == conversation_id
+                            ):
+                                if not superseded_response:
+                                    _native_interrupt_runner.clear_pending_interrupt(
+                                        conversation_id
+                                    )
+                                _drain_after_settlement = True
+                                return Response(status_code=204)
+                        if (
+                            conversation_id in _subagent_work._drained_delivered_subagent_results
+                            and external_terminal.identity_key is not None
+                            and external_terminal.identity_key
+                            in _subagent_work._seen_subagent_terminal_ids.get(
+                                conversation_id, set()
+                            )
+                        ):
+                            if not superseded_response:
+                                _native_interrupt_runner.clear_pending_interrupt(conversation_id)
+                            _drain_after_settlement = True
+                            return Response(status_code=204)
                     if await _is_mirrored_claude_agent_tool_child(conversation_id):
                         # Claude Code hands a mirrored Agent-tool sub-agent's result
                         # back to its parent itself (the forwarder derives this edge

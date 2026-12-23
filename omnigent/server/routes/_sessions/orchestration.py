@@ -613,6 +613,7 @@ from omnigent.telemetry.events import SessionCreatedEvent as _TelSessionCreatedE
 from omnigent.telemetry.events import TurnEndEvent as _TelTurnEndEvent
 from omnigent.telemetry.installation_id import get_installation_id as _get_installation_id
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY, resolve_session_surface
+from omnigent.tools.browser_agent_tools import BROWSER_AGENT_TOOLS_LABEL
 from omnigent.util.reasoning_effort import (
     EFFORT_SOURCE_LABEL_KEY,
     EffortSource,
@@ -1156,6 +1157,7 @@ class _CardAnswerWake:
     app_state: State | None
     elicitation_id: str
     attempted: bool = False
+    approval: bool = False
 
     def mark_frame_enqueued(self) -> None:
         self.attempted = True
@@ -1215,12 +1217,6 @@ async def _deliver_with_retry(
 
     async def post(target_id: str) -> bool:
         target_options = options.copy()
-        if (
-            target_id == session_id
-            and card_answer_wake is not None
-            and card_answer_wake.app_state is None
-        ):
-            target_options.pop("card_answer_wake", None)
         if target_id != session_id and image_ids:
             from omnigent.runtime import get_file_store
             from omnigent.server.session_succession import copy_succession_file
@@ -1247,7 +1243,7 @@ async def _deliver_with_retry(
     attempt = 0
     while True:
         try:
-            if card_answer_wake is None:
+            if card_answer_wake is None or card_answer_wake.approval:
                 delivered = await post(session_id)
             else:
                 from omnigent.server.session_succession import released_claude_answer_target
@@ -3429,6 +3425,15 @@ def _spawn_archive_fence(
     task.add_done_callback(_detached_stop_tasks.discard)
 
 
+_VIEWER_FILTERED_LABEL_KEYS = frozenset(
+    {
+        PINNED_LABEL_KEY,
+        MUTED_LABEL_KEY,
+        MANAGED_REPO_LABEL_KEY,
+    }
+)
+
+
 def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str, str]:
     """
     Collapse the dynamic-suffix label families to their canonical bare keys.
@@ -3467,27 +3472,27 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
         LOOP_TIMER_LABEL_PREFIX,
     )
 
-    my_key = pinned_label_key(user_id)
-    my_pin = labels.get(my_key)
-    my_mute = labels.get(muted_label_key(user_id))
-    repos = read_managed_repo_workspaces(labels)
+    filtered_keys = _VIEWER_FILTERED_LABEL_KEYS | {RESTART_RESUME_LABEL}
+    filtered_prefixes = (
+        FAMILY_PIN_LABEL_PREFIX,
+        # Server-owned and per user: a client copying its labels must never carry one.
+        LOOP_TIMER_LABEL_PREFIX,
+        PROFILE_LABEL_PREFIX,
+        f"{PINNED_LABEL_KEY}.",
+        f"{MUTED_LABEL_KEY}.",
+        f"{MANAGED_REPO_LABEL_KEY}.",
+        "omnigent.quota_resume",
+    )
     cleaned = {
         k: v
         for k, v in labels.items()
-        if not k.startswith(FAMILY_PIN_LABEL_PREFIX)
-        # Server-owned and per user: a client copying its labels must never carry one.
-        and not k.startswith(LOOP_TIMER_LABEL_PREFIX)
-        and not k.startswith(PROFILE_LABEL_PREFIX)
-        and k != PINNED_LABEL_KEY
-        and not k.startswith(f"{PINNED_LABEL_KEY}.")
-        and k != MUTED_LABEL_KEY
-        and not k.startswith(f"{MUTED_LABEL_KEY}.")
-        and k != MANAGED_REPO_LABEL_KEY
-        and not k.startswith(f"{MANAGED_REPO_LABEL_KEY}.")
-        # Server-owned: an older client copies snapshot labels into a create.
-        and k != RESTART_RESUME_LABEL
-        and not k.startswith("omnigent.quota_resume")
+        if k not in filtered_keys and not k.startswith(filtered_prefixes)
     }
+    if len(cleaned) == len(labels):
+        return cleaned
+    my_pin = labels.get(pinned_label_key(user_id))
+    my_mute = labels.get(muted_label_key(user_id))
+    repos = read_managed_repo_workspaces(labels)
     if my_pin is not None:
         cleaned[PINNED_LABEL_KEY] = my_pin
     if my_mute is not None:
@@ -11828,9 +11833,14 @@ async def _ensure_native_terminal_ready(
         except (httpx.HTTPError, ConnectionError) as retry_exc:
             return _transport_failure(retry_exc)
     if resp.status_code < 400:
+        connection = resp.extensions.get("omnigent_runner_connection")
+        generation = connection.get("generation") if isinstance(connection, dict) else None
         return _NativeTerminalEnsureOutcome(
             error=None,
             policy_notice=_policy_notice_from_ensure_response(resp),
+            reused=resp.headers.get("X-Omnigent-Terminal-Reused") == "1",
+            confirms_native_input=resp.headers.get("X-Omnigent-Confirm-Native-Input") == "1",
+            runner_generation=generation if isinstance(generation, int) else None,
         )
     _logger.warning(
         "%s terminal ensure failed definitively for session=%s status=%s body=%s",
@@ -12084,6 +12094,37 @@ async def _forward_native_subagent_terminal_failure(
     _require_external_status_forward(session_id, "failed", runner_result)
 
 
+_CONFIRM_DELIVERY_NATIVE_HARNESSES = frozenset(
+    {"claude-native", "codex-native", "antigravity-native"}
+)
+_NATIVE_TURN_LABEL_KEYS = frozenset(
+    {
+        "omnigent.codex_native.bridge_id",
+        SPEED_TIER_LABEL_KEY,
+        BROWSER_AGENT_TOOLS_LABEL,
+    }
+)
+
+
+def _native_turn_labels_from_conversation(conv: Conversation) -> dict[str, str] | None:
+    """Project only the non-secret native turn-setup labels from *conv*."""
+    labels = getattr(conv, "labels", None)
+    if not isinstance(labels, Mapping):
+        return None
+    return {
+        key: value
+        for key, value in labels.items()
+        if key in _NATIVE_TURN_LABEL_KEYS and isinstance(value, str)
+    }
+
+
+def _card_answer_stable_id(session_id: str, elicitation_id: str) -> str:
+    """Return a deterministic 32-hex delivery id for one detached card verdict."""
+    return uuid.uuid5(
+        uuid.NAMESPACE_URL, f"omnigent-card-answer:{session_id}:{elicitation_id}"
+    ).hex
+
+
 def _build_native_terminal_message_event(
     conv: Conversation,
     body: SessionEventInput,
@@ -12177,6 +12218,10 @@ def _build_native_terminal_message_event(
         event["_cancel_generation"] = native_cancel_stamp
     if model_override is not None:
         event["model_override"] = model_override
+    # A Claude launch may have rekeyed its bridge since the ingress snapshot.
+    if harness == "codex-native":
+        if (turn_labels := _native_turn_labels_from_conversation(conv)) is not None:
+            event["native_turn_labels"] = turn_labels
     return event
 
 
@@ -12207,6 +12252,7 @@ async def _forward_native_terminal_message(
     native_shell_authorized: bool = False,
     before_forward: Callable[[], Awaitable[None]] | None = None,
     delivery_outcome_out: list[str] | None = None,
+    runner_generation: int | None = None,
     resolved_question_content: list[dict[str, Any]] | None = None,
     blind_native_turn: str | None = None,
 ) -> bool:
@@ -12313,7 +12359,14 @@ async def _forward_native_terminal_message(
         forward_deadline = event.get("input_admission_deadline") or _input_admission_deadline(
             body.data
         )
-        confirm = harness == "claude-native" and body.data.get("confirm_delivery") is True
+        confirm = (
+            harness in _CONFIRM_DELIVERY_NATIVE_HARNESSES
+            and body.data.get("confirm_delivery") is True
+        )
+        if confirm:
+            event["confirm_delivery"] = True
+            if runner_generation is not None:
+                forward_options["extensions"] = {"runner_tunnel_generation": runner_generation}
         forward_timeout = max(0.001, forward_deadline - time.time())
         if confirm:
             from omnigent.harnesses.claude_native.bridge import MESSAGE_READINESS_TIMEOUT_S
@@ -12403,8 +12456,13 @@ async def _forward_native_terminal_message(
             failure.uncertain
             or (
                 not failure.undelivered
-                and isinstance(runner_pending_id, str)
-                and pending_inputs.runner_input_is_claimed(session_id, runner_pending_id)
+                and (
+                    harness != "claude-native"
+                    or (
+                        isinstance(runner_pending_id, str)
+                        and pending_inputs.runner_input_is_claimed(session_id, runner_pending_id)
+                    )
+                )
             )
         ):
             raise _NativeDeliveryUncertain(failure.message)
@@ -12440,7 +12498,8 @@ async def _forward_native_terminal_message(
                     raise _NativePeerBuffered(status_code=502, detail="Peer message is buffered")
                 raise HTTPException(status_code=502, detail="Peer message is buffered")
     if confirm and not any(
-        frame.get("type") == "response.completed" for frame in _native_runner_response_events(resp)
+        frame.get("type") == "response.completed" and frame.get("input_execution_skipped") is None
+        for frame in _native_runner_response_events(resp)
     ):
         if supports_claim and isinstance(runner_pending_id, str):
             pending_inputs.enable_runner_lease(session_id, runner_pending_id)
@@ -14606,6 +14665,24 @@ async def _dispatch_session_event_to_runner_impl(
                 conversation_store,
                 ensure_outcome.policy_notice,
             )
+        native_harness = await _native_pane_harness(conv)
+        if (
+            body.data.get("confirm_delivery") is True
+            and native_harness in _CONFIRM_DELIVERY_NATIVE_HARNESSES
+            and not ensure_outcome.confirms_native_input
+        ):
+            # Older runners can reply 202 before an in-memory queue drains.
+            # Leave the saved verdict owed, without injecting an untrackable copy.
+            return _SessionEventDispatchResult(item_id=None, pending_id=None, forwarded=False)
+        if native_harness == "codex-native" and not ensure_outcome.reused:
+            # A cold terminal launch may have patched bridge_id labels on the server.
+            refreshed_conv = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id
+            )
+            if refreshed_conv is not None and isinstance(
+                getattr(refreshed_conv, "labels", None), Mapping
+            ):
+                conv = refreshed_conv
         # Record the optimistic bubble before forwarding so it's known
         # server-side immediately (replayed into the snapshot). Roll it
         # back on any failure/cancellation so a message the TUI never
@@ -14642,7 +14719,6 @@ async def _dispatch_session_event_to_runner_impl(
         # A Claude /btw answers in a TUI overlay that never enters the transcript, so nothing
         # mirrors it back to drain an entry (the web clears its own bubble). With an attachment
         # pasted ahead of the text it is an ordinary prompt, so only text-only content counts.
-        native_harness = await _native_pane_harness(conv)
         claude_native = native_harness == "claude-native"
         is_btw = (
             claude_native
@@ -14992,6 +15068,7 @@ async def _dispatch_session_event_to_runner_impl(
                 native_shell_authorized=native_shell_authorized,
                 before_forward=before_forward,
                 delivery_outcome_out=native_delivery_outcomes,
+                runner_generation=ensure_outcome.runner_generation,
                 blind_native_turn=blind_native_turn,
                 **resolved_options,
             )
@@ -15025,7 +15102,8 @@ async def _dispatch_session_event_to_runner_impl(
             if buffered_notice and pending_id is not None:
                 pending_inputs.enable_runner_lease(session_id, pending_id)
             lost_confirmation = isinstance(exc, _NativeForwardReplyLost) and (
-                body.data.get("confirm_delivery") is True and claude_native
+                body.data.get("confirm_delivery") is True
+                and native_harness in _CONFIRM_DELIVERY_NATIVE_HARNESSES
             )
             # Only positive forwarding evidence spends the ride-along lease; ambiguous
             # delivery / lost-reply with an injected prefix keeps pending_inputs metadata
@@ -18939,8 +19017,8 @@ async def _post_system_message(
         consulted as a fallback).
     :param agent_store: Resolves the session agent's current bundle, so a
         reinstall since its last turn reaches this wake turn too.
-    :param confirm_delivery: Wait for Claude's injection result before settling
-        an async card verdict, rather than accepting a queued turn as delivered.
+    :param confirm_delivery: Wait for the native injection result before settling
+        an async card verdict.
     :param card_answer_wake: Allow one host recovery for a saved question answer.
     :returns: ``True`` when the message was dispatched to the runner;
         ``False`` when delivery could not happen (session gone, no runner
@@ -19116,6 +19194,14 @@ async def _post_system_message(
         body.data["stable_id"] = approval_notice_id
         body.data["_runtime_notice"] = True
         body.data["_approval_notice"] = True
+    elif card_answer_wake is not None:
+        body.data["stable_id"] = _card_answer_stable_id(
+            session_id, card_answer_wake.elicitation_id
+        )
+    elif confirm_delivery:
+        body.data["stable_id"] = uuid.uuid5(
+            uuid.NAMESPACE_URL, f"omnigent-confirmed-system-message:{session_id}:{text}"
+        ).hex
     agent = (
         await asyncio.to_thread(agent_store.get, conv.agent_id)
         if agent_store is not None and conv.agent_id
@@ -19125,6 +19211,8 @@ async def _post_system_message(
 
     async def mark_for_forward() -> None:
         nonlocal marked_for_forward
+        if marked_for_forward:
+            return
         assert card_answer_wake is not None
         # If the process dies during the forward, recovery treats the answer
         # as possibly accepted. A definitive failure reopens it below.

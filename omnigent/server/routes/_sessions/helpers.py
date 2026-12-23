@@ -10342,11 +10342,16 @@ class _NativeTerminalEnsureOutcome:
         banner, never blocks the turn.
     :param failure_context: Optional normalized runner evidence, independent
         of the error's display text and status policy.
+    :param reused: ``True`` when the runner returned an already-owned live
+        terminal without running a cold launch.
     """
 
     error: ErrorData | None
     policy_notice: str | None = None
     failure_context: FailureContext | None = None
+    reused: bool = False
+    confirms_native_input: bool = False
+    runner_generation: int | None = None
 
 
 def _policy_notice_from_ensure_response(resp: httpx.Response) -> str | None:
@@ -10597,6 +10602,7 @@ def _extract_claude_native_runner_failure(resp: httpx.Response) -> _NativeRunner
         if isinstance(error, dict):
             uncertain = error.get("code") in (
                 "claude_delivery_unconfirmed",
+                "codex_delivery_unconfirmed",
                 "native_input_delivery_uncertain",
             )
             message = error.get("message") or error.get("detail")

@@ -6550,12 +6550,8 @@ def register_core_routes(
             raise _session_not_found()
         from omnigent.server.permission_tiers import require_permission_protocol
 
-        require_permission_protocol(
-            request,
-            harness=await asyncio.to_thread(
-                _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
-            ),
-        )
+        # Label reads do not require an agent bundle. Access was checked above.
+        require_permission_protocol(request, harness=None)
         return SessionLabelsResponse(
             id=conv.id,
             # Collapse per-user pin keys for this caller (never leak another

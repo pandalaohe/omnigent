@@ -12820,13 +12820,23 @@ async def _resolve_native_spawn_env(
         return _typed_spawn_env(builder(session_id))
 
     if provider.bridge_id_label_key is not None:
+        if (
+            agent.key == "codex"
+            and optional_labels is None
+            and (known_dir := _AUTO_CODEX_BRIDGE_DIRS.get(session_id)) is not None
+        ):
+            from omnigent.harnesses.codex_native.bridge import CODEX_NATIVE_BRIDGE_DIR_ENV_VAR
+
+            env = _typed_spawn_env(builder(session_id))
+            env[CODEX_NATIVE_BRIDGE_DIR_ENV_VAR] = str(known_dir)
+            return env
         labels = (
             optional_labels
             if optional_labels is not None
             else await _session_labels_for_runner_spawn(
                 server_client=server_client,
                 session_id=session_id,
-                required=agent.key != "codex",
+                required=True,
             )
         )
         env = _typed_spawn_env(
@@ -13367,7 +13377,11 @@ async def _ensure_native_terminal(
     provider = native_provider_for_key(agent.key)
     if provider is None:
         return None
-    respond = finalize or _ensure_native_terminal_default_response
+
+    def respond(view: SessionResourceView) -> JSONResponse:
+        response = (finalize or _ensure_native_terminal_default_response)(view)
+        response.headers["X-Omnigent-Confirm-Native-Input"] = "1"
+        return response
 
     terminal_id = terminal_resource_id(terminal_name, "main")
     lock = ensure_locks.setdefault(ctx.session_id, asyncio.Lock())
@@ -13387,7 +13401,9 @@ async def _ensure_native_terminal(
                     terminal_id,
                     extra={"session_id": ctx.session_id},
                 )
-                return respond(existing)
+                resp = respond(existing)
+                resp.headers["X-Omnigent-Terminal-Reused"] = "1"
+                return resp
             _logger.info(
                 "Replacing non-native %s terminal %s for session %s",
                 terminal_name,
@@ -13693,6 +13709,11 @@ async def _codex_native_terminal_arrives_via_transfer(
 
 _SESSION_LABEL_LOOKUP_TIMEOUT_SECONDS = 1.0
 _REQUIRED_SESSION_LABEL_LOOKUP_TIMEOUT_SECONDS = 10.0
+_RETRYABLE_SESSION_LABEL_STATUS_CODES = frozenset({408, 429, 502, 503, 504})
+
+
+class _NonRetryableSessionLabelsError(HTTPException):
+    """HTTP 503 label-identity failure caused by a permanent non-retryable response."""
 
 
 async def _session_labels_for_runner_spawn(
@@ -13715,9 +13736,10 @@ async def _session_labels_for_runner_spawn(
     """
     from omnigent.inner.databricks_executor import DatabricksAuthError
 
-    def unavailable() -> dict[str, str]:
+    def unavailable(*, retryable: bool = True) -> dict[str, str]:
         if required:
-            raise HTTPException(
+            exc_type = HTTPException if retryable else _NonRetryableSessionLabelsError
+            raise exc_type(
                 status_code=503,
                 detail="Session labels are unavailable; retry once the server responds.",
             )
@@ -13758,7 +13780,7 @@ async def _session_labels_for_runner_spawn(
             resp.status_code,
             extra={"session_id": session_id},
         )
-        return unavailable()
+        return unavailable(retryable=resp.status_code in _RETRYABLE_SESSION_LABEL_STATUS_CODES)
     try:
         payload = resp.json()
     except ValueError:

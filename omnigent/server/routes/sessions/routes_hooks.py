@@ -1323,7 +1323,7 @@ _pending_delivery_tasks: dict[str, asyncio.Task[bool | None]] = {}
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by server-minted globally unique elicitation IDs
 _grant_delivery_tasks: dict[str, asyncio.Task[None]] = {}
 # custom-lint: disable-next=workspace-scoped-cache -- server-minted globally unique elicitation IDs
-_question_answer_deliveries: set[tuple[str, str]] = set()
+_card_deliveries: set[tuple[str, str]] = set()
 # custom-lint: disable-next=workspace-scoped-cache -- server-minted globally unique elicitation IDs
 _resolving_answers: dict[str, tuple[DetachedCard, int, int]] = {}
 _last_answer_stamp = 0
@@ -1462,11 +1462,16 @@ async def _deliver_card_verdict(
     accepted_question = (
         card.kind == "question" and result is not None and result.action == "accept"
     )
+    if delivery_key in _card_deliveries:
+        return
+    _card_deliveries.add(delivery_key)
     if accepted_question:
-        if delivery_key in _question_answer_deliveries:
-            return
-        _question_answer_deliveries.add(delivery_key)
         delivery_options["card_answer_wake"] = _CardAnswerWake(wake_app_state, card.elicitation_id)
+    elif card.kind == "approval":
+        # Share the durable forward fence, never move a grant to a successor.
+        delivery_options["card_answer_wake"] = _CardAnswerWake(
+            None, card.elicitation_id, approval=True
+        )
     task = asyncio.current_task()
     lapsed = card.kind == "approval" and card.grant_key is None and card.verdict is not None
     if granted and task is not None:
@@ -1553,6 +1558,16 @@ async def _deliver_card_verdict(
             except TimeoutError:
                 continue
             if delivered is None:
+                if granted:
+                    # The notice may have arrived. A restart must restore the
+                    # unused one-shot grant without replaying the instruction.
+                    while not await _write_card_record(
+                        conversation_store.update_detached_card,
+                        card.elicitation_id,
+                        state="settled",
+                    ):
+                        await asyncio.sleep(_CARD_RETRY_INTERVAL_S)
+                    return
                 while not await _write_card_record(
                     conversation_store.delete_detached_card, card.elicitation_id
                 ):
@@ -1608,8 +1623,7 @@ async def _deliver_card_verdict(
                 )
             return
     finally:
-        if accepted_question:
-            _question_answer_deliveries.discard(delivery_key)
+        _card_deliveries.discard(delivery_key)
         if task is not None and _grant_delivery_tasks.get(card.elicitation_id) is task:
             _grant_delivery_tasks.pop(card.elicitation_id, None)
 

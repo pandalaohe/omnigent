@@ -142,3 +142,18 @@ def test_child_session_summary_never_exposes_wait_specs() -> None:
     assert not any(key.startswith(f"{WAIT_SPEC_KEY}.") for key in summary.labels)
     assert summary.labels[WAIT_META_KEY] == "meta"
     assert summary.labels[WAIT_STATE_KEY] == "state"
+
+
+def test_labels_for_viewer_keeps_ordinary_and_drops_server_owned_keys() -> None:
+    """Fast-path ordinary labels pass unchanged while restart/quota keys are stripped."""
+    ordinary = {"team": "platform", "omnigent.codex_native.bridge_id": "bridge-alpha"}
+    assert _labels_for_viewer(ordinary, "alice@example.com") == ordinary
+    mixed = {
+        **ordinary,
+        "omnigent.restart_resume": "1",
+        "omnigent.quota_resume": "pending",
+        "omnigent.quota_resume.state": "waiting",
+        pinned_label_key("alice@example.com"): "123",
+    }
+    viewer = _labels_for_viewer(mixed, "alice@example.com")
+    assert viewer == {**ordinary, "omnigent.pinned": "123"}
