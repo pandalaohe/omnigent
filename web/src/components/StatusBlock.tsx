@@ -83,7 +83,13 @@ export function StatusBlock({
   );
 }
 
-export function StatusMetrics({ metrics }: { metrics: StatusMetric[] }) {
+export function StatusMetrics({
+  metrics,
+  compact = false,
+}: {
+  metrics: StatusMetric[];
+  compact?: boolean;
+}) {
   if (!metrics.length) return null;
   const occurrences = new Map<string, number>();
   function metricKey(name: string) {
@@ -95,8 +101,13 @@ export function StatusMetrics({ metrics }: { metrics: StatusMetric[] }) {
     <dl
       className={cn(
         "grid gap-2",
-        metrics.length === 3 ? "grid-cols-3" : metrics.length === 1 ? "grid-cols-1" : "grid-cols-2",
-        metrics.length >= 4 && "@[24rem]/status:grid-cols-4",
+        metrics.length === 1
+          ? "grid-cols-1"
+          : metrics.length === 3
+            ? "grid-cols-2 @[22rem]/status:grid-cols-3"
+            : "grid-cols-2",
+        metrics.length >= 4 &&
+          (compact ? "@[21rem]/status:grid-cols-4" : "@[30rem]/status:grid-cols-4"),
       )}
     >
       {metrics.map(([name, value]) => (

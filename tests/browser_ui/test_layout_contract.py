@@ -220,16 +220,54 @@ def test_system_work_slots_layout(
         builder.locator('[data-status-row="monitoring"]').get_by_text("No current report")
     ).to_be_visible()
     expect(page.get_by_text("Test pool", exact=True)).to_have_count(3)
+    server_box = server.bounding_box()
+    builder_box = builder.bounding_box()
+    laptop_box = laptop.bounding_box()
+    assert server_box is not None and builder_box is not None and laptop_box is not None
+    assert server_box["y"] + server_box["height"] <= builder_box["y"] + 1
+    assert builder_box["y"] + builder_box["height"] <= laptop_box["y"] + 1
+    assert abs(server_box["x"] - builder_box["x"]) <= 1
+    assert abs(server_box["x"] - laptop_box["x"]) <= 1
+    assert abs(server_box["width"] - builder_box["width"]) <= 1
+    assert abs(builder_box["width"] - laptop_box["width"]) <= 1
+    for row in ("header", "cpu", "resources", "work-slots", "monitoring", "service"):
+        selector = f'[data-status-row="{row}"]'
+        left = server.locator(selector).bounding_box()
+        assert left is not None
+        for other in (builder, laptop):
+            right = other.locator(selector).bounding_box()
+            assert right is not None
+            assert abs(left["x"] - right["x"]) <= 1
+            assert abs(left["width"] - right["width"]) <= 1
     if width >= 1280:
-        for row in ("header", "cpu", "resources", "work-slots", "monitoring", "service"):
-            selector = f'[data-status-row="{row}"]'
-            left = server.locator(selector).bounding_box()
-            assert left is not None
-            for other in (builder, laptop):
-                right = other.locator(selector).bounding_box()
-                assert right is not None
-                assert abs(left["y"] - right["y"]) <= 1
-                assert abs(left["height"] - right["height"]) <= 1
+        for card in (server, builder, laptop):
+            hdr = card.locator('[data-status-row="header"]').bounding_box()
+            cpu = card.locator('[data-status-row="cpu"]').bounding_box()
+            res = card.locator('[data-status-row="resources"]').bounding_box()
+            ws = card.locator('[data-status-row="work-slots"]').bounding_box()
+            mon = card.locator('[data-status-row="monitoring"]').bounding_box()
+            svc = card.locator('[data-status-row="service"]').bounding_box()
+            assert all(box is not None for box in (hdr, cpu, res, ws, mon, svc))
+            assert abs(cpu["y"] - res["y"]) <= 1
+            assert cpu["x"] + cpu["width"] <= res["x"] + 1
+            assert abs(ws["y"] - mon["y"]) <= 1
+            assert abs(mon["y"] - svc["y"]) <= 1
+            assert ws["x"] + ws["width"] <= mon["x"] + 1
+            assert mon["x"] + mon["width"] <= svc["x"] + 1
+        builder_mon = builder.locator('[data-status-row="monitoring"]').bounding_box()
+        laptop_svc = laptop.locator('[data-status-row="service"]').bounding_box()
+        assert builder_mon is not None and builder_mon["height"] <= 100
+        assert laptop_svc is not None and laptop_svc["height"] <= 100
+    else:
+        for card in (server, builder, laptop):
+            ys = [
+                card.locator(f'[data-status-row="{row}"]').bounding_box()["y"]
+                for row in ("header", "cpu", "resources", "work-slots", "monitoring", "service")
+            ]
+            assert ys == sorted(ys) and len(set(ys)) == 6
+    assert page.evaluate(
+        "() => document.documentElement.scrollWidth <= document.documentElement.clientWidth"
+    )
     shots = Path(output_path)
     for card in [
         server,
@@ -351,12 +389,17 @@ def test_system_cpu_capacity_layout(
     )
     expect(laptop.get_by_test_id("cpu-capacity-answer")).to_contain_text("No agent session status")
 
+    builder_box = builder.bounding_box()
+    laptop_box = laptop.bounding_box()
+    assert builder_box is not None and laptop_box is not None
+    assert builder_box["y"] + builder_box["height"] <= laptop_box["y"] + 1
     if width >= 1280:
         for row in ("header", "cpu", "resources"):
             selector = f'[data-status-row="{row}"]'
             boxes = [card.locator(selector).bounding_box() for card in (builder, laptop)]
             assert all(box is not None for box in boxes)
-            assert abs(boxes[0]["y"] - boxes[1]["y"]) <= 1
+            assert abs(boxes[0]["x"] - boxes[1]["x"]) <= 1
+            assert abs(boxes[0]["width"] - boxes[1]["width"]) <= 1
 
     summary = builder.get_by_text("CPU details", exact=True)
     expect(builder.get_by_text("91.2%", exact=True)).to_be_visible()
@@ -581,6 +624,473 @@ def test_system_test_queue_popup_layout(
     expect(dialog).to_be_visible()
     dialog.get_by_role("button", name="Close", exact=True).click()
     expect(dialog).to_be_hidden()
+
+
+@pytest.mark.parametrize(
+    ("vp_label", "width", "height", "desktop_app"),
+    [
+        ("desktop-1440", 1440, 900, False),
+        ("medium-1024", 1024, 900, True),
+        ("side-panel-800", 800, 900, True),
+        ("phone-390", 390, 844, False),
+    ],
+)
+def test_system_host_rows_layout(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    vp_label: str,
+    width: int,
+    height: int,
+    desktop_app: bool,
+) -> None:
+    now = datetime.now(UTC)
+    gb = 1024 * 1024 * 1024
+    recent = (now - timedelta(seconds=12)).isoformat()
+    expires = (now + timedelta(minutes=10)).isoformat()
+
+    def pool_entry(
+        writer: str,
+        running: int,
+        queued: int,
+        base: int,
+        state: str,
+        extra_metrics: list[dict[str, Any]],
+        reason: str | None = None,
+        since_s: int = 15,
+    ) -> dict[str, Any]:
+        return {
+            "writer": writer,
+            "label": "test_pool",
+            "value": f"run {running} · queue {queued}",
+            "reason": reason,
+            "since": (now - timedelta(seconds=since_s)).isoformat(),
+            "expires_at": expires,
+            "presentation": {
+                "label": {"en": "Test pool", "zh-CN": "测试池"},
+                "state": state,
+                "metrics": extra_metrics,
+                "slots": {
+                    "schema": 1,
+                    "base": base,
+                    "running": running,
+                    "queued": queued,
+                    "updated_at": recent,
+                    "kinds": [{"id": "test", "running": running, "queued": queued}],
+                },
+            },
+        }
+
+    def monitoring_entry(
+        writer: str,
+        state: str,
+        metrics: list[dict[str, Any]],
+        since_s: int = 3600,
+    ) -> dict[str, Any]:
+        return {
+            "writer": writer,
+            "label": "host_watch",
+            "value": f"{metrics[0]['value']} alerts" if state == "alert" else "ok",
+            "reason": "unit restarted" if state == "alert" else None,
+            "since": (now - timedelta(seconds=since_s)).isoformat(),
+            "expires_at": expires,
+            "presentation": {
+                "label": {"en": "Host monitoring", "zh-CN": "主机监控"},
+                "state": state,
+                "metrics": metrics,
+            },
+        }
+
+    browser_contract.json("/v1/system/history", {"points": []})
+    browser_contract.json(
+        "/v1/system/settings",
+        {"cpu_pct": 90, "cpu_sustain_min": 5, "mem_pct": 90, "disk_pct": 90, "server_5xx_pct": 5},
+    )
+    browser_contract.json(
+        "/v1/hosts",
+        {
+            "hosts": [
+                {
+                    "host_id": "workstation-mac",
+                    "name": "workstation-mac",
+                    "owner": "local",
+                    "status": "online",
+                    "capabilities": ["host_terminals_v1"],
+                },
+                {
+                    "host_id": "workstation-win",
+                    "name": "workstation-win",
+                    "owner": "local",
+                    "status": "online",
+                    "capabilities": ["host_terminals_v1"],
+                },
+            ]
+        },
+    )
+    browser_contract.json(
+        "/v1/system/status",
+        {
+            "revision": 7,
+            "level": "amber",
+            "findings": [],
+            "server": {
+                "state": "online",
+                "since": now.timestamp() - 7200,
+                "cpu_count": 16,
+                "last_point": {
+                    "t": now.timestamp() - 12,
+                    "cpu": 52.8,
+                    "rss": int(1.1 * gb),
+                    "in_flight": 13,
+                    "websockets": 20,
+                    "req": 1200,
+                    "err": 0,
+                    "load1": 6.4,
+                    "disk_pct": 32.1,
+                },
+                "machine": {
+                    "cpu_pct": 81.2,
+                    "cpu_pct_60s": 84.3,
+                    "mem_available": 41 * gb,
+                    "mem_total": 63 * gb,
+                    "swap_used": 4 * gb,
+                    "swap_total": 4 * gb,
+                    "swapout_per_s": 481 * 1024,
+                    "sampled_at": recent,
+                    "memory_pressure": {"grade": "none"},
+                },
+                "status_entries": [
+                    pool_entry(
+                        "server-pool",
+                        11,
+                        65,
+                        4,
+                        "warn",
+                        [
+                            {
+                                "label": {"en": "Free headroom", "zh-CN": "距停开线"},
+                                "value": 25.258,
+                                "unit": "GiB",
+                            },
+                            {
+                                "label": {"en": "Stop threshold", "zh-CN": "停开线"},
+                                "value": 30,
+                                "unit": "GiB",
+                            },
+                            {
+                                "label": {"en": "Host free memory", "zh-CN": "主机可用内存"},
+                                "value": 40.609,
+                                "unit": "GiB",
+                            },
+                            {
+                                "label": {"en": "OOM kills (1h)", "zh-CN": "内存耗尽（1 小时）"},
+                                "value": 0,
+                                "unit": "count",
+                            },
+                        ],
+                        reason="Waiting for test pool",
+                    ),
+                    monitoring_entry(
+                        "host-watch",
+                        "alert",
+                        [
+                            {
+                                "label": {"en": "Alerts", "zh-CN": "告警"},
+                                "value": 2,
+                                "unit": "count",
+                            },
+                            {
+                                "label": {"en": "Unit restarts", "zh-CN": "单元重启"},
+                                "value": 2,
+                                "unit": "count",
+                            },
+                            {
+                                "label": {"en": "OOM kills (1h)", "zh-CN": "内存耗尽（1 小时）"},
+                                "value": 0,
+                                "unit": "count",
+                            },
+                        ],
+                        since_s=300,
+                    ),
+                ],
+            },
+            "hosts": [
+                {
+                    "host_id": "workstation-mac",
+                    "name": "workstation-mac",
+                    "state": "online",
+                    "since": now.timestamp() - 7200,
+                    "cpu_count": 12,
+                    "cpu_pct": {"10s": 78.4, "60s": 85.1},
+                    "level_basis": "load",
+                    "level": "normal",
+                    "presence": {"state": "away", "reading_at": recent},
+                    "busiest_process": {"name": "python3.13", "cpu_pct": 54.0},
+                    "lines": {"heavy": 4.0, "new_session": 6.0},
+                    "last_snapshot": {
+                        "sampled_at": recent,
+                        "interval_s": 10,
+                        "machine": {
+                            "cpu_pct": 78.4,
+                            "cpu_pct_60s": 85.1,
+                            "mem_used": 20 * gb,
+                            "mem_total": 32 * gb,
+                            "disk_used": 466,
+                            "disk_total": 1000,
+                            "swap_used": 801 * 1024 * 1024,
+                            "swap_total": 2 * gb,
+                            "load1": 24.0,
+                        },
+                        "processes": [],
+                        "runner_count": 2,
+                    },
+                    "status_entries": [
+                        pool_entry(
+                            "mac-pool",
+                            2,
+                            16,
+                            2,
+                            "ok",
+                            [
+                                {
+                                    "label": {"en": "CPU usage", "zh-CN": "CPU 占用"},
+                                    "value": 82.98,
+                                    "unit": "%",
+                                },
+                                {
+                                    "label": {"en": "Free memory", "zh-CN": "可用内存"},
+                                    "value": 13.054,
+                                    "unit": "GiB",
+                                },
+                            ],
+                            reason="not queue head",
+                            since_s=13,
+                        ),
+                    ],
+                },
+                {
+                    "host_id": "workstation-win",
+                    "name": "workstation-win",
+                    "state": "online",
+                    "since": now.timestamp() - 7200,
+                    "cpu_count": 24,
+                    "cpu_pct": {"10s": 41.2, "60s": 44.9},
+                    "level_basis": "cpu",
+                    "level": "spare",
+                    "presence": {"state": "active", "reading_at": recent},
+                    "busiest_process": {"name": "python.exe", "cpu_pct": 9.6},
+                    "cpu_lines": {"heavy": 85, "new_session": 95},
+                    "gpu": {"util_pct": 16, "vram_used_mb": 4096, "vram_total_mb": 24576},
+                    "last_snapshot": {
+                        "sampled_at": recent,
+                        "interval_s": 10,
+                        "machine": {
+                            "cpu_pct": 41.2,
+                            "cpu_pct_60s": 44.9,
+                            "mem_used": 39 * gb,
+                            "mem_total": 64 * gb,
+                            "disk_used": 466,
+                            "disk_total": 1000,
+                            "swap_used": int(2.2 * gb),
+                            "swap_total": 20 * gb,
+                            "load1": None,
+                        },
+                        "processes": [],
+                        "runner_count": 1,
+                    },
+                    "status_entries": [
+                        pool_entry("win-pool", 1, 0, 2, "ok", [], since_s=18),
+                        monitoring_entry(
+                            "host-watch",
+                            "alert",
+                            [
+                                {
+                                    "label": {"en": "Alerts", "zh-CN": "告警"},
+                                    "value": 1,
+                                    "unit": "count",
+                                },
+                            ],
+                            since_s=22 * 3600 + 18 * 60,
+                        ),
+                    ],
+                },
+            ],
+            "monitor_overhead": {
+                "server": {
+                    "cpu_pct": 0.1,
+                    "mem_estimate_bytes": 6 * 1024 * 1024,
+                    "estimated": True,
+                },
+                "hosts": {},
+            },
+        },
+    )
+    init_lines = ["localStorage.setItem('omnigent:ui-language', 'zh-CN');"]
+    if desktop_app:
+        init_lines.append(
+            "window.omnigentDesktop = { kind: 'electron', browserOpenOrNavigate() {} };"
+        )
+    page.add_init_script("\n".join(init_lines))
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(appearance_url + "/system")
+
+    server = page.get_by_test_id("system-status-server-card")
+    mac = page.get_by_test_id("host-card-workstation-mac")
+    win = page.get_by_test_id("host-card-workstation-win")
+    expect(server).to_be_visible()
+    expect(mac).to_be_visible()
+    expect(win).to_be_visible()
+
+    # One host per row, top to bottom, identical outer geometry across hosts.
+    cards = [server, mac, win]
+    card_boxes = [card.bounding_box() for card in cards]
+    assert all(box is not None for box in card_boxes)
+    for idx in range(len(card_boxes) - 1):
+        assert card_boxes[idx]["y"] + card_boxes[idx]["height"] <= card_boxes[idx + 1]["y"] + 1
+        assert abs(card_boxes[idx]["x"] - card_boxes[idx + 1]["x"]) <= 1
+        assert abs(card_boxes[idx]["width"] - card_boxes[idx + 1]["width"]) <= 1
+
+    # Same section sits in the exact same column across every host row.
+    for row in ("header", "cpu", "resources", "work-slots", "monitoring", "service"):
+        selector = f'[data-status-row="{row}"]'
+        boxes = [card.locator(selector).bounding_box() for card in cards]
+        assert all(box is not None for box in boxes)
+        for box in boxes[1:]:
+            assert abs(boxes[0]["x"] - box["x"]) <= 1
+            assert abs(boxes[0]["width"] - box["width"]) <= 1
+
+    # Verify responsive internal arrangement for each viewport tier.
+    if vp_label == "desktop-1440":
+        for card in cards:
+            cpu = card.locator('[data-status-row="cpu"]').bounding_box()
+            res = card.locator('[data-status-row="resources"]').bounding_box()
+            ws = card.locator('[data-status-row="work-slots"]').bounding_box()
+            mon = card.locator('[data-status-row="monitoring"]').bounding_box()
+            svc = card.locator('[data-status-row="service"]').bounding_box()
+            assert abs(cpu["y"] - res["y"]) <= 1
+            assert cpu["x"] + cpu["width"] <= res["x"] + 1
+            assert abs(ws["y"] - mon["y"]) <= 1
+            assert abs(mon["y"] - svc["y"]) <= 1
+            assert ws["x"] + ws["width"] <= mon["x"] + 1
+            assert mon["x"] + mon["width"] <= svc["x"] + 1
+            cols = card.locator('[data-status-row="resources"]').evaluate(
+                "el => getComputedStyle(el).gridTemplateColumns.split(' ').length"
+            )
+            assert cols == 4
+        pool_dls = server.locator('[data-status-row="work-slots"] dl')
+        expect(pool_dls).to_have_count(2)
+        assert (
+            pool_dls.nth(0).evaluate(
+                "el => getComputedStyle(el).gridTemplateColumns.split(' ').length"
+            )
+            == 4
+        )
+        assert (
+            pool_dls.nth(1).evaluate(
+                "el => getComputedStyle(el).gridTemplateColumns.split(' ').length"
+            )
+            == 2
+        )
+    elif vp_label == "medium-1024":
+        for card in cards:
+            cpu = card.locator('[data-status-row="cpu"]').bounding_box()
+            res = card.locator('[data-status-row="resources"]').bounding_box()
+            ws = card.locator('[data-status-row="work-slots"]').bounding_box()
+            mon = card.locator('[data-status-row="monitoring"]').bounding_box()
+            svc = card.locator('[data-status-row="service"]').bounding_box()
+            assert abs(cpu["y"] - res["y"]) <= 1
+            assert cpu["x"] + cpu["width"] <= res["x"] + 1
+            assert ws["y"] > cpu["y"]
+            assert ws["width"] > mon["width"] + 40
+            assert abs(mon["y"] - svc["y"]) <= 1
+            assert mon["x"] + mon["width"] <= svc["x"] + 1
+            cols = card.locator('[data-status-row="resources"]').evaluate(
+                "el => getComputedStyle(el).gridTemplateColumns.split(' ').length"
+            )
+            assert cols == 2
+        pool_dls = server.locator('[data-status-row="work-slots"] dl')
+        expect(pool_dls).to_have_count(2)
+        assert (
+            pool_dls.nth(1).evaluate(
+                "el => getComputedStyle(el).gridTemplateColumns.split(' ').length"
+            )
+            == 4
+        )
+    else:
+        for card in cards:
+            ys = [
+                card.locator(f'[data-status-row="{row}"]').bounding_box()["y"]
+                for row in ("header", "cpu", "resources", "work-slots", "monitoring", "service")
+            ]
+            assert ys == sorted(ys) and len(set(ys)) == 6
+            cols = card.locator('[data-status-row="resources"]').evaluate(
+                "el => getComputedStyle(el).gridTemplateColumns.split(' ').length"
+            )
+            assert cols == 2
+
+    # Empty sections stay compact instead of stretching into tall blank boxes.
+    mac_mon = mac.locator('[data-status-row="monitoring"]').bounding_box()
+    mac_svc = mac.locator('[data-status-row="service"]').bounding_box()
+    win_svc = win.locator('[data-status-row="service"]').bounding_box()
+    assert mac_mon is not None and mac_mon["height"] <= 100
+    assert mac_svc is not None and mac_svc["height"] <= 100
+    assert win_svc is not None and win_svc["height"] <= 100
+
+    # No mid-word wrapping on resource labels, values, or alert buttons; zero horizontal overflow.
+    single_line_script = """el => {
+        const r = document.createRange();
+        r.selectNodeContents(el);
+        const tops = [...r.getClientRects()]
+            .filter(box => box.width > 0 && box.height > 0)
+            .map(box => Math.round(box.top / 3));
+        return new Set(tops).size;
+    }"""
+    for card in cards:
+        for label in card.locator('[data-status-row="resources"] dt').all():
+            assert label.evaluate(single_line_script) <= 1, (
+                f"{vp_label}: wrapped label {label.text_content()}"
+            )
+        for val in card.locator('[data-status-row="resources"] > div > dd:first-of-type').all():
+            assert val.evaluate(single_line_script) <= 1, (
+                f"{vp_label}: wrapped value {val.text_content()}"
+            )
+        for alert_btn in card.locator('[data-testid^="alert-"]').all():
+            assert alert_btn.evaluate(single_line_script) <= 1, (
+                f"{vp_label}: wrapped alert {alert_btn.text_content()}"
+            )
+
+    assert page.evaluate(
+        "() => document.documentElement.scrollWidth <= document.documentElement.clientWidth"
+    )
+    shots = Path(output_path)
+    shots.mkdir(parents=True, exist_ok=True)
+    for idx, card in enumerate(cards):
+        card.scroll_into_view_if_needed()
+        assert_layout(card, f"host-rows-{vp_label}-card-{idx}", shots)
+        assert card.evaluate("el => el.scrollWidth <= el.clientWidth")
+
+    page.get_by_role("heading", name="System status", exact=True).scroll_into_view_if_needed()
+    page.screenshot(path=shots / f"host-rows-{vp_label}-viewport.png", animations="disabled")
+
+    # Capture all three host rows without vertical scroll clipping for visual review.
+    scroll_height = page.evaluate(
+        """() => {
+            const grid = document.querySelector('[data-testid="system-status-grid"]');
+            const scroller = grid?.closest('.overflow-y-auto');
+            if (scroller) {
+                scroller.scrollTop = 0;
+                const { top } = scroller.getBoundingClientRect();
+                return Math.ceil(top + scroller.scrollHeight + 24);
+            }
+            return document.documentElement.scrollHeight;
+        }"""
+    )
+    page.set_viewport_size({"width": width, "height": max(height, int(scroll_height))})
+    page.evaluate(
+        "() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))"
+    )
+    page.screenshot(path=shots / f"host-rows-{vp_label}-full.png", animations="disabled")
 
 
 @pytest.mark.parametrize(("width", "height"), [(1440, 900), (390, 844)])
