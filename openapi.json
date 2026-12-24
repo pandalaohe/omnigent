@@ -4295,8 +4295,20 @@
       },
       "CleanupRequest": {
         "additionalProperties": false,
-        "description": "Only a completed dictated segment, never the surrounding draft.",
+        "description": "Only a completed dictated segment plus its previous segment as read-only context.",
         "properties": {
+          "context": {
+            "anyOf": [
+              {
+                "maxLength": 12000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context"
+          },
           "text": {
             "maxLength": 12000,
             "minLength": 1,

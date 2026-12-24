@@ -7,7 +7,10 @@ itself unless the extra and a model are installed (developer machines).
 
 from __future__ import annotations
 
+import importlib.util
+import inspect
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -341,6 +344,250 @@ def test_fake_stream_finish_returns_tail() -> None:
     stream = dictation.FakeDictationEngine().create_stream()
     stream.feed_pcm16(word * 3)
     assert stream.finish() == " ".join(words[:3])
+
+
+def test_hotwords_from_word_list_builds_deduplicated_lines() -> None:
+    raw = (
+        "ExampleApp may be heard as example app, example app\n\n# comment\n"
+        "语音识别\n语音识别\nAnotherTerm\n"
+    )
+    assert dictation.hotwords_from_word_list(raw) == ("ExampleApp\n语音识别\nAnotherTerm\n")
+    assert dictation.hotwords_from_word_list("  \n") == ""
+
+
+def _make_fake_sherpa_engine(
+    asr_dir: Path, tokens: Path, recognizer: object
+) -> dictation.SherpaDictationEngine:
+    engine = object.__new__(dictation.SherpaDictationEngine)
+    engine._lock = threading.Lock()
+    engine._recognizer = recognizer
+    engine._asr_dir = asr_dir
+    engine._asr_files = {
+        "tokens": tokens,
+        "encoder": tokens,
+        "decoder": tokens,
+        "joiner": tokens,
+    }
+    engine._bpe_vocab = None
+    engine._modeling_unit = "cjkchar"
+    engine._hotword_recognizers = {}
+    engine._hotword_order = []
+    engine._hotword_files = {}
+    engine._failed_hotwords = {}
+    engine._hotword_build_lock = threading.Lock()
+    engine._hotwords_dir = None
+    engine._native_punctuation = False
+    engine._punct = None
+    engine._final_punctuation = None
+    return engine
+
+
+def test_sherpa_hotwords_use_modified_beam_search_and_hotwords_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    tokens = tmp_path / "tokens.txt"
+    tokens.touch()
+    bpe_vocab = tmp_path / "bpe.vocab"
+    bpe_vocab.touch()
+    observed: list[dict[str, object]] = []
+
+    class FakeRecognizer:
+        @classmethod
+        def from_transducer(
+            cls,
+            tokens: str,
+            encoder: str,
+            decoder: str,
+            joiner: str,
+            num_threads: int = 2,
+            sample_rate: float = 16000,
+            feature_dim: int = 80,
+            low_freq: float = 20.0,
+            high_freq: float = -400.0,
+            dither: float = 0.0,
+            normalize_samples: bool = True,
+            snip_edges: bool = False,
+            enable_endpoint_detection: bool = False,
+            rule1_min_trailing_silence: float = 2.4,
+            rule2_min_trailing_silence: float = 1.2,
+            rule3_min_utterance_length: float = 20.0,
+            decoding_method: str = "greedy_search",
+            max_active_paths: int = 4,
+            hotwords_score: float = 1.5,
+            blank_penalty: float = 0.0,
+            hotwords_file: str = "",
+            model_type: str = "",
+            modeling_unit: str = "cjkchar",
+            bpe_vocab: str = "",
+            lm: str = "",
+            lm_scale: float = 0.1,
+            lm_shallow_fusion: bool = True,
+            temperature_scale: float = 2.0,
+            reset_encoder: bool = False,
+            debug: bool = False,
+            rule_fsts: str = "",
+            rule_fars: str = "",
+            provider: str = "cpu",
+            device: int = 0,
+            cudnn_conv_algo_search: int = 1,
+            trt_max_workspace_size: int = 2147483647,
+            trt_max_partition_iterations: int = 10,
+            trt_min_subgraph_size: int = 5,
+            trt_fp16_enable: bool = True,
+            trt_detailed_build_log: bool = False,
+            trt_engine_cache_enable: bool = True,
+            trt_timing_cache_enable: bool = True,
+            trt_engine_cache_path: str = "",
+            trt_timing_cache_path: str = "",
+            trt_dump_subgraphs: bool = False,
+            hr_dict_dir: str = "",
+            hr_rule_fsts: str = "",
+            hr_lexicon: str = "",
+            lodr_fst: str = "",
+            lodr_scale: float = 0.0,
+        ) -> FakeRecognizer:
+            if hotwords_file and decoding_method != "modified_beam_search":
+                raise ValueError("hotwords_file requires modified_beam_search")
+            if modeling_unit not in {"cjkchar", "bpe", "cjkchar+bpe"}:
+                raise ValueError(f"unexpected modeling_unit: {modeling_unit}")
+            if modeling_unit in {"bpe", "cjkchar+bpe"} and not bpe_vocab:
+                raise ValueError("bpe_vocab required for bpe modeling_unit")
+            observed.append(
+                {
+                    "tokens": tokens,
+                    "encoder": encoder,
+                    "decoder": decoder,
+                    "joiner": joiner,
+                    "num_threads": num_threads,
+                    "sample_rate": sample_rate,
+                    "feature_dim": feature_dim,
+                    "enable_endpoint_detection": enable_endpoint_detection,
+                    "rule1_min_trailing_silence": rule1_min_trailing_silence,
+                    "rule2_min_trailing_silence": rule2_min_trailing_silence,
+                    "rule3_min_utterance_length": rule3_min_utterance_length,
+                    "decoding_method": decoding_method,
+                    "max_active_paths": max_active_paths,
+                    "hotwords_file": hotwords_file,
+                    "hotwords_score": hotwords_score,
+                    "modeling_unit": modeling_unit,
+                    "bpe_vocab": bpe_vocab,
+                    "provider": provider,
+                }
+            )
+            return cls()
+
+        def create_stream(self) -> object:
+            return object()
+
+    with pytest.raises(TypeError):
+        FakeRecognizer.from_transducer(
+            tokens=str(tokens),
+            encoder=str(tokens),
+            decoder=str(tokens),
+            joiner=str(tokens),
+            unknown_kwarg=True,  # type: ignore[call-arg]
+        )
+
+    engine = _make_fake_sherpa_engine(tmp_path, tokens, FakeRecognizer())
+    real_sig: inspect.Signature | None = None
+    if importlib.util.find_spec("sherpa_onnx") is not None:
+        import sherpa_onnx  # type: ignore[import-not-found]
+
+        real_sig = inspect.signature(sherpa_onnx.OnlineRecognizer.from_transducer)
+
+    monkeypatch.setitem(
+        sys.modules, "sherpa_onnx", SimpleNamespace(OnlineRecognizer=FakeRecognizer)
+    )
+
+    engine.create_stream(hotwords="语音识别\nExampleApp")
+    engine.create_stream(hotwords="语音识别\nExampleApp")
+
+    assert len(observed) == 1
+    kwargs = observed[0]
+    if real_sig is not None:
+        real_sig.bind(**kwargs)
+        with pytest.raises(TypeError):
+            real_sig.bind(**{**kwargs, "unknown_kwarg": True})
+    assert kwargs["decoding_method"] == "modified_beam_search"
+    assert kwargs["hotwords_score"] == dictation._HOTWORDS_SCORE
+    assert kwargs["modeling_unit"] == "cjkchar"
+    assert kwargs["bpe_vocab"] == ""
+    hotwords_file = Path(str(kwargs["hotwords_file"]))
+    assert hotwords_file.read_text(encoding="utf-8") == "语音识别\nExampleApp"
+
+    engine.create_stream(hotwords="第三词组")
+    engine.create_stream(hotwords="第四词组")
+    assert not hotwords_file.exists()
+
+    engine._bpe_vocab = bpe_vocab
+    engine._modeling_unit = "cjkchar+bpe"
+    engine.create_stream(hotwords="ExampleApp")
+    assert observed[-1]["modeling_unit"] == "cjkchar+bpe"
+    assert observed[-1]["bpe_vocab"] == str(bpe_vocab)
+
+
+def test_sherpa_hotwords_negative_cache_skips_rebuild_until_list_or_model_changes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    tokens = tmp_path / "tokens.txt"
+    tokens.touch()
+    bpe_vocab = tmp_path / "bpe.vocab"
+    bpe_vocab.touch()
+    build_calls: list[tuple[str, str]] = []
+    base_stream = object()
+    hotword_stream = object()
+
+    class BaseRecognizer:
+        def create_stream(self) -> object:
+            return base_stream
+
+    class FlakyHotwordsRecognizer:
+        @classmethod
+        def from_transducer(cls, **kwargs: object) -> FlakyHotwordsRecognizer:
+            hw_path = Path(str(kwargs["hotwords_file"]))
+            hw_text = hw_path.read_text(encoding="utf-8")
+            modeling_unit = str(kwargs["modeling_unit"])
+            build_calls.append((modeling_unit, hw_text))
+            if ":bad" in hw_text and modeling_unit == "cjkchar":
+                raise RuntimeError("invalid hotword prefix")
+            return cls()
+
+        def create_stream(self) -> object:
+            return hotword_stream
+
+    engine = _make_fake_sherpa_engine(tmp_path, tokens, BaseRecognizer())
+    monkeypatch.setitem(
+        sys.modules, "sherpa_onnx", SimpleNamespace(OnlineRecognizer=FlakyHotwordsRecognizer)
+    )
+
+    with pytest.raises(RuntimeError, match="invalid hotword prefix"):
+        engine.create_stream(hotwords=":bad")
+    assert len(build_calls) == 1
+    assert engine._hotword_files == {}
+    assert engine._hotwords_dir is not None
+    assert list(engine._hotwords_dir.iterdir()) == []
+
+    # Same (model, hotwords) hits the negative cache: no rebuild and plain stream fallback.
+    fallback = engine.create_stream(hotwords=":bad")
+    assert fallback._stream is base_stream
+    assert len(build_calls) == 1
+
+    # Changing the word list retries and builds the hotwords recognizer.
+    good = engine.create_stream(hotwords="GoodTerm")
+    assert good._stream is hotword_stream
+    assert len(build_calls) == 2
+
+    # Switching back to the previously failed list still skips rebuilding.
+    fallback_again = engine.create_stream(hotwords=":bad")
+    assert fallback_again._stream is base_stream
+    assert len(build_calls) == 2
+
+    # Changing the model config clears the match and retries the failed hotwords.
+    engine._bpe_vocab = bpe_vocab
+    engine._modeling_unit = "cjkchar+bpe"
+    retried = engine.create_stream(hotwords=":bad")
+    assert retried._stream is hotword_stream
+    assert len(build_calls) == 3
 
 
 def test_sherpa_engine_transcribes_test_wav() -> None:

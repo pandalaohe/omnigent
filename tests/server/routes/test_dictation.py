@@ -361,6 +361,77 @@ def test_stream_ignores_unknown_control_messages() -> None:
         }
 
 
+def test_stream_passes_word_list_hotwords_to_engine() -> None:
+    """A saved word list becomes a hotwords file payload for the sherpa stream."""
+    from omnigent.server.voice_input import VoiceInputSettings
+
+    seen: list[str] = []
+
+    class CapturingEngine:
+        def create_stream(self, hotwords: str = "") -> object:
+            seen.append(hotwords)
+            return FakeDictationEngine().create_stream()
+
+    app = _fake_app(
+        engine_provider=CapturingEngine,
+        settings_loader=lambda owner: VoiceInputSettings(
+            words="ExampleApp may be heard as example app"
+        ),
+    )
+    with TestClient(app) as tc, tc.websocket_connect("/v1/dictation/stream") as ws:
+        assert json.loads(ws.receive_text()) == {"type": "ready"}
+        ws.send_text(json.dumps({"type": "stop"}))
+        assert json.loads(ws.receive_text())["type"] == "stopped"
+    assert seen == ["ExampleApp\n"]
+
+
+def test_stream_falls_back_when_hotwords_fail() -> None:
+    """A hotwords build failure still serves the take with the plain recognizer."""
+    from omnigent.server.voice_input import VoiceInputSettings
+
+    calls: list[str] = []
+
+    class FailingHotwordsEngine:
+        def create_stream(self, hotwords: str = "") -> object:
+            if hotwords:
+                calls.append("hotwords")
+                raise RuntimeError("bad word list")
+            calls.append("plain")
+            return FakeDictationEngine().create_stream()
+
+    app = _fake_app(
+        engine_provider=FailingHotwordsEngine,
+        settings_loader=lambda owner: VoiceInputSettings(words="ExampleApp"),
+    )
+    with TestClient(app) as tc, tc.websocket_connect("/v1/dictation/stream") as ws:
+        assert json.loads(ws.receive_text()) == {"type": "ready"}
+        ws.send_text(json.dumps({"type": "stop"}))
+        assert json.loads(ws.receive_text())["type"] == "stopped"
+    assert calls == ["hotwords", "plain"]
+
+
+def test_stream_treats_engine_without_hotwords_kwarg_as_plain(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An engine without hotwords support falls back quietly without warning logs."""
+    from omnigent.server.voice_input import VoiceInputSettings
+
+    class LegacyEngine:
+        def create_stream(self) -> object:
+            return FakeDictationEngine().create_stream()
+
+    caplog.set_level("WARNING", logger="omnigent.server.routes.dictation")
+    app = _fake_app(
+        engine_provider=LegacyEngine,
+        settings_loader=lambda owner: VoiceInputSettings(words="ExampleApp"),
+    )
+    with TestClient(app) as tc, tc.websocket_connect("/v1/dictation/stream") as ws:
+        assert json.loads(ws.receive_text()) == {"type": "ready"}
+        ws.send_text(json.dumps({"type": "stop"}))
+        assert json.loads(ws.receive_text())["type"] == "stopped"
+    assert not caplog.records
+
+
 def test_stream_closes_take_on_abrupt_disconnect() -> None:
     """A vanished client still releases the take (worker-slot safety).
 

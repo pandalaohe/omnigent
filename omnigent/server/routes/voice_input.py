@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import wave
 from pathlib import Path
@@ -27,7 +28,13 @@ from omnigent.server.model_connections import (
 )
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
-from omnigent.server.voice_input import CLEANUP_OUTPUT_FORMAT, CLEANUP_RULES, VoiceInputSettings
+from omnigent.server.voice_input import (
+    CLEANUP_CONTEXT_RULE,
+    CLEANUP_OUTPUT_FORMAT,
+    CLEANUP_RULES,
+    VoiceInputSettings,
+    rule_gate_skips,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -44,17 +51,56 @@ class _CleanupFailure(ValueError):
             "parse:field-type",
             "parse:incomplete",
             "model-declined",
+            "rejected:context-echo",
+            "rejected:length",
         ],
     ) -> None:
         super().__init__(kind)
         self.kind = kind
 
 
+_SANITY_PUNCT_RE = re.compile(r"[\s,.;:!?，。！？；：、…\"'“”‘’()（）\[\]【】—–\-]+")
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+
+def _sanity_norm(value: str) -> str:
+    return _SANITY_PUNCT_RE.sub("", value.casefold())
+
+
+def _check_cleanup_output(text: str, cleaned: str, context: str | None) -> None:
+    """Reject cleanup outputs that echo previous context or blow up length."""
+    in_text = text.strip()
+    out_text = cleaned.strip()
+    in_len = len(in_text)
+    out_len = len(out_text)
+    if context:
+        ctx_norm = _sanity_norm(context)
+        is_cjk = bool(_CJK_RE.search(ctx_norm))
+        long_min = 6 if is_cjk else 10
+        short_min = 3 if is_cjk else 4
+        if len(ctx_norm) >= short_min:
+            in_norm = _sanity_norm(in_text)
+            out_norm = _sanity_norm(out_text)
+            if ctx_norm not in in_norm:
+                if len(ctx_norm) >= long_min:
+                    if ctx_norm in out_norm:
+                        raise _CleanupFailure("rejected:context-echo")
+                elif out_norm.startswith(ctx_norm) and len(out_norm) >= len(in_norm) + len(
+                    ctx_norm
+                ):
+                    raise _CleanupFailure("rejected:context-echo")
+    if out_len > max(in_len * 3, in_len + 40):
+        raise _CleanupFailure("rejected:length")
+    if in_len >= 40 and out_len * 5 < in_len:
+        raise _CleanupFailure("rejected:length")
+
+
 class CleanupRequest(BaseModel):
-    """Only a completed dictated segment, never the surrounding draft."""
+    """Only a completed dictated segment plus its previous segment as read-only context."""
 
     model_config = ConfigDict(extra="forbid")
     text: str = Field(min_length=1, max_length=12000)
+    context: str | None = Field(default=None, max_length=12000)
 
 
 class CleanupResult(BaseModel):
@@ -149,7 +195,30 @@ def _cleanup_target(settings: VoiceInputSettings) -> tuple[str, dict[str, str] |
     }
 
 
-async def _run_cleanup(settings: VoiceInputSettings, text: str, llm_client: Any | None) -> str:
+def _response_output_tokens(response: Any) -> int:
+    usage = getattr(response, "usage", None)
+    tokens = getattr(usage, "output_tokens", None) if usage is not None else None
+    return int(tokens) if isinstance(tokens, (int, float)) else 0
+
+
+def _log_cleanup(outcome: str, kind: str, started: float, output_tokens: int) -> None:
+    """Log one cleanup outcome without any dictated or provider text."""
+    duration_ms = round((time.monotonic() - started) * 1000)
+    message = "Voice cleanup outcome=%s kind=%s duration_ms=%d output_tokens=%d"
+    if outcome in ("failed", "rejected"):
+        _logger.warning(message, outcome, kind, duration_ms, output_tokens)
+    else:
+        _logger.info(message, outcome, kind, duration_ms, output_tokens)
+
+
+async def _run_cleanup(
+    settings: VoiceInputSettings,
+    text: str,
+    llm_client: Any | None,
+    *,
+    context: str | None = None,
+    metrics: dict[str, int] | None = None,
+) -> str:
     model, connection = await asyncio.to_thread(_cleanup_target, settings)
     extra: dict[str, Any] = {}
     if settings.thinking:
@@ -157,18 +226,19 @@ async def _run_cleanup(settings: VoiceInputSettings, text: str, llm_client: Any 
     reasoning = settings.reasoning
     if settings.reasoning_effort:
         reasoning = {**(reasoning or {}), "effort": settings.reasoning_effort}
+    instructions = settings.instructions.strip() or CLEANUP_RULES
+    if context:
+        instructions += "\n" + CLEANUP_CONTEXT_RULE
+    payload: dict[str, str] = {"segment": text, "word_list": settings.words}
+    if context:
+        payload = {"previous_segment": context, **payload}
     response = await (llm_client or Client()).responses.create(
         model=model,
-        instructions=(settings.instructions.strip() or CLEANUP_RULES)
-        + "\n"
-        + CLEANUP_OUTPUT_FORMAT,
+        instructions=instructions + "\n" + CLEANUP_OUTPUT_FORMAT,
         input=[
             {
                 "role": "user",
-                "content": json.dumps(
-                    {"segment": text, "word_list": settings.words},
-                    ensure_ascii=False,
-                ),
+                "content": json.dumps(payload, ensure_ascii=False),
             }
         ],
         tools=[],
@@ -178,6 +248,8 @@ async def _run_cleanup(settings: VoiceInputSettings, text: str, llm_client: Any 
         reasoning=reasoning,
         **extra,
     )
+    if metrics is not None:
+        metrics["output_tokens"] = _response_output_tokens(response)
     if getattr(response, "status", None) != "completed":
         raise _CleanupFailure("status-not-completed")
     output = extract_summary_text(response)
@@ -200,6 +272,7 @@ async def _run_cleanup(settings: VoiceInputSettings, text: str, llm_client: Any 
         raise _CleanupFailure("model-declined")
     if not result.text.strip():
         raise _CleanupFailure("parse:incomplete")
+    _check_cleanup_output(text, result.text, context)
     return result.text
 
 
@@ -285,40 +358,72 @@ def create_voice_input_router(
 
     @router.post("/dictation/cleanup")
     async def cleanup(request: Request, body: CleanupRequest) -> dict[str, str]:
-        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
-        if store is None:
-            raise HTTPException(503, "Voice preferences unavailable")
-        envelope = await asyncio.to_thread(store.get, owner)
-        settings = VoiceInputSettings.model_validate(
-            (envelope or {}).get("settings", {}).get("voice_input", {})
-        )
-        if not settings.model.strip() or settings.mode == "off":
-            raise HTTPException(409, "Voice cleanup is off")
-        if slots.locked():
-            raise HTTPException(429, "Voice cleanup is busy")
-        async with slots:
+        started = time.monotonic()
+        metrics = {"output_tokens": 0}
+        outcome, kind = "aborted", "aborted"
+        try:
             try:
-                async with asyncio.timeout(settings.timeout):
-                    text = await _run_cleanup(settings, body.text, llm_client)
-            except ConnectionUnavailable as exc:
-                _logger.warning("Voice cleanup failed (%s)", "provider-error")
-                raise HTTPException(409, "Selected cleanup provider unavailable") from exc
-            except TimeoutError as exc:
-                _logger.warning("Voice cleanup failed (%s)", "timeout")
-                raise HTTPException(504, "Voice cleanup timed out") from exc
-            except Exception as exc:
-                kind = (
-                    exc.kind
-                    if isinstance(exc, _CleanupFailure)
-                    else "timeout"
-                    if _test_error(exc, "unchecked") == "timeout"
-                    else "provider-error"
-                )
-                if kind == "model-declined":
-                    _logger.info("Voice cleanup not applied (%s)", kind)
-                else:
-                    _logger.warning("Voice cleanup failed (%s)", kind)
-                raise HTTPException(503, "Voice cleanup unavailable") from exc
-        return {"text": text}
+                owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+            except Exception:
+                outcome, kind = "rejected", "auth"
+                raise
+            if store is None:
+                outcome, kind = "rejected", "unavailable"
+                raise HTTPException(503, "Voice preferences unavailable")
+            envelope = await asyncio.to_thread(store.get, owner)
+            settings = VoiceInputSettings.model_validate(
+                (envelope or {}).get("settings", {}).get("voice_input", {})
+            )
+            if not settings.model.strip() or settings.mode == "off":
+                outcome, kind = "rejected", "off"
+                raise HTTPException(409, "Voice cleanup is off")
+            if rule_gate_skips(
+                body.text,
+                words=settings.words,
+                instructions=settings.instructions,
+            ):
+                outcome, kind = "skipped", "gate"
+                return {"text": body.text}
+            if slots.locked():
+                outcome, kind = "rejected", "busy"
+                raise HTTPException(429, "Voice cleanup is busy")
+            async with slots:
+                try:
+                    async with asyncio.timeout(settings.timeout):
+                        text = await _run_cleanup(
+                            settings,
+                            body.text,
+                            llm_client,
+                            context=body.context,
+                            metrics=metrics,
+                        )
+                except ConnectionUnavailable as exc:
+                    outcome, kind = "rejected", "provider-unavailable"
+                    raise HTTPException(409, "Selected cleanup provider unavailable") from exc
+                except TimeoutError as exc:
+                    outcome, kind = "failed", "timeout"
+                    raise HTTPException(504, "Voice cleanup timed out") from exc
+                except Exception as exc:
+                    kind = (
+                        exc.kind
+                        if isinstance(exc, _CleanupFailure)
+                        else "timeout"
+                        if _test_error(exc, "unchecked") == "timeout"
+                        else "provider-error"
+                    )
+                    if kind == "model-declined":
+                        outcome = "not-applied"
+                    elif kind.startswith("rejected:"):
+                        outcome = "rejected"
+                    else:
+                        outcome = "failed"
+                    raise HTTPException(503, "Voice cleanup unavailable") from exc
+            outcome, kind = "ok", "ok"
+            return {"text": text}
+        except asyncio.CancelledError:
+            outcome, kind = "aborted", "cancelled"
+            raise
+        finally:
+            _log_cleanup(outcome, kind, started, metrics["output_tokens"])
 
     return router

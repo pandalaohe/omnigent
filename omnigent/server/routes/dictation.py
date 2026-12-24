@@ -87,6 +87,7 @@ from omnigent.server.dictation import (
     PunctuationRestorer,
     get_engine,
     get_punctuation_restorer,
+    hotwords_from_word_list,
     max_streams,
 )
 from omnigent.server.routes._auth_helpers import require_user
@@ -285,6 +286,19 @@ def create_dictation_router(
                         return engine.create_stream(force_whole_take=True)  # type: ignore[call-arg]
                     except TypeError:
                         return engine.create_stream()
+                if not third:
+                    hotwords = hotwords_from_word_list(settings.words)
+                    if hotwords:
+                        try:
+                            return engine.create_stream(hotwords=hotwords)  # type: ignore[call-arg]
+                        except Exception as exc:  # noqa: BLE001 - trial feature falls back to plain ASR
+                            if isinstance(exc, TypeError) and "hotwords" in str(exc):
+                                pass  # engine without hotwords support
+                            else:
+                                _logger.warning(
+                                    "dictation hotwords unavailable (%s); using plain recognizer",
+                                    type(exc).__name__,
+                                )
                 return engine.create_stream()
 
             try:

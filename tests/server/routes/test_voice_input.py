@@ -15,7 +15,7 @@ from omnigent.server import dictation_hosted, model_connections
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.routes import voice_input
 from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
-from omnigent.server.voice_input import VoiceInputSettings
+from omnigent.server.voice_input import VoiceInputSettings, rule_gate_skips
 
 
 def save_settings(store, settings, *, user_id):
@@ -362,7 +362,8 @@ async def test_failure_keeps_text_client_side(
     ) as client:
         response = await client.post("/v1/dictation/cleanup", json={"text": "keep original"})
     assert response.status_code == status
-    assert f"Voice cleanup failed ({kind})" in caplog.text
+    assert f"Voice cleanup outcome=failed kind={kind}" in caplog.text
+    assert "duration_ms=" in caplog.text and "output_tokens=0" in caplog.text
     assert "private provider data" not in caplog.text + response.text
     assert "keep original" not in caplog.text
 
@@ -405,13 +406,130 @@ async def test_cleanup_logs_only_failure_class(voice_store, llm, caplog, output,
         response = await client.post("/v1/dictation/cleanup", json={"text": "private user data"})
     assert response.status_code == 503
     records = [record for record in caplog.records if record.name == voice_input.__name__]
-    event = "not applied" if kind == "model-declined" else "failed"
-    assert [record.getMessage() for record in records] == [f"Voice cleanup {event} ({kind})"]
+    outcome = "not-applied" if kind == "model-declined" else "failed"
+    assert len(records) == 1
+    assert (
+        records[0]
+        .getMessage()
+        .startswith(f"Voice cleanup outcome={outcome} kind={kind} duration_ms=")
+    )
+    assert records[0].getMessage().endswith(" output_tokens=0")
     assert all(record.exc_info is None for record in records)
     assert all(
         value not in caplog.text + response.text
         for value in ("private model data", "private user data", "private status data")
     )
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("嗯嗯", True),
+        ("嗯嗯。", True),
+        ("嗯，好的。", True),
+        ("今天天气不错。", True),
+        ("hello world.", True),
+        ("呃，今天天气不错。", False),
+        ("我们我们明天见。", False),
+        ("this this works.", False),
+        ("no terminal punctuation", False),
+        ("金额不对。", True),
+        ("额度不够。", True),
+        ("额外加一个。", True),
+        ("额，今天天气不错。", False),
+    ],
+)
+def test_rule_gate(text: str, expected: bool) -> None:
+    assert rule_gate_skips(text) is expected
+
+
+def test_rule_gate_respects_word_list_and_custom_instructions() -> None:
+    from omnigent.server.voice_input import _LEGACY_CLEANUP_RULES, CLEANUP_RULES
+
+    words = "ExampleApp may be heard as example app"
+    assert rule_gate_skips("example app works.", words=words) is False
+    assert rule_gate_skips("ExampleApp works.", words=words) is True
+    assert rule_gate_skips("exampleapp works.", words=words) is False
+    assert rule_gate_skips("今天天气不错。", instructions="Keep short sentences.") is False
+    assert rule_gate_skips("今天天气不错。", instructions=CLEANUP_RULES) is True
+    assert rule_gate_skips("今天天气不错。", instructions=_LEGACY_CLEANUP_RULES) is True
+    assert rule_gate_skips("嗯嗯", words=words, instructions="Keep short sentences.") is True
+
+
+async def test_cleanup_route_gate_uses_saved_word_list(voice_store, llm) -> None:
+    save_settings(
+        voice_store,
+        VoiceInputSettings(
+            model="openai/test-cleanup",
+            mode="automatic",
+            words="ExampleApp may be heard as example app",
+        ).model_dump(),
+        user_id=None,
+    )
+    llm.responses.create.return_value.output[0].content[0].text = json.dumps(
+        {"complete": True, "text": "ExampleApp works."}
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_for(voice_store, llm)), base_url="http://test"
+    ) as client:
+        response = await client.post("/v1/dictation/cleanup", json={"text": "example app works."})
+    assert response.status_code == 200
+    assert response.json() == {"text": "ExampleApp works."}
+    llm.responses.create.assert_called_once()
+
+
+async def test_cleanup_gate_skips_llm_and_logs_outcome(voice_store, llm, caplog) -> None:
+    caplog.set_level("INFO", logger=voice_input.__name__)
+    save_settings(
+        voice_store,
+        VoiceInputSettings(model="openai/test-cleanup", mode="automatic").model_dump(),
+        user_id=None,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_for(voice_store, llm)), base_url="http://test"
+    ) as client:
+        for text in ("今天天气不错。", "嗯嗯"):
+            response = await client.post("/v1/dictation/cleanup", json={"text": text})
+            assert response.status_code == 200
+            assert response.json() == {"text": text}
+    llm.responses.create.assert_not_called()
+    records = [record for record in caplog.records if record.name == voice_input.__name__]
+    assert len(records) == 2
+    assert all(
+        record.getMessage().startswith("Voice cleanup outcome=skipped kind=gate duration_ms=")
+        and record.getMessage().endswith(" output_tokens=0")
+        for record in records
+    )
+
+
+async def test_cleanup_logs_success_tokens_and_sends_read_only_context(
+    voice_store, llm, caplog
+) -> None:
+    caplog.set_level("INFO", logger=voice_input.__name__)
+    llm.responses.create.return_value.usage = SimpleNamespace(output_tokens=17)
+    save_settings(
+        voice_store,
+        VoiceInputSettings(model="openai/test-cleanup", mode="automatic").model_dump(),
+        user_id=None,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_for(voice_store, llm)), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/v1/dictation/cleanup",
+            json={"text": "second segment", "context": "first segment."},
+        )
+    assert response.status_code == 200
+    kwargs = llm.responses.create.call_args.kwargs
+    assert "never repeat it or edit anything outside the segment" in kwargs["instructions"]
+    payload = json.loads(kwargs["input"][0]["content"])
+    assert payload["previous_segment"] == "first segment."
+    assert payload["segment"] == "second segment"
+    records = [record for record in caplog.records if record.name == voice_input.__name__]
+    assert len(records) == 1
+    message = records[0].getMessage()
+    assert message.startswith("Voice cleanup outcome=ok kind=ok duration_ms=")
+    assert message.endswith(" output_tokens=17")
 
 
 @pytest.mark.parametrize("fence", ["```", "```json"])
@@ -750,3 +868,185 @@ async def test_external_adapter_redacts_provider_error_body(voice_store, monkeyp
         response = await client.post("/v1/dictation/cleanup", json={"text": "original"})
     assert response.status_code == 503
     assert "fake-credential" not in caplog.text + response.text
+
+
+@pytest.mark.parametrize(
+    "text,context,output,expected_kind",
+    [
+        (
+            "second segment",
+            "first segment.",
+            "First segment. Second segment.",
+            "rejected:context-echo",
+        ),
+        (
+            "今天开始实现",
+            "我们昨天讨论了方案。",
+            "我们昨天讨论了方案，今天开始实现。",
+            "rejected:context-echo",
+        ),
+        (
+            "再重启服务",
+            "看日志。",
+            "看日志，再重启服务。",
+            "rejected:context-echo",
+        ),
+        (
+            "short raw",
+            None,
+            "expanded " * 12,
+            "rejected:length",
+        ),
+        (
+            "this is a long dictated segment with forty plus characters here",
+            None,
+            "tiny",
+            "rejected:length",
+        ),
+    ],
+)
+async def test_cleanup_rejects_context_echo_and_absurd_length(
+    voice_store: SqlAlchemyUserPreferencesStore,
+    llm: SimpleNamespace,
+    caplog: pytest.LogCaptureFixture,
+    text: str,
+    context: str | None,
+    output: str,
+    expected_kind: str,
+) -> None:
+    caplog.set_level("INFO", logger=voice_input.__name__)
+    save_settings(
+        voice_store,
+        VoiceInputSettings(model="openai/test-cleanup", mode="automatic").model_dump(),
+        user_id=None,
+    )
+    llm.responses.create.return_value.output[0].content[0].text = json.dumps(
+        {"complete": True, "text": output}
+    )
+    payload: dict[str, str] = {"text": text}
+    if context is not None:
+        payload["context"] = context
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_for(voice_store, llm)), base_url="http://test"
+    ) as client:
+        response = await client.post("/v1/dictation/cleanup", json=payload)
+    assert response.status_code == 503
+    records = [record for record in caplog.records if record.name == voice_input.__name__]
+    assert len(records) == 1
+    assert records[0].levelname == "WARNING"
+    assert (
+        records[0].getMessage().startswith(f"Voice cleanup outcome=rejected kind={expected_kind} ")
+    )
+    assert text not in caplog.text + response.text
+    assert output.strip() not in caplog.text + response.text
+
+
+async def test_cleanup_allows_output_when_input_already_contained_context(
+    voice_store: SqlAlchemyUserPreferencesStore, llm: SimpleNamespace
+) -> None:
+    save_settings(
+        voice_store,
+        VoiceInputSettings(model="openai/test-cleanup", mode="automatic").model_dump(),
+        user_id=None,
+    )
+    llm.responses.create.return_value.output[0].content[0].text = json.dumps(
+        {"complete": True, "text": "重复一下第一段。"}
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_for(voice_store, llm)), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/v1/dictation/cleanup",
+            json={"text": "重复一下第一段", "context": "第一段。"},
+        )
+    assert response.status_code == 200
+    assert response.json() == {"text": "重复一下第一段。"}
+
+
+@pytest.mark.parametrize(
+    "text,context,output",
+    [
+        ("看日历", "看日志。", "看日志。"),
+        ("ok let's go", "Okay.", "Okay, let's go."),
+    ],
+)
+async def test_cleanup_allows_short_context_legitimate_fixes(
+    voice_store: SqlAlchemyUserPreferencesStore,
+    llm: SimpleNamespace,
+    text: str,
+    context: str,
+    output: str,
+) -> None:
+    save_settings(
+        voice_store,
+        VoiceInputSettings(model="openai/test-cleanup", mode="automatic").model_dump(),
+        user_id=None,
+    )
+    llm.responses.create.return_value.output[0].content[0].text = json.dumps(
+        {"complete": True, "text": output}
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_for(voice_store, llm)), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/v1/dictation/cleanup",
+            json={"text": text, "context": context},
+        )
+    assert response.status_code == 200
+    assert response.json() == {"text": output}
+
+
+async def test_cleanup_logs_accurate_outcomes_for_auth_provider_and_cancel(
+    voice_store: SqlAlchemyUserPreferencesStore,
+    llm: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from omnigent.server.model_connections import ConnectionUnavailable
+
+    caplog.set_level("INFO", logger=voice_input.__name__)
+    save_settings(
+        voice_store,
+        {"model": "test-model", "mode": "automatic", "cleanup_connection": "removed"},
+        user_id=None,
+    )
+    monkeypatch.setattr(
+        voice_input,
+        "resolve_connection",
+        lambda name: (_ for _ in ()).throw(ConnectionUnavailable("Provider unavailable")),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_for(voice_store, llm)), base_url="http://test"
+    ) as client:
+        unavailable = await client.post("/v1/dictation/cleanup", json={"text": "raw words"})
+    assert unavailable.status_code == 409
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_for(voice_store, llm, auth=True)),
+        base_url="http://test",
+    ) as client:
+        with pytest.raises(OmnigentError, match="Authentication required"):
+            await client.post("/v1/dictation/cleanup", json={"text": "raw words"})
+
+    save_settings(
+        voice_store,
+        VoiceInputSettings(model="openai/test-cleanup", mode="automatic").model_dump(),
+        user_id=None,
+    )
+    llm.responses.create.side_effect = asyncio.CancelledError()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_for(voice_store, llm)), base_url="http://test"
+    ) as client:
+        with pytest.raises(asyncio.CancelledError):
+            await client.post("/v1/dictation/cleanup", json={"text": "raw words"})
+
+    records = [record for record in caplog.records if record.name == voice_input.__name__]
+    assert len(records) == 3
+    assert (
+        records[0]
+        .getMessage()
+        .startswith("Voice cleanup outcome=rejected kind=provider-unavailable ")
+    )
+    assert records[1].getMessage().startswith("Voice cleanup outcome=rejected kind=auth ")
+    assert records[2].levelname == "INFO"
+    assert records[2].getMessage().startswith("Voice cleanup outcome=aborted kind=cancelled ")

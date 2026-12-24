@@ -401,6 +401,24 @@ describe("useDictationInsert", () => {
       expect(composer.value).toBe("prefix Cleaned. typed");
     });
 
+    it("keeps segments replaceable after an insertion after the draft and preserves the caret", () => {
+      const composer = renderComposer();
+      composer.click(0);
+      composer.appendFinal("raw first");
+      composer.appendFinal("raw second");
+      composer.setRaw("raw first raw second typed");
+      composer.click("raw first raw second ty".length);
+      act(() =>
+        composer.rawApi.replaceTail("raw second", "Second.", { startIndex: 1, endIndex: 1 }),
+      );
+      expect(composer.value).toBe("raw first Second. typed");
+      expect(composer.caret).toBe("raw first Second. ty".length);
+
+      composer.setRaw("raw first. Second. typed");
+      act(() => composer.rawApi.replaceTail("raw first", "First.", { startIndex: 0, endIndex: 0 }));
+      expect(composer.value).toBe("raw first. Second. typed");
+    });
+
     it("targets exact repeated segment by range while keeping live interim replaceable", () => {
       const composer = renderComposer("hello ");
       composer.click(6);
@@ -449,6 +467,53 @@ describe("useDictationInsert", () => {
       );
       expect(composer.value).toBe("left first KEEP second right");
     });
+
+    it("preserves a user-moved caret across background replacement and inserts the next utterance there", () => {
+      const composer = renderComposer("alpha ");
+      composer.click(6);
+      act(() => composer.rawApi.beginTake());
+      composer.appendFinal("raw first");
+      expect(composer.value).toBe("alpha raw first");
+
+      // User clicks back to the start without editing any text.
+      composer.click(0);
+      act(() => composer.rawApi.replaceTail("raw first", "First.", { startIndex: 0, endIndex: 0 }));
+      expect(composer.value).toBe("alpha First.");
+      expect(composer.caret).toBe(0);
+
+      composer.appendFinal("Lead:");
+      expect(composer.value).toBe("Lead: alpha First.");
+    });
+
+    it("shifts a user-moved caret in trailing draft text across background replacement without yanking to tail", () => {
+      const composer = renderComposer("draft tail");
+      composer.click(0);
+      act(() => composer.rawApi.beginTake());
+      composer.appendFinal("raw first");
+      expect(composer.value).toBe("raw first draft tail");
+
+      // User clicks into trailing text without editing; background shrink shifts caret by delta.
+      composer.click("raw first dra".length);
+      act(() => composer.rawApi.replaceTail("raw first", "First.", { startIndex: 0, endIndex: 0 }));
+      expect(composer.value).toBe("First. draft tail");
+      expect(composer.caret).toBe("First. dra".length);
+
+      composer.appendFinal("MID");
+      expect(composer.value).toBe("First. dra MID ft tail");
+    });
+
+    it("falls back to the updated tail on replaceTail when the textarea was never focused", () => {
+      const composer = renderComposer("draft");
+      act(() => composer.rawApi.beginTake());
+      composer.appendFinal("raw first");
+      expect(composer.value).toBe("draft raw first");
+
+      act(() => composer.rawApi.replaceTail("raw first", "First.", { startIndex: 0, endIndex: 0 }));
+      expect(composer.value).toBe("draft First.");
+      expect(composer.caret).toBe("draft First.".length);
+      composer.appendFinal("second");
+      expect(composer.value).toBe("draft First. second");
+    });
   });
 });
 
@@ -490,6 +555,64 @@ describe("useDictationInsert with a setter that writes through its input", () =>
     refuse = false;
     act(() => result.current.replaceInterim("hello"));
     expect(result.current.value).toBe("hello");
+  });
+
+  it("leaves caret and segment offsets untouched when replaceTail is refused", () => {
+    let refuse = false;
+    const box: {
+      api: Api | null;
+      ta: HTMLTextAreaElement | null;
+    } = { api: null, ta: null };
+
+    function WriteThroughComposer() {
+      const [value, setValue] = useState("alpha ");
+      const ref = useRef<HTMLTextAreaElement>(null);
+      box.api = useDictationInsert(
+        value,
+        (next) => {
+          if (refuse) return value;
+          setValue(next);
+          return next;
+        },
+        ref,
+      );
+      return (
+        <textarea
+          ref={ref}
+          value={value}
+          onChange={(e) => setValue(e.target.value)}
+          onFocus={() => box.api?.noteFocus()}
+        />
+      );
+    }
+
+    const { container } = render(<WriteThroughComposer />);
+    const ta = container.querySelector("textarea")!;
+    box.ta = ta;
+    act(() => {
+      ta.focus();
+      ta.setSelectionRange(6, 6);
+    });
+    act(() => box.api!.beginTake());
+    act(() => box.api!.appendFinal("raw first"));
+    expect(ta.value).toBe("alpha raw first");
+
+    refuse = true;
+    act(() => box.api!.replaceTail("raw first", "First.", { startIndex: 0, endIndex: 0 }));
+    expect(ta.value).toBe("alpha raw first");
+
+    // Moving the caret and dictating again must use the clicked caret, not a stranded tail.
+    act(() => {
+      ta.focus();
+      ta.setSelectionRange(0, 0);
+    });
+    refuse = false;
+    act(() => box.api!.appendFinal("Lead:"));
+    expect(ta.value).toBe("Lead: alpha raw first");
+
+    // Segment offsets remained uncorrupted across the refused write, so cleanup still targets it.
+    act(() => box.api!.replaceTail("raw first", "First.", { startIndex: 0, endIndex: 0 }));
+    expect(ta.value).toBe("Lead: alpha First.");
   });
 });
 
