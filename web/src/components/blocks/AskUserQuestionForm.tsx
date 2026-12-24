@@ -58,7 +58,9 @@ import {
   type ShortcutActionId,
 } from "@/lib/keyboardShortcutPreferences";
 import { cn } from "@/lib/utils";
+import { interfaceText } from "@/lib/interfaceText";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
+import { CollapsibleCardBody } from "./CollapsibleCardBody";
 import {
   type AskUserQuestionDraft,
   type StagedCommentBlock,
@@ -153,6 +155,10 @@ function answerForQuestion(
     return customValue || null;
   }
   return typeof selection === "string" && selection ? selection : null;
+}
+
+function isLongOptionDescription(description: string): boolean {
+  return description.length > 120 || description.split(/\r?\n/).length >= 3;
 }
 
 function questionKey(question: ClaudeQuestion): string {
@@ -1204,12 +1210,17 @@ function QuestionForm({
           className="border-b border-border-strong pb-3 mb-1 text-ui text-foreground"
           data-testid="ask-user-question-context"
         >
-          <FilePathAwareMessageResponse
-            sendCodeBlocks={codeBlockActions}
-            allowShellCommands={codeBlockActions}
+          <CollapsibleCardBody
+            dialogTitle={interfaceText("cardBodyQuestionContextTitle")}
+            copyText={context}
           >
-            {context}
-          </FilePathAwareMessageResponse>
+            <FilePathAwareMessageResponse
+              sendCodeBlocks={codeBlockActions}
+              allowShellCommands={codeBlockActions}
+            >
+              {context}
+            </FilePathAwareMessageResponse>
+          </CollapsibleCardBody>
         </div>
       )}
 
@@ -1237,62 +1248,64 @@ function QuestionForm({
             const rowClassName =
               "flex min-w-0 max-w-full flex-1 items-start gap-2 cursor-pointer mobile-touch-target mobile-app:grid mobile-app:grid-cols-[44px_minmax(0,1fr)] mobile-app:items-center rounded-sm text-ui text-foreground data-[highlighted=true]:bg-muted data-[highlighted=true]:ring-1 data-[highlighted=true]:ring-ring/60";
             const rowHighlighted = keyboardActive && highlight === index ? true : undefined;
-            if (current.multiSelect) {
-              const sel = selections[currentKey];
-              const checked = Array.isArray(sel) && sel.includes(opt.label);
-              return (
-                <div key={opt.label} className="flex min-w-0 items-start gap-2">
-                  <label
-                    htmlFor={inputId}
-                    data-highlighted={rowHighlighted}
-                    className={rowClassName}
+            const hasLongDescription = Boolean(
+              opt.description && isLongOptionDescription(opt.description),
+            );
+            const descId = hasLongDescription
+              ? `${formId}-q${currentIndex}-opt${index}-desc`
+              : undefined;
+            const longDescriptionBlock =
+              hasLongDescription && opt.description ? (
+                <div id={descId} className="min-w-0 max-w-full pl-6">
+                  <CollapsibleCardBody
+                    size="compact"
+                    dialogTitle={opt.label || interfaceText("cardBodyOptionTitle")}
+                    copyText={opt.description}
                   >
-                    <input
-                      type="checkbox"
-                      id={inputId}
-                      name={groupName}
-                      value={opt.label}
-                      checked={checked}
-                      onChange={() => handleMultiToggle(currentKey, opt.label)}
-                      onFocus={() => setHighlight(index)}
-                      className="mt-1 mobile-app:mt-0 mobile-app:justify-self-center"
-                    />
-                    <span className="flex min-w-0 flex-col wrap-anywhere">
-                      <span className="min-w-0">{opt.label}</span>
-                      {opt.description && (
-                        <span className="min-w-0 text-muted-foreground text-sm">
-                          {opt.description}
-                        </span>
-                      )}
+                    <span className="min-w-0 text-muted-foreground text-sm whitespace-pre-wrap break-words wrap-anywhere">
+                      {opt.description}
                     </span>
-                  </label>
+                  </CollapsibleCardBody>
                 </div>
-              );
-            }
+              ) : null;
+            const isMulti = Boolean(current.multiSelect);
             const sel = selections[currentKey];
-            const checked = sel === opt.label && !customSelected[currentKey];
-            return (
+            const checked = isMulti
+              ? Array.isArray(sel) && sel.includes(opt.label)
+              : sel === opt.label && !customSelected[currentKey];
+            const labelNode = (
+              <label htmlFor={inputId} data-highlighted={rowHighlighted} className={rowClassName}>
+                <input
+                  type={isMulti ? "checkbox" : "radio"}
+                  id={inputId}
+                  name={groupName}
+                  value={opt.label}
+                  checked={checked}
+                  aria-describedby={descId}
+                  onChange={() =>
+                    isMulti
+                      ? handleMultiToggle(currentKey, opt.label)
+                      : handleSingleSelect(currentKey, opt.label)
+                  }
+                  onFocus={() => setHighlight(index)}
+                  className="mt-1 mobile-app:mt-0 mobile-app:justify-self-center"
+                />
+                <span className="flex min-w-0 flex-col wrap-anywhere">
+                  <span className="min-w-0">{opt.label}</span>
+                  {opt.description && !hasLongDescription && (
+                    <span className="min-w-0 text-muted-foreground text-sm">{opt.description}</span>
+                  )}
+                </span>
+              </label>
+            );
+            return hasLongDescription ? (
+              <div key={opt.label} className="flex min-w-0 flex-col gap-1">
+                <div className="flex min-w-0 items-start gap-2">{labelNode}</div>
+                {longDescriptionBlock}
+              </div>
+            ) : (
               <div key={opt.label} className="flex min-w-0 items-start gap-2">
-                <label htmlFor={inputId} data-highlighted={rowHighlighted} className={rowClassName}>
-                  <input
-                    type="radio"
-                    id={inputId}
-                    name={groupName}
-                    value={opt.label}
-                    checked={checked}
-                    onChange={() => handleSingleSelect(currentKey, opt.label)}
-                    onFocus={() => setHighlight(index)}
-                    className="mt-1 mobile-app:mt-0 mobile-app:justify-self-center"
-                  />
-                  <span className="flex min-w-0 flex-col wrap-anywhere">
-                    <span className="min-w-0">{opt.label}</span>
-                    {opt.description && (
-                      <span className="min-w-0 text-muted-foreground text-sm">
-                        {opt.description}
-                      </span>
-                    )}
-                  </span>
-                </label>
+                {labelNode}
               </div>
             );
           })}
@@ -1477,12 +1490,11 @@ function QuestionForm({
         {previewsToShow.length > 0 && (
           <div className="flex flex-col gap-1" data-testid="ask-user-question-previews">
             {previewsToShow.map((opt) => (
-              <pre
-                key={opt.label}
-                className="overflow-x-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap"
-              >
-                {opt.preview}
-              </pre>
+              <CollapsibleCardBody key={opt.label} dialogTitle={opt.label} copyText={opt.preview}>
+                <pre className="overflow-x-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap">
+                  {opt.preview}
+                </pre>
+              </CollapsibleCardBody>
             ))}
           </div>
         )}

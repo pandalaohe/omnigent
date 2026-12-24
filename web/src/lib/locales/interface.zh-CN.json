@@ -518,5 +518,19 @@
   "hostBadgeTextLabel": "短标签",
   "sendingAwaitingAgentNoTimer": "服务端已收到 · 等待智能体确认",
   "sendingQueuedForDelivery": "已排队 · 等待投递给智能体",
-  "sendingWaitingForHostNoTimer": "等待主机重新连接"
+  "sendingWaitingForHostNoTimer": "等待主机重新连接",
+  "cardBodyExpand": "展开全文",
+  "cardBodyDialogTitle": "请求详情",
+  "cardBodyApprovalTitle": "审批内容",
+  "cardBodyParentNoteTitle": "母会话说明",
+  "cardBodyReviewerNoteTitle": "审查员意见",
+  "cardBodyQuestionContextTitle": "背景说明",
+  "cardBodyPlanTitle": "计划详情",
+  "cardBodyOptionTitle": "选项说明",
+  "cardBodyPolicyTitle": "策略拦截详情",
+  "cardBodyDialogDescription": "完整卡片内容",
+  "cardBodyCopy": "复制",
+  "cardBodyCopied": "已复制",
+  "cardBodyCopyFailed": "复制失败",
+  "cardBodyClose": "关闭"
 }

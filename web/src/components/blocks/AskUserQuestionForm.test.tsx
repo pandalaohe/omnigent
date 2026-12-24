@@ -1950,4 +1950,66 @@ describe("AskUserQuestionForm — prompt editor", () => {
       framework: `Use [Session: "Fix CI" id=s_ci subagent=no]\n\n${SESSION_MENTION_HINT}`,
     });
   });
+
+  it("caps long question context and long option descriptions while keeping options clickable", () => {
+    const longContext = Array.from(
+      { length: 14 },
+      (_, idx) => `Context paragraph ${idx + 1}: details about the rollout.`,
+    ).join("\n");
+    const longDesc = Array.from(
+      { length: 8 },
+      (_, idx) => `Option detail line ${idx + 1} explaining the choice carefully.`,
+    ).join("\n");
+
+    renderAsyncForm(
+      [
+        {
+          id: "choice",
+          header: "Choice",
+          question: "Which path should we take?",
+          multiSelect: false,
+          options: [
+            { label: "Fast path", description: "Short note." },
+            { label: "Thorough path", description: longDesc },
+          ],
+        },
+      ],
+      longContext,
+    );
+
+    expect(screen.getByTestId("ask-user-question-context")).toHaveClass(
+      "border-b",
+      "border-border-strong",
+    );
+    expect(screen.getByLabelText(/^Fast path/)).toBeChecked();
+    expect(screen.getByLabelText(/^Thorough path/)).toBeVisible();
+    expect(screen.getByTestId("ask-user-question-submit")).toBeVisible();
+
+    const expandButtons = screen.getAllByTestId("card-body-expand");
+    expect(expandButtons).toHaveLength(2);
+
+    const thoroughRadio = screen.getByLabelText(/^Thorough path/);
+    const describedBy = thoroughRadio.getAttribute("aria-describedby");
+    expect(describedBy).toBeTruthy();
+    expect(describedBy).toMatch(/^\S+$/);
+    expect(describedBy ? document.getElementById(describedBy) : null).toHaveTextContent(
+      "Option detail line 8",
+    );
+
+    fireEvent.click(expandButtons[1]!);
+    expect(screen.getByTestId("card-body-dialog")).toBeVisible();
+    expect(screen.getByTestId("card-body-dialog-content")).toHaveTextContent(
+      "Option detail line 8",
+    );
+    expect(screen.getByRole("radio", { name: /^Fast path/, hidden: true })).toBeChecked();
+    expect(screen.getByRole("radio", { name: /^Thorough path/, hidden: true })).not.toBeChecked();
+
+    fireEvent.click(screen.getByTestId("card-body-dialog-close"));
+    expect(screen.queryByTestId("card-body-dialog")).toBeNull();
+    expect(screen.getByLabelText(/^Fast path/)).toBeChecked();
+    expect(screen.getByLabelText(/^Thorough path/)).not.toBeChecked();
+
+    fireEvent.click(screen.getByLabelText(/^Thorough path/));
+    expect(screen.getByLabelText(/^Thorough path/)).toBeChecked();
+  });
 });

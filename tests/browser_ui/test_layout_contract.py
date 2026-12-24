@@ -9038,3 +9038,511 @@ def test_files_location_dropdown_widths_and_phone(
         path=str(shot_dir / "fil004_phone_390_dropdown.png"),
         animations="disabled",
     )
+
+
+def _synthetic_long_acp_message() -> str:
+    unbroken_token = "x" * 200
+    return "\n".join(
+        [
+            "AG ACP wants to use **ssh deploy@build-host.example.internal 'bash -s' "
+            "<<'DEPLOY_EOF'",
+            "set -euo pipefail",
+            "umask 077",
+            unbroken_token,
+            *[
+                f"step_{idx:02d}=$(printf 'build-artifact-%02d' {idx}) && echo \"$step_{idx:02d}\""
+                for idx in range(1, 36)
+            ],
+            "curl -fsS http://127.0.0.1:8080/healthz",
+            "DEPLOY_EOF",
+        ]
+    )
+
+
+def _assert_tall_scroll_body(
+    scroller: Any,
+    header_locator: Any,
+    first_needle: str,
+    last_needle: str,
+    label: str,
+) -> dict[str, Any]:
+    metrics = scroller.evaluate(
+        """el => {
+            const target = el.querySelector('span, pre, p') || el;
+            const parsed = parseFloat(getComputedStyle(target).lineHeight);
+            const fallback = parseFloat(getComputedStyle(el).lineHeight);
+            const lh = Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+            return {
+                clientHeight: el.clientHeight,
+                scrollHeight: el.scrollHeight,
+                clientWidth: el.clientWidth,
+                scrollWidth: el.scrollWidth,
+                overflowY: getComputedStyle(el).overflowY,
+                lineHeight: Number.isFinite(lh) ? lh : null,
+            };
+        }"""
+    )
+    assert metrics["overflowY"] in ("auto", "scroll"), f"{label}: {metrics}"
+    assert metrics["scrollHeight"] > metrics["clientHeight"] + 2, f"{label}: {metrics}"
+    assert metrics["scrollWidth"] <= metrics["clientWidth"] + 1, f"{label}: {metrics}"
+    assert metrics["lineHeight"] is not None and metrics["lineHeight"] > 0, f"{label}: {metrics}"
+    assert abs(metrics["clientHeight"] - 10 * metrics["lineHeight"]) <= 2, f"{label}: {metrics}"
+
+    range_visible = """(el, args) => {
+        const { needle, findLast } = args;
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        let matchNode = null;
+        let matchIdx = -1;
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            const idx = findLast ? node.data.lastIndexOf(needle) : node.data.indexOf(needle);
+            if (idx !== -1) {
+                matchNode = node;
+                matchIdx = idx;
+                if (!findLast) break;
+            }
+        }
+        if (!matchNode) return false;
+        const range = document.createRange();
+        range.setStart(matchNode, matchIdx);
+        range.setEnd(matchNode, matchIdx + needle.length);
+        const tr = range.getBoundingClientRect();
+        const vr = el.getBoundingClientRect();
+        return tr.height > 0 && tr.top >= vr.top - 1 && tr.bottom <= vr.bottom + 1;
+    }"""
+    header_before = header_locator.bounding_box()
+    assert header_before is not None, f"{label}: header missing"
+    assert scroller.evaluate(range_visible, {"needle": first_needle, "findLast": False}), (
+        f"{label}: first line not visible"
+    )
+    assert scroller.evaluate(
+        "el => { el.scrollTo({ top: el.scrollHeight, behavior: 'instant' });"
+        " return el.scrollTop > 0"
+        " && Math.abs(el.scrollTop - (el.scrollHeight - el.clientHeight)) <= 2; }"
+    ), f"{label}: could not scroll to bottom"
+    assert scroller.evaluate(range_visible, {"needle": last_needle, "findLast": True}), (
+        f"{label}: last line not visible"
+    )
+    header_bottom = header_locator.bounding_box()
+    assert header_bottom is not None
+    assert abs(header_bottom["x"] - header_before["x"]) <= 1, f"{label}: header x shifted"
+    assert abs(header_bottom["y"] - header_before["y"]) <= 1, f"{label}: header y shifted"
+    assert scroller.evaluate(
+        "el => { el.scrollTo({ top: 0, behavior: 'instant' }); return el.scrollTop === 0; }"
+    ), f"{label}: could not scroll back to top"
+    return metrics
+
+
+@pytest.mark.parametrize(
+    ("layout_id", "width", "height", "open_side_panel"),
+    [
+        ("desktop-1440", 1440, 900, False),
+        ("desktop-side-panel", 1440, 900, True),
+        ("phone-390", 390, 844, False),
+    ],
+)
+def test_session_long_approval_and_question_card_height_cap(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+    layout_id: str,
+    width: int,
+    height: int,
+    open_side_panel: bool,
+) -> None:
+    chat = chat_session_contract
+    sid = chat.session_id
+    chat.contract.json(
+        re.compile(r"/v1/sessions/[^/]+/elicitations/[^/]+/resolve$"),
+        {"status": "resolved"},
+        method="POST",
+    )
+    if open_side_panel:
+        _install_right_panel_seed(
+            page,
+            sid,
+            f"approval_scroll_{layout_id}",
+            {
+                "sidebarWidthPx": 320,
+                "inlinePanelWidthPx": 560,
+                "inlinePanelKindWidthsPx": {"subagents": 560},
+                "inlinePanelChatReserveWidthPx": 500,
+                "chatPreferredWidthPx": 560,
+            },
+        )
+    else:
+        page.add_init_script("localStorage.setItem('omnigent:default-workspace-panel', 'closed');")
+
+    open_live(page, chat, {"width": width, "height": height})
+    if open_side_panel:
+        shell = page.locator(".app-shell")
+        if shell.get_attribute("data-sidebar-open") != "true":
+            page.get_by_role("button", name="Open sidebar", exact=True).click()
+        expect(shell).to_have_attribute("data-sidebar-open", "true")
+        expect(page.locator('aside[aria-label="Workspace"]')).to_be_visible(timeout=15_000)
+        chat_box = page.locator("[data-chat-surface]").bounding_box()
+        assert chat_box is not None and chat_box["width"] <= 620, chat_box
+
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    long_acp = _synthetic_long_acp_message()
+
+    # 1. Long pending AG ACP C4 blind approval card.
+    chat.emit(
+        {
+            "event": "response.elicitation_request",
+            "data": {
+                "elicitation_id": f"long-acp-c4-{layout_id}",
+                "params": {
+                    "mode": "form",
+                    "message": long_acp,
+                    "phase": "acp_permission",
+                    "policy_name": "acp_permission",
+                    "approval_class": {
+                        "code": "C4",
+                        "key": "secrets",
+                        "hard_locked_no_auto": True,
+                    },
+                    "approval_expiry": {"window_label": "1h", "timeout_action": "deny"},
+                    "approval_blind": True,
+                    "approval_advice": {"source": "blind", "status": "blind"},
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {
+                            "answer": {
+                                "type": "string",
+                                "enum": ["Allow once", "Allow always", "Reject once"],
+                            }
+                        },
+                    },
+                },
+            },
+        }
+    )
+    acp_card = page.locator('[data-testid="approval-card"][data-state="pending"]')
+    expect(acp_card.get_by_test_id("approval-card-class-badge")).to_have_text("C4 · Secrets")
+    expect(acp_card.get_by_test_id("approval-card-blind-banner")).to_be_visible()
+    expect(acp_card.get_by_test_id("approval-card-advice")).to_have_count(0)
+    for btn_label in ("Allow once", "Allow always", "Reject once"):
+        expect(acp_card.get_by_role("button", name=btn_label, exact=True)).to_be_in_viewport(
+            ratio=1
+        )
+    acp_body = acp_card.get_by_test_id("approval-card-body")
+    expect(acp_body).to_have_attribute("data-card-body-capped", "true")
+    acp_scroller = acp_body.get_by_test_id("card-body-scroller")
+    acp_metrics = _assert_tall_scroll_body(
+        acp_scroller,
+        acp_card.get_by_test_id("approval-card-blind-banner"),
+        "AG ACP wants to use",
+        "DEPLOY_EOF",
+        f"acp-c4-blind-{layout_id}",
+    )
+    expect(acp_body.get_by_test_id("card-body-expand")).to_be_visible()
+    assert_layout(acp_card, f"acp-c4-blind-{layout_id}", shot_dir)
+    acp_card.screenshot(path=str(shot_dir / f"approval-scroll-acp-c4-{layout_id}.png"))
+    acp_scroller.evaluate("el => el.scrollTo({ top: el.scrollHeight, behavior: 'instant' })")
+    acp_card.screenshot(path=str(shot_dir / f"approval-scroll-acp-c4-bottom-{layout_id}.png"))
+
+    acp_body.get_by_test_id("card-body-expand").click()
+    dialog = page.get_by_test_id("card-body-dialog")
+    expect(dialog).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(dialog).to_have_count(0)
+    expect(acp_card).to_have_attribute("data-state", "pending")
+    (shot_dir / f"approval-scroll-acp-c4-{layout_id}.metrics.json").write_text(
+        json.dumps(acp_metrics, indent=2),
+        encoding="utf-8",
+    )
+    acp_card.get_by_role("button", name="Reject once", exact=True).click()
+    expect(page.locator('[data-testid="approval-card"][data-state="pending"]')).to_have_count(0)
+    expect(page.locator('[data-testid="approval-card"][data-state="responded"]')).to_have_count(1)
+
+    # 2. Forwarded + mirrored pending approval with long remember action button.
+    chat.emit(
+        {
+            "event": "response.elicitation_request",
+            "data": {
+                "elicitation_id": f"fwd-mirrored-{layout_id}",
+                "params": {
+                    "mode": "form",
+                    "message": long_acp,
+                    "phase": "pre_tool_use",
+                    "policy_name": "claude_native_permission",
+                    "target_session_id": "child-worker-1",
+                    "source": {
+                        "session_id": "child-worker-1",
+                        "label": "child-worker-1",
+                        "agent": "claude",
+                        "cwd": "/opt/work/omnigent/fork/example",
+                    },
+                    "remember_scope": {
+                        "tool": "mcp__example_long_tool_name_for_verification",
+                    },
+                    "triage": {
+                        "offer_id": "offer-scroll-1",
+                        "root_session_id": "parent-session-1",
+                        "mode": "answer",
+                        "state": "passed",
+                        "note": "\n".join(f"Forwarded rationale line {i}" for i in range(1, 9)),
+                        "recommend": "approve",
+                    },
+                    "requestedSchema": {},
+                },
+            },
+        }
+    )
+    fwd_card = page.locator('[data-testid="approval-card"][data-state="pending"]')
+    fwd_rec = fwd_card.get_by_text("Parent recommends: approve", exact=True)
+    expect(fwd_rec).to_be_visible()
+    expect(fwd_card.get_by_test_id("approval-card-source")).to_be_visible()
+    expect(fwd_card.get_by_test_id("approval-card-remember")).to_be_in_viewport(ratio=1)
+    fwd_body = fwd_card.get_by_test_id("approval-card-body")
+    _assert_tall_scroll_body(
+        fwd_body.get_by_test_id("card-body-scroller"),
+        fwd_rec,
+        "AG ACP wants to use",
+        "DEPLOY_EOF",
+        f"fwd-mirrored-{layout_id}",
+    )
+    assert_layout(fwd_card, f"fwd-mirrored-{layout_id}", shot_dir)
+    fwd_card.screenshot(path=str(shot_dir / f"approval-scroll-forwarded-{layout_id}.png"))
+    fwd_card.get_by_role("button", name="Reject", exact=True).click()
+    expect(page.locator('[data-testid="approval-card"][data-state="pending"]')).to_have_count(0)
+    expect(page.locator('[data-testid="approval-card"][data-state="responded"]')).to_have_count(2)
+
+    # 3. Short pending approval stays natural height with no expand control.
+    chat.emit(
+        {
+            "event": "response.elicitation_request",
+            "data": {
+                "elicitation_id": f"short-{layout_id}",
+                "params": {
+                    "mode": "form",
+                    "message": "Approve short synthetic check?",
+                    "phase": "pre_tool_use",
+                    "policy_name": "permission",
+                    "requestedSchema": {},
+                },
+            },
+        }
+    )
+    short_card = page.locator('[data-testid="approval-card"][data-state="pending"]')
+    short_body = short_card.get_by_test_id("approval-card-body")
+    expect(short_body).to_have_attribute("data-card-body-capped", "false")
+    expect(short_body.get_by_test_id("card-body-expand")).to_have_count(0)
+    expect(short_card.get_by_role("button", name="Approve", exact=True)).to_be_in_viewport(ratio=1)
+    short_card.get_by_role("button", name="Reject", exact=True).click()
+    expect(page.locator('[data-testid="approval-card"][data-state="pending"]')).to_have_count(0)
+    expect(page.locator('[data-testid="approval-card"][data-state="responded"]')).to_have_count(3)
+
+    # 4. Hidden-until-opened offered card re-measures when <details> opens.
+    chat.contract.json(
+        "/v1/sessions/parent-session-1",
+        {"id": "parent-session-1", "title": "Parent review"},
+    )
+    chat.emit(
+        {
+            "event": "response.elicitation_request",
+            "data": {
+                "elicitation_id": f"offered-{layout_id}",
+                "params": {
+                    "mode": "form",
+                    "message": long_acp,
+                    "phase": "acp_permission",
+                    "policy_name": "acp_permission",
+                    "triage": {
+                        "offer_id": "offer-hidden-1",
+                        "root_session_id": "parent-session-1",
+                        "mode": "answer",
+                        "state": "offered",
+                    },
+                    "requestedSchema": {},
+                },
+            },
+        }
+    )
+    offer = page.get_by_test_id("approval-offer")
+    expect(offer).to_be_visible()
+    expect(offer.locator("summary")).to_be_visible()
+    expect(offer.get_by_test_id("approval-card-body")).not_to_be_visible()
+    offer.locator("summary").click()
+    offer_body = offer.get_by_test_id("approval-card-body")
+    expect(offer_body).to_have_attribute("data-card-body-capped", "true")
+    _assert_tall_scroll_body(
+        offer_body.get_by_test_id("card-body-scroller"),
+        offer.locator("summary"),
+        "AG ACP wants to use",
+        "DEPLOY_EOF",
+        f"offered-open-{layout_id}",
+    )
+    offer.get_by_role("button", name="Reject", exact=True).click()
+    expect(page.locator('[data-testid="approval-card"][data-state="pending"]')).to_have_count(0)
+    expect(page.locator('[data-testid="approval-card"][data-state="responded"]')).to_have_count(4)
+
+    # 5. Long question card caps context and long option description while keeping options visible.
+    long_context = "\n".join(
+        f"Context line {i}: synthetic release rollout explanation." for i in range(1, 18)
+    )
+    long_option_desc = "\n".join(
+        f"Option detail {i}: synthetic verification trade-off." for i in range(1, 10)
+    )
+    chat.emit(
+        {
+            "event": "response.elicitation_request",
+            "data": {
+                "elicitation_id": f"question-{layout_id}",
+                "params": {
+                    "mode": "form",
+                    "message": "Choose synthetic option",
+                    "phase": "async_question",
+                    "policy_name": "claude_async_question",
+                    "async_kind": "question",
+                    "ask_user_question": {
+                        "context": long_context,
+                        "questions": [
+                            {
+                                "id": "q1",
+                                "header": "Mode",
+                                "question": "Which synthetic path?",
+                                "options": [
+                                    {"label": "Fast path", "description": "Short note."},
+                                    {"label": "Full path", "description": long_option_desc},
+                                ],
+                            }
+                        ],
+                    },
+                },
+            },
+        }
+    )
+    q_card = page.locator('[data-testid="approval-card"][data-state="pending"]')
+    expect(q_card.get_by_test_id("ask-user-question-context")).to_be_visible()
+    expect(q_card.get_by_role("radio", name="Fast path Short note.")).to_be_in_viewport(ratio=1)
+    expect(q_card.get_by_role("radio", name="Full path")).to_be_in_viewport(ratio=1)
+    expect(q_card.get_by_test_id("ask-user-question-submit")).to_be_in_viewport(ratio=1)
+    expect(q_card.get_by_test_id("card-body-expand")).to_have_count(2)
+    scroller_metrics_js = (
+        "el => ({ ch: el.clientHeight, sh: el.scrollHeight, "
+        "cw: el.clientWidth, sw: el.scrollWidth })"
+    )
+    q_context_metrics = (
+        q_card.get_by_test_id("ask-user-question-context")
+        .get_by_test_id("card-body-scroller")
+        .evaluate(scroller_metrics_js)
+    )
+    assert q_context_metrics["ch"] <= 122, q_context_metrics
+    assert q_context_metrics["sh"] > q_context_metrics["ch"] + 2, q_context_metrics
+    assert q_context_metrics["sw"] <= q_context_metrics["cw"] + 1, q_context_metrics
+    q_opt_metrics = (
+        q_card.get_by_test_id("card-body-scroller").nth(1).evaluate(scroller_metrics_js)
+    )
+    assert q_opt_metrics["ch"] <= 58, q_opt_metrics
+    assert q_opt_metrics["sh"] > q_opt_metrics["ch"] + 2, q_opt_metrics
+    assert q_opt_metrics["sw"] <= q_opt_metrics["cw"] + 1, q_opt_metrics
+    assert_layout(q_card, f"question-cap-{layout_id}", shot_dir)
+    q_card.screenshot(path=str(shot_dir / f"approval-scroll-question-{layout_id}.png"))
+
+
+@pytest.mark.parametrize(("width", "height"), [(1440, 900), (390, 844)])
+def test_approval_surfaces_inbox_and_approve_page_scroll_cap(
+    page: Page,
+    browser_contract: BrowserContract,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    long_acp = _synthetic_long_acp_message()
+    chat = chat_session_contract
+    page.set_viewport_size({"width": width, "height": height})
+
+    # Inbox expanded long AG ACP C4 blind approval card.
+    event = {
+        "elicitation_id": f"inbox-acp-{width}",
+        "params": {
+            "mode": "form",
+            "message": long_acp,
+            "phase": "acp_permission",
+            "policy_name": "acp_permission",
+            "approval_class": {"code": "C4", "key": "secrets", "hard_locked_no_auto": True},
+            "approval_blind": True,
+            "approval_advice": {"source": "blind", "status": "blind"},
+            "requestedSchema": {},
+            "triage": {
+                "offer_id": "offer-inbox-1",
+                "root_session_id": "parent-session-1",
+                "mode": "answer",
+                "state": "passed",
+                "note": "Synthetic inbox note",
+                "recommend": "approve",
+            },
+        },
+    }
+    chat.update_session(pending_elicitations=[event], pending_elicitations_count=1)
+    chat.contract.json(
+        re.compile(r"/v1/sessions/[^/]+/elicitations/[^/]+/resolve$"),
+        {"status": "resolved"},
+        method="POST",
+    )
+    page.goto(f"{browser_contract.base_url}/inbox")
+    inbox_body = page.get_by_test_id("approval-card-body")
+    expect(inbox_body).to_be_visible(timeout=15_000)
+    expect(inbox_body).to_have_attribute("data-card-body-capped", "true")
+    expect(page.get_by_test_id("approval-card-blind-banner")).to_be_visible()
+    expect(page.get_by_role("button", name="Approve", exact=True)).to_be_in_viewport(ratio=1)
+    _assert_tall_scroll_body(
+        inbox_body.get_by_test_id("card-body-scroller"),
+        page.get_by_text("Parent recommends: approve", exact=True),
+        "AG ACP wants to use",
+        "DEPLOY_EOF",
+        f"inbox-acp-{width}",
+    )
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+    page.screenshot(path=str(shot_dir / f"approval-scroll-inbox-{width}.png"), full_page=True)
+
+    # ApprovePage fallback (!usesApprovalCard) and ApprovalCard (AG ACP C4 blind) paths.
+    for variant, payload in [
+        (
+            "fallback",
+            {
+                "status": "pending",
+                "policy_name": "policy_check",
+                "phase": "pre_tool_use",
+                "message": long_acp,
+                "content_preview": long_acp,
+            },
+        ),
+        (
+            "acp-c4-blind",
+            {
+                "status": "pending",
+                "policy_name": "acp_permission",
+                "phase": "acp_permission",
+                "message": long_acp,
+                "approval_class": {"code": "C4", "key": "secrets", "hard_locked_no_auto": True},
+                "approval_blind": True,
+                "approval_advice": {"source": "blind", "status": "blind"},
+            },
+        ),
+    ]:
+        eid = f"approve-{variant}-{width}"
+        chat.contract.json(f"/v1/sessions/{chat.session_id}/elicitations/{eid}", payload)
+        page.goto(f"{browser_contract.base_url}/approve/{chat.session_id}/{eid}")
+        ap_body = page.get_by_test_id("approval-card-body")
+        expect(ap_body).to_be_visible(timeout=15_000)
+        expect(ap_body).to_have_attribute("data-card-body-capped", "true")
+        expect(page.get_by_role("button", name="Approve", exact=True)).to_be_in_viewport(ratio=1)
+        expect(page.get_by_role("button", name="Reject", exact=True)).to_be_in_viewport(ratio=1)
+        _assert_tall_scroll_body(
+            ap_body.get_by_test_id("card-body-scroller"),
+            page.get_by_text("Approval required", exact=False).first,
+            "AG ACP wants to use",
+            "DEPLOY_EOF",
+            f"approve-{variant}-{width}",
+        )
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+        page.screenshot(
+            path=str(shot_dir / f"approval-scroll-approve-{variant}-{width}.png"),
+            full_page=True,
+        )

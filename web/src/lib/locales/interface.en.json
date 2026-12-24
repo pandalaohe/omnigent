@@ -518,5 +518,19 @@
   "hostBadgeTextLabel": "Short label",
   "sendingAwaitingAgentNoTimer": "Server received · Waiting for agent confirmation",
   "sendingQueuedForDelivery": "Queued · Waiting for delivery to the agent",
-  "sendingWaitingForHostNoTimer": "Waiting for the host to reconnect"
+  "sendingWaitingForHostNoTimer": "Waiting for the host to reconnect",
+  "cardBodyExpand": "Expand full text",
+  "cardBodyDialogTitle": "Request details",
+  "cardBodyApprovalTitle": "Approval request",
+  "cardBodyParentNoteTitle": "Parent session note",
+  "cardBodyReviewerNoteTitle": "Reviewer note",
+  "cardBodyQuestionContextTitle": "Question context",
+  "cardBodyPlanTitle": "Plan details",
+  "cardBodyOptionTitle": "Option details",
+  "cardBodyPolicyTitle": "Policy notice",
+  "cardBodyDialogDescription": "Full card text",
+  "cardBodyCopy": "Copy",
+  "cardBodyCopied": "Copied",
+  "cardBodyCopyFailed": "Copy failed",
+  "cardBodyClose": "Close"
 }

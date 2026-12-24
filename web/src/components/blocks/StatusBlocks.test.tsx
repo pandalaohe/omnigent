@@ -27,6 +27,21 @@ describe("PolicyDeniedBanner", () => {
     expect(notice).toHaveAttribute("data-policy-notice", "denied");
     expect(notice).toHaveTextContent("The operation is restricted.");
   });
+
+  it("caps long policy denial reasons at default 7.5rem with expand dialog", () => {
+    const longReason = Array.from(
+      { length: 10 },
+      (_, i) => `Policy detail line ${i + 1}: blocked synthetic action.`,
+    ).join("\n");
+    render(<PolicyDeniedBanner reason={longReason} phase="pre_tool_use" />);
+
+    expect(screen.getByTestId("card-body-scroller")).toHaveClass("max-h-[7.5rem]");
+    fireEvent.click(screen.getByTestId("card-body-expand"));
+    expect(screen.getByTestId("card-body-dialog")).toBeVisible();
+    expect(screen.getByTestId("card-body-dialog-content")).toHaveTextContent(
+      "Policy detail line 10",
+    );
+  });
 });
 
 const TERMINAL_ERROR = [

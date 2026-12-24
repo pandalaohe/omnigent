@@ -17,6 +17,8 @@
  */
 
 import { ApprovalCard } from "@/components/blocks/ApprovalCard";
+import { CollapsibleCardBody } from "@/components/blocks/CollapsibleCardBody";
+import { interfaceText } from "@/lib/interfaceText";
 import {
   parseNativePermissionDelivery,
   type NativePermissionDelivery,
@@ -303,11 +305,33 @@ export function ApprovePage() {
             )}
           </AlertTitle>
           <AlertDescription className="flex flex-col gap-2">
-            <ElicitationMessage message={state.data.message ?? ""} />
-            {state.data.content_preview && (
-              <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words">
-                {formatPreview(state.data.content_preview)}
-              </pre>
+            {((state.data.message ?? "").trim().length > 0 ||
+              Boolean(state.data.content_preview)) && (
+              <CollapsibleCardBody
+                data-testid="approval-card-body"
+                size="tall"
+                dialogTitle={interfaceText("cardBodyApprovalTitle")}
+                copyText={[
+                  state.data.message ?? "",
+                  state.data.content_preview ? formatPreview(state.data.content_preview) : "",
+                ]
+                  .filter((part) => part.trim().length > 0)
+                  .join("\n\n")}
+              >
+                <div className="flex flex-col gap-2">
+                  {(state.data.message ?? "").trim().length > 0 && (
+                    <ElicitationMessage
+                      message={state.data.message ?? ""}
+                      className="whitespace-pre-line"
+                    />
+                  )}
+                  {state.data.content_preview && (
+                    <pre className="max-h-64 max-w-full min-w-0 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words wrap-anywhere">
+                      {formatPreview(state.data.content_preview)}
+                    </pre>
+                  )}
+                </div>
+              </CollapsibleCardBody>
             )}
             <div className="flex flex-wrap gap-2 pt-1">
               <Button size="sm" onClick={() => void submit("accept")} componentId="approve.approve">

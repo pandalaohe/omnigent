@@ -555,3 +555,82 @@ it.each([false, true])(
     }
   },
 );
+
+describe("ApprovePage scroll body capping", () => {
+  const longText = Array.from(
+    { length: 20 },
+    (_, i) => `step_${String(i + 1).padStart(2, "0")}=echo synthetic-${i + 1}`,
+  ).join("\n");
+
+  it("caps long fallback approval bodies at 10lh, expands and closes, and keeps Approve/Reject usable", async () => {
+    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
+      jsonResponse({
+        status: "pending",
+        policy_name: "policy_check",
+        phase: "pre_tool_use",
+        message: `Run deployment script?\n${longText}`,
+        content_preview: longText,
+      }),
+    );
+    renderPage("sess_1", "eli_long_fallback");
+    const body = await screen.findByTestId("approval-card-body");
+    expect(body).toHaveAttribute("data-card-body-capped", "true");
+    expect(body.querySelector('[data-testid="card-body-scroller"]')).toHaveClass("max-h-[10lh]");
+    expect(body.contains(screen.getByRole("button", { name: "Approve" }))).toBe(false);
+    fireEvent.click(screen.getByTestId("card-body-expand"));
+    const dialog = screen.getByTestId("card-body-dialog");
+    expect(dialog).toBeVisible();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByTestId("card-body-dialog")).toBeNull();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Reject" })).toBeEnabled();
+  });
+
+  it("caps long AG ACP C4 blind requests rendered through ApprovalCard", async () => {
+    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
+      jsonResponse({
+        status: "pending",
+        policy_name: "acp_permission",
+        phase: "acp_permission",
+        message: `AG ACP wants to use **ssh deploy@build-host.example.internal 'bash -s'\n${longText}`,
+        approval_class: { code: "C4", key: "secrets", hard_locked_no_auto: true },
+        approval_blind: true,
+        approval_advice: { source: "blind", status: "blind" },
+      }),
+    );
+    renderPage("sess_1", "eli_long_acp");
+    const body = await screen.findByTestId("approval-card-body");
+    expect(body).toHaveAttribute("data-card-body-capped", "true");
+    expect(screen.getByTestId("approval-card-blind-banner")).toBeVisible();
+    expect(screen.queryByTestId("approval-card-advice")).toBeNull();
+    expect(body.contains(screen.getByRole("button", { name: "Approve" }))).toBe(false);
+  });
+
+  it("leaves short fallback requests uncapped and omits body wrapper when empty", async () => {
+    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
+      jsonResponse({
+        status: "pending",
+        policy_name: "policy_check",
+        phase: "pre_tool_use",
+        message: "Approve short read?",
+      }),
+    );
+    const view = renderPage("sess_1", "eli_short");
+    const body = await screen.findByTestId("approval-card-body");
+    expect(body).toHaveAttribute("data-card-body-capped", "false");
+    expect(screen.queryByTestId("card-body-expand")).toBeNull();
+    view.unmount();
+
+    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
+      jsonResponse({
+        status: "pending",
+        policy_name: "policy_check",
+        phase: "pre_tool_use",
+        message: "",
+      }),
+    );
+    renderPage("sess_1", "eli_empty");
+    expect(await screen.findByRole("button", { name: "Approve" })).toBeEnabled();
+    expect(screen.queryByTestId("approval-card-body")).toBeNull();
+  });
+});

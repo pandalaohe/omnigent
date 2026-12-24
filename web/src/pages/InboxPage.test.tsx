@@ -455,6 +455,74 @@ describe("InboxPage approval items", () => {
     expect(screen.getByText("Parent recommends: reject")).toBeVisible();
     expect(screen.getByRole("button", { name: "Approve" })).toBeVisible();
   });
+
+  it("caps long expanded AG ACP C4 blind requests in Inbox while hiding collapsed rows until opened", async () => {
+    const longBody = Array.from(
+      { length: 22 },
+      (_, i) => `step_${String(i + 1).padStart(2, "0")}=echo synthetic-inbox-${i + 1}`,
+    ).join("\n");
+    const first = conversation({ id: "child-1", title: "Worker One", updated_at: 200 });
+    const second = conversation({ id: "child-2", title: "Worker Two", updated_at: 100 });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([first, second]),
+    );
+    vi.mocked(sessionsApi.getSession).mockImplementation(async (sid: string) => {
+      if (sid === "child-1") {
+        return {
+          pendingElicitations: [
+            rawElicitation(
+              "acp-1",
+              `AG ACP wants to use **ssh deploy@build-host.example.internal\n${longBody}`,
+              {
+                phase: "acp_permission",
+                policy_name: "acp_permission",
+                approval_class: { code: "C4", key: "secrets", hard_locked_no_auto: true },
+                approval_blind: true,
+                approval_advice: { source: "blind", status: "blind" },
+                target_session_id: "child-1",
+                triage: {
+                  offer_id: "offer-inbox",
+                  root_session_id: "parent",
+                  mode: "answer",
+                  state: "passed",
+                  note: "Synthetic forwarded note",
+                  recommend: "approve",
+                },
+              },
+            ),
+          ],
+        } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>;
+      }
+      return {
+        pendingElicitations: [rawElicitation("acp-2", `Second long body\n${longBody}`)],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>;
+    });
+
+    renderPage();
+    const firstBody = await screen.findByTestId("approval-card-body");
+    expect(firstBody).toHaveAttribute("data-card-body-capped", "true");
+    expect(within(firstBody).getByTestId("card-body-scroller")).toHaveClass("max-h-[10lh]");
+    expect(screen.getByTestId("approval-card-blind-banner")).toBeVisible();
+    expect(screen.getByText("Parent recommends: approve")).toBeVisible();
+    expect(firstBody.contains(screen.getByRole("button", { name: "Approve" }))).toBe(false);
+
+    const items = screen.getAllByTestId("inbox-item");
+    expect(items).toHaveLength(2);
+    expect(items[0]).toHaveAttribute("data-expanded", "true");
+    expect(items[1]).toHaveAttribute("data-expanded", "false");
+    expect(within(items[1]!).queryByTestId("approval-card-body")).toBeNull();
+
+    fireEvent.click(within(firstBody).getByTestId("card-body-expand"));
+    const dialog = screen.getByTestId("card-body-dialog");
+    expect(dialog).toBeVisible();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByTestId("card-body-dialog")).toBeNull();
+
+    fireEvent.click(within(items[0]!).getByRole("button", { name: "Approve" }));
+    await waitFor(() =>
+      expect(sessionsApi.approve).toHaveBeenCalledWith("child-1", "acp-1", { action: "accept" }),
+    );
+  });
   it("renders an approval card for a session with a pending prompt", async () => {
     // WHY: a row with a pending count fetches its snapshot, whose parsed
     // elicitation becomes a card; the first card is expanded by default.

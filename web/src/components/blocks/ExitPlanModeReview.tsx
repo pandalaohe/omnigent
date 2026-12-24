@@ -24,6 +24,8 @@ import { useState } from "react";
 import { KeyboardShortcutTooltip } from "@/components/KeyboardShortcut";
 import { Button } from "@/components/ui/button";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
+import { CollapsibleCardBody } from "./CollapsibleCardBody";
+import { interfaceText } from "@/lib/interfaceText";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 import { MOBILE_CHOICE_CLASS, MOBILE_CHOICE_LIST_CLASS } from "./mobileChoiceClasses";
@@ -75,7 +77,13 @@ export function ExitPlanModeReview({
           the whole plan out). The short lead-in caption above stays muted
           for hierarchy, matching the Codex command card. */}
       <div className="min-w-0 max-w-full text-ui text-foreground">
-        <FilePathAwareMessageResponse>{plan}</FilePathAwareMessageResponse>
+        <CollapsibleCardBody
+          size="tall"
+          dialogTitle={interfaceText("cardBodyPlanTitle")}
+          copyText={plan}
+        >
+          <FilePathAwareMessageResponse>{plan}</FilePathAwareMessageResponse>
+        </CollapsibleCardBody>
       </div>
       {rejecting ? (
         <div className="flex flex-col gap-2 pt-1" data-testid="exit-plan-mode-feedback">

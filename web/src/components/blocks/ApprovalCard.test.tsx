@@ -4036,3 +4036,357 @@ describe("ApprovalCard — 26PRM-024 class, expiry, blind, and unified advice", 
     }
   });
 });
+
+describe("ApprovalCard — unified 10-line scroll body and hidden/short states", () => {
+  const longSyntheticScript = Array.from(
+    { length: 24 },
+    (_, i) => `step_${String(i + 1).padStart(2, "0")}=$(printf 'artifact-%02d' ${i + 1})`,
+  ).join("\n");
+
+  it("caps long pending AG ACP C4 blind requests at 10lh, preserves blind notice and options outside scroll, and closes expand dialog without declining", () => {
+    const onSubmit = vi.fn();
+    render(
+      <ApprovalCard
+        inChat
+        elicitationId="acp-c4-blind"
+        message={`AG ACP wants to use **ssh deploy@build-host.example.internal 'bash -s' <<'DEPLOY_EOF'\n${longSyntheticScript}\nDEPLOY_EOF`}
+        phase="acp_permission"
+        policyName="acp_permission"
+        contentPreview=""
+        requestedSchema={{
+          type: "object",
+          properties: {
+            answer: {
+              type: "string",
+              enum: ["Allow once", "Allow always", "Reject once"],
+            },
+          },
+        }}
+        status="pending"
+        response={null}
+        approvalClass={{ code: "C4", key: "secrets", hardLockedNoAuto: true }}
+        approvalExpiry={{ windowLabel: "1h", timeoutAction: "deny" }}
+        approvalAdvice={{ source: "blind", status: "blind" }}
+        approvalBlind
+        onSubmit={onSubmit}
+      />,
+    );
+
+    expect(screen.getByTestId("approval-card-class-badge")).toHaveTextContent("C4 · Secrets");
+    expect(screen.getByTestId("approval-card-blind-banner")).toBeVisible();
+    expect(screen.queryByTestId("approval-card-advice")).toBeNull();
+
+    const body = screen.getByTestId("approval-card-body");
+    expect(body).toHaveAttribute("data-card-body-capped", "true");
+    const scroller = within(body).getByTestId("card-body-scroller");
+    expect(scroller).toHaveClass("max-h-[10lh]");
+
+    const options = screen.getByTestId("approval-card-options");
+    expect(body.contains(options)).toBe(false);
+    expect(within(options).getByRole("button", { name: "Allow once" })).toBeVisible();
+    expect(within(options).getByRole("button", { name: "Reject once" })).toBeVisible();
+
+    fireEvent.click(within(body).getByTestId("card-body-expand"));
+    const dialog = screen.getByTestId("card-body-dialog");
+    expect(dialog).toBeVisible();
+    expect(dialog).toHaveAttribute("data-escape-owner", "");
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByTestId("card-body-dialog")).toBeNull();
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    fireEvent.click(within(options).getByRole("button", { name: "Allow once" }));
+    expect(onSubmit).toHaveBeenCalledWith("acp-c4-blind", "accept", { answer: "Allow once" });
+  });
+
+  it("keeps C4-redacted badge and recommendation outside scroll on AG ACP redacted advice cards", () => {
+    render(
+      <ApprovalCard
+        elicitationId="acp-c4-redacted"
+        message={`AG ACP wants to use **bash -c '\n${longSyntheticScript}\n'`}
+        phase="acp_permission"
+        policyName="acp_permission"
+        contentPreview=""
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        approvalClass={{ code: "C4", key: "secrets", hardLockedNoAuto: true }}
+        approvalAdvice={{
+          source: "model",
+          status: "ready",
+          recommendation: "decline",
+          explanation: "Synthetic redacted advice rationale.",
+          c4Redacted: true,
+        }}
+      />,
+    );
+
+    const body = screen.getByTestId("approval-card-body");
+    expect(within(body).getByTestId("card-body-scroller")).toHaveClass("max-h-[10lh]");
+    const advice = screen.getByTestId("approval-card-advice");
+    expect(body.contains(advice)).toBe(false);
+    expect(advice).toHaveTextContent("Based on redacted content");
+    expect(advice).toHaveTextContent("Recommends: Reject");
+  });
+
+  it("uses 10lh scroll for forwarded+mirrored, Claude remember, AG native, and Codex command approvals while compact-capping notes", () => {
+    const longNote = Array.from({ length: 8 }, (_, i) => `Parent note line ${i + 1}`).join("\n");
+    const longCommand = Array.from({ length: 18 }, (_, i) => `echo check-${i + 1}`).join("\n");
+
+    const { rerender } = render(
+      <ApprovalCard
+        elicitationId="fwd-mirrored"
+        message={`Claude wants to use **Bash**\n${longSyntheticScript}`}
+        phase="pre_tool_use"
+        policyName="claude_native_permission"
+        contentPreview=""
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        triage={{
+          offerId: "offer-1",
+          rootSessionId: "parent-1",
+          mode: "answer",
+          state: "passed",
+          note: longNote,
+          recommend: "approve",
+        }}
+        targetSessionId="child-worker-1"
+        source={{
+          sessionId: "child-worker-1",
+          label: "child-worker-1",
+          agent: "claude",
+          cwd: "/opt/work/omnigent/fork/example",
+        }}
+        rememberScope={{ tool: "mcp__example_long_tool_name_for_verification" }}
+      />,
+    );
+
+    const body = screen.getByTestId("approval-card-body");
+    expect(body).toHaveAttribute("data-card-body-capped", "true");
+    expect(within(body).getByTestId("card-body-scroller")).toHaveClass("max-h-[10lh]");
+    expect(body.contains(screen.getByTestId("approval-card-source"))).toBe(false);
+    expect(body.contains(screen.getByText("Parent recommends: approve"))).toBe(false);
+    expect(body.contains(screen.getByTestId("approval-card-remember"))).toBe(false);
+    const scrollers = screen.getAllByTestId("card-body-scroller");
+    expect(scrollers.some((el) => el.className.includes("max-h-[3.5rem]"))).toBe(true);
+
+    rerender(
+      <ApprovalCard
+        elicitationId="agy-native-long"
+        message={`Antigravity wants to run command\n${longSyntheticScript}`}
+        phase="agy_permission"
+        policyName="agy_native_permission"
+        contentPreview=""
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        agyPermission={{
+          actionDescription: "Run synthetic build verification script.",
+          alwaysAllowPattern: "bash /opt/work/omnigent/fork/example/scripts/verify-all.sh",
+        }}
+      />,
+    );
+    const agyBody = screen.getByTestId("approval-card-body");
+    expect(within(agyBody).getByTestId("card-body-scroller")).toHaveClass("max-h-[10lh]");
+    expect(agyBody.contains(screen.getByTestId("approval-card-agy-always-allow"))).toBe(false);
+
+    rerender(
+      <ApprovalCard
+        elicitationId="codex-cmd-long"
+        message="Codex command"
+        phase="codex_command_approval"
+        policyName="codex_command_approval"
+        contentPreview=""
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        codexCommand={{
+          command: longCommand,
+          cwd: "/opt/work/omnigent/fork/example",
+          reason: "Run synthetic verification command",
+          execPolicyAmendment: null,
+        }}
+      />,
+    );
+    const codexBody = screen.getByTestId("approval-card-body");
+    expect(within(codexBody).getByTestId("card-body-scroller")).toHaveClass("max-h-[10lh]");
+    expect(codexBody.contains(screen.getByTestId("codex-command-actions"))).toBe(false);
+  });
+
+  it("leaves short requests uncapped, hides body cleanly when empty or offered, and compact-caps responded cards", () => {
+    const { rerender } = render(
+      <ApprovalCard
+        elicitationId="short-1"
+        message="Approve quick read?"
+        phase="pre_tool_use"
+        policyName="permission"
+        contentPreview=""
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+      />,
+    );
+    const shortBody = screen.getByTestId("approval-card-body");
+    expect(shortBody).toHaveAttribute("data-card-body-capped", "false");
+    expect(within(shortBody).queryByTestId("card-body-expand")).toBeNull();
+
+    // Empty body omits scroll wrapper while preserving decision controls.
+    rerender(
+      <ApprovalCard
+        elicitationId="empty-1"
+        message="   "
+        phase="pre_tool_use"
+        policyName="permission"
+        contentPreview=""
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+      />,
+    );
+    expect(screen.queryByTestId("approval-card-body")).toBeNull();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Reject" })).toBeEnabled();
+
+    // Offered card hides details until toggled open.
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <ApprovalCard
+          elicitationId="offered-1"
+          message={longSyntheticScript}
+          phase="acp_permission"
+          policyName="acp_permission"
+          contentPreview=""
+          requestedSchema={{}}
+          status="pending"
+          response={null}
+          triage={{
+            offerId: "offer-2",
+            rootSessionId: "parent-1",
+            mode: "answer",
+            state: "offered",
+          }}
+        />
+      </QueryClientProvider>,
+    );
+    const details = screen.getByTestId("approval-offer");
+    expect(details).not.toHaveAttribute("open");
+    details.setAttribute("open", "");
+    expect(within(details).getByTestId("approval-card-body")).toHaveAttribute(
+      "data-card-body-capped",
+      "true",
+    );
+
+    // Responded card compact-caps long message and answerer reason.
+    rerender(
+      <ApprovalCard
+        elicitationId="resp-1"
+        message={longSyntheticScript}
+        phase="pre_tool_use"
+        policyName="permission"
+        contentPreview=""
+        requestedSchema={{}}
+        status="responded"
+        response={{
+          action: "accept",
+          answeredBy: {
+            sessionId: "parent-1",
+            title: "Parent review",
+            reason: Array.from({ length: 8 }, (_, i) => `Reason line ${i + 1}`).join("\n"),
+          },
+        }}
+      />,
+    );
+    const scrollers = screen.getAllByTestId("card-body-scroller");
+    expect(scrollers.length).toBeGreaterThanOrEqual(2);
+    expect(scrollers.every((el) => el.className.includes("max-h-[3.5rem]"))).toBe(true);
+  });
+
+  it("compact-caps long responded answers with secret redaction on copy, long plan feedback, and tall ExitPlanModeReview", async () => {
+    const clipboardMod = await import("@/lib/clipboard");
+    const copySpy = vi.spyOn(clipboardMod, "copyText").mockResolvedValue(undefined);
+    const longFeedback = Array.from({ length: 8 }, (_, i) => `Feedback line ${i + 1}`).join("\n");
+    const longAnswer = Array.from({ length: 8 }, (_, i) => `Answer line ${i + 1}`).join("\n");
+    const longPlan = Array.from({ length: 16 }, (_, i) => `- Plan step ${i + 1}`).join("\n");
+
+    try {
+      const { rerender } = render(
+        <ApprovalCard
+          elicitationId="resp-answers"
+          message="Claude has questions"
+          phase="pre_tool_use"
+          policyName="claude_native_permission"
+          contentPreview=""
+          requestedSchema={{}}
+          askUserQuestion={{
+            questions: [
+              { question: "API key?", isSecret: true, options: [] },
+              { question: "Notes?", options: [] },
+            ],
+          }}
+          status="responded"
+          response={{
+            action: "accept",
+            content: { "API key?": "synthetic-secret-value", "Notes?": longAnswer },
+            _meta: { answerFallback: true },
+          }}
+        />,
+      );
+
+      const fallback = screen.getByTestId("answered-card-fallback");
+      const fallbackScroller = fallback.closest('[data-testid="card-body-scroller"]');
+      expect(fallbackScroller).toHaveClass("max-h-[3.5rem]");
+      fireEvent.click(screen.getByTestId("card-body-expand"));
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("card-body-dialog-copy"));
+      });
+      expect(copySpy).toHaveBeenCalledTimes(1);
+      const copied = copySpy.mock.calls[0]![0];
+      expect(copied).toContain("[redacted]");
+      expect(copied).not.toContain("synthetic-secret-value");
+      expect(copied).toContain("Answer line 8");
+      fireEvent.click(screen.getByTestId("card-body-dialog-close"));
+
+      rerender(
+        <ApprovalCard
+          elicitationId="resp-plan"
+          message="ExitPlanMode"
+          phase="pre_tool_use"
+          policyName="claude_native_permission"
+          contentPreview=""
+          requestedSchema={{}}
+          exitPlanMode={{ plan: longPlan }}
+          status="responded"
+          response={{ action: "decline", content: { feedback: longFeedback } }}
+        />,
+      );
+      const feedbackEl = screen.getByTestId("plan-rejection-feedback");
+      expect(feedbackEl.closest('[data-testid="card-body-scroller"]')).toHaveClass(
+        "max-h-[3.5rem]",
+      );
+
+      rerender(
+        <ApprovalCard
+          elicitationId="pending-plan"
+          message="ExitPlanMode"
+          phase="pre_tool_use"
+          policyName="claude_native_permission"
+          contentPreview=""
+          requestedSchema={{}}
+          exitPlanMode={{ plan: longPlan }}
+          status="pending"
+          response={null}
+        />,
+      );
+      const planReview = screen.getByTestId("exit-plan-mode-review");
+      const planScroller = within(planReview).getByTestId("card-body-scroller");
+      expect(planScroller).toHaveClass("max-h-[10lh]");
+      expect(within(planReview).getByTestId("card-body-expand")).toBeVisible();
+      expect(
+        planScroller.contains(within(planReview).getByRole("button", { name: /Yes, manually/i })),
+      ).toBe(false);
+    } finally {
+      copySpy.mockRestore();
+    }
+  });
+});

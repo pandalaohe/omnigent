@@ -58,6 +58,8 @@ import {
   subagentScopeLabel,
 } from "@/lib/routingDecision";
 import { cn } from "@/lib/utils";
+import { interfaceText } from "@/lib/interfaceText";
+import { CollapsibleCardBody } from "./CollapsibleCardBody";
 import { TOOL_SURFACE_WIDTH_CLASS } from "./toolSurface";
 
 interface ErrorBannerProps {
@@ -1061,7 +1063,11 @@ export function PolicyDeniedBanner({ reason, phase }: PolicyDeniedBannerProps) {
     <Alert data-policy-notice="denied">
       <ShieldXIcon />
       <AlertTitle>Blocked by policy{phase ? ` · ${phase}` : ""}</AlertTitle>
-      <AlertDescription>{reason}</AlertDescription>
+      <AlertDescription>
+        <CollapsibleCardBody dialogTitle={interfaceText("cardBodyPolicyTitle")} copyText={reason}>
+          {reason}
+        </CollapsibleCardBody>
+      </AlertDescription>
     </Alert>
   );
 }

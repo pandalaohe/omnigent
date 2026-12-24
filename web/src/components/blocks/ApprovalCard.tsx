@@ -124,6 +124,7 @@ import {
   useScopedConversationId,
 } from "@/components/chat/conversationScope";
 import { AskUserQuestionForm, type AskUserQuestionAnswers } from "./AskUserQuestionForm";
+import { CollapsibleCardBody } from "./CollapsibleCardBody";
 import { ElicitationMessage } from "./ElicitationMessage";
 import { MOBILE_CHOICE_CLASS, MOBILE_CHOICE_LIST_CLASS } from "./mobileChoiceClasses";
 import {
@@ -609,6 +610,13 @@ function sdkAgentNameForPolicyName(policyName: string): string | undefined {
   return BRAIN_HARNESS_LABELS[harness];
 }
 
+function joinCardCopyParts(...parts: (string | null | undefined)[]): string {
+  return parts
+    .map((part) => (part ?? "").trim())
+    .filter((part) => part.length > 0)
+    .join("\n\n");
+}
+
 function ParentApprovalName({ sessionId }: { sessionId: string }) {
   const { session } = useSession(sessionId);
   return <span className="[overflow-wrap:anywhere]">{session?.title || "The parent session"}</span>;
@@ -1089,7 +1097,7 @@ export function ApprovalCard({
           size="sm"
           variant="outline"
           className={cn(
-            "max-w-full whitespace-normal wrap-anywhere text-left",
+            "h-auto min-h-8 py-1.5 max-w-full whitespace-normal wrap-anywhere text-left",
             MOBILE_CHOICE_CLASS,
           )}
           onClick={submitRemember}
@@ -1097,7 +1105,7 @@ export function ApprovalCard({
           data-testid="approval-card-remember"
           componentId="approval.approve_remember"
         >
-          <CheckIcon className="mr-1 size-3.5" />
+          <CheckIcon className="mr-1 size-3.5 shrink-0" />
           Approve &amp; don't ask again for {rememberTarget}
         </Button>
       )}
@@ -1169,6 +1177,39 @@ export function ApprovalCard({
   );
 
   const requesterLine = requester ? <SubagentRequesterLine {...requester} /> : null;
+  const approvalDialogTitle = interfaceText("cardBodyApprovalTitle");
+  const terminalAccessCopy = terminalAccess
+    ? [
+        `Host: ${terminalAccess.hostId}`,
+        `Terminal: ${terminalAccess.terminalId}`,
+        `Instance: ${terminalAccess.instanceId}`,
+        `Owner: ${terminalAccess.owner}`,
+        terminalAccess.tier
+          ? `Requested access: ${terminalAccess.tier === "read" ? "Read" : "Read & write"}`
+          : null,
+      ]
+        .filter((line): line is string => Boolean(line))
+        .join("\n")
+    : null;
+  const pendingRequestCopy = joinCardCopyParts(
+    message,
+    terminalAccessCopy,
+    agyPermission?.actionDescription,
+    agyPermission?.alwaysAllowPattern
+      ? "Always allow saves a rule for this Omnigent session. New sessions have separate rules."
+      : null,
+    formattedPreview,
+    fileEdit ? JSON.stringify(fileEdit.toolInput, null, 2) : null,
+    hasPermissionDirectories ? permissionDirectories?.join("\n") : null,
+  );
+  const hasPendingRequestBody =
+    Boolean(message.trim()) ||
+    Boolean(terminalAccess) ||
+    Boolean(agyPermission?.actionDescription) ||
+    Boolean(agyPermission?.alwaysAllowPattern) ||
+    Boolean(formattedPreview) ||
+    Boolean(fileEditDiff && fileEdit) ||
+    Boolean(directoryScope);
 
   if (status === "pending" && nativeDelivery && nativeDelivery.state !== "ready") {
     const unconfirmed = nativeDelivery.state === "unconfirmed";
@@ -1191,13 +1232,26 @@ export function ApprovalCard({
               ? "Kiro hasn't confirmed your decision. The previous attempt may still be pending."
               : "This request stays pending until Kiro confirms your decision."}
           </span>
-          {formattedPreview && (
-            <pre className="max-h-64 max-w-full min-w-0 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words wrap-anywhere">
-              {formattedPreview}
-            </pre>
-          )}
-          {fileEditDiff && fileEdit && (
-            <FileEditApproval diff={fileEditDiff} toolInput={fileEdit.toolInput} />
+          {(formattedPreview || (fileEditDiff && fileEdit)) && (
+            <CollapsibleCardBody
+              size="compact"
+              dialogTitle={approvalDialogTitle}
+              copyText={joinCardCopyParts(
+                formattedPreview,
+                fileEdit ? JSON.stringify(fileEdit.toolInput, null, 2) : null,
+              )}
+            >
+              <div className="flex flex-col gap-2">
+                {formattedPreview && (
+                  <pre className="max-h-64 max-w-full min-w-0 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words wrap-anywhere">
+                    {formattedPreview}
+                  </pre>
+                )}
+                {fileEditDiff && fileEdit && (
+                  <FileEditApproval diff={fileEditDiff} toolInput={fileEdit.toolInput} />
+                )}
+              </div>
+            </CollapsibleCardBody>
           )}
           {unconfirmed && nativeDelivery.action && (
             <div className="flex flex-wrap gap-2">
@@ -1368,7 +1422,13 @@ export function ApprovalCard({
           )}
         </AlertTitle>
         {answerer?.reason && (
-          <p className="break-words whitespace-pre-wrap text-sm">{answerer.reason}</p>
+          <CollapsibleCardBody
+            size="compact"
+            dialogTitle={interfaceText("cardBodyParentNoteTitle")}
+            copyText={answerer.reason}
+          >
+            <p className="break-words whitespace-pre-wrap text-sm">{answerer.reason}</p>
+          </CollapsibleCardBody>
         )}
         {hasBody && (
           <AlertDescription className="flex flex-col gap-1 text-sm">
@@ -1376,65 +1436,113 @@ export function ApprovalCard({
               <ElicitationSourceLine source={source} ancestorSessionId={sourceAncestorId} />
             )}
             {requesterLine}
-            {isCodexCommandApproval ? (
-              <>
-                {codexCommand.reason && <span>{codexCommand.reason}</span>}
-                <pre className="max-h-64 max-w-full min-w-0 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap wrap-anywhere">
-                  {codexCommand.command}
-                </pre>
-                {codexCommand.cwd && (
-                  <span className="min-w-0 wrap-anywhere">
-                    <span className="text-muted-foreground">cwd: </span>
-                    <code className="rounded bg-muted px-1 py-0.5 font-mono text-sm wrap-anywhere">
-                      {codexCommand.cwd}
-                    </code>
-                  </span>
-                )}
-                {acceptedWithExecPolicy && execPolicyPrefix && (
-                  <span>
-                    Remembered command prefix:{" "}
-                    <code className="inline-block max-h-64 overflow-y-auto break-all rounded bg-muted px-1 align-top font-mono text-sm">
-                      {execPolicyPrefix}
-                    </code>
-                  </span>
-                )}
-              </>
-            ) : showGatingMessage ? (
-              <>
-                <ElicitationMessage message={message} className="whitespace-pre-line" />
-                {agyPermission?.actionDescription && (
-                  <span
-                    className="text-sm text-muted-foreground"
-                    data-testid="agy-action-description"
-                  >
-                    {agyPermission.actionDescription}
-                  </span>
-                )}
-              </>
-            ) : null}
-            {acceptedDirectories && directoryScope}
-            {showAnswerFallback && submittedAnswers && (
-              <div className="space-y-2" data-testid="answered-card-fallback">
-                {Object.entries(submittedAnswers).map(([question, raw]) => (
-                  <div key={question} className="min-w-0">
-                    <p className="break-words whitespace-pre-wrap text-muted-foreground">
-                      {question}
-                    </p>
-                    <p className="break-words whitespace-pre-wrap text-foreground">
-                      {secretQuestions.has(question) ? (
-                        "[redacted]"
-                      ) : (
-                        <SubmittedAnswer answer={raw} />
+            {(isCodexCommandApproval || showGatingMessage || acceptedDirectories) && (
+              <CollapsibleCardBody
+                size="compact"
+                dialogTitle={approvalDialogTitle}
+                copyText={
+                  isCodexCommandApproval
+                    ? joinCardCopyParts(
+                        codexCommand.reason,
+                        codexCommand.command,
+                        codexCommand.cwd ? `cwd: ${codexCommand.cwd}` : null,
+                        acceptedWithExecPolicy && execPolicyPrefix
+                          ? `Remembered command prefix: ${execPolicyPrefix}`
+                          : null,
+                      )
+                    : joinCardCopyParts(
+                        showGatingMessage ? message : null,
+                        showGatingMessage ? agyPermission?.actionDescription : null,
+                        acceptedDirectories && permissionDirectories?.length
+                          ? permissionDirectories.join("\n")
+                          : null,
+                      )
+                }
+              >
+                <div className="flex flex-col gap-1">
+                  {isCodexCommandApproval ? (
+                    <>
+                      {codexCommand.reason && <span>{codexCommand.reason}</span>}
+                      <pre className="max-h-64 max-w-full min-w-0 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap wrap-anywhere">
+                        {codexCommand.command}
+                      </pre>
+                      {codexCommand.cwd && (
+                        <span className="min-w-0 wrap-anywhere">
+                          <span className="text-muted-foreground">cwd: </span>
+                          <code className="rounded bg-muted px-1 py-0.5 font-mono text-sm wrap-anywhere">
+                            {codexCommand.cwd}
+                          </code>
+                        </span>
                       )}
-                    </p>
-                  </div>
-                ))}
-              </div>
+                      {acceptedWithExecPolicy && execPolicyPrefix && (
+                        <span>
+                          Remembered command prefix:{" "}
+                          <code className="inline-block max-h-64 overflow-y-auto break-all rounded bg-muted px-1 align-top font-mono text-sm">
+                            {execPolicyPrefix}
+                          </code>
+                        </span>
+                      )}
+                    </>
+                  ) : showGatingMessage ? (
+                    <>
+                      <ElicitationMessage message={message} className="whitespace-pre-line" />
+                      {agyPermission?.actionDescription && (
+                        <span
+                          className="text-sm text-muted-foreground"
+                          data-testid="agy-action-description"
+                        >
+                          {agyPermission.actionDescription}
+                        </span>
+                      )}
+                    </>
+                  ) : null}
+                  {acceptedDirectories && directoryScope}
+                </div>
+              </CollapsibleCardBody>
+            )}
+            {showAnswerFallback && submittedAnswers && (
+              <CollapsibleCardBody
+                size="compact"
+                dialogTitle={approvalDialogTitle}
+                copyText={Object.entries(submittedAnswers)
+                  .map(([question, raw]) => {
+                    const answerText = secretQuestions.has(question)
+                      ? "[redacted]"
+                      : Array.isArray(raw)
+                        ? raw.map(String).join(", ")
+                        : String(raw);
+                    return `${question}\n${answerText}`;
+                  })
+                  .join("\n\n")}
+              >
+                <div className="space-y-2" data-testid="answered-card-fallback">
+                  {Object.entries(submittedAnswers).map(([question, raw]) => (
+                    <div key={question} className="min-w-0">
+                      <p className="break-words whitespace-pre-wrap text-muted-foreground">
+                        {question}
+                      </p>
+                      <p className="break-words whitespace-pre-wrap text-foreground">
+                        {secretQuestions.has(question) ? (
+                          "[redacted]"
+                        ) : (
+                          <SubmittedAnswer answer={raw} />
+                        )}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </CollapsibleCardBody>
             )}
             {planRejectionFeedback !== null && (
-              <span className="italic" data-testid="plan-rejection-feedback">
-                “{planRejectionFeedback}”
-              </span>
+              <CollapsibleCardBody
+                size="compact"
+                dialogTitle={interfaceText("cardBodyPlanTitle")}
+                copyText={planRejectionFeedback}
+              >
+                <span className="italic" data-testid="plan-rejection-feedback">
+                  “{planRejectionFeedback}”
+                </span>
+              </CollapsibleCardBody>
             )}
             {promptExpired && (
               <span className="text-muted-foreground" data-testid="prompt-expired-hint">
@@ -1571,7 +1679,15 @@ export function ApprovalCard({
       {triage?.state === "passed" && (
         <div className="space-y-1 text-sm" role="note">
           <p className="font-medium">Parent session passed this to you</p>
-          {triage.note && <p className="break-words whitespace-pre-wrap">{triage.note}</p>}
+          {triage.note && (
+            <CollapsibleCardBody
+              size="compact"
+              dialogTitle={interfaceText("cardBodyParentNoteTitle")}
+              copyText={triage.note}
+            >
+              <p className="break-words whitespace-pre-wrap">{triage.note}</p>
+            </CollapsibleCardBody>
+          )}
           <div className="flex flex-wrap items-center gap-1.5">
             {triage.recommend && (
               <span className="inline-flex rounded bg-muted px-2 py-1 text-xs font-medium">
@@ -1657,12 +1773,18 @@ export function ApprovalCard({
         <div
           data-testid="approval-card-reviewer-reason"
           role="note"
-          className="rounded-md bg-muted/60 px-2.5 py-1.5 text-sm text-foreground"
+          className="flex flex-col gap-1 rounded-md bg-muted/60 px-2.5 py-1.5 text-sm text-foreground"
         >
           <span className="font-medium text-muted-foreground">
             {interfaceText("reviewerCardNoteLabel")}{" "}
           </span>
-          <span className="break-words whitespace-pre-wrap">{reviewerReason}</span>
+          <CollapsibleCardBody
+            size="compact"
+            dialogTitle={interfaceText("cardBodyReviewerNoteTitle")}
+            copyText={reviewerReason}
+          >
+            <span className="break-words whitespace-pre-wrap">{reviewerReason}</span>
+          </CollapsibleCardBody>
         </div>
       )}
       <AlertTitle className="flex min-w-0 flex-wrap items-center gap-2 gap-y-0.5 text-ui [&>svg]:shrink-0">
@@ -1747,65 +1869,97 @@ export function ApprovalCard({
           />
         ) : isCodexCommandApproval ? (
           <>
-            <span>Codex wants to run this command.</span>
-            {codexCommand.reason && <span className="text-foreground">{codexCommand.reason}</span>}
-            <pre className="max-h-64 max-w-full min-w-0 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap wrap-anywhere">
-              {codexCommand.command}
-            </pre>
-            {codexCommand.cwd && (
-              <span className="min-w-0 text-sm wrap-anywhere">
-                cwd:{" "}
-                <code className="rounded bg-muted px-1 py-0.5 font-mono wrap-anywhere">
-                  {codexCommand.cwd}
-                </code>
-              </span>
-            )}
+            <CollapsibleCardBody
+              data-testid="approval-card-body"
+              size="tall"
+              dialogTitle={approvalDialogTitle}
+              copyText={joinCardCopyParts(
+                "Codex wants to run this command.",
+                codexCommand.reason,
+                codexCommand.command,
+                codexCommand.cwd ? `cwd: ${codexCommand.cwd}` : null,
+              )}
+            >
+              <div className="flex flex-col gap-2">
+                <span>Codex wants to run this command.</span>
+                {codexCommand.reason && (
+                  <span className="text-foreground">{codexCommand.reason}</span>
+                )}
+                <pre className="max-h-64 max-w-full min-w-0 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap wrap-anywhere">
+                  {codexCommand.command}
+                </pre>
+                {codexCommand.cwd && (
+                  <span className="min-w-0 text-sm wrap-anywhere">
+                    cwd:{" "}
+                    <code className="rounded bg-muted px-1 py-0.5 font-mono wrap-anywhere">
+                      {codexCommand.cwd}
+                    </code>
+                  </span>
+                )}
+              </div>
+            </CollapsibleCardBody>
             {codexCommandButtons}
           </>
         ) : (
           <>
-            <ElicitationMessage message={message} className="whitespace-pre-line" />
-            {terminalAccess && (
-              <dl
-                className="grid min-w-0 max-w-full grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-sm"
-                data-testid="terminal-access-details"
+            {hasPendingRequestBody && (
+              <CollapsibleCardBody
+                data-testid="approval-card-body"
+                size="tall"
+                dialogTitle={approvalDialogTitle}
+                copyText={pendingRequestCopy}
               >
-                <dt>Host</dt>
-                <dd className="break-all">{terminalAccess.hostId}</dd>
-                <dt>Terminal</dt>
-                <dd className="break-all">{terminalAccess.terminalId}</dd>
-                <dt>Instance</dt>
-                <dd className="break-all">{terminalAccess.instanceId}</dd>
-                <dt>Owner</dt>
-                <dd className="break-all">{terminalAccess.owner}</dd>
-                {terminalAccess.tier && (
-                  <>
-                    <dt>Requested access</dt>
-                    <dd>{terminalAccess.tier === "read" ? "Read" : "Read & write"}</dd>
-                  </>
-                )}
-              </dl>
+                <div className="flex flex-col gap-2">
+                  {message.trim() && (
+                    <ElicitationMessage message={message} className="whitespace-pre-line" />
+                  )}
+                  {terminalAccess && (
+                    <dl
+                      className="grid min-w-0 max-w-full grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-sm"
+                      data-testid="terminal-access-details"
+                    >
+                      <dt>Host</dt>
+                      <dd className="break-all">{terminalAccess.hostId}</dd>
+                      <dt>Terminal</dt>
+                      <dd className="break-all">{terminalAccess.terminalId}</dd>
+                      <dt>Instance</dt>
+                      <dd className="break-all">{terminalAccess.instanceId}</dd>
+                      <dt>Owner</dt>
+                      <dd className="break-all">{terminalAccess.owner}</dd>
+                      {terminalAccess.tier && (
+                        <>
+                          <dt>Requested access</dt>
+                          <dd>{terminalAccess.tier === "read" ? "Read" : "Read & write"}</dd>
+                        </>
+                      )}
+                    </dl>
+                  )}
+                  {agyPermission?.actionDescription && (
+                    <span
+                      className="text-sm text-muted-foreground"
+                      data-testid="agy-action-description"
+                    >
+                      {agyPermission.actionDescription}
+                    </span>
+                  )}
+                  {agyPermission?.alwaysAllowPattern && (
+                    <span className="text-sm text-muted-foreground">
+                      Always allow saves a rule for this Omnigent session. New sessions have
+                      separate rules.
+                    </span>
+                  )}
+                  {formattedPreview && (
+                    <pre className="max-h-64 max-w-full min-w-0 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words wrap-anywhere">
+                      {formattedPreview}
+                    </pre>
+                  )}
+                  {fileEditDiff && fileEdit && (
+                    <FileEditApproval diff={fileEditDiff} toolInput={fileEdit.toolInput} />
+                  )}
+                  {directoryScope}
+                </div>
+              </CollapsibleCardBody>
             )}
-            {agyPermission?.actionDescription && (
-              <span className="text-sm text-muted-foreground" data-testid="agy-action-description">
-                {agyPermission.actionDescription}
-              </span>
-            )}
-            {agyPermission?.alwaysAllowPattern && (
-              <span className="text-sm text-muted-foreground">
-                Always allow saves a rule for this Omnigent session. New sessions have separate
-                rules.
-              </span>
-            )}
-            {formattedPreview && (
-              <pre className="max-h-64 max-w-full min-w-0 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words wrap-anywhere">
-                {formattedPreview}
-              </pre>
-            )}
-            {fileEditDiff && fileEdit && (
-              <FileEditApproval diff={fileEditDiff} toolInput={fileEdit.toolInput} />
-            )}
-            {directoryScope}
             {browserApprovalBlocked ? (
               <p className="text-sm text-muted-foreground">
                 {interfaceText("browserApprovalUnavailable")}
@@ -1850,7 +2004,7 @@ export function ApprovalCard({
                     size="sm"
                     variant="outline"
                     className={cn(
-                      "max-w-full whitespace-normal wrap-anywhere text-left",
+                      "h-auto min-h-8 py-1.5 max-w-full whitespace-normal wrap-anywhere text-left",
                       MOBILE_CHOICE_CLASS,
                     )}
                     onClick={() => submitOption(optLabel)}
