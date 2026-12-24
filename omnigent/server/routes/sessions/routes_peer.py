@@ -132,6 +132,11 @@ _PEER_RELEASED_REASON = "released"
 # Marker on a record sent with explicit ``delivery="queue"``: the sweeper
 # must wait until the receiver is ``idle`` and never steer into a running turn.
 _PEER_QUEUE_NEXT_TURN_REASON = "queue_next_turn"
+# These diagnostics are also stored in session_peer_messages.reason (64 characters).
+_STRICT_INIT_FAILURE_REASONS = {
+    "The recovered runner did not finish session initialization.": "init_failed: The recovered runner did not finish initialization.",
+    "The runner did not accept this session's saved inference configuration": "init_failed: The runner did not accept saved inference settings.",
+}
 _PEER_NON_STEERABLE_SLASH_COMMANDS = frozenset(
     {"/clear", "/new", "/compact", "/login", "/logout", "/side"}
 )
@@ -1320,11 +1325,9 @@ def register_peer_routes(
         except OmnigentError as exc:
             if exc.code == ErrorCode.QUOTA_STOPPED:
                 return "rejected", exc.message
-            if require_init_success and exc.message in (
-                "The recovered runner did not finish session initialization.",
-                "The runner did not accept this session's saved inference configuration",
-            ):
-                return "rejected", f"init_failed: {exc.message}"
+            init_failure = _STRICT_INIT_FAILURE_REASONS.get(exc.message)
+            if require_init_success and init_failure is not None:
+                return "rejected", init_failure
             if exc.code == ErrorCode.RUNNER_UNAVAILABLE:
                 return "failed", "offline"
             if exc.code in {ErrorCode.FORBIDDEN, ErrorCode.UNAUTHORIZED, ErrorCode.INVALID_INPUT}:
@@ -2102,7 +2105,9 @@ def register_peer_routes(
             if (
                 sdk_identity is not None
                 and result_state in ("failed", "rejected")
-                and not (reason or "").startswith(("policy_denied:", "authorization_refused:"))
+                and not (reason or "").startswith(
+                    ("policy_denied:", "authorization_refused:", "init_failed:")
+                )
             ):
                 if body.delivery == "steer":
                     await asyncio.to_thread(

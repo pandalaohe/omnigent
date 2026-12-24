@@ -17,6 +17,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
@@ -34,6 +35,7 @@ from omnigent.entities.conversation import Conversation, MessageData, NewConvers
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runtime import pending_elicitations
+from omnigent.sdk_peer_delivery import SDK_PEER_CAPABILITY, sdk_attempt
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes import sessions as sessions_module
@@ -697,8 +699,11 @@ class _FakePostEvent:
 
 
 @pytest.fixture()
-def peer_env(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+def peer_env(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> dict[str, Any]:
     """App with flag on, two owned sessions, fake inline delivery, test client pieces."""
+    sdk_steering = getattr(request, "param", False)
     agent_store = SqlAlchemyAgentStore(db_uri)
     agent_store.create(agent_id=AGENT_ID, name="test-agent", bundle_location="test:///bundle")
     conv_store = SqlAlchemyConversationStore(db_uri)
@@ -712,7 +717,10 @@ def peer_env(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         title="sender", agent_id=AGENT_ID, runner_id=sender_runner
     )
     receiver = conv_store.create_conversation(
-        title="receiver", agent_id=AGENT_ID, runner_id=receiver_runner
+        title="receiver",
+        agent_id=AGENT_ID,
+        runner_id=receiver_runner,
+        harness_override="codex" if sdk_steering else None,
     )
     perm_store.grant(ALICE, sender.id, LEVEL_OWNER)
     perm_store.grant(ALICE, receiver.id, LEVEL_OWNER)
@@ -749,6 +757,15 @@ def peer_env(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
 
     monkeypatch.setattr(sessions_module, "_get_runner_client", _fake_runner_client)
     monkeypatch.setattr(peer_module, "_get_runner_client", _fake_runner_client)
+    features = "session_peer_messaging"
+    runner_router = None
+    if sdk_steering:
+        features += ",sdk_peer_steering"
+        runner_router = SimpleNamespace(
+            runner_has_capability=lambda runner_id, capability: (
+                runner_id == receiver_runner and capability == SDK_PEER_CAPABILITY
+            ),
+        )
     app = _build_peer_app(
         conversation_store=conv_store,
         permission_store=perm_store,
@@ -756,12 +773,14 @@ def peer_env(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         peer_message_store=peer_store,
         post_event_impl=_fake_post_event_impl,
         liveness_lookup=_scripted_liveness,
-        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "session_peer_messaging"}),
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+        runner_router=runner_router,
     )
     return {
         "app": app,
         "fake": fake,
         "post_kwargs": post_kwargs,
+        "sdk_steering": sdk_steering,
         "offline_ids": offline_ids,
         "host_online_ids": host_online_ids,
         "sender": sender,
@@ -2277,7 +2296,6 @@ async def test_pi_rpc_idle_delivers_and_busy_queues(
 async def test_sdk_peer_steering_requires_live_capability_and_input_gate(
     peer_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, harness: str, gate: str
 ) -> None:
-    from omnigent.sdk_peer_delivery import SDK_PEER_CAPABILITY, sdk_attempt
     from omnigent.server.routes.sessions import SessionLiveness
 
     receiver, sender = peer_env["receiver"], peer_env["sender"]
@@ -3338,23 +3356,80 @@ async def test_not_forwarded_fails_inline(
     assert peer_env["peer_store"].get(result["peer_id"]).state == "failed"
 
 
-async def test_strict_init_failure_rejected(peer_env: dict[str, Any]) -> None:
+@pytest.mark.parametrize("peer_env", [False, True], indirect=True, ids=["inline", "sdk"])
+@pytest.mark.parametrize(
+    ("message", "reason"),
+    [
+        (
+            "The recovered runner did not finish session initialization.",
+            "init_failed: The recovered runner did not finish initialization.",
+        ),
+        (
+            "The runner did not accept this session's saved inference configuration",
+            "init_failed: The runner did not accept saved inference settings.",
+        ),
+    ],
+    ids=["initialization-incomplete", "saved-inference-rejected"],
+)
+async def test_strict_init_failure_rejected(
+    peer_env: dict[str, Any], message: str, reason: str
+) -> None:
     sender, receiver = peer_env["sender"], peer_env["receiver"]
     peer_env["fake"].error = OmnigentError(
-        "The recovered runner did not finish session initialization.",
+        message,
         code=ErrorCode.RUNNER_UNAVAILABLE,
     )
-    result = await peer_env["app"].state.peer_send(
+    send = peer_env["app"].state.peer_send
+    peer_id = uuid.uuid4().hex
+    result = await send(
         sender=sender,
         receiver_id=receiver.id,
         text="strict",
         correlation_id=None,
+        peer_id=peer_id,
         require_init_success=True,
     )
     assert result["disposition"] == "failed"
-    assert result["reason"].startswith("init_failed: The recovered runner")
-    assert peer_env["peer_store"].get(result["peer_id"]).state == "failed"
+    assert result["peer_id"] == peer_id
+    assert result["reason"] == reason
+    stored = peer_env["peer_store"].get(peer_id)
+    assert (stored.state, stored.reason) == ("failed", reason)
     assert peer_env["post_kwargs"][-1]["require_init_success"] is True
+
+    retry = await send(
+        sender=sender,
+        receiver_id=receiver.id,
+        text="strict",
+        correlation_id=None,
+        peer_id=peer_id,
+        require_init_success=True,
+    )
+    assert retry == {
+        "disposition": "existing",
+        "peer_id": peer_id,
+        "ref": result["ref"],
+        "state": "failed",
+        "reason": reason,
+    }
+    assert len(peer_env["fake"].calls) == 1
+    if peer_env["sdk_steering"]:
+        assert peer_env["fake"].calls[0]["data"]["peer_delivery"]["peer_id"] == peer_id
+
+
+@pytest.mark.parametrize("peer_env", [True], indirect=True, ids=["sdk"])
+async def test_sdk_runner_unavailable_requeues(peer_env: dict[str, Any]) -> None:
+    peer_env["fake"].error = OmnigentError("Runner unavailable", code=ErrorCode.RUNNER_UNAVAILABLE)
+    result = await peer_env["app"].state.peer_send(
+        sender=peer_env["sender"],
+        receiver_id=peer_env["receiver"].id,
+        text="retryable",
+        correlation_id=None,
+    )
+    assert result["disposition"] == "queued"
+    stored = peer_env["peer_store"].get(result["peer_id"])
+    assert stored.state == "queued"
+    attempt_id = peer_env["fake"].calls[0]["data"]["peer_delivery"]["attempt_id"]
+    assert sdk_attempt(stored.reason) == (attempt_id, "refused")
 
 
 # ── succession redirect ─────────────────────────────────────────────

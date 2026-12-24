@@ -1704,8 +1704,9 @@ async def test_owed_notice_survives_restart_and_posts_exactly_once(db_uri: str) 
     """A back-notice parked before a restart replays once, then never again."""
     store = SqlAlchemyPeerMessageStore(db_uri)
     conv_store = _FakeConversationStore()
-    sender = _conv(uuid.uuid4().hex, title="Sender")
-    receiver = _conv(uuid.uuid4().hex, title="Receiver")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    sender = conversations.create_conversation(title="Sender")
+    receiver = conversations.create_conversation(title="Receiver")
     conv_store.convs[sender.id] = sender
     conv_store.convs[receiver.id] = receiver
     true_state = _TrueStateScript()
@@ -1748,7 +1749,9 @@ async def test_two_sweepers_claim_one_owed_notice_once(db_uri: str) -> None:
     """Two sweepers holding the same owed notice post it exactly once."""
     store = SqlAlchemyPeerMessageStore(db_uri)
     conv_store = _FakeConversationStore()
-    sender = _conv(uuid.uuid4().hex, title="Sender")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    sender = conversations.create_conversation(title="Sender")
+    receiver = conversations.create_conversation(title="Receiver")
     conv_store.convs[sender.id] = sender
     true_state = _TrueStateScript()
     deliver = _DeliverScript()
@@ -1757,7 +1760,7 @@ async def test_two_sweepers_claim_one_owed_notice_once(db_uri: str) -> None:
         SessionPeerMessage(
             id=uuid.uuid4().hex,
             sender_session_id=sender.id,
-            receiver_session_id=uuid.uuid4().hex,
+            receiver_session_id=receiver.id,
             ref="ref-1",
             text="hello",
             state="expired",
@@ -1793,7 +1796,9 @@ async def test_failed_flush_restores_owed_mark_and_reparks(db_uri: str) -> None:
     """A post failure restores the durable mark so a later flush posts once."""
     store = SqlAlchemyPeerMessageStore(db_uri)
     conv_store = _FakeConversationStore()
-    sender = _conv(uuid.uuid4().hex, title="Sender")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    sender = conversations.create_conversation(title="Sender")
+    receiver = conversations.create_conversation(title="Receiver")
     conv_store.convs[sender.id] = sender
     true_state = _TrueStateScript()
     deliver = _DeliverScript()
@@ -1802,7 +1807,7 @@ async def test_failed_flush_restores_owed_mark_and_reparks(db_uri: str) -> None:
         SessionPeerMessage(
             id=uuid.uuid4().hex,
             sender_session_id=sender.id,
-            receiver_session_id=uuid.uuid4().hex,
+            receiver_session_id=receiver.id,
             ref="ref-1",
             text="hello",
             state="expired",
@@ -1866,8 +1871,9 @@ async def test_stale_snapshot_never_resends_a_copy_claimed_after_it_was_read(
 
     store = SqlAlchemyPeerMessageStore(db_uri)
     conv_store = _FakeConversationStore()
-    sender = _conv(uuid.uuid4().hex, title="Sender")
-    receiver = _conv(uuid.uuid4().hex, title="Receiver")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    sender = conversations.create_conversation(title="Sender")
+    receiver = conversations.create_conversation(title="Receiver")
     conv_store.convs[sender.id] = sender
     conv_store.convs[receiver.id] = receiver
     created = now_epoch()
