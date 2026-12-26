@@ -1692,7 +1692,12 @@ async def test_codex_terminal_turn_refreshes_expired_registry_catalog(
 
     monkeypatch.setattr(runner_app, "register_resource_routes", capture)
     manager = _FakeProcessManager(_ScriptedHarnessClient([]))
-    app = _switch_app(tmp_path, GatewayClient("agent"), {"agent": spec}, process_manager=manager)
+    resources = _StubResourceRegistry(tmp_path)
+    report_status = Mock()
+    monkeypatch.setattr(resources, "note_external_session_status", report_status, raising=False)
+    app = _switch_app(
+        tmp_path, GatewayClient("agent"), {"agent": spec}, resources, process_manager=manager
+    )
     session_id = f"conv_{uuid.uuid4().hex[:12]}"
     bridge_dir = tmp_path / "codex-bridge"
     bridge_dir.mkdir()
@@ -1714,6 +1719,7 @@ async def test_codex_terminal_turn_refreshes_expired_registry_catalog(
                 assert requests == ["/v1/mcp/tracker"]
                 names[:] = ["new"]
                 await edge("running")
+                report_status.assert_called_once()
                 await asyncio.sleep(0)
                 assert len(requests) == 1  # A fresh listing needs no request.
                 await edge("idle")
