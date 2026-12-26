@@ -665,12 +665,58 @@ async def test_relay_registry_freshness_tracks_advertised_discovery(
     clock["now"] = 120.0
     failing = True
     await cache.listing(key, list_service)
-    cache.mark_relay_registry("conv_test", spec)
+    cache.mark_relay_registry("conv_test", spec, successful=False)
     assert cache.relay_registry_stale("conv_test", spec)
     assert calls == 3
     cache.forget("conv_test")
     assert cache.relay_registry_stale("conv_test", spec)
     assert not cache.relay_registry_stale("conv_test", AgentSpec(spec_version=1))
+
+
+@pytest.mark.asyncio
+async def test_relay_unversioned_success_expires_and_failure_does_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A successful unversioned discovery is reused only for the normal window."""
+    clock = {"now": 0.0}
+    monkeypatch.setattr("omnigent.runner.proxy_mcp_manager.monotonic", lambda: clock["now"])
+    cache = McpDiscoveryCache(reuse_s=60.0)
+    spec = _registry_spec("jira")
+    cache.mark_relay_registry("conv_test", spec)
+    assert not cache.relay_registry_stale("conv_test", spec)
+    clock["now"] = 60.0
+    assert cache.relay_registry_stale("conv_test", spec)
+    cache.mark_relay_registry("conv_test", spec, successful=False)
+    assert cache.relay_registry_stale("conv_test", spec)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gateway", [False, True])
+async def test_discovery_failure_is_shared_only_within_one_turn(gateway: bool) -> None:
+    """A relay and per-turn discovery share a failure but the next input retries."""
+    cache = McpDiscoveryCache()
+    key = ("conv_test", "spec", None if gateway else "jira")
+    calls = 0
+
+    async def list_service() -> McpSchemasResult:
+        nonlocal calls
+        calls += 1
+        return McpSchemasResult(schemas=[], tool_names=set(), failures={"jira": "down"})
+
+    async def discover() -> McpSchemasResult:
+        if gateway:
+            return await cache.session_listing(key, list_service)
+        return await cache.listing(key, list_service)
+
+    with cache.turn_scope():
+        assert (await discover()).failures
+        assert (await discover()).failures
+        assert calls == 1
+    with cache.turn_scope():
+        assert (await discover()).failures
+        assert calls == 2
+    assert (await discover()).failures
+    assert calls == 3
 
 
 @pytest.mark.asyncio

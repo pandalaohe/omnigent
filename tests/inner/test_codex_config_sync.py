@@ -916,7 +916,8 @@ async def test_native_startup_keeps_current_route_and_source_stance(
         await server.start()
         data = tomllib.loads((target / "config.toml").read_text())
         assert data["model_provider"] == provider
-        assert server.config_overrides == overrides
+        refresh = ["features.mcp_tool_list_changed=true"] if version >= (0, 164, 0) else []
+        assert server.config_overrides == [*overrides, *refresh]
         assert startup_client.request.await_count == int(pinned)
         assert data["approval_policy"] == "on-request"
         assert data["approvals_reviewer"] == "auto_review"

@@ -11759,7 +11759,9 @@ def create_runner_app(
             routing_available=relay_routing,
         )
         if relay_spec is not None:
-            _mcp_discovery.mark_relay_registry(session_id, relay_spec)
+            _mcp_discovery.mark_relay_registry(
+                session_id, relay_spec, successful=not mcp_discovery_failed
+            )
         # Close last: the new advertisement is already written, and
         # ClaudeNativeToolRelay.close only unlinks a tool_relay.json that
         # still points at the relay being closed, so a shared bridge dir
@@ -11890,6 +11892,7 @@ def create_runner_app(
         with (
             scheduled_run_scope(_turn_occurrences.get(conv), session_id=conv),
             phase_scope(ErrorPhase.TURN),
+            _mcp_discovery.turn_scope(),
         ):
             try:
                 for setup_attempt in range(len(_TURN_SETUP_RETRY_DELAYS_S) + 1):
@@ -16518,11 +16521,12 @@ def create_runner_app(
                                 )
                             _cli_runtime_lifecycle.mark_starting(conversation_id)
                             _cli_runtime_lifecycle.mark_live(conversation_id)
-                            response = await _stream_message_to_harness(
-                                message_body,
-                                conversation_id,
-                                workflow_run_id=message_body.get("workflow_run_id"),
-                            )
+                            with _mcp_discovery.turn_scope():
+                                response = await _stream_message_to_harness(
+                                    message_body,
+                                    conversation_id,
+                                    workflow_run_id=message_body.get("workflow_run_id"),
+                                )
                     except BaseException:
                         if (
                             conversation_id in _active_turns

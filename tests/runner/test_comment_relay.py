@@ -1655,6 +1655,12 @@ async def test_codex_terminal_turn_refreshes_expired_registry_catalog(
     discovery_cancelled = asyncio.Event()
 
     class GatewayClient(_SwitchableServerClient):
+        async def get(self, url: str, **kwargs: Any) -> _SwitchableServerClient._Response:
+            response = await super().get(url, **kwargs)
+            if url.startswith("/v1/sessions/") and not url.endswith("/labels"):
+                return self._Response({**response.json(), "harness": "codex-native"})
+            return response
+
         async def post(self, url: str, **kwargs: Any) -> _SwitchableServerClient._Response:
             if kwargs.get("json", {}).get("method") != "tools/list":
                 return self._Response({})
@@ -1675,9 +1681,21 @@ async def test_codex_terminal_turn_refreshes_expired_registry_catalog(
         executor=ExecutorSpec(type="omnigent", config={"harness": "codex-native"}),
         mcp_servers=[MCPServerConfig(name="tracker", transport="registry")],
     )
-    app = _switch_app(tmp_path, GatewayClient("agent"), {"agent": spec})
+    from omnigent.runner import app as runner_app
+
+    callbacks: dict[str, Any] = {}
+    register = runner_app.register_resource_routes
+
+    def capture(app: FastAPI, **kwargs: Any) -> Any:
+        callbacks["ensure"] = kwargs["_ensure_comment_relay_started"]
+        return register(app, **kwargs)
+
+    monkeypatch.setattr(runner_app, "register_resource_routes", capture)
+    manager = _FakeProcessManager(_ScriptedHarnessClient([]))
+    app = _switch_app(tmp_path, GatewayClient("agent"), {"agent": spec}, process_manager=manager)
     session_id = f"conv_{uuid.uuid4().hex[:12]}"
-    bridge_dir = prepare_bridge_dir(session_id, workspace=tmp_path)
+    bridge_dir = tmp_path / "codex-bridge"
+    bridge_dir.mkdir()
     relay_file = bridge_dir / _TOOL_RELAY_FILE
     try:
         async with httpx.AsyncClient(
@@ -1692,7 +1710,7 @@ async def test_codex_terminal_turn_refreshes_expired_registry_catalog(
                 assert response.status_code == 204, response.text
 
             try:
-                await _launch_bridged(client, session_id)
+                await callbacks["ensure"](session_id, explicit_bridge_dir=bridge_dir)
                 assert requests == ["/v1/mcp/tracker"]
                 names[:] = ["new"]
                 await edge("running")

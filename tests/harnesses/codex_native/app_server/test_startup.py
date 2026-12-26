@@ -109,28 +109,20 @@ async def test_launch_enables_mcp_catalog_refresh_for_supported_codex(
     profile: str | None,
     enabled: bool,
 ) -> None:
-    source_home = tmp_path / "source"
-    source_home.mkdir()
+    launched: list[list[str]] = []
+
+    async def ready(server: CodexNativeAppServer) -> _FakeStartupClient:
+        launched.append(list(server.config_overrides))
+        return _FakeStartupClient()
+
+    harness = _respawn_harness(tmp_path, monkeypatch, ready)
+    server = harness.server
+    source_home = tmp_path / "source-codex-home"
     if profile:
         (source_home / f"{profile}.config.toml").write_text(
             "[features]\nmcp_tool_list_changed = false\n"
         )
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    monkeypatch.setenv("CODEX_HOME", str(source_home))
     _set_codex_version(monkeypatch, version)
-    launched: list[list[str]] = []
-
-    async def spawn(server: CodexNativeAppServer, _listen: str) -> None:
-        launched.append(list(server.config_overrides))
-
-    async def ready(_server: CodexNativeAppServer) -> _FakeStartupClient:
-        return _FakeStartupClient()
-
-    monkeypatch.setattr(CodexNativeAppServer, "_spawn_app_server_process", spawn)
-    monkeypatch.setattr(CodexNativeAppServer, "_wait_until_ready", ready)
-    monkeypatch.setattr(CodexNativeAppServer, "_trust_policy_hooks", _fake_trust_policy_hooks)
-    server = _test_app_server(tmp_path, tmp_path / "private", tmp_path / "bridge", workspace)
     server.config_profile = profile
     server.config_overrides = ["features.mcp_tool_list_changed=false"]
     if profile:

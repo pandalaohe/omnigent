@@ -27,8 +27,9 @@ import heapq
 import json
 import logging
 import uuid
-from collections.abc import Awaitable, Callable
-from contextlib import nullcontext, suppress
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from time import monotonic
 from typing import cast
 
@@ -91,7 +92,10 @@ class McpDiscoveryCache:
             raise ValueError("max_concurrent must be at least 1")
         self._reuse_s = reuse_s
         self._listed: dict[_DiscoveryKey, tuple[float, McpSchemasResult, int]] = {}
-        self._relay_registry: dict[str, tuple[str, tuple[int, ...] | None]] = {}
+        self._relay_registry: dict[str, tuple[str, tuple[int, ...] | None, float]] = {}
+        self._turn_failures: ContextVar[dict[_DiscoveryKey, McpSchemasResult] | None] = ContextVar(
+            "mcp_turn_failures", default=None
+        )
         self._expiry: list[tuple[float, int, _DiscoveryKey]] = []
         self._sequence = 0
         self._pending: dict[_DiscoveryKey, asyncio.Future[McpSchemasResult]] = {}
@@ -131,10 +135,36 @@ class McpDiscoveryCache:
                 if self._session_registry_slots.get(session_id) is session_slots:
                     del self._session_registry_slots[session_id]
 
+    @contextmanager
+    def turn_scope(self) -> Iterator[None]:
+        """Share failed listings only within one input, never across turns."""
+        failures: dict[_DiscoveryKey, McpSchemasResult] = {}
+        token = self._turn_failures.set(failures)
+        try:
+            yield
+        finally:
+            failures.clear()
+            self._turn_failures.reset(token)
+
+    async def session_listing(
+        self, key: _DiscoveryKey, list_route: Callable[[], Awaitable[McpSchemasResult]]
+    ) -> McpSchemasResult:
+        """List the uncached session gateway, sharing only failures in this turn."""
+        failures = self._turn_failures.get()
+        if failures is not None and key in failures:
+            return failures[key]
+        result = await self.run(list_route)
+        if failures is not None and result.failures:
+            failures[key] = result
+        return result
+
     async def listing(
         self, key: _DiscoveryKey, list_route: Callable[[], Awaitable[McpSchemasResult]]
     ) -> McpSchemasResult:
         """Return a recent listing for *key*, join one in flight, or start *list_route*."""
+        failures = self._turn_failures.get()
+        if failures is not None and key in failures:
+            return failures[key]
         now = monotonic()
         self._prune_expired(now)
         listed = self._listed.get(key)
@@ -148,7 +178,10 @@ class McpDiscoveryCache:
         self._waiters[pending] = self._waiters.get(pending, 0) + 1
         try:
             # A cancelled caller must not cancel the listing other callers are waiting for.
-            return await asyncio.shield(pending)
+            result = await asyncio.shield(pending)
+            if failures is not None and result.failures:
+                failures[key] = result
+            return result
         finally:
             remaining = self._waiters.get(pending, 1) - 1
             if remaining > 0:
@@ -206,16 +239,24 @@ class McpDiscoveryCache:
         if not any(c.transport == "registry" for c in spec.mcp_servers):
             return False
         versions = self._registry_versions(session_id, spec)
-        return versions is None or self._relay_registry.get(session_id) != (
-            compute_spec_hash(list(spec.mcp_servers)),
-            versions,
-        )
+        advertised = self._relay_registry.get(session_id)
+        if advertised is None or advertised[0] != compute_spec_hash(list(spec.mcp_servers)):
+            return True
+        if advertised[1] is None:
+            return versions is not None or monotonic() - advertised[2] >= self._reuse_s
+        return versions is None or advertised[1] != versions
 
-    def mark_relay_registry(self, session_id: str, spec: AgentSpec) -> None:
+    def mark_relay_registry(
+        self, session_id: str, spec: AgentSpec, *, successful: bool = True
+    ) -> None:
         """Record the registry listings the relay just advertised."""
+        if not successful:
+            self._relay_registry.pop(session_id, None)
+            return
         self._relay_registry[session_id] = (
             compute_spec_hash(list(spec.mcp_servers)),
             self._registry_versions(session_id, spec),
+            monotonic(),
         )
 
     def forget(self, session_id: str) -> None:
@@ -389,7 +430,9 @@ class ProxyMcpManager:
             if cache is None:
                 return await self._schemas_at(service)
             if service is None:
-                return await cache.run(lambda: self._schemas_at(service))
+                return await cache.session_listing(
+                    (self._session_id, spec_hash, None), lambda: self._schemas_at(service)
+                )
             return await cache.listing(
                 (self._session_id, spec_hash, service),
                 lambda: self._schemas_at(service),
