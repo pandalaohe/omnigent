@@ -2696,6 +2696,7 @@ def create_runner_app(
         )
 
     _session_comment_relays: dict[str, _CommentRelayBinding] = {}
+    _terminal_mcp_refreshes: dict[str, asyncio.Task[None]] = {}
     _pending_codex_releases: dict[str, _CodexReleaseSnapshot] = {}
     _active_codex_release_captures: set[int] = set()
 
@@ -6923,6 +6924,8 @@ def create_runner_app(
         _session_mcp_tool_schemas.pop(session_id, None)
         _session_mcp_spec_hash.pop(session_id, None)
         _mcp_discovery.forget(session_id)
+        if refresh := _terminal_mcp_refreshes.pop(session_id, None):
+            refresh.cancel()
         _instruction_delivery_warned.pop(session_id, None)
         _session_sub_agent_resolved.pop(session_id, None)
         if _binding := _session_comment_relays.pop(session_id, None):
@@ -8538,6 +8541,44 @@ def create_runner_app(
             return startup_envelope.snapshot.labels
         return None
 
+    async def _refresh_stale_comment_relay(session_id: str, binding: _CommentRelayBinding) -> None:
+        """Refresh an existing relay on an active turn when registry discovery is stale."""
+        if _session_comment_relays.get(session_id) is not binding:
+            return
+        spec = _unwrap_spec_entry(binding.spec_entry)
+        if binding.mcp_discovery_failed or (
+            spec is not None and _mcp_discovery.relay_registry_stale(session_id, spec)
+        ):
+            await _ensure_comment_relay_started(
+                session_id, explicit_bridge_dir=binding.bridge_dir, refresh_mcp_binding=binding
+            )
+
+    def _schedule_terminal_mcp_refresh(session_id: str) -> None:
+        """Coalesce direct-terminal turn starts without delaying status delivery."""
+        binding = _session_comment_relays.get(session_id)
+        if binding is None or session_id in _terminal_mcp_refreshes:
+            return
+
+        async def refresh() -> None:
+            try:
+                await _refresh_stale_comment_relay(session_id, binding)
+            except Exception as exc:  # noqa: BLE001 — isolate background failures without payloads
+                _logger.warning(
+                    "Native terminal MCP refresh failed for session=%s failure=%s",
+                    session_id,
+                    type(exc).__name__,
+                    extra={"session_id": session_id},
+                )
+            finally:
+                if _terminal_mcp_refreshes.get(session_id) is asyncio.current_task():
+                    _terminal_mcp_refreshes.pop(session_id, None)
+
+        with scheduled_run_scope(None, session_id=session_id):
+            task = asyncio.create_task(refresh(), name=f"terminal-mcp-refresh:{session_id}")
+        _terminal_mcp_refreshes[session_id] = task
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
+
     async def _prepare_native_turn_relay_and_settings(
         conv: str,
         harness_name: str | None,
@@ -8546,6 +8587,7 @@ def create_runner_app(
     ) -> dict[str, str] | None:
         """Ensure native relay/settings using authoritative labels without duplicate reads."""
         resolved_labels = turn_labels
+        previous_binding = _session_comment_relays.get(conv)
         if harness_name == "claude-native":
             await _ensure_comment_relay_started(
                 conv,
@@ -8619,14 +8661,11 @@ def create_runner_app(
                 conv, explicit_bridge_dir=binding.bridge_dir, await_notify=False
             )
 
-        # A stable spec can still have an incomplete relay after a gateway outage.
-        # Retry on a new turn without making repeated terminal launches rediscover tools.
-        if (binding := _session_comment_relays.get(conv)) and binding.mcp_discovery_failed:
-            await _ensure_comment_relay_started(
-                conv,
-                explicit_bridge_dir=binding.bridge_dir,
-                retry_mcp_discovery=True,
-            )
+        # Revalidate only on an active turn. A relay rebuilt above already performed
+        # discovery, so do not repeat it on this same turn, including on failure.
+        binding = _session_comment_relays.get(conv)
+        if binding is not None and binding is previous_binding:
+            await _refresh_stale_comment_relay(conv, binding)
         return resolved_labels
 
     _admission_history_entries: dict[str, list[_JsonObject]] = {}
@@ -11315,7 +11354,7 @@ def create_runner_app(
         explicit_bridge_dir: Path | None = None,
         await_notify: bool = False,
         session_labels: Mapping[str, str] | None = None,
-        retry_mcp_discovery: bool = False,
+        refresh_mcp_binding: _CommentRelayBinding | None = None,
         effective_spec_entry: _SpecEntry | None = None,
     ) -> None:
         import json as _json
@@ -11384,7 +11423,7 @@ def create_runner_app(
             and current.workflows_enabled == workflows_enabled
             and current.routing_available == routing_stamp()
             and (known_bridge_dir is None or current.bridge_dir == known_bridge_dir)
-            and not (retry_mcp_discovery and current.mcp_discovery_failed)
+            and current is not refresh_mcp_binding
         ):
             return
 
@@ -11421,7 +11460,7 @@ def create_runner_app(
             and current.peer_messaging_enabled == peer_for_relay
             and current.session_open_enabled == open_for_relay
             and current.allow_terminals == allow_terminals_for_relay
-            and not (retry_mcp_discovery and current.mcp_discovery_failed)
+            and current is not refresh_mcp_binding
         ):
             return
 
@@ -11478,9 +11517,15 @@ def create_runner_app(
                 and current.peer_messaging_enabled == peer_for_relay
                 and current.session_open_enabled == open_for_relay
                 and current.allow_terminals == allow_terminals_for_relay
-                and not (retry_mcp_discovery and current.mcp_discovery_failed)
+                and current is not refresh_mcp_binding
             ):
                 return
+
+        if (
+            refresh_mcp_binding is not None
+            and _session_comment_relays.get(session_id) is not refresh_mcp_binding
+        ):
+            return
 
         _captured_session_id = session_id
         # ponytail: one lock per relay; split by path only if recovery contention matters.
@@ -11713,6 +11758,8 @@ def create_runner_app(
             workflows_enabled=workflows_enabled,
             routing_available=relay_routing,
         )
+        if relay_spec is not None:
+            _mcp_discovery.mark_relay_registry(session_id, relay_spec)
         # Close last: the new advertisement is already written, and
         # ClaudeNativeToolRelay.close only unlinks a tool_relay.json that
         # still points at the relay being closed, so a shared bridge dir
@@ -16718,6 +16765,13 @@ def create_runner_app(
                     # Forwarders report these edges straight to the server, so record
                     # them here too: GET/rebind serve them without emitting a second
                     # completion edge, and the idle watchdog reads them for native turns.
+                    if (
+                        status == "running"
+                        and _native_pane_status.get(conversation_id) not in ("running", "waiting")
+                        and conversation_id not in _active_turns
+                        and _session_harness_name(conversation_id) == "codex-native"
+                    ):
+                        _schedule_terminal_mcp_refresh(conversation_id)
                     _record_native_pane_status(conversation_id, status)
                     if status in ("running", "waiting"):
                         if (

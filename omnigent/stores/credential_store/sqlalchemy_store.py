@@ -140,6 +140,7 @@ class CredentialStore:
         metadata: dict[str, Any],
         account_id: str = "",
         expect_metadata: tuple[str, str | None] | None = None,
+        consume_pending: tuple[str, dict[str, Any]] | None = None,
     ) -> ProviderConnection:
         """Create or replace a user's connection for *provider*.
 
@@ -182,8 +183,18 @@ class CredentialStore:
                 row.updated_at = now
             return row
 
-        def initial_write(session: Session) -> ProviderConnection:
+        def write(session: Session) -> ProviderConnection:
             require_active_account(session, user_id)
+            if consume_pending is not None:
+                pending_provider, expected = consume_pending
+                pending = session.get(
+                    SqlConnection,
+                    (workspace_id, user_id, pending_provider, account_id),
+                    with_for_update=True,
+                )
+                if pending is None or _safe_json_obj(pending.metadata_json) != expected:
+                    raise CredentialRevisionConflict
+                session.delete(pending)
             row = _apply(
                 session,
                 session.get(SqlConnection, pk, with_for_update=expect_metadata is not None),
@@ -192,22 +203,13 @@ class CredentialStore:
             return self._build_entity(row, secret)
 
         try:
-            return run_write_transaction(self._session_immediate, "upsert", initial_write)
+            return run_write_transaction(self._session_immediate, "upsert", write)
         except IntegrityError:
             # A concurrent reconnect inserted the same PK between our get and
             # flush. Retry as an update in a fresh managed transaction.
             pass
 
-        def conflict_write(session: Session) -> ProviderConnection:
-            require_active_account(session, user_id)
-            row = _apply(
-                session,
-                session.get(SqlConnection, pk, with_for_update=expect_metadata is not None),
-            )
-            session.flush()
-            return self._build_entity(row, secret)
-
-        return run_write_transaction(self._session_immediate, "upsert_retry", conflict_write)
+        return run_write_transaction(self._session_immediate, "upsert_retry", write)
 
     def update_secret(
         self,
@@ -217,6 +219,7 @@ class CredentialStore:
         secret: dict[str, Any],
         metadata: dict[str, Any] | None = None,
         account_id: str = "",
+        expected_metadata: dict[str, Any] | None = None,
     ) -> bool:
         """Persist a refreshed secret (and optional metadata) for an existing row.
 
@@ -235,9 +238,18 @@ class CredentialStore:
 
         def write(session: Session) -> bool:
             require_active_account(session, user_id)
-            row = session.get(SqlConnection, (workspace_id, user_id, provider, account_id))
+            row = session.get(
+                SqlConnection,
+                (workspace_id, user_id, provider, account_id),
+                with_for_update=expected_metadata is not None,
+            )
             if row is None:
                 return False
+            if (
+                expected_metadata is not None
+                and _safe_json_obj(row.metadata_json) != expected_metadata
+            ):
+                raise CredentialRevisionConflict
             row.secret_enc = secret_enc
             if metadata_json is not None:
                 row.metadata_json = metadata_json
@@ -252,6 +264,28 @@ class CredentialStore:
                 provider,
             )
         return updated
+
+    def replace_metadata_if_current(
+        self,
+        user_id: str,
+        provider: str,
+        *,
+        expected: dict[str, Any],
+        metadata: dict[str, Any],
+        account_id: str = "",
+    ) -> bool:
+        """Compare and replace non-secret metadata without rewriting a concurrent grant."""
+        pk = (current_workspace_id(), user_id, provider, account_id)
+
+        def write(session: Session) -> bool:
+            require_active_account(session, user_id)
+            row = session.get(SqlConnection, pk, with_for_update=True)
+            if row is None or _safe_json_obj(row.metadata_json) != expected:
+                return False
+            row.metadata_json = json.dumps(metadata)
+            return True
+
+        return run_write_transaction(self._session_immediate, "replace_metadata_if_current", write)
 
     def get(
         self,
@@ -278,10 +312,26 @@ class CredentialStore:
             )
             return self._to_entity(row, with_secret=with_secret) if row is not None else None
 
-    def delete(self, user_id: str, provider: str, *, account_id: str = "") -> bool:
+    def delete(
+        self,
+        user_id: str,
+        provider: str,
+        *,
+        account_id: str = "",
+        pending_provider: str | None = None,
+    ) -> bool:
         """Remove a user's connection for *provider*. Returns ``True`` if a row went."""
 
         def write(session: Session) -> bool:
+            if pending_provider:
+                session.execute(
+                    delete(SqlConnection).where(
+                        SqlConnection.workspace_id == current_workspace_id(),
+                        SqlConnection.user_id == user_id,
+                        SqlConnection.provider == pending_provider,
+                        SqlConnection.account_id == account_id,
+                    )
+                )
             result = cast(
                 CursorResult[tuple[object]],
                 session.execute(

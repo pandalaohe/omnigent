@@ -52,6 +52,7 @@ from omnigent.scheduled_context import SCHEDULED_RUN_HEADER
 from omnigent.spec.types import AgentSpec, ExecutorSpec, MCPServerConfig, ToolsConfig
 from omnigent.terminals import TerminalListEntry, TerminalRegistry
 from omnigent.terminals.pane_reaper import PaneRef
+from tests._helpers.polling import poll_until_async
 from tests.debug_log_helpers import capture_debug_rows
 from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient, _sse
 from tests.runner.helpers import NullServerClient, make_test_terminal_instance
@@ -1529,6 +1530,212 @@ async def _reset_state(client: httpx.AsyncClient, session_id: str) -> None:
     """
     resp = await client.post(f"/v1/sessions/{session_id}/reset-state")
     assert resp.status_code == 200, f"reset-state failed: {resp.text}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial_empty", [False, True])
+async def test_native_relay_refreshes_registry_only_on_active_turn_after_expiry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial_empty: bool
+) -> None:
+    """A live relay follows a changed or recovered catalog without idle polling."""
+    clock = {"now": 0.0}
+    monkeypatch.setattr("omnigent.runner.proxy_mcp_manager.monotonic", lambda: clock["now"])
+    names = [] if initial_empty else ["old"]
+    requests: list[str] = []
+    failing = False
+    starts: list[object] = []
+    start = bridge.start_tool_relay
+
+    def start_once(**kwargs: Any) -> bridge.ClaudeNativeToolRelay:
+        relay = start(**kwargs)
+        starts.append(relay)
+        return relay
+
+    monkeypatch.setattr(bridge, "start_tool_relay", start_once)
+
+    class GatewayClient(_SwitchableServerClient):
+        async def post(self, url: str, **kwargs: Any) -> _SwitchableServerClient._Response:
+            if kwargs.get("json", {}).get("method") != "tools/list":
+                return self._Response({})
+            requests.append(url)
+            if failing:
+                raise httpx.ConnectError("unavailable")
+            return self._Response(
+                {
+                    "result": {
+                        "tools": [
+                            {"name": name, "inputSchema": {"type": "object", "properties": {}}}
+                            for name in names
+                        ]
+                    }
+                }
+            )
+
+    spec = AgentSpec(
+        spec_version=1,
+        executor=ExecutorSpec(type="omnigent", config={"harness": "claude-native"}),
+        mcp_servers=[MCPServerConfig(name="tracker", transport="registry")],
+    )
+    harness = _ScriptedHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+            _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+        ]
+    )
+    manager = _FakeProcessManager(harness)
+    app = _switch_app(tmp_path, GatewayClient("agent"), {"agent": spec}, process_manager=manager)
+    session_id = f"conv_{uuid.uuid4().hex[:12]}"
+    bridge_dir = prepare_bridge_dir(session_id, workspace=tmp_path)
+    relay_file = bridge_dir / _TOOL_RELAY_FILE
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://runner"
+        ) as client:
+
+            async def turn() -> None:
+                count = len(manager.cleared_in_flight)
+                response = await client.post(
+                    f"/v1/sessions/{session_id}/events",
+                    json={
+                        "type": "message",
+                        "role": "user",
+                        "agent_id": "agent",
+                        "content": [{"type": "input_text", "text": "Continue"}],
+                    },
+                )
+                assert response.status_code == 202, response.text
+                await poll_until_async(lambda: len(manager.cleared_in_flight) > count, timeout_s=5)
+
+            try:
+                await _launch_bridged(client, session_id)
+                assert len(requests) == 1
+                names[:] = ["new"]
+                await turn()
+                assert len(requests) == 1
+                assert ("tracker__old" in _relay_tool_names(relay_file)) is not initial_empty
+                clock["now"] = 60.0
+                assert len(requests) == 1  # Expiry alone causes no request.
+                await turn()
+                assert len(requests) == 2
+                assert "tracker__new" in _relay_tool_names(relay_file)
+                assert "tracker__old" not in _relay_tool_names(relay_file)
+                names.clear()
+                clock["now"] = 120.0
+                await turn()
+                assert len(requests) == 3
+                assert "tracker__new" not in _relay_tool_names(relay_file)
+                failing = True
+                clock["now"] = 180.0
+                await turn()
+                assert len(requests) == 4
+                failing = False
+                names[:] = ["recovered"]
+                await turn()
+                assert len(requests) == 5
+                assert "tracker__recovered" in _relay_tool_names(relay_file)
+                assert len(starts) == 1
+            finally:
+                await client.delete(f"/v1/sessions/{session_id}")
+    finally:
+        shutil.rmtree(bridge_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_codex_terminal_turn_refreshes_expired_registry_catalog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A forwarded TUI turn start revalidates the relay without a web turn."""
+    clock = {"now": 0.0}
+    monkeypatch.setattr("omnigent.runner.proxy_mcp_manager.monotonic", lambda: clock["now"])
+    requests: list[str] = []
+    names = ["old"]
+    failing = False
+    blocking = False
+    discovery_started = asyncio.Event()
+    discovery_cancelled = asyncio.Event()
+
+    class GatewayClient(_SwitchableServerClient):
+        async def post(self, url: str, **kwargs: Any) -> _SwitchableServerClient._Response:
+            if kwargs.get("json", {}).get("method") != "tools/list":
+                return self._Response({})
+            requests.append(url)
+            if failing:
+                raise httpx.ConnectError("unavailable")
+            if blocking:
+                discovery_started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    discovery_cancelled.set()
+                    raise
+            return self._Response({"result": {"tools": [{"name": name} for name in names]}})
+
+    spec = AgentSpec(
+        spec_version=1,
+        executor=ExecutorSpec(type="omnigent", config={"harness": "codex-native"}),
+        mcp_servers=[MCPServerConfig(name="tracker", transport="registry")],
+    )
+    app = _switch_app(tmp_path, GatewayClient("agent"), {"agent": spec})
+    session_id = f"conv_{uuid.uuid4().hex[:12]}"
+    bridge_dir = prepare_bridge_dir(session_id, workspace=tmp_path)
+    relay_file = bridge_dir / _TOOL_RELAY_FILE
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://runner"
+        ) as client:
+
+            async def edge(status: str) -> None:
+                response = await client.post(
+                    f"/v1/sessions/{session_id}/events",
+                    json={"type": "external_session_status", "data": {"status": status}},
+                )
+                assert response.status_code == 204, response.text
+
+            try:
+                await _launch_bridged(client, session_id)
+                assert requests == ["/v1/mcp/tracker"]
+                names[:] = ["new"]
+                await edge("running")
+                await asyncio.sleep(0)
+                assert len(requests) == 1  # A fresh listing needs no request.
+                await edge("idle")
+                clock["now"] = 60.0
+                assert len(requests) == 1  # No work just because time passed.
+                await edge("running")
+                await edge("running")  # Duplicate status is not another turn.
+                await poll_until_async(
+                    lambda: "tracker__new" in _relay_tool_names(relay_file), timeout_s=5
+                )
+                assert len(requests) == 2
+                assert "tracker__old" not in _relay_tool_names(relay_file)
+                await edge("idle")
+                clock["now"] = 120.0
+                failing = True
+                await edge("running")
+                await poll_until_async(lambda: len(requests) == 3, timeout_s=5)
+                await poll_until_async(
+                    lambda: "tracker__new" not in _relay_tool_names(relay_file), timeout_s=5
+                )
+                await edge("idle")
+                failing = False
+                names[:] = ["recovered"]
+                await edge("running")
+                await poll_until_async(
+                    lambda: "tracker__recovered" in _relay_tool_names(relay_file), timeout_s=5
+                )
+                assert len(requests) == 4
+                await edge("idle")
+                clock["now"] = 180.0
+                blocking = True
+                await edge("running")
+                await asyncio.wait_for(discovery_started.wait(), timeout=5)
+                await client.delete(f"/v1/sessions/{session_id}")
+                await asyncio.wait_for(discovery_cancelled.wait(), timeout=5)
+                assert not relay_file.exists()
+            finally:
+                await client.delete(f"/v1/sessions/{session_id}")
+    finally:
+        shutil.rmtree(bridge_dir, ignore_errors=True)
 
 
 @pytest.mark.asyncio

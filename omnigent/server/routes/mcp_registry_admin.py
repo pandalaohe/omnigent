@@ -804,6 +804,7 @@ def create_mcp_registry_admin_router(
                     dcr_reg_url,
                     redirect_uri=redirect_uri,
                     client_name=f"Omnigent ({title})",
+                    scopes=tuple(stored_oauth.scopes),
                     allow_http=allow_http,
                     allow_internal=allow_internal_dcr,
                 )
@@ -910,6 +911,8 @@ def create_mcp_registry_admin_router(
                     existing_effective.oauth.authorize_url != stored_oauth.authorize_url
                     or existing_effective.oauth.token_url != stored_oauth.token_url
                     or existing_effective.oauth.client_id != stored_oauth.client_id
+                    or existing_effective.oauth.resource != stored_oauth.resource
+                    or set(existing_effective.oauth.scopes) != set(stored_oauth.scopes)
                 )
             )
             if (

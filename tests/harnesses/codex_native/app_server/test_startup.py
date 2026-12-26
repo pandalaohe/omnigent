@@ -93,6 +93,60 @@ async def test_native_wrapper_and_remote_tui_receive_selected_runtime(
         await server.close()
 
 
+@pytest.mark.parametrize(
+    ("version", "profile", "enabled"),
+    [
+        ((0, 163, 0), None, False),
+        ((0, 164, 0), None, True),
+        ((0, 178, 0), "work", True),
+        (None, None, False),
+    ],
+)
+async def test_launch_enables_mcp_catalog_refresh_for_supported_codex(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    version: tuple[int, int, int] | None,
+    profile: str | None,
+    enabled: bool,
+) -> None:
+    source_home = tmp_path / "source"
+    source_home.mkdir()
+    if profile:
+        (source_home / f"{profile}.config.toml").write_text(
+            "[features]\nmcp_tool_list_changed = false\n"
+        )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(source_home))
+    _set_codex_version(monkeypatch, version)
+    launched: list[list[str]] = []
+
+    async def spawn(server: CodexNativeAppServer, _listen: str) -> None:
+        launched.append(list(server.config_overrides))
+
+    async def ready(_server: CodexNativeAppServer) -> _FakeStartupClient:
+        return _FakeStartupClient()
+
+    monkeypatch.setattr(CodexNativeAppServer, "_spawn_app_server_process", spawn)
+    monkeypatch.setattr(CodexNativeAppServer, "_wait_until_ready", ready)
+    monkeypatch.setattr(CodexNativeAppServer, "_trust_policy_hooks", _fake_trust_policy_hooks)
+    server = _test_app_server(tmp_path, tmp_path / "private", tmp_path / "bridge", workspace)
+    server.config_profile = profile
+    server.config_overrides = ["features.mcp_tool_list_changed=false"]
+    if profile:
+        server.config_overrides.append(f"profiles.{profile}.features.mcp_tool_list_changed=false")
+    try:
+        await server.start()
+        assert [x for x in launched[0] if x.startswith("features.mcp_tool_list_changed=")] == [
+            f"features.mcp_tool_list_changed={'true' if enabled else 'false'}"
+        ]
+        if profile:
+            assert f"profiles.{profile}.features.mcp_tool_list_changed=true" in launched[0]
+            assert f"profiles.{profile}.features.mcp_tool_list_changed=false" not in launched[0]
+    finally:
+        await server.close()
+
+
 @pytest.mark.parametrize("inheritance_fails", [False, True])
 @pytest.mark.parametrize("close_timing", ["before_start", "during_start"])
 async def test_start_reuses_initialized_readiness_client_for_hook_trust(
@@ -1547,7 +1601,10 @@ async def test_start_pins_the_terminal_to_codex_effective_model_provider(
     with caplog.at_level(logging.WARNING, logger="omnigent.harnesses.codex_native.app_server"):
         await server.start()
     try:
-        assert server.config_overrides == expected_overrides
+        expected_launch_overrides = list(expected_overrides)
+        if version is not None and version >= (0, 164, 0):
+            expected_launch_overrides.append("features.mcp_tool_list_changed=true")
+        assert server.config_overrides == expected_launch_overrides
         assert (
             startup_client.requests
             == [("config/read", {"includeLayers": False, "cwd": str(workspace)})] * reads
@@ -1734,13 +1791,19 @@ async def test_disabled_mcp_early_exit_waits_for_returncode(tmp_path, monkeypatc
         return _FakeStartupClient()
 
     harness = _respawn_harness(tmp_path, monkeypatch, ready)
+    _set_codex_version(monkeypatch, (0, 164, 0))
     (tmp_path / "source-codex-home/config.toml").write_text(
         '[mcp_servers.fixture]\ncommand="true"\n'
     )
     harness.server.active_harnesses = ["codex"]
     try:
         await harness.server.start()
-        assert attempts[0] == (*attempts[1], "mcp_servers.fixture.enabled=false")
+        assert attempts[0] == (
+            *attempts[1][:-1],
+            "mcp_servers.fixture.enabled=false",
+            "features.mcp_tool_list_changed=true",
+        )
+        assert attempts[1][-1] == "features.mcp_tool_list_changed=true"
         assert len(harness.spawn_calls) == 2
         assert caplog.text.count(disabled.RELAUNCH_WITHOUT_OVERRIDES_EVENT) == 1
     finally:

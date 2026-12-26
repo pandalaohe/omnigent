@@ -631,6 +631,49 @@ async def test_discovery_cache_shares_successful_listings_and_retries_failures(
 
 
 @pytest.mark.asyncio
+async def test_relay_registry_freshness_tracks_advertised_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A different discovery pass cannot hide a changed catalog from the relay."""
+    clock = {"now": 0.0}
+    monkeypatch.setattr("omnigent.runner.proxy_mcp_manager.monotonic", lambda: clock["now"])
+    cache = McpDiscoveryCache(reuse_s=60.0)
+    spec = _registry_spec("jira")
+    calls = 0
+    failing = False
+
+    async def list_service() -> McpSchemasResult:
+        nonlocal calls
+        calls += 1
+        return McpSchemasResult(
+            schemas=[], tool_names=set(), failures={"jira": "down"} if failing else {}
+        )
+
+    from omnigent.runner.mcp_manager import compute_spec_hash
+
+    key = ("conv_test", compute_spec_hash(list(spec.mcp_servers)), "jira")
+    assert cache.relay_registry_stale("conv_test", spec)
+    await cache.listing(key, list_service)
+    cache.mark_relay_registry("conv_test", spec)
+    assert not cache.relay_registry_stale("conv_test", spec)
+    clock["now"] = 60.0
+    assert cache.relay_registry_stale("conv_test", spec)
+    await cache.listing(key, list_service)  # Another consumer refreshes first.
+    assert cache.relay_registry_stale("conv_test", spec)
+    cache.mark_relay_registry("conv_test", spec)
+    assert not cache.relay_registry_stale("conv_test", spec)
+    clock["now"] = 120.0
+    failing = True
+    await cache.listing(key, list_service)
+    cache.mark_relay_registry("conv_test", spec)
+    assert cache.relay_registry_stale("conv_test", spec)
+    assert calls == 3
+    cache.forget("conv_test")
+    assert cache.relay_registry_stale("conv_test", spec)
+    assert not cache.relay_registry_stale("conv_test", AgentSpec(spec_version=1))
+
+
+@pytest.mark.asyncio
 async def test_discovery_cache_isolates_sessions_and_specs() -> None:
     """A cache entry is shared only by the same session, MCP spec and service."""
     sends: list[str] = []

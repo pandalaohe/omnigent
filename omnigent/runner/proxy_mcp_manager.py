@@ -91,6 +91,7 @@ class McpDiscoveryCache:
             raise ValueError("max_concurrent must be at least 1")
         self._reuse_s = reuse_s
         self._listed: dict[_DiscoveryKey, tuple[float, McpSchemasResult, int]] = {}
+        self._relay_registry: dict[str, tuple[str, tuple[int, ...] | None]] = {}
         self._expiry: list[tuple[float, int, _DiscoveryKey]] = []
         self._sequence = 0
         self._pending: dict[_DiscoveryKey, asyncio.Future[McpSchemasResult]] = {}
@@ -187,10 +188,41 @@ class McpDiscoveryCache:
             if entry is not None and entry[2] == sequence:
                 del self._listed[listed_key]
 
+    def _registry_versions(self, session_id: str, spec: AgentSpec) -> tuple[int, ...] | None:
+        """Return fresh registry listing versions, or None when any is missing."""
+        services = sorted({c.name for c in spec.mcp_servers if c.transport == "registry"})
+        spec_hash = compute_spec_hash(list(spec.mcp_servers))
+        now = monotonic()
+        versions: list[int] = []
+        for service in services:
+            entry = self._listed.get((session_id, spec_hash, service))
+            if entry is None or now - entry[0] >= self._reuse_s:
+                return None
+            versions.append(entry[2])
+        return tuple(versions)
+
+    def relay_registry_stale(self, session_id: str, spec: AgentSpec) -> bool:
+        """Whether this relay has not advertised the current fresh registry listings."""
+        if not any(c.transport == "registry" for c in spec.mcp_servers):
+            return False
+        versions = self._registry_versions(session_id, spec)
+        return versions is None or self._relay_registry.get(session_id) != (
+            compute_spec_hash(list(spec.mcp_servers)),
+            versions,
+        )
+
+    def mark_relay_registry(self, session_id: str, spec: AgentSpec) -> None:
+        """Record the registry listings the relay just advertised."""
+        self._relay_registry[session_id] = (
+            compute_spec_hash(list(spec.mcp_servers)),
+            self._registry_versions(session_id, spec),
+        )
+
     def forget(self, session_id: str) -> None:
         """Drop a session's listings, including any still in flight, e.g. on delete."""
         self._listed = {key: v for key, v in self._listed.items() if key[0] != session_id}
         self._pending = {key: v for key, v in self._pending.items() if key[0] != session_id}
+        self._relay_registry.pop(session_id, None)
 
 
 def _json_object(value: object) -> _JsonObject | None:

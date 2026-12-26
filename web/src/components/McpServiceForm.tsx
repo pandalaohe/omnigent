@@ -136,6 +136,7 @@ export function McpServiceForm({
   const [tokenUrl, setTokenUrl] = useState(initial?.oauth?.token_url ?? "");
   const [registrationUrl, setRegistrationUrl] = useState(initial?.oauth?.registration_url ?? "");
   const [scopesText, setScopesText] = useState((initial?.oauth?.scopes ?? []).join(" "));
+  const [supportedScopes, setSupportedScopes] = useState<string[]>([]);
   const [resource, setResource] = useState(initial?.oauth?.resource ?? "");
   const [clientId, setClientId] = useState(initial?.oauth?.client_id ?? "");
   const [dynamicRegistration, setDynamicRegistration] = useState(false);
@@ -151,6 +152,8 @@ export function McpServiceForm({
     initial && initial.tools.length > 0 ? initial.tools : null,
   );
   const [selectedTools, setSelectedTools] = useState<string[]>(initial?.tools ?? []);
+  const selectedToolsRef = useRef(selectedTools);
+  selectedToolsRef.current = selectedTools;
   const [manualToolsText, setManualToolsText] = useState("");
   const [isDefault, setIsDefault] = useState(initial?.default ?? true);
   const [timeoutStr, setTimeoutStr] = useState(String(initial?.timeout ?? 60));
@@ -184,7 +187,6 @@ export function McpServiceForm({
           : null;
 
   // Guard against stale async responses and silent re-selection of unticked tools.
-  const hasDiscoveredOnceRef = useRef(Boolean(isEdit || (initial && initial.tools.length > 0)));
   const testReqRef = useRef(0);
   const discoverReqRef = useRef(0);
   const clientIdRef = useRef(clientId);
@@ -217,6 +219,7 @@ export function McpServiceForm({
   useEffect(() => {
     discoverReqRef.current += 1;
     setDiscovering(false);
+    setSupportedScopes([]);
   }, [url, auth]);
 
   useEffect(() => {
@@ -329,7 +332,6 @@ export function McpServiceForm({
 
     // Reset endpoint-dependent discovery/tool selections when overwriting an untested/tested draft.
     testReqRef.current += 1;
-    hasDiscoveredOnceRef.current = false;
     setDiscoveredTools(null);
     setSelectedTools([]);
     setManualToolsText("");
@@ -438,7 +440,7 @@ export function McpServiceForm({
       setAuthorizeUrl(meta.authorize_url);
       setTokenUrl(meta.token_url);
       setRegistrationUrl(meta.registration_url ?? "");
-      if (meta.scopes_supported.length > 0) setScopesText(meta.scopes_supported.join(" "));
+      setSupportedScopes(meta.scopes_supported);
       if (meta.resource) setResource(meta.resource);
       if (!meta.supports_dynamic_registration || !meta.registration_url) {
         setDynamicRegistration(false);
@@ -500,13 +502,7 @@ export function McpServiceForm({
       });
       if (reqId !== testReqRef.current) return;
       const uniqueTools = Array.from(new Set(res.tools));
-      const isInitialDraftDiscovery = !hasDiscoveredOnceRef.current;
-      hasDiscoveredOnceRef.current = true;
-      setDiscoveredTools(uniqueTools);
-      setSelectedTools((prev) => {
-        if (isInitialDraftDiscovery && prev.length === 0) return uniqueTools;
-        return prev.filter((t) => uniqueTools.includes(t));
-      });
+      setDiscoveredTools(Array.from(new Set([...uniqueTools, ...selectedToolsRef.current])));
       setTestNotice(
         uniqueTools.length > 0
           ? interfaceText("mcpTestPassedCount", { count: uniqueTools.length })
@@ -528,7 +524,6 @@ export function McpServiceForm({
   function addManualTools() {
     const added = parseListInput(manualToolsText);
     if (!added.length) return;
-    hasDiscoveredOnceRef.current = true;
     setDiscoveredTools((prev) => Array.from(new Set([...(prev ?? []), ...added])));
     setSelectedTools((prev) => Array.from(new Set([...prev, ...added])));
     setManualToolsText("");
@@ -1133,13 +1128,44 @@ export function McpServiceForm({
                   <label htmlFor="mcp-f-scopes" className="pt-1.5 text-xs font-medium">
                     {interfaceText("mcpOAuthScopes")}
                   </label>
-                  <Input
-                    id="mcp-f-scopes"
-                    className="font-mono text-xs"
-                    value={scopesText}
-                    placeholder="read write"
-                    onChange={(e) => setScopesText(e.target.value)}
-                  />
+                  <div className="space-y-2">
+                    <Input
+                      id="mcp-f-scopes"
+                      className="font-mono text-xs"
+                      value={scopesText}
+                      placeholder="read write"
+                      onChange={(e) => setScopesText(e.target.value)}
+                    />
+                    {supportedScopes.length > 0 && (
+                      <div className="space-y-1 text-xs">
+                        <p>{interfaceText("mcpOAuthSupportedScopes")}</p>
+                        {supportedScopes.map((scope) => (
+                          <label key={scope} className="flex items-center gap-2">
+                            <input
+                              type="checkbox"
+                              checked={parseListInput(scopesText).includes(scope)}
+                              onChange={(event) => {
+                                const selected = parseListInput(scopesText).filter(
+                                  (s) => s !== scope,
+                                );
+                                setScopesText(
+                                  (event.target.checked ? [...selected, scope] : selected).join(
+                                    " ",
+                                  ),
+                                );
+                              }}
+                            />
+                            <span className="min-w-0 break-all">{scope}</span>
+                          </label>
+                        ))}
+                        {supportedScopes.includes("offline_access") && (
+                          <p className="text-muted-foreground">
+                            {interfaceText("mcpOAuthOfflineHint")}
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 {(registrationUrl || fieldErrors["oauth.registration_url"]) && (

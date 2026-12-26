@@ -158,6 +158,98 @@ beforeEach(() => {
 });
 
 describe("MCP admin management UI", () => {
+  it.each([
+    ["non_refreshable", "cannot refresh automatically"],
+    ["refresh_due", "renew access on next use"],
+    ["unknown", "connection status is unknown"],
+  ])("shows account status %s and its expiry", async (oauthStatus, message) => {
+    vi.mocked(listAdminMcpServices).mockResolvedValue({
+      services: [OAUTH_ENV_SERVICE],
+      capabilities: CAPS_FULL,
+    });
+    vi.mocked(registryRequest).mockResolvedValue({
+      data: [
+        {
+          ...OAUTH_ENV_SERVICE,
+          connected: true,
+          connect_provider: "mcp-linear",
+          oauth_status: oauthStatus,
+          expires_at: 1800000000,
+        },
+      ],
+    });
+    renderConnections();
+    expect(await screen.findByText(new RegExp(message))).toBeVisible();
+    expect(screen.getByText(/Account access expires:/)).toBeVisible();
+    expect(screen.getByRole("link", { name: "Reconnect" })).toBeVisible();
+  });
+
+  it("shows account recovery separately from service configuration and allows disconnect", async () => {
+    vi.mocked(listAdminMcpServices).mockResolvedValue({
+      services: [{ ...OAUTH_ENV_SERVICE, tools: [] }],
+      capabilities: CAPS_FULL,
+    });
+    vi.mocked(registryRequest).mockResolvedValue({
+      data: [
+        {
+          ...OAUTH_ENV_SERVICE,
+          connected: false,
+          connect_provider: "mcp-linear",
+          oauth_status: "reconnect",
+        },
+      ],
+    });
+    renderConnections();
+    expect(await screen.findByText("Service configured")).toBeVisible();
+    expect(screen.getByText("Your account needs to reconnect.")).toBeVisible();
+    expect(screen.getByText("No tools selected yet.")).toBeVisible();
+    expect(screen.getByRole("link", { name: "Reconnect" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Disconnect" })).toBeVisible();
+  });
+
+  it("preserves selected scopes through discovery and submits only explicit choices", async () => {
+    vi.mocked(discoverAdminMcpOAuth).mockResolvedValue({
+      authorize_url: "https://auth.example.test/authorize",
+      token_url: "https://auth.example.test/token",
+      registration_url: "https://auth.example.test/register",
+      scopes_supported: ["read", "offline_access"],
+      resource: null,
+      supports_dynamic_registration: true,
+    });
+    vi.mocked(saveAdminMcpService).mockResolvedValue({
+      service: OAUTH_ENV_SERVICE,
+      capabilities: CAPS_FULL,
+    });
+    render(
+      <McpServiceForm
+        open
+        mode="add"
+        capabilities={CAPS_FULL}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Example" } });
+    fireEvent.change(screen.getByLabelText("URL"), {
+      target: { value: "https://mcp.example.test/mcp" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "OAuth" }));
+    fireEvent.change(screen.getByLabelText("Scopes"), { target: { value: "manual" } });
+    fireEvent.click(screen.getByRole("button", { name: "Discover OAuth" }));
+    const offline = await screen.findByRole("checkbox", { name: "offline_access" });
+    expect(offline).not.toBeChecked();
+    fireEvent.click(offline);
+    fireEvent.click(screen.getByRole("button", { name: "Discover OAuth" }));
+    await waitFor(() => expect(discoverAdminMcpOAuth).toHaveBeenCalledTimes(2));
+    expect(screen.getByLabelText("Scopes")).toHaveValue("manual offline_access");
+    fireEvent.click(screen.getByRole("button", { name: "Add service" }));
+    await waitFor(() => expect(saveAdminMcpService).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(saveAdminMcpService).mock.calls[0][1].oauth).toEqual(
+      expect.objectContaining({ scopes: ["manual", "offline_access"], dynamic_registration: true }),
+    );
+    expect(vi.mocked(saveAdminMcpService).mock.calls[0][1].tools).toEqual([]);
+  });
+
   it("discovers OAuth tools by saved ID only after the current user connects", async () => {
     let connected = false;
     const adminService = { ...OAUTH_ENV_SERVICE, tools: [] };
@@ -465,12 +557,12 @@ describe("McpServiceForm", () => {
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
     const searchCheckbox = await screen.findByRole("checkbox", { name: "search_docs" });
     const pageCheckbox = screen.getByRole("checkbox", { name: "get_page" });
-    expect(searchCheckbox).toBeChecked();
-    expect(pageCheckbox).toBeChecked();
+    expect(searchCheckbox).not.toBeChecked();
+    expect(pageCheckbox).not.toBeChecked();
 
     // Untick all tools, then re-test: unticked exclusions MUST remain unticked.
     fireEvent.click(searchCheckbox);
-    fireEvent.click(pageCheckbox);
+    fireEvent.click(searchCheckbox);
     expect(searchCheckbox).not.toBeChecked();
     expect(pageCheckbox).not.toBeChecked();
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
@@ -498,7 +590,7 @@ describe("McpServiceForm", () => {
       authorize_url: "https://auth.example.test/authorize",
       token_url: "https://auth.example.test/token",
       registration_url: "https://auth.example.test/register",
-      scopes_supported: ["mcp:read"],
+      scopes_supported: ["mcp:read", "offline_access"],
       resource: "https://mcp.example.test",
       supports_dynamic_registration: true,
     });
@@ -530,6 +622,10 @@ describe("McpServiceForm", () => {
     );
     expect(screen.getByLabelText("Token URL")).toHaveValue("https://auth.example.test/token");
     expect(screen.getByRole("switch", { name: "Dynamic client" })).toBeChecked();
+    expect(screen.getByLabelText("Scopes")).toHaveValue("");
+    expect(screen.getByRole("checkbox", { name: "offline_access" })).not.toBeChecked();
+    fireEvent.click(screen.getByRole("checkbox", { name: "offline_access" }));
+    expect(screen.getByLabelText("Scopes")).toHaveValue("offline_access");
 
     // Rediscovering an endpoint without DCR turns Dynamic client off and shows Client ID again.
     vi.mocked(discoverAdminMcpOAuth).mockResolvedValueOnce({
@@ -542,6 +638,7 @@ describe("McpServiceForm", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Discover OAuth" }));
     expect(await screen.findByLabelText("Client ID")).toBeVisible();
+    expect(screen.getByLabelText("Scopes")).toHaveValue("offline_access");
   });
 
   it("discards stale test responses after secret edits and disables Test while Clear is pending", async () => {

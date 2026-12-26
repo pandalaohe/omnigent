@@ -37,3 +37,4 @@ temporary directories the run created.
 - [Task source snapshots](features/task-source-snapshots.md): staged publication, pinned reads,
   source details and warm/cold client behavior.
 - [Comment shortcuts](features/comment-hotkeys.md): selection, draft focus and annotation keys.
+- [MCP OAuth](features/mcp-oauth.md): consent, on-demand renewal and catalog recovery.

@@ -92,9 +92,17 @@ def create_mcp_registry_router(
                     pass
                 else:
                     defaults.add(service_id)
-            connected = await asyncio.to_thread(
-                registry.connected, entry, user_id, request.app.state, snap=snap
-            )
+            account = {}
+            if entry.oauth and available and registry.store is not None:
+                connection = await asyncio.to_thread(
+                    registry.store.get, user_id, f"mcp:{entry.id}"
+                )
+                account = registry.oauth_status(entry, connection)
+                connected = account["connected"]
+            else:
+                connected = await asyncio.to_thread(
+                    registry.connected, entry, user_id, request.app.state, snap=snap
+                )
             row: dict[str, Any] = {
                 "id": entry.id,
                 "title": entry.title,
@@ -102,6 +110,7 @@ def create_mcp_registry_router(
                 "auth": entry.auth,
                 "source": snap.sources.get(entry.id, "file"),
                 "connected": connected,
+                **account,
                 "tools": entry.tools,
                 "connect_provider": (
                     f"mcp-{entry.id}" if (entry.oauth and available) else entry.auth
@@ -148,8 +157,12 @@ def create_mcp_registry_router(
                 400, "Manage the shared provider connection in Sandbox Integrations"
             )
         user_id = user(request)
-        await asyncio.to_thread(registry.store.delete, user_id, f"mcp:{entry.id}")
-        await asyncio.to_thread(registry.store.delete, user_id, f"mcp-pending:{entry.id}")
+        await asyncio.to_thread(
+            registry.store.delete,
+            user_id,
+            f"mcp:{entry.id}",
+            pending_provider=f"mcp-pending:{entry.id}",
+        )
         return {"disconnected": True}
 
     @router.post("/mcp-registry/services/{service_id}/test")
@@ -179,7 +192,6 @@ def create_mcp_registry_router(
         connection = await asyncio.to_thread(hooks.store.get, user_id)
         return {
             "enabled": True,
-            "connected": connection is not None,
             "connected_at": connection.created_at if connection is not None else None,
             **hooks.status_fields(connection),
         }

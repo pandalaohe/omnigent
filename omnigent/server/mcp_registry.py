@@ -6,6 +6,7 @@ import asyncio
 import base64
 import functools
 import hashlib
+import json
 import logging
 import math
 import os
@@ -22,7 +23,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypeVar, cast
 from urllib.parse import urlencode, urlsplit
-from weakref import WeakValueDictionary
 
 import httpx
 import yaml
@@ -44,12 +44,16 @@ from omnigent.stores.credential_store.secret_cipher import (
     SecretTooLargeError,
     build_secret_cipher,
 )
-from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
+from omnigent.stores.credential_store.sqlalchemy_store import (
+    CredentialRevisionConflict,
+    CredentialStore,
+)
 from omnigent.stores.mcp_service_store import McpServiceStore, StoredMcpService, StoredOAuthConfig
 from omnigent.stores.proactive_agent_settings_store import WORKSPACE_SETTINGS_USER
 
 _logger = logging.getLogger(__name__)
 _DEFAULT_BUILD_SECRET_CIPHER = build_secret_cipher
+_RENEWAL_TIMEOUT = 30.0
 
 #: Filename persisted inside the server's data directory alongside
 #: ``accounts-cookie-secret`` when ``OMNIGENT_MCP_OAUTH_STATE_SECRET`` is unset.
@@ -332,6 +336,10 @@ def _redact_upstream(model: _Model, token: str) -> _Model:
     return model_type.model_validate(redact(model.model_dump(mode="json", by_alias=True)))
 
 
+class _RefusedGrant(ConnectionError):
+    """The issuer explicitly rejected a refresh grant."""
+
+
 class McpUpstreamError(ConnectionError):
     """Credential-safe diagnosis of an upstream request failure."""
 
@@ -387,6 +395,18 @@ class OAuthConfig(BaseModel):
     resource: str | None = None
     registration_url: str | None = None
     redirect_uri: str | None = None
+
+    def consent_binding(self, destination: str) -> str:
+        """Keep consent tied to the selected resource and scopes across edits."""
+        identity = (
+            destination,
+            self.authorize_url,
+            self.token_url,
+            self.client_id,
+            self.resource,
+            sorted(set(self.scopes)),
+        )
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
 class McpService(BaseModel):
@@ -561,12 +581,13 @@ class McpConnectionStore:
     def __init__(self, store: CredentialStore, service_id: str) -> None:
         self._store = store
         self.provider = f"mcp:{service_id}"
+        self.pending_provider = f"mcp-pending:{service_id}"
 
     def get(self, user_id: str, *, with_tokens: bool = False) -> ProviderConnection | None:
         return self._store.get(user_id, self.provider, with_secret=with_tokens)
 
     def delete(self, user_id: str) -> bool:
-        return self._store.delete(user_id, self.provider)
+        return self._store.delete(user_id, self.provider, pending_provider=self.pending_provider)
 
 
 @dataclass(frozen=True)
@@ -601,9 +622,7 @@ class McpRegistry:
         self.cipher_backend = cipher_backend or (
             cipher_backend_name(store._cipher) if store is not None else None
         )
-        self._locks: WeakValueDictionary[tuple[int, str, str], asyncio.Lock] = (
-            WeakValueDictionary()
-        )
+        self._locks: dict[tuple[int, str, str, str, str], asyncio.Task[str]] = {}
         if (
             any(s.auth in {"oauth", "bearer", "api_key"} for s in config.services)
             and store is None
@@ -942,10 +961,15 @@ class McpRegistry:
 
     @staticmethod
     def _personal_grant_binding_matches(service: McpService, meta: dict[str, Any]) -> bool:
+        if not service.oauth and ("consent_binding" in meta or "bound_token_url" in meta):
+            return False
         bound_url = meta.get("bound_url")
         if isinstance(bound_url, str) and bound_url and bound_url != service.url:
             return False
         if service.oauth is not None:
+            binding = meta.get("consent_binding")
+            if binding is not None and binding != service.oauth.consent_binding(service.url):
+                return False
             bound_tok = meta.get("bound_token_url")
             bound_cid = meta.get("bound_client_id")
             if isinstance(bound_tok, str) and bound_tok and bound_tok != service.oauth.token_url:
@@ -953,6 +977,36 @@ class McpRegistry:
             if isinstance(bound_cid, str) and bound_cid and bound_cid != service.oauth.client_id:
                 return False
         return True
+
+    def oauth_status(self, service: McpService, conn: ProviderConnection | None) -> dict[str, Any]:
+        """Project only safe account state. Reading a catalog never renews a grant."""
+        if conn is None:
+            return {"connected": False}
+        meta = conn.metadata
+        if not self._personal_grant_binding_matches(service, meta) or meta.get("refresh_refused"):
+            return {"connected": False, "oauth_status": "reconnect"}
+        expiry = meta.get("expires_at")
+        if expiry is not None and (
+            not isinstance(expiry, (float, int))
+            or isinstance(expiry, bool)
+            or not math.isfinite(expiry)
+        ):
+            return {"connected": False, "oauth_status": "reconnect"}
+        renewable = meta.get("refreshable")
+        now = time.time()
+        if renewable is False:
+            state = "reconnect" if expiry is not None and expiry <= now else "non_refreshable"
+        elif renewable is True:
+            state = "refresh_due" if self._refresh_due(meta, now) else "active"
+        else:
+            # Grants saved before refreshability was recorded stay usable until first use.
+            state = "unknown"
+        return {"connected": state != "reconnect", "oauth_status": state, "expires_at": expiry}
+
+    @staticmethod
+    def _refresh_due(meta: dict[str, Any], now: float) -> bool:
+        expiry = meta.get("expires_at")
+        return expiry is not None and now >= expiry - meta.get("refresh_margin", 0)
 
     def connected(
         self,
@@ -972,6 +1026,8 @@ class McpRegistry:
             if not self.is_available(service, snap=snap) or self.store is None:
                 return False
             conn = self.store.get(user_id, f"mcp:{service.id}")
+            if service.oauth:
+                return bool(self.oauth_status(service, conn)["connected"])
             return conn is not None and self._personal_grant_binding_matches(
                 service, conn.metadata
             )
@@ -1002,62 +1058,181 @@ class McpRegistry:
         from omnigent.db.db_models import current_workspace_id
 
         assert self.store is not None
-        key = (current_workspace_id(), user_id, service.id)
-        lock = self._locks.setdefault(key, asyncio.Lock())
-        async with lock:
-            conn = await asyncio.to_thread(
-                self.store.get, user_id, f"mcp:{service.id}", with_secret=True
+        provider = f"mcp:{service.id}"
+        conn = await asyncio.to_thread(self.store.get, user_id, provider, with_secret=True)
+        if (
+            not conn
+            or not conn.secret
+            or not conn.secret.get("access_token")
+            or not self._personal_grant_binding_matches(service, conn.metadata)
+        ):
+            raise ConnectionError("Connect this MCP account in Settings > MCP")
+        if not service.oauth:
+            return str(conn.secret["access_token"])
+        meta = conn.metadata
+        if not self.oauth_status(service, conn)["connected"]:
+            raise ConnectionError("Reconnect this MCP account in Settings > MCP")
+        now = time.time()
+        if not self._refresh_due(meta, now):
+            return str(conn.secret["access_token"])
+        refresh = conn.secret.get("refresh_token")
+        if not refresh:
+            if meta["expires_at"] > now:
+                return str(conn.secret["access_token"])
+            await asyncio.to_thread(
+                self.store.replace_metadata_if_current,
+                user_id,
+                provider,
+                expected=meta,
+                metadata={**meta, "refreshable": False},
             )
-            if (
-                conn is None
-                or not conn.secret
-                or not conn.secret.get("access_token")
-                or not self._personal_grant_binding_matches(service, conn.metadata)
-            ):
-                raise ConnectionError("Connect this MCP account in Settings > MCP")
-            expiry = conn.metadata.get("expires_at")
-            if service.oauth and expiry is not None and float(expiry) <= time.time() + 30:
-                refresh = conn.secret.get("refresh_token")
-                if not refresh:
-                    raise ConnectionError("Reconnect this MCP account in Settings > MCP")
+            raise ConnectionError("Reconnect this MCP account in Settings > MCP")
+
+        # Never share a read started before a disconnect. Only renewal of this exact
+        # grant may be shared, even when a catalog reload rebuilt its service object.
+        key = (
+            current_workspace_id(),
+            user_id,
+            service.id,
+            service.oauth.consent_binding(service.url),
+            str(meta.get("grant_id", "")),
+        )
+        flight = self._locks.get(key)
+        if flight is None or flight.done():
+            flight = asyncio.create_task(self._renew(service, user_id, meta, refresh))
+            self._locks[key] = flight
+
+            def settled(done: asyncio.Task[str]) -> None:
+                if self._locks.get(key) is done:
+                    self._locks.pop(key, None)
+                if not done.cancelled():
+                    done.exception()
+
+            flight.add_done_callback(settled)
+        return await asyncio.shield(flight)
+
+    async def _renew(
+        self, service: McpService, user_id: str, meta: dict[str, Any], refresh: str
+    ) -> str:
+        assert self.store is not None
+        now = time.time()
+        provider = f"mcp:{service.id}"
+        # Claim before exchanging a rotating grant. No DB lock spans provider I/O.
+        # A crashed worker's claim expires without a heartbeat or background job.
+        claim = {**meta, "refresh_until": now + 60, "refresh_id": secrets.token_hex(16)}
+        if meta.get("refresh_until", 0) > now or not await asyncio.to_thread(
+            self.store.replace_metadata_if_current,
+            user_id,
+            provider,
+            expected=meta,
+            metadata=claim,
+        ):
+            return await self._await_rotation(service, user_id, meta)
+        restore = meta
+        updated = False
+        try:
+            async with asyncio.timeout(_RENEWAL_TIMEOUT):
                 tokens = await self.exchange(
                     service, {"grant_type": "refresh_token", "refresh_token": refresh}
                 )
-                if tokens.get("refresh_token") is None:
-                    tokens["refresh_token"] = refresh
-                refreshed_meta = {
-                    **self.metadata(tokens),
-                    "bound_url": service.url,
-                    "bound_token_url": service.oauth.token_url,
-                    "bound_client_id": service.oauth.client_id,
-                }
-                try:
-                    updated = await asyncio.to_thread(
-                        self.store.update_secret,
-                        user_id,
-                        f"mcp:{service.id}",
-                        secret=tokens,
-                        metadata=refreshed_meta,
-                    )
-                except SecretTooLargeError as exc:
-                    raise ConnectionError(str(exc)) from None
-                if not updated:
-                    raise ConnectionError("MCP account disconnected")
-                return str(tokens["access_token"])
-            return str(conn.secret["access_token"])
+            if tokens.get("refresh_token") is None:
+                tokens["refresh_token"] = refresh
+            updated = await asyncio.to_thread(
+                self.store.update_secret,
+                user_id,
+                provider,
+                secret=tokens,
+                metadata={
+                    **self._grant_metadata(service, tokens),
+                    "renewed_from": meta.get("grant_id", ""),
+                },
+                expected_metadata=claim,
+            )
+            if not updated:
+                raise ConnectionError("MCP account disconnected")
+            return str(tokens["access_token"])
+        except _RefusedGrant:
+            restore = {**meta, "refresh_refused": True}
+            raise
+        except CredentialRevisionConflict:
+            raise ConnectionError("MCP account changed during renewal.") from None
+        except TimeoutError:
+            raise ConnectionError("MCP renewal timed out. Try again later.") from None
+        except SecretTooLargeError as exc:
+            raise ConnectionError(str(exc)) from None
+        finally:
+            if not updated:
+                await asyncio.to_thread(
+                    self.store.replace_metadata_if_current,
+                    user_id,
+                    provider,
+                    expected=claim,
+                    metadata=restore,
+                )
+
+    async def _await_rotation(
+        self, service: McpService, user_id: str, previous: dict[str, Any]
+    ) -> str:
+        """On a cross-process collision only, wait for the other worker's commit.
+
+        Bounded metadata reads, never another request to the issuer or resource.
+        A replacement account cannot authorize the original caller's operation.
+        """
+        assert self.store is not None
+        provider = f"mcp:{service.id}"
+        # Only contending requests observe these bounded local checkpoints. No
+        # continuing task, issuer retry or tool call is scheduled by a waiter.
+        started = time.monotonic()
+        for checkpoint in (0, 0.05, 0.2, 0.6, 1.6, 3.6, 7.6, 12, 18, 24, _RENEWAL_TIMEOUT):
+            remaining = started + checkpoint - time.monotonic()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+            current = await asyncio.to_thread(self.store.get, user_id, provider)
+            if current is None:
+                raise ConnectionError("MCP account disconnected")
+            if current.metadata.get("refresh_until", 0) <= time.time():
+                break
+        conn = await asyncio.to_thread(self.store.get, user_id, provider, with_secret=True)
+        if not conn or not self.oauth_status(service, conn)["connected"]:
+            raise ConnectionError("Reconnect this MCP account in Settings > MCP")
+        if (
+            conn.metadata.get("renewed_from") != previous.get("grant_id", "")
+            or self._refresh_due(conn.metadata, time.time())
+            or not conn.secret
+            or not conn.secret.get("access_token")
+        ):
+            raise ConnectionError("MCP account changed or is refreshing. Try again shortly.")
+        return str(conn.secret["access_token"])
+
+    @classmethod
+    def _grant_metadata(cls, service: McpService, tokens: dict[str, Any]) -> dict[str, Any]:
+        assert service.oauth
+        return {
+            **cls.metadata(tokens),
+            "grant_id": secrets.token_hex(16),
+            "consent_binding": service.oauth.consent_binding(service.url),
+            "bound_url": service.url,
+            "bound_token_url": service.oauth.token_url,
+            "bound_client_id": service.oauth.client_id,
+        }
 
     @staticmethod
     def metadata(tokens: dict[str, Any]) -> dict[str, Any]:
         expiry = tokens.get("expires_in")
+        renewable = bool(tokens.get("refresh_token"))
         if expiry is None:
-            return {"expires_at": None}
+            return {"expires_at": None, "refreshable": renewable}
         try:
             seconds = float(expiry)
             if isinstance(expiry, bool) or not math.isfinite(seconds) or seconds < 0:
                 raise ValueError
         except (TypeError, ValueError, OverflowError):
             raise ConnectionError("MCP provider returned an invalid token expiry") from None
-        return {"expires_at": time.time() + seconds}
+        return {
+            "expires_at": time.time() + seconds,
+            "refreshable": renewable,
+            "refresh_margin": min(30.0, seconds / 10) if renewable else 0,
+        }
 
     def _allowed_oauth_client_secret_env(self, service: McpService) -> str | None:
         oauth = service.oauth
@@ -1102,15 +1277,26 @@ class McpRegistry:
         if oauth.resource:
             data["resource"] = oauth.resource
         try:
-            async with httpx.AsyncClient(follow_redirects=False, timeout=20) as client:
-                response = await client.post(
-                    oauth.token_url, data=data, headers={"Accept": "application/json"}
-                )
+            with _suppress_credential_transport_logs():
+                async with httpx.AsyncClient(follow_redirects=False, timeout=20) as client:
+                    response = await client.post(
+                        oauth.token_url, data=data, headers={"Accept": "application/json"}
+                    )
         except httpx.RequestError:
             raise ConnectionError(
                 "MCP authorization could not reach the provider; try again"
             ) from None
         if response.status_code != 200:
+            if data.get("grant_type") == "refresh_token":
+                try:
+                    detail = response.json() if response.status_code == 400 else None
+                except ValueError:
+                    detail = None
+                if isinstance(detail, dict) and detail.get("error") == "invalid_grant":
+                    raise _RefusedGrant("Reconnect this MCP account in Settings > MCP")
+                raise ConnectionError(
+                    "MCP renewal failed. Try again later or check service configuration."
+                )
             raise ConnectionError("MCP authorization failed; reconnect the account")
         try:
             tokens = response.json()
@@ -1134,7 +1320,10 @@ class McpRegistry:
         ):
             raise ConnectionError("MCP provider did not return a valid bearer grant")
         self.metadata(tokens)
-        return tokens
+        # A provider response may include unrelated grants or account data.
+        return {
+            k: tokens[k] for k in ("access_token", "refresh_token", "expires_in") if k in tokens
+        }
 
     async def _run_transport(
         self,
@@ -1151,14 +1340,14 @@ class McpRegistry:
         if token:
             header_val = token if service.header_format == "raw" else f"Bearer {token}"
             headers[service.header] = header_val
-        log_scope = _suppress_credential_transport_logs() if sensitive and token else nullcontext()
+        redact_secret = token if sensitive or service.oauth else None
+        log_scope = _suppress_credential_transport_logs() if redact_secret else nullcontext()
         # The MCP SDK follows same-origin redirects using its client's redirect budget.
         redirect_options: dict[str, Any] = {"max_redirects": 0} if sensitive and token else {}
         trust_env = not (sensitive and token and urlsplit(service.url).scheme == "http")
         clock = asyncio.get_running_loop().time
         deadline = clock() + service.timeout
-        completed_app_call: CallToolResult | None = None
-        redact_secret = token if sensitive and token else None
+        completed_call: CallToolResult | None = None
         try:
             tls = await _tls_context(trust_env)
             with log_scope:
@@ -1185,8 +1374,8 @@ class McpRegistry:
                         safe_result = (
                             _redact_upstream(result, redact_secret) if redact_secret else result
                         )
+                        completed_call = safe_result
                         if with_app:
-                            completed_app_call = safe_result
                             html = (
                                 await read_tool_app(session, tool)
                                 if service.apps_enabled
@@ -1214,8 +1403,10 @@ class McpRegistry:
                             )
                     raise ConnectionError("MCP tool catalog exceeded the pagination limit")
         except Exception as exc:
-            if completed_app_call is not None:
-                return completed_app_call, None
+            # A transport teardown error cannot invalidate a completed call. Preserve
+            # its reference for the existing history instead of inviting a resubmission.
+            if completed_call is not None:
+                return (completed_call, None) if with_app else completed_call
             if isinstance(exc, ConnectionError):
                 raise
             failure = _upstream_error(exc)
@@ -1422,8 +1613,8 @@ class McpOAuthHooks:
     def signing_key(self) -> str:
         return self.registry.state_secret
 
-    def status_fields(self, connection: ProviderConnection | None) -> dict[str, Any]:  # noqa: ARG002
-        return {}
+    def status_fields(self, connection: ProviderConnection | None) -> dict[str, Any]:
+        return self.registry.oauth_status(self.service, connection)
 
     def redirect_uri(self, request: Any | None = None) -> str:
         if self.service.oauth and self.service.oauth.redirect_uri:
@@ -1463,7 +1654,10 @@ class McpOAuthHooks:
                     "token_url": oauth.token_url,
                     "client_id": oauth.client_id,
                 },
-                metadata={"nonce_hash": nonce_hash},
+                metadata={
+                    "nonce_hash": nonce_hash,
+                    "consent_binding": oauth.consent_binding(self.service.url),
+                },
             )
         except SecretTooLargeError as exc:
             raise ConnectionError(str(exc)) from None
@@ -1506,6 +1700,7 @@ class McpOAuthHooks:
         # Bind the callback exchange to the exact OAuth endpoint/client captured at begin().
         expected_token_url = pending.secret.get("token_url")
         expected_client_id = pending.secret.get("client_id")
+        binding = pending.metadata.get("consent_binding")
         if (
             not isinstance(expected_token_url, str)
             or not expected_token_url
@@ -1513,44 +1708,60 @@ class McpOAuthHooks:
             or not isinstance(expected_client_id, str)
             or not expected_client_id
             or expected_client_id != live.oauth.client_id
+            or binding != live.oauth.consent_binding(live.url)
         ):
             raise ConnectionError(
                 "MCP OAuth configuration changed while signing in; try connecting again"
             )
-        # Single-use exact consumption: only delete the pending row matching this nonce.
+        # Claim before exchange. Keep the marker revocable through encryption, then
+        # consume it atomically with the grant write.
         nonce_hash = hashlib.sha256(str(pending.secret.get("nonce", "")).encode()).hexdigest()
-        consumed = await asyncio.to_thread(
-            store.delete_if_metadata_matches,
+        pending_provider = self.store.pending_provider
+        claim = {"redeeming": nonce_hash}
+        claimed = await asyncio.to_thread(
+            store.replace_metadata_if_current,
             user_id,
-            f"mcp-pending:{self.service.id}",
-            metadata_key="nonce_hash",
-            expected_value=nonce_hash,
+            pending_provider,
+            expected={"nonce_hash": nonce_hash, "consent_binding": binding},
+            metadata=claim,
         )
-        if not consumed:
+        if not claimed:
             raise ConnectionError("MCP authorization expired; try connecting again")
-        redirect = str(pending.secret.get("redirect_uri") or "") or self.redirect_uri(request)
-        tokens = await self.registry.exchange(
-            live,
-            {
-                "grant_type": "authorization_code",
-                "code": code,
-                "redirect_uri": redirect,
-                "code_verifier": pending.secret["verifier"],
-            },
-        )
-        grant_meta = {
-            **self.registry.metadata(tokens),
-            "bound_url": live.url,
-            "bound_token_url": live.oauth.token_url,
-            "bound_client_id": live.oauth.client_id,
-        }
+        committed = False
         try:
+            redirect = str(pending.secret.get("redirect_uri") or "") or self.redirect_uri(request)
+            tokens = await self.registry.exchange(
+                live,
+                {
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": redirect,
+                    "code_verifier": pending.secret["verifier"],
+                },
+            )
+            await asyncio.to_thread(self.registry.sync_if_changed)
+            live = self.registry.service(self.service.id, user_id)
+            if not live.oauth or binding != live.oauth.consent_binding(live.url):
+                raise ConnectionError("MCP OAuth configuration changed while signing in")
             await asyncio.to_thread(
                 store.upsert,
                 user_id,
                 f"mcp:{self.service.id}",
                 secret=tokens,
-                metadata=grant_meta,
+                metadata=self.registry._grant_metadata(live, tokens),
+                consume_pending=(pending_provider, claim),
             )
+            committed = True
+        except CredentialRevisionConflict:
+            raise ConnectionError("MCP authorization expired; try connecting again") from None
         except SecretTooLargeError as exc:
             raise ConnectionError(str(exc)) from None
+        finally:
+            if not committed:
+                await asyncio.to_thread(
+                    store.delete_if_metadata_matches,
+                    user_id,
+                    pending_provider,
+                    metadata_key="redeeming",
+                    expected_value=nonce_hash,
+                )

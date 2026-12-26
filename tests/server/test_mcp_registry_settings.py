@@ -511,10 +511,12 @@ async def test_dynamic_oauth_service_and_dcr_work_without_restart(
         *,
         redirect_uri: str,
         client_name: str,
+        scopes: tuple[str, ...],
         allow_http: bool,
         allow_internal: bool = False,
     ):
         assert reg_url == "https://auth.example.test/register"
+        assert scopes == ("mcp:read", "offline_access")
         assert redirect_uri == "https://omni.example.test/v1/connections/mcp-dyn/callback"
         return RegisteredOAuthClient(
             client_id="dcr-client-42",
@@ -540,7 +542,7 @@ async def test_dynamic_oauth_service_and_dcr_work_without_restart(
                     "token_url": "https://auth.example.test/token",
                     "registration_url": "https://auth.example.test/register",
                     "dynamic_registration": True,
-                    "scopes": ["mcp:read"],
+                    "scopes": ["mcp:read", "offline_access"],
                 },
                 "tools": [],
                 "default": False,
@@ -563,6 +565,7 @@ async def test_dynamic_oauth_service_and_dcr_work_without_restart(
         params = parse_qs(location.query)
         assert location.netloc == "auth.example.test"
         assert params["client_id"] == ["dcr-client-42"]
+        assert params["scope"] == ["mcp:read offline_access"]
         assert params["redirect_uri"] == [
             "https://omni.example.test/v1/connections/mcp-dyn/callback"
         ]
@@ -591,6 +594,29 @@ async def test_dynamic_oauth_service_and_dcr_work_without_restart(
         )
         assert replay.status_code == 302
         assert "mcp-dyn=error" in replay.headers["location"]
+
+        # Equivalent scope order preserves the grant. Removing offline consent
+        # invalidates both the account and any outstanding authorization tab.
+        edited = {
+            "title": "Dynamic OAuth MCP",
+            "auth": "oauth",
+            "url": svc["url"],
+            "oauth": {
+                "authorize_url": svc["oauth"]["authorize_url"],
+                "token_url": svc["oauth"]["token_url"],
+                "client_id": svc["oauth"]["client_id"],
+                "scopes": ["offline_access", "mcp:read"],
+            },
+            "tools": ["read"],
+        }
+        path = "/v1/mcp-registry/admin/services/dyn"
+        assert (await client.put(path, json=edited)).status_code == 200
+        assert registry.connected(registry.services["dyn"], "admin", app.state)
+        assert (await client.get("/v1/connections/mcp-dyn/connect")).status_code == 302
+        edited["oauth"]["scopes"] = ["mcp:read"]
+        assert (await client.put(path, json=edited)).status_code == 200
+        assert not registry.connected(registry.services["dyn"], "admin", app.state)
+        assert registry.store.get("admin", "mcp-pending:dyn") is None
 
 
 @pytest.mark.asyncio

@@ -10,6 +10,8 @@ export interface RegistryService {
   description: string;
   auth: "none" | "bearer" | "oauth" | "github" | "databricks" | "env" | "api_key";
   connected: boolean;
+  oauth_status?: "active" | "non_refreshable" | "refresh_due" | "reconnect" | "unknown";
+  expires_at?: number | null;
   status?: "configured" | "unavailable";
   tools: string[];
   connect_provider: string | null;

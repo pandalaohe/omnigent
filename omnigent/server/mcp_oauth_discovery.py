@@ -13,6 +13,7 @@ import asyncio
 import ipaddress
 import json
 import logging
+import re
 import socket
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -414,14 +415,22 @@ async def discover_oauth_metadata(
         except ConnectionError:
             registration_url = None
 
-    if not scopes and isinstance(meta.get("scopes_supported"), list):
-        scopes = [s.strip() for s in meta["scopes_supported"] if isinstance(s, str) and s.strip()]
+    issuer_scopes = meta.get("scopes_supported")
+    if isinstance(issuer_scopes, list):
+        if not scopes:
+            scopes = [s.strip() for s in issuer_scopes if isinstance(s, str) and s.strip()]
+        elif "offline_access" in issuer_scopes and "offline_access" not in scopes:
+            # Offline consent can be advertised only by the authorization server.
+            scopes.append("offline_access")
+    scopes = list(dict.fromkeys(s for s in scopes if not re.search(r"[\s,]", s)))
+    if "offline_access" in scopes[32:]:
+        scopes[31] = "offline_access"
 
     return DiscoveredOAuthMetadata(
         authorize_url=authorize_url,
         token_url=token_url,
         registration_url=registration_url,
-        scopes_supported=tuple(dict.fromkeys(scopes[:32])),
+        scopes_supported=tuple(scopes[:32]),
         resource=resource,
     )
 
@@ -431,6 +440,7 @@ async def register_oauth_client(
     *,
     redirect_uri: str,
     client_name: str,
+    scopes: tuple[str, ...] = (),
     allow_http: bool = False,
     allow_internal: bool = False,
 ) -> RegisteredOAuthClient:
@@ -446,13 +456,15 @@ async def register_oauth_client(
         allow_internal=allow_internal,
         label="OAuth registration URL",
     )
-    payload = {
+    payload: dict[str, Any] = {
         "client_name": client_name[:120] or "Omnigent",
         "redirect_uris": [redirect_uri],
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
         "token_endpoint_auth_method": "none",
     }
+    if scopes:
+        payload["scope"] = " ".join(scopes)
     try:
         async with (
             asyncio.timeout(_TOTAL_DISCOVERY_DEADLINE_S),

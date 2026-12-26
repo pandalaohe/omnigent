@@ -448,6 +448,28 @@ function ServiceConnection({
   const adminAvailable = adminService?.status === "available";
   const canTestSavedService = hasMemberRecord && service.connected;
   const source = adminService?.source ?? service.source;
+  const oauthStatus =
+    service.auth === "oauth" && hasMemberRecord ? service.oauth_status : undefined;
+  const oauthStatusText = oauthStatus
+    ? interfaceText(
+        (
+          {
+            active: "mcpOAuthAccountActive",
+            non_refreshable: "mcpOAuthAccountNonRefreshable",
+            refresh_due: "mcpOAuthAccountRefreshDue",
+            reconnect: "mcpOAuthAccountReconnect",
+            unknown: "mcpOAuthAccountUnknown",
+          } as const
+        )[oauthStatus],
+      )
+    : service.auth === "oauth" && hasMemberRecord
+      ? interfaceText(
+          service.connected ? "mcpOAuthAccountConnected" : "mcpOAuthAccountNotConnected",
+        )
+      : null;
+  const reconnect = service.connected || oauthStatus === "reconnect";
+  const expiry = service.expires_at == null ? null : new Date(service.expires_at * 1000);
+  const expiryText = expiry && Number.isFinite(expiry.getTime()) ? expiry.toLocaleString() : null;
 
   async function run(action: () => Promise<void>) {
     setBusy(true);
@@ -502,7 +524,11 @@ function ServiceConnection({
             <p className="text-sm text-muted-foreground">{service.description}</p>
           )}
         </div>
-        {canManage && adminService ? (
+        {canManage && adminAvailable && service.auth === "oauth" ? (
+          <span className="shrink-0 text-xs text-muted-foreground">
+            {interfaceText("mcpOAuthServiceConfigured")}
+          </span>
+        ) : canManage && adminService ? (
           <span
             title={
               adminService.status === "available"
@@ -539,9 +565,26 @@ function ServiceConnection({
           </span>
         )}
       </div>
+      {oauthStatusText && (
+        <p
+          className={cn(
+            "text-xs",
+            oauthStatus === "reconnect"
+              ? "font-medium text-amber-700 dark:text-amber-400"
+              : "text-muted-foreground",
+          )}
+        >
+          {oauthStatusText}
+        </p>
+      )}
+      {oauthStatusText && expiryText && (
+        <p className="text-xs text-muted-foreground">
+          {interfaceText("mcpOAuthAccountExpires", { time: expiryText })}
+        </p>
+      )}
       <p className="text-xs text-muted-foreground">
         {service.tools.length > 0
-          ? `Available tools: ${service.tools.join(", ")}`
+          ? interfaceText("mcpEnabledTools", { tools: service.tools.join(", ") })
           : interfaceText("mcpNoToolsYet")}
       </p>
       <div className="flex flex-wrap gap-2">
@@ -571,7 +614,7 @@ function ServiceConnection({
         {hasMemberRecord && service.auth === "oauth" && service.connect_provider !== null && (
           <Button asChild size="sm" variant="outline" disabled={busy}>
             <a
-              data-settings-row-action={service.connected ? "reconnect" : "connect"}
+              data-settings-row-action={reconnect ? "reconnect" : "connect"}
               aria-disabled={busy || undefined}
               href={
                 busy
@@ -581,7 +624,7 @@ function ServiceConnection({
                     )
               }
             >
-              {service.connected ? "Reconnect" : "Connect"}
+              {reconnect ? "Reconnect" : "Connect"}
             </a>
           </Button>
         )}
@@ -633,7 +676,7 @@ function ServiceConnection({
           </Button>
         )}
         {hasMemberRecord &&
-          service.connected &&
+          (service.connected || oauthStatus === "reconnect") &&
           (service.auth === "bearer" || service.auth === "oauth") && (
             <Button
               data-settings-row-action="disconnect"

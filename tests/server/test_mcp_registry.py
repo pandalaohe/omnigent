@@ -673,6 +673,14 @@ async def test_oauth_size_error_is_a_connection_error(db_uri, monkeypatch, backe
     }
     cipher = KmsSecretCipher("test-key", client=kms) if backend == "kms" else _FakeCipher()
     store = CredentialStore(db_uri, cipher)
+    entry = service(
+        auth="oauth",
+        oauth={
+            "authorize_url": "https://auth.example.test/authorize",
+            "token_url": "https://auth.example.test/token",
+            "client_id": "demo",
+        },
+    )
     store.upsert(
         "alice",
         "mcp-pending:tracker",
@@ -682,18 +690,13 @@ async def test_oauth_size_error_is_a_connection_error(db_uri, monkeypatch, backe
             "token_url": "https://auth.example.test/token",
             "client_id": "demo",
         },
-        metadata={"nonce_hash": hashlib.sha256(b"nonce").hexdigest()},
+        metadata={
+            "nonce_hash": hashlib.sha256(b"nonce").hexdigest(),
+            "consent_binding": entry.oauth.consent_binding(entry.url),
+        },
     )
     kms.encrypt.reset_mock()
     monkeypatch.setattr(store._engine.dialect, "name", "mysql")
-    entry = service(
-        auth="oauth",
-        oauth={
-            "authorize_url": "https://auth.example.test/authorize",
-            "token_url": "https://auth.example.test/token",
-            "client_id": "demo",
-        },
-    )
     monkeypatch.setenv("OMNIGENT_MCP_OAUTH_STATE_SECRET", "test-signing-key-32-characters-long")
     registry = McpRegistry(
         McpRegistryConfig(public_url="http://localhost", services=[entry]), store

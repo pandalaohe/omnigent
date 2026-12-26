@@ -158,6 +158,18 @@ def _decode_row(raw: bytes | str | memoryview | None) -> StoredMcpService | None
         return None
 
 
+def _revoke_user_grants(session: Session, workspace_id: int, providers: Collection[str]) -> None:
+    # Match callback lock order. After pending consents are invalidated a separate
+    # statement sees any grant committed while waiting for the pending row lock.
+    for provider in sorted(providers, key=lambda p: not p.startswith("mcp-pending:")):
+        session.execute(
+            delete(SqlConnection).where(
+                SqlConnection.workspace_id == workspace_id,
+                SqlConnection.provider == provider,
+            )
+        )
+
+
 class McpServiceStore:
     """CRUD store for server-wide admin-managed MCP services."""
 
@@ -481,13 +493,7 @@ class McpServiceStore:
                         row.metadata_json = meta_json
                         row.updated_at = now
 
-            if revoke_providers:
-                session.execute(
-                    delete(SqlConnection).where(
-                        SqlConnection.workspace_id == workspace_id,
-                        SqlConnection.provider.in_(revoke_providers),
-                    )
-                )
+            _revoke_user_grants(session, workspace_id, revoke_providers)
 
         run_write_transaction(self._session_immediate, "upsert_mcp_service", write)
         return record
@@ -538,13 +544,8 @@ class McpServiceStore:
                             SqlConnection.account_id == "",
                         )
                     )
-            if deleted and revoke_user_providers:
-                session.execute(
-                    delete(SqlConnection).where(
-                        SqlConnection.workspace_id == workspace_id,
-                        SqlConnection.provider.in_(tuple(revoke_user_providers)),
-                    )
-                )
+            if deleted:
+                _revoke_user_grants(session, workspace_id, revoke_user_providers)
             return deleted
 
         return run_write_transaction(self._session_immediate, "delete_mcp_service", write)

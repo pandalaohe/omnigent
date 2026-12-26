@@ -290,6 +290,8 @@ _MIN_BYPASS_HOOK_TRUST_CODEX_VERSION = (0, 131, 0)
 _MIN_REMOTE_RESUME_PERMISSION_GUARD_CODEX_VERSION = (0, 154, 0)
 # Codex refuses turns on threads recorded under a provider other than its effective one.
 _MIN_MODEL_PROVIDER_CHECK_CODEX_VERSION = (0, 166, 0)
+# Older Codex binaries do not recognize this feature at config load.
+_MIN_MCP_TOOL_LIST_CHANGED_CODEX_VERSION = (0, 164, 0)
 _MODEL_MIGRATION_CATALOG_TIMEOUT_SECONDS = 3.0
 
 
@@ -383,6 +385,32 @@ def _object_list(value: object) -> list[object] | None:
     if not isinstance(value, list):
         return None
     return cast("list[object]", value)
+
+
+def _enable_codex_mcp_tool_refresh(
+    config_overrides: Sequence[str],
+    codex_version: tuple[int, int, int] | None,
+    config_profile: str | None,
+) -> list[str]:
+    """Enable live MCP catalog refresh only on Codex versions that support it."""
+    overrides = list(config_overrides)
+    if codex_version is None or codex_version < _MIN_MCP_TOOL_LIST_CHANGED_CODEX_VERSION:
+        return overrides
+    key = "features.mcp_tool_list_changed"
+    profile_key = (
+        f"profiles.{config_profile}.{key}"
+        if config_profile and re.fullmatch(r"[A-Za-z0-9_-]+", config_profile)
+        else None
+    )
+    overrides = [
+        override
+        for override in overrides
+        if override.split("=", 1)[0].strip() not in {key, profile_key}
+    ]
+    overrides.append(f"{key}=true")
+    if profile_key:
+        overrides.append(f"{profile_key}=true")
+    return overrides
 
 
 def _format_codex_version(version: tuple[int, int, int] | None) -> str:
@@ -3781,7 +3809,9 @@ class CodexNativeAppServer:
             cwd=mcp_launch_cwd,
             launch_args=mcp_launch_args,
         )
-        self.config_overrides = list(mcp_plan.config_overrides)
+        self.config_overrides = _enable_codex_mcp_tool_refresh(
+            mcp_plan.config_overrides, codex_version, self.config_profile
+        )
         await self._spawn_app_server_process(resolved_listen)
         # Ordering invariant: hooks.json is written before the spawn above,
         # and the trust handshake must complete before the first turn — codex
@@ -3819,7 +3849,9 @@ class CodexNativeAppServer:
                         ) from startup_error
                     self.certificate_failure = None
                     clear_certificate_failure(self.bridge_dir)
-                    self.config_overrides = list(fallback)
+                    self.config_overrides = _enable_codex_mcp_tool_refresh(
+                        fallback, codex_version, self.config_profile
+                    )
                     if resolved_listen.startswith("unix://"):
                         self.socket_path.unlink(missing_ok=True)
                     await self._spawn_app_server_process(resolved_listen)
