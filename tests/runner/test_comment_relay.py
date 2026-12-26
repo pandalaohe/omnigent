@@ -1645,6 +1645,8 @@ async def test_codex_terminal_turn_refreshes_expired_registry_catalog(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A forwarded TUI turn start revalidates the relay without a web turn."""
+    from omnigent.harnesses.codex_native.bridge import prepare_bridge_dir as prepare_codex_bridge
+
     clock = {"now": 0.0}
     monkeypatch.setattr("omnigent.runner.proxy_mcp_manager.monotonic", lambda: clock["now"])
     requests: list[str] = []
@@ -1699,8 +1701,7 @@ async def test_codex_terminal_turn_refreshes_expired_registry_catalog(
         tmp_path, GatewayClient("agent"), {"agent": spec}, resources, process_manager=manager
     )
     session_id = f"conv_{uuid.uuid4().hex[:12]}"
-    bridge_dir = tmp_path / "codex-bridge"
-    bridge_dir.mkdir()
+    bridge_dir = prepare_codex_bridge(session_id)
     relay_file = bridge_dir / _TOOL_RELAY_FILE
     try:
         async with httpx.AsyncClient(
@@ -1717,6 +1718,7 @@ async def test_codex_terminal_turn_refreshes_expired_registry_catalog(
             try:
                 await callbacks["ensure"](session_id, explicit_bridge_dir=bridge_dir)
                 assert requests == ["/v1/mcp/tracker"]
+                assert "tracker__old" in _relay_tool_names(relay_file)
                 names[:] = ["new"]
                 await edge("running")
                 report_status.assert_called_once()
