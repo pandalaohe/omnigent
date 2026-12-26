@@ -27,6 +27,11 @@ CONNECT = "/v1/connections/mcp-tracker"
 CATALOG = "/v1/mcp-registry/services"
 
 
+def _clock(now: float) -> SimpleNamespace:
+    """Freeze grant expiry while preserving real request deadlines."""
+    return SimpleNamespace(time=lambda: now, monotonic=time.monotonic)
+
+
 @pytest.mark.asyncio
 async def test_offline_scope_is_advertised_but_requires_explicit_registration(monkeypatch):
     origin = "https://issuer.example.test"
@@ -190,7 +195,7 @@ async def test_completed_task_reference_survives_connection_close(provider, monk
 
 @pytest.mark.asyncio
 async def test_short_lived_grant_survives_until_expiry_then_renews_once(provider, monkeypatch):
-    clock = SimpleNamespace(time=lambda: 1000.0)
+    clock = _clock(1000.0)
     monkeypatch.setattr(mcp_registry, "time", clock)
     await _connect(provider)
     result = await _call(provider)
@@ -231,7 +236,7 @@ async def test_nonrenewable_grant_and_reconnect(provider, monkeypatch):
     row = await _status(provider)
     assert row["connected"] and row["oauth_status"] == "non_refreshable"
     await _call(provider)
-    monkeypatch.setattr(mcp_registry, "time", SimpleNamespace(time=lambda: row["expires_at"] + 1))
+    monkeypatch.setattr(mcp_registry, "time", _clock(row["expires_at"] + 1))
     assert (await _status(provider))["connected"] is False
     with pytest.raises(ConnectionError, match="Reconnect"):
         await _call(provider)
@@ -251,7 +256,7 @@ async def test_nonrenewable_grant_and_reconnect(provider, monkeypatch):
 async def test_failure_classification_and_no_replay(provider, monkeypatch, caplog, code, reason):
     await _connect(provider)
     now = time.time() + 12
-    monkeypatch.setattr(mcp_registry, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(mcp_registry, "time", _clock(now))
     provider.failure = code, reason
     with pytest.raises(ConnectionError) as error:
         await _call(provider)
@@ -273,7 +278,7 @@ async def test_failure_classification_and_no_replay(provider, monkeypatch, caplo
 async def test_reconnect_during_renewal_wins(provider, monkeypatch, reject):
     await _connect(provider)
     now = time.time() + 12
-    monkeypatch.setattr(mcp_registry, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(mcp_registry, "time", _clock(now))
     store = provider.registry.store
     provider.on_refresh = lambda: store.upsert(
         "alice",
@@ -323,7 +328,7 @@ async def test_two_registries_use_one_renewal_after_a_catalog_reload(provider, m
         original.config, original.store, state_secret=original.state_secret
     )
     now = time.time() + 12
-    monkeypatch.setattr(mcp_registry, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(mcp_registry, "time", _clock(now))
     gate = asyncio.Event()
     started = asyncio.Event()
     exchange = original.exchange
@@ -379,7 +384,9 @@ async def test_slow_winning_exchange_stays_within_shared_budget(provider, monkey
     monkeypatch.setattr(
         mcp_registry, "time", SimpleNamespace(time=lambda: elapsed, monotonic=lambda: elapsed)
     )
-    monkeypatch.setattr(mcp_registry.asyncio, "sleep", advance)
+    monkeypatch.setattr(
+        mcp_registry, "asyncio", SimpleNamespace(sleep=advance, to_thread=asyncio.to_thread)
+    )
     assert (
         await provider.registry._await_rotation(provider.entry, "alice", {"grant_id": "first"})
         == "rotated"
