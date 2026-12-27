@@ -169,6 +169,7 @@ import {
   returnPendingInitialPrompt,
   isTempConvId,
   queuedEditConfirmed,
+  liveCodexPermissionSelectedValue,
   retryConversationLoad,
   restoredViewingDismissal,
   sendHandedOffPrompt,
@@ -473,8 +474,10 @@ import {
   isClaudeNativeSession,
 } from "@/lib/claudePermissionMode";
 import {
+  CODEX_NATIVE_DISABLED_RUNTIME_OPTIONS,
   CODEX_NATIVE_RUNTIME_PERMISSION_OPTIONS,
   codexApprovalModeLabel,
+  isCodexNativeRuntimeOptionDisabled,
 } from "@/lib/codexApprovalMode";
 import { isCodexNativeSession } from "@/lib/codexPlanMode";
 import {
@@ -3303,7 +3306,7 @@ export function CodexPermissionReadbackChip({
         selectedValue={readback.selectedValue}
         harness="codex-native"
         options={CODEX_NATIVE_RUNTIME_PERMISSION_OPTIONS}
-        disabledOptions={["read-only", "configured"]}
+        disabledOptions={CODEX_NATIVE_DISABLED_RUNTIME_OPTIONS}
         readback={readback}
         disabled
         disabledReason="Change permission modes in the Chat view"
@@ -4000,7 +4003,11 @@ function ComposerImpl(
         ? (permissionOptions.find((mode) => mode.value === codexApprovalMode)?.label ??
           codexApprovalMode)
         : (nativePermissionReadback?.value ?? codexApprovalModeLabel(codexApprovalMode));
-  const selectedPermissionMode = hostPermissionControl ? claudePermissionMode : codexApprovalMode;
+  const selectedPermissionMode = nativePermissionControl
+    ? (nativePermissionReadback?.selectedValue ?? "")
+    : hostPermissionControl
+      ? claudePermissionMode
+      : codexApprovalMode;
   const permissionControlInteractive =
     (hostPermissionControl ||
       showCodexApprovalMode ||
@@ -4013,7 +4020,7 @@ function ComposerImpl(
     (!nativePermissionControl || Boolean(nativePermissionReadback)) &&
     isOwnerLevel(permissionLevel);
   const permissionOptionDisabled = (mode: string) => {
-    if (sessionHarness === "codex-native" && (mode === "read-only" || mode === "configured")) {
+    if (sessionHarness === "codex-native" && isCodexNativeRuntimeOptionDisabled(mode)) {
       return true;
     }
     const found = permissionOptions.find((option) => option.value === mode);
@@ -4038,6 +4045,13 @@ function ComposerImpl(
         chatQueryClient()?.getQueryData<Session>(["session", state.conversationId]) ??
         composerSession;
       return sessionActivePermissionEntry(latest) ?? agyPermissionTierFromSession(latest);
+    }
+    if (nativePermissionControl) {
+      return liveCodexPermissionSelectedValue(
+        state.conversationId,
+        composerSession,
+        runnerOnline === false || unreachable,
+      );
     }
     return acpPermissionControl
       ? acpMode
@@ -7251,7 +7265,7 @@ function ComposerImpl(
                       options={permissionOptions}
                       disabledOptions={
                         showCodexApprovalMode && sessionHarness === "codex-native"
-                          ? ["read-only", "configured"]
+                          ? CODEX_NATIVE_DISABLED_RUNTIME_OPTIONS
                           : []
                       }
                       disabled={

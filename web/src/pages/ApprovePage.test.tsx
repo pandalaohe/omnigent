@@ -17,6 +17,13 @@ import { ApprovePage } from "./ApprovePage";
 import * as identity from "@/lib/identity";
 
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => "alice" }));
+const ui = vi.hoisted(() => ({ language: "en" as "en" | "zh-CN" }));
+vi.mock("@/lib/uiLanguage", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  get uiLanguage() {
+    return ui.language;
+  },
+}));
 
 vi.mock("@/lib/identity", () => ({
   authenticatedFetch: vi.fn(),
@@ -54,6 +61,7 @@ function renderPage(sessionId = "sess_1", elicitationId = "eli_1", info = FALLBA
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  ui.language = "en";
 });
 
 describe("ApprovePage states", () => {
@@ -632,5 +640,197 @@ describe("ApprovePage scroll body capping", () => {
     renderPage("sess_1", "eli_empty");
     expect(await screen.findByRole("button", { name: "Approve" })).toBeEnabled();
     expect(screen.queryByTestId("approval-card-body")).toBeNull();
+  });
+});
+
+describe("ApprovePage advice display and refresh", () => {
+  it("renders off, unavailable, fallback explanation-only, and c4_redacted states in EN and zh-CN", async () => {
+    const fetchMock = vi.mocked(identity.authenticatedFetch);
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        status: "pending",
+        policy_name: "claude_native_permission",
+        phase: "pre_tool_use",
+        message: "Run check?",
+        approval_class: { code: "C2", key: "destructive" },
+        approval_advice: { source: "off", status: "off" },
+      }),
+    );
+    const view = renderPage("sess_1", "eli_off");
+    expect(await screen.findByText("Advice is off for this card.")).toBeVisible();
+    view.unmount();
+
+    ui.language = "zh-CN";
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        status: "pending",
+        policy_name: "claude_native_permission",
+        phase: "pre_tool_use",
+        message: "Run check?",
+        approval_class: { code: "C4", key: "secrets" },
+        approval_advice: {
+          source: "model",
+          status: "unavailable",
+          reason: "advisor timeout",
+        },
+      }),
+    );
+    const viewZh = renderPage("sess_1", "eli_unavail_zh");
+    expect(await screen.findByTestId("approval-card-advice")).toHaveTextContent(
+      "暂无建议: advisor timeout",
+    );
+    viewZh.unmount();
+
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        status: "pending",
+        policy_name: "claude_native_permission",
+        phase: "pre_tool_use",
+        message: "Read env template?",
+        approval_class: { code: "C4", key: "secrets" },
+        approval_advice: {
+          source: "self",
+          status: "fallback",
+          explanation: "仅检查模板键名",
+          c4_redacted: true,
+        },
+      }),
+    );
+    renderPage("sess_1", "eli_fb_zh");
+    const box = await screen.findByTestId("approval-card-advice");
+    expect(box).toHaveTextContent("仅有说明，未建议通过或拒绝");
+    expect(box).toHaveTextContent("由工具调用上下文回退生成");
+    expect(box).toHaveTextContent("基于脱敏内容");
+    expect(box).toHaveTextContent("仅检查模板键名");
+  });
+
+  it("polls while advice is awaiting_self, stops once ready, and resolves cleanly instead of recovering", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.mocked(identity.authenticatedFetch);
+    let call = 0;
+    fetchMock.mockImplementation(async () => {
+      call += 1;
+      if (call === 1) {
+        return jsonResponse({
+          status: "pending",
+          policy_name: "claude_native_permission",
+          phase: "pre_tool_use",
+          message: "Run build?",
+          approval_class: { code: "C1", key: "routine" },
+          approval_advice: { source: "self", status: "awaiting_self" },
+        });
+      }
+      return jsonResponse({
+        status: "pending",
+        policy_name: "claude_native_permission",
+        phase: "pre_tool_use",
+        message: "Run build?",
+        approval_class: { code: "C1", key: "routine" },
+        approval_advice: {
+          source: "self",
+          status: "ready",
+          recommendation: "approve",
+          explanation: "Scoped verification build.",
+        },
+      });
+    });
+    try {
+      await act(async () => {
+        renderPage("sess_1", "eli_poll");
+      });
+      expect(screen.getByTestId("approval-card-advice")).toHaveTextContent(
+        "Waiting for the session's explanation…",
+      );
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      expect(screen.getByTestId("approval-card-advice")).toHaveTextContent(
+        "Scoped verification build.",
+      );
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      cleanup();
+
+      // Resolved while advice was loading must show Elicitation resolved, never Delivery unconfirmed.
+      let resolveCall = 0;
+      fetchMock.mockImplementation(async () => {
+        resolveCall += 1;
+        if (resolveCall === 1) {
+          return jsonResponse({
+            status: "pending",
+            policy_name: "claude_native_permission",
+            phase: "pre_tool_use",
+            message: "Run build?",
+            approval_advice: { source: "model", status: "loading" },
+          });
+        }
+        return jsonResponse({ status: "resolved" });
+      });
+      await act(async () => {
+        renderPage("sess_1", "eli_resolve_during_advice");
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      expect(screen.getByText("Elicitation resolved")).toBeInTheDocument();
+      expect(screen.queryByText("Delivery unconfirmed")).toBeNull();
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not poll when approval_blind is true or approval_expiry is already past", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.mocked(identity.authenticatedFetch);
+    fetchMock.mockResolvedValue(
+      jsonResponse({
+        status: "pending",
+        policy_name: "claude_native_permission",
+        phase: "pre_tool_use",
+        message: "Blind request",
+        approval_blind: true,
+        approval_advice: { source: "model", status: "loading" },
+      }),
+    );
+    try {
+      await act(async () => {
+        renderPage("sess_1", "eli_blind_nopoll");
+      });
+      expect(screen.getByTestId("approval-card-blind-banner")).toBeVisible();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      cleanup();
+
+      fetchMock.mockClear();
+      fetchMock.mockResolvedValue(
+        jsonResponse({
+          status: "pending",
+          policy_name: "claude_native_permission",
+          phase: "pre_tool_use",
+          message: "Expired loading request",
+          approval_expiry: {
+            expires_at: Math.floor(Date.now() / 1000) - 60,
+            timeout_action: "deny",
+          },
+          approval_advice: { source: "model", status: "loading" },
+        }),
+      );
+      await act(async () => {
+        renderPage("sess_1", "eli_expired_nopoll");
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
   });
 });

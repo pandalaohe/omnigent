@@ -183,6 +183,30 @@ describe("apiErrorFromResponse", () => {
     expect(err.status).toBe(409);
   });
 
+  it("reads a string `error` code alongside `detail` message", async () => {
+    const err = await apiErrorFromResponse(
+      mockJsonResponse(
+        {
+          error: "codex_helper_stop_pending",
+          detail: "Mode saved for the next turn; some helper stops are unconfirmed.",
+        },
+        { ok: false, status: 409 },
+      ),
+    );
+    expect(err.message).toBe("Mode saved for the next turn; some helper stops are unconfirmed.");
+    expect(err.code).toBe("codex_helper_stop_pending");
+    expect(err.status).toBe(409);
+  });
+
+  it("falls back to a string `error` code when no message or detail is present", async () => {
+    const err = await apiErrorFromResponse(
+      mockJsonResponse({ error: "codex_helper_stop_pending" }, { ok: false, status: 409 }),
+    );
+    expect(err.message).toBe("codex_helper_stop_pending");
+    expect(err.code).toBe("codex_helper_stop_pending");
+    expect(err.status).toBe(409);
+  });
+
   it("reads a top-level error envelope (error_code + message), as storage backends send", async () => {
     const err = await apiErrorFromResponse(
       mockJsonResponse(
@@ -286,6 +310,7 @@ describe("createSession", () => {
       costControlModeOverride: undefined,
       shareWorkspaceFiles: false,
       reasoningEffort: undefined,
+      reasoningEffortSource: null,
       pendingElicitations: [],
       pendingInputs: [],
       failedInputs: [],

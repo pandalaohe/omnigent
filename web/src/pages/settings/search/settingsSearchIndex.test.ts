@@ -13,6 +13,9 @@ import {
 const SECTIONS = [
   { id: "general", label: "General" },
   { id: "appearance", label: "Appearance" },
+  { id: "access", label: "Access" },
+  { id: "devices", label: "Devices" },
+  { id: "sessions", label: "Sessions" },
 ] as const;
 
 const STEER: SettingsEntry = {

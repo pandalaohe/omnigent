@@ -8,7 +8,7 @@ from typing import Any, Literal, cast
 from omnigent.tools.base import Tool
 
 _WAIT_KINDS = frozenset({"process", "file", "command", "manual"})
-_COMMON_SET_FIELDS = frozenset({"kind", "summary", "result_hint", "deadline_minutes"})
+_COMMON_SET_FIELDS = frozenset({"kind", "summary", "result_hint", "deadline_minutes", "test_run"})
 _KIND_FIELDS: dict[str, frozenset[str]] = {
     "process": frozenset({"pid", "exit_file", "fail_match"}),
     "file": frozenset({"path", "condition", "match", "fail_match"}),
@@ -135,6 +135,10 @@ def validate_session_wait_arguments(
     if _text(args.get("summary"), "summary", 160) is None:
         raise ValueError("summary is required")
     _text(args.get("result_hint"), "result_hint", 240)
+    if "test_run" in args:
+        from omnigent.session_wait import validate_test_run
+
+        validate_test_run(args["test_run"])
     _validate_set(args, kind)
     return "set"
 
@@ -169,6 +173,19 @@ class SysSessionWaitTool(Tool):
                         },
                         "summary": {"type": "string"},
                         "result_hint": {"type": "string"},
+                        "test_run": {
+                            "type": "object",
+                            "description": (
+                                "Optional test environment and run IDs from the queue. "
+                                "Used for display only. Does not change the wait condition."
+                            ),
+                            "properties": {
+                                "environment": {"type": "string", "maxLength": 64},
+                                "id": {"type": "string", "maxLength": 128},
+                            },
+                            "required": ["environment", "id"],
+                            "additionalProperties": False,
+                        },
                         "deadline_minutes": {"type": "integer"},
                         "pid": {"type": "integer"},
                         "exit_file": {"type": "string"},

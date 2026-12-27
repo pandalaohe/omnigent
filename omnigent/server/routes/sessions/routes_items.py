@@ -6,7 +6,7 @@ import asyncio
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import (
     APIRouter,
@@ -698,6 +698,48 @@ def register_items_routes(
         )
 
     # ── GET /sessions/{session_id}/child_sessions ────────────────
+
+    @router.get("/sessions/{session_id}/child_activity", include_in_schema=False)
+    async def child_activity(
+        request: Request,
+        session_id: str,
+        child_id: Annotated[list[str], Query(min_length=1, max_length=100)],
+    ) -> dict[str, Any]:
+        """Refresh only observed waits. No lazy reconciliation or orphan settlement."""
+        from omnigent.server.child_reply_wait import reply_target
+
+        user = _get_user_id(request, auth_provider)
+        access = await _require_access_and_level(
+            user, session_id, LEVEL_READ, permission_store, conversation_store
+        )
+        parent_id = (
+            access.conversation.id if access.conversation is not None else parse_uuid(session_id)
+        )
+        if parent_id is None:
+            parent_id = session_id
+
+        async def visible_children(ids: list[str]) -> list[Conversation]:
+            rows = await asyncio.to_thread(conversation_store.get_conversations, ids)
+            return await visible_sessions(
+                request,
+                [
+                    row
+                    for row in rows.values()
+                    if row.kind == "sub_agent"
+                    and not row.archived
+                    and row.parent_conversation_id == parent_id
+                ],
+            )
+
+        requested = {value for key in child_id if (value := parse_uuid(key))}
+        children = await visible_children(list(requested))
+        targets = {target for row in children if (target := reply_target(row))} - requested
+        if targets:
+            children.extend(await visible_children(list(targets)))
+        summaries = await _child_session_summaries_from_conversations(
+            children, parent_id, conversation_store, request.app.state
+        )
+        return {row.id: row.display_activity for row in summaries if row.id in requested}
 
     @router.get(
         "/sessions/{session_id}/child_sessions",

@@ -33,7 +33,7 @@ export function ComposerViewingChip({
         onClick={onToggle}
         data-testid="composer-viewing-chip"
         className={cn(
-          "inline-flex min-h-6 max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-full border border-border/80 px-2.5 py-0.5 text-xs leading-5 shadow-2xs transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring",
+          "inline-flex min-h-6 max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-full border border-border/80 px-2.5 py-0.5 text-left text-xs leading-5 shadow-2xs transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring",
           included ? "bg-muted/80 text-foreground" : "bg-muted/30 text-muted-foreground",
         )}
       >
@@ -48,7 +48,7 @@ export function ComposerViewingChip({
         >
           {included && <CheckIcon className="size-3" />}
         </span>
-        <span className="min-w-0 truncate">
+        <span className="min-w-0 wrap-anywhere whitespace-normal">
           <span>Viewing: </span>
           <span className="font-medium">{path}</span>
         </span>

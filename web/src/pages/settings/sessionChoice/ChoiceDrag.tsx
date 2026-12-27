@@ -42,7 +42,6 @@ interface DragContextValue {
   instructions: string;
 }
 const DragContext = createContext<DragContextValue | null>(null);
-const EMPTY_LEVELS: string[][] = [];
 const QUIET_ANNOUNCEMENTS = {
   onDragStart: () => undefined,
   onDragOver: () => undefined,
@@ -52,13 +51,11 @@ const QUIET_ANNOUNCEMENTS = {
 
 export function ChoiceDragContext({
   children,
-  abilityOrder = EMPTY_LEVELS,
   reset,
   scope,
   onDrop,
 }: {
   children: ReactNode;
-  abilityOrder?: string[][];
   reset: unknown;
   scope?: string;
   onDrop: (intent: DropIntent) => { focus: string; message: string };
@@ -183,18 +180,15 @@ export function ChoiceDragContext({
     }
     const data = target.data;
     const empty =
-      (data.kind === "tier" || data.kind === "ability-level") &&
-      ![...registry.current.values()].some((entry) =>
-        data.kind === "tier"
-          ? entry.data.kind === "row" && entry.data.tier === data.tier
-          : entry.data.kind === "ability" && entry.data.level === data.level,
+      data.kind === "tier" &&
+      ![...registry.current.values()].some(
+        (entry) => entry.data.kind === "row" && entry.data.tier === data.tier,
       );
     show(
       resolveDropIntent(
         active,
         target,
         empty ? "empty" : y < rect.top + rect.height / 2 ? "before" : "after",
-        abilityOrder,
       ),
     );
   }
@@ -230,14 +224,9 @@ export function ChoiceDragContext({
       );
       const groups = new Map<string, Registered[]>();
       for (const target of nodes) {
-        if (!resolveDropIntent(source, target, "before", abilityOrder).valid) continue;
+        if (!resolveDropIntent(source, target, "before").valid) continue;
         const d = target.data;
-        const key =
-          d.kind === "row" || d.kind === "tier"
-            ? `tier:${d.tier}`
-            : d.kind === "ability" || d.kind === "ability-level"
-              ? `ability:${d.level}`
-              : d.kind;
+        const key = d.kind === "row" || d.kind === "tier" ? `tier:${d.tier}` : d.kind;
         groups.set(key, [...(groups.get(key) ?? []), target]);
       }
       const lists = [...groups.values()];
@@ -286,9 +275,9 @@ export function ChoiceDragContext({
       const details = target.target.node.closest("details");
       if (details) details.open = true;
       target.target.node.scrollIntoView?.({ block: "nearest", inline: "nearest" });
-      show(resolveDropIntent(source, target.target, target.edge, abilityOrder));
+      show(resolveDropIntent(source, target.target, target.edge));
     },
-    [source, abilityOrder, clear, show, finish],
+    [source, clear, show, finish],
   );
   const contextValue = useMemo(
     () => ({

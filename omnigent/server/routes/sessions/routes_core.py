@@ -436,11 +436,13 @@ from omnigent.session_default_modes import (
 from omnigent.session_wait import (
     WAIT_LABEL_PREFIX,
     WAIT_META_KEY,
+    WAIT_TEST_KEY,
     decode_wait_meta,
     decode_wait_state,
     encode_wait_meta,
     encode_wait_spec_labels,
     parse_wait_spec,
+    validate_test_run,
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
@@ -2311,6 +2313,7 @@ def register_core_routes(
                 remove_waits,
             )
         )
+        _publish_child_status_to_parent(session_id, None)
         return {"cleared": True}
 
     @router.put("/sessions/{session_id}/wait", include_in_schema=False)
@@ -2373,8 +2376,11 @@ def register_core_routes(
                 )
             body["deadline_at"] = now + minutes * 60
         try:
+            test_run = validate_test_run(body.pop("test_run")) if "test_run" in body else None
             spec = parse_wait_spec(body)
             spec_labels = encode_wait_spec_labels(spec)
+            if test_run:
+                spec_labels[WAIT_TEST_KEY] = json.dumps([spec.id, *test_run], ensure_ascii=False)
             meta_json = encode_wait_meta(spec)
         except (ValueError, ValidationError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2394,6 +2400,8 @@ def register_core_routes(
                 detail="Session was archived or superseded while arming the wait; retry",
             )
 
+        if conv.parent_conversation_id:
+            _publish_child_status_to_parent(session_id, None)
         probe_supported = spec.kind == "manual"
         if not probe_supported:
             if eff_host_id is not None:
@@ -10921,6 +10929,13 @@ def register_core_routes(
                             break
             else:
                 await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
+            # The result and its drain receipt can arrive after the idle edge.
+            if conv.parent_conversation_id and labels_to_set.keys() & {
+                "omnigent.subagent.dispatch_id",
+                "omnigent.subagent.result_item",
+                "omnigent.subagent.delivered_id",
+            }:
+                _publish_child_status_to_parent(session_id, None)
         if endpoint_update is not None:
             endpoint_runner, endpoint = endpoint_update
             encoded = json.dumps([endpoint_runner, endpoint])

@@ -326,7 +326,7 @@ export function DataTableView({
                         ? { maxWidth: DEFAULT_MAX_COLUMN_WIDTH }
                         : { width, minWidth: width, maxWidth: width }
                     }
-                    className="relative min-w-24 overflow-hidden border-r border-b px-2 py-1 text-left align-top font-sans font-medium"
+                    className="relative min-w-30 overflow-hidden border-r border-b px-2 py-1 text-left align-top font-sans font-medium"
                   >
                     <button
                       type="button"

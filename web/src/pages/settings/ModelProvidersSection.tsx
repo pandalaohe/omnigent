@@ -380,7 +380,7 @@ function ProviderEditor({
             <ArrowLeftIcon />
           </IconAction>
         </span>
-        <h2 className="min-w-0 truncate text-xl font-semibold">
+        <h2 className="min-w-0 text-xl font-semibold wrap-anywhere whitespace-normal">
           {provider?.display_name ?? "New model provider"}
         </h2>
       </div>

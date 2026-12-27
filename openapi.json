@@ -3704,6 +3704,93 @@
         "title": "ChecklistTick",
         "type": "object"
       },
+      "ChildDisplayActivity": {
+        "description": "Point-in-time display evidence, independent of the task lifecycle.",
+        "properties": {
+          "ahead": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ahead"
+          },
+          "needs_response": {
+            "default": false,
+            "title": "Needs Response",
+            "type": "boolean"
+          },
+          "observed_at_ms": {
+            "format": "int64",
+            "title": "Observed At Ms",
+            "type": "integer"
+          },
+          "reply_wait": {
+            "default": false,
+            "title": "Reply Wait",
+            "type": "boolean"
+          },
+          "state": {
+            "enum": [
+              "working",
+              "test-queued",
+              "testing",
+              "parent",
+              "peer",
+              "awaiting",
+              "idle",
+              "failed",
+              "done",
+              "launching",
+              "disconnected",
+              "unverified",
+              "cancelled",
+              "waiting",
+              "pending",
+              "queued"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target"
+          },
+          "test": {
+            "anyOf": [
+              {
+                "enum": [
+                  "queued",
+                  "running",
+                  "waiting"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Test"
+          }
+        },
+        "required": [
+          "state",
+          "observed_at_ms"
+        ],
+        "title": "ChildDisplayActivity",
+        "type": "object"
+      },
       "ChildSessionList": {
         "description": "Paginated list of child sessions; `data` is a page of `ChildSessionSummary`.",
         "properties": {
@@ -3873,6 +3960,16 @@
             ],
             "description": "Levels below the queried session, `1` for a direct child. Set only by `?descendants=true`, so a client can tell the server returned the whole subtree; `None` otherwise.",
             "title": "Depth"
+          },
+          "display_activity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChildDisplayActivity"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "git_branch": {
             "anyOf": [

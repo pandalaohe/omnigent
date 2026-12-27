@@ -177,15 +177,15 @@ describe("API key settings", () => {
   });
 
   it("hides the navigation when unavailable", () => {
-    const items = (available: boolean) =>
-      settingsNavGroups(true, false, false, false, false, false, false, available).flatMap(
-        (group) => group.items,
-      );
-    expect(items(false).some((item) => item.id === "api-keys")).toBe(false);
+    const groups = (available: boolean) =>
+      settingsNavGroups(true, false, false, false, false, false, false, available);
     expect(
-      items(true)
-        .slice(0, 2)
-        .map((item) => item.id),
-    ).toEqual(["account", "api-keys"]);
+      groups(false)
+        .flatMap((group) => group.items)
+        .some((item) => item.id === "api-keys"),
+    ).toBe(false);
+    const accountItems =
+      groups(true).find((group) => group.title === "Account & data")?.items ?? [];
+    expect(accountItems.slice(0, 2).map((item) => item.id)).toEqual(["account", "api-keys"]);
   });
 });

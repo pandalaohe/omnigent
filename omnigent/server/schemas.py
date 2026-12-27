@@ -1162,6 +1162,35 @@ class ConversationRef(BaseModel):
     id: str
 
 
+class ChildDisplayActivity(BaseModel):
+    """Point-in-time display evidence, independent of the task lifecycle."""
+
+    state: Literal[
+        "working",
+        "test-queued",
+        "testing",
+        "parent",
+        "peer",
+        "awaiting",
+        "idle",
+        "failed",
+        "done",
+        "launching",
+        "disconnected",
+        "unverified",
+        "cancelled",
+        "waiting",
+        "pending",
+        "queued",
+    ]
+    observed_at_ms: int
+    test: Literal["queued", "running", "waiting"] | None = None
+    ahead: int | None = None
+    needs_response: bool = False
+    reply_wait: bool = False
+    target: str | None = None
+
+
 class ChildSessionSummary(BaseModel):
     """
     Summary of a sub-agent (child) session under a parent session.
@@ -1318,6 +1347,7 @@ class ChildSessionSummary(BaseModel):
     activity_unverified: bool = False
     # Connectivity observation only; does not change task status, busy or B.
     native_activity_unverified: bool = False
+    display_activity: ChildDisplayActivity | None = None
     labels: dict[str, str] = Field(default_factory=dict)
     last_task_error: dict[str, str] | None = None
     last_message_preview: str | None = None

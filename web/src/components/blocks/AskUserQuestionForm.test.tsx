@@ -10,6 +10,7 @@ import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useFocusQuestionCardHotkey } from "@/hooks/useQuestionCardHotkeys";
 import { type ClaudeQuestion, castAskUserQuestionPayload } from "@/lib/askUserQuestion";
+import { cardFoldPreferences } from "@/lib/cardFoldPreferences";
 import { type ShortcutActionId, writeShortcutPreference } from "@/lib/keyboardShortcutPreferences";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import type * as UseConversationsModule from "@/hooks/useConversations";
@@ -30,7 +31,10 @@ import { AskUserQuestionForm } from "./AskUserQuestionForm";
 import { CodeBlockSendContext } from "@/components/ai-elements/message";
 import { ShellCommandContext, shellCommandLanguages } from "@/shell/ShellCommandContext";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  localStorage.removeItem(cardFoldPreferences.question.enabled.storageKey);
+});
 
 const openFile = vi.fn();
 const FILE_VIEWER = {
@@ -705,12 +709,19 @@ describe("AskUserQuestionForm — keyboard", () => {
     expect(fireEvent.keyDown(textarea, { key: "Enter", code: "Enter" })).toBe(true);
     fireEvent.change(textarea, { target: { value: "a\n" } });
 
-    fireEvent.keyDown(textarea, { key: "Escape", code: "Escape" });
+    const cardElement = card();
+    const focus = vi.spyOn(cardElement, "focus");
+    try {
+      fireEvent.keyDown(textarea, { key: "Escape", code: "Escape" });
 
-    expect(document.activeElement).toBe(card());
-    expect(highlightedIndex()).toBe(2);
-    expect(textarea).toHaveValue("a\n");
-    expect(toggle).toBeChecked();
+      expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+      expect(document.activeElement).toBe(cardElement);
+      expect(highlightedIndex()).toBe(2);
+      expect(textarea).toHaveValue("a\n");
+      expect(toggle).toBeChecked();
+    } finally {
+      focus.mockRestore();
+    }
   });
 
   it("keeps typed custom text when the arrows leave and re-select the custom row", () => {
@@ -1951,42 +1962,103 @@ describe("AskUserQuestionForm — prompt editor", () => {
     });
   });
 
-  it("caps long question context and long option descriptions while keeping options clickable", () => {
-    const longContext = Array.from(
-      { length: 14 },
+  it("leaves scroll keys to the focused context and question without changing the answer", () => {
+    cardFoldPreferences.question.enabled.write(true);
+    const longText = "Read the next line.\n".repeat(30);
+    renderAsyncForm(
+      [
+        {
+          header: "Choice",
+          question: longText,
+          multiSelect: false,
+          options: [
+            { label: "First", description: "" },
+            { label: "Second", description: "" },
+          ],
+        },
+      ],
+      longText,
+    );
+    const first = screen.getByRole("radio", { name: "First" });
+    expect(first).toBeChecked();
+    const bodies = screen.getAllByTestId("card-body-scroller");
+    expect(bodies).toHaveLength(2);
+    for (const body of bodies) {
+      act(() => body.focus());
+      expect(body).toHaveFocus();
+      expect(fireEvent.keyDown(body, { key: "ArrowDown", code: "ArrowDown" })).toBe(true);
+      expect(first).toBeChecked();
+    }
+  });
+
+  it("shows context in full by default and folds it independently of long option descriptions", () => {
+    const readableContext = Array.from(
+      { length: 16 },
+      (_, idx) => `Context line ${idx + 1}: details.`,
+    ).join("\n");
+    const overlongContext = Array.from(
+      { length: 24 },
       (_, idx) => `Context paragraph ${idx + 1}: details about the rollout.`,
     ).join("\n");
     const longDesc = Array.from(
       { length: 8 },
       (_, idx) => `Option detail line ${idx + 1} explaining the choice carefully.`,
     ).join("\n");
+    const questions: ClaudeQuestion[] = [
+      {
+        id: "choice",
+        header: "Choice",
+        question: "Which path should we take?",
+        multiSelect: false,
+        options: [
+          { label: "Fast path", description: "Short note." },
+          { label: "Thorough path", description: longDesc },
+        ],
+      },
+    ];
 
-    renderAsyncForm(
-      [
-        {
-          id: "choice",
-          header: "Choice",
-          question: "Which path should we take?",
-          multiSelect: false,
-          options: [
-            { label: "Fast path", description: "Short note." },
-            { label: "Thorough path", description: longDesc },
-          ],
-        },
-      ],
-      longContext,
-    );
+    renderAsyncForm(questions, readableContext);
 
+    const readableWrapper = within(screen.getByTestId("ask-user-question-context"));
     expect(screen.getByTestId("ask-user-question-context")).toHaveClass(
       "border-b",
       "border-border-strong",
     );
+    expect(readableWrapper.getByTestId("card-body-scroller")).not.toHaveClass("max-h-[18lh]");
+    expect(
+      readableWrapper.getByTestId("card-body-scroller").closest("[data-card-body-capped]"),
+    ).toHaveAttribute("data-card-body-capped", "false");
+    expect(readableWrapper.queryByTestId("card-body-expand")).toBeNull();
+    expect(screen.getAllByTestId("card-body-expand")).toHaveLength(1);
+    const compactOptScroller = screen
+      .getAllByTestId("card-body-scroller")
+      .find((el) => el.className.includes("max-h-[3.5rem]"));
+    expect(compactOptScroller).toBeDefined();
     expect(screen.getByLabelText(/^Fast path/)).toBeChecked();
     expect(screen.getByLabelText(/^Thorough path/)).toBeVisible();
     expect(screen.getByTestId("ask-user-question-submit")).toBeVisible();
 
+    cleanup();
+    renderAsyncForm(questions, overlongContext);
+
+    const overlongWrapper = within(screen.getByTestId("ask-user-question-context"));
+    expect(
+      overlongWrapper.getByTestId("card-body-scroller").closest("[data-card-body-capped]"),
+    ).toHaveAttribute("data-card-body-capped", "false");
+    act(() => {
+      cardFoldPreferences.question.enabled.write(true);
+    });
+    expect(overlongWrapper.getByTestId("card-body-scroller")).toHaveClass("max-h-[18lh]");
+    expect(
+      overlongWrapper.getByTestId("card-body-scroller").closest("[data-card-body-capped]"),
+    ).toHaveAttribute("data-card-body-capped", "true");
     const expandButtons = screen.getAllByTestId("card-body-expand");
     expect(expandButtons).toHaveLength(2);
+    expect(
+      overlongWrapper
+        .getByTestId("card-body-scroller")
+        .contains(screen.getByTestId("ask-user-question-submit")),
+    ).toBe(false);
 
     const thoroughRadio = screen.getByLabelText(/^Thorough path/);
     const describedBy = thoroughRadio.getAttribute("aria-describedby");

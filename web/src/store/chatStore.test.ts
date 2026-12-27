@@ -54,6 +54,7 @@ import {
   CODEX_PERMISSION_OBSERVATION_LABEL_KEY,
   codexPermissionObservationFromSession,
   codexPermissionReadback,
+  encodeCodexPermissionObservation,
 } from "@/lib/codexApprovalMode";
 import type { Session } from "@/lib/types";
 import { reconcileEffortOnModelChange } from "@/lib/modelEffortOptions";
@@ -1671,6 +1672,163 @@ describe("chatStore — switchTo", () => {
     expect(entry.getState().blocks[0]).toMatchObject({
       triage: { state: "passed", note: "请确认" },
     });
+  });
+
+  it("refreshes non-triage approvalAdvice on visibility wakeup without overwriting a newer live update", async () => {
+    const id = "conv_advice_vis";
+    const initialAdvice = { source: "self", status: "awaiting_self" };
+    const readyAdvice = {
+      source: "self",
+      status: "ready",
+      recommendation: "approve",
+      explanation: "Verified isolated scratch target.",
+    };
+    seedSession(id, []);
+    seedPendingElicitations(id, [
+      {
+        elicitation_id: "adv_vis",
+        params: {
+          message: "Run isolated check?",
+          phase: "pre_tool_use",
+          policy_name: "claude_native_permission",
+          approval_class: { code: "C1", key: "routine" },
+          approval_advice: initialAdvice,
+        },
+      },
+    ]);
+    await useChatStore.getState().switchTo(id);
+    const entry = conversationRegistry.peek(id)!;
+    const original = entry.getState().blocks[0] as ElicitationBlock;
+    expect(original.approvalAdvice).toEqual(initialAdvice);
+
+    // First visibility wakeup: snapshot carries ready advice -> refreshes in place.
+    seedPendingElicitations(id, [
+      {
+        elicitation_id: "adv_vis",
+        params: {
+          message: "Run isolated check?",
+          phase: "pre_tool_use",
+          policy_name: "claude_native_permission",
+          approval_class: { code: "C1", key: "routine" },
+          approval_advice: readyAdvice,
+        },
+      },
+    ]);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await tick();
+    await tick();
+    expect(entry.getState().blocks[0]).toMatchObject({
+      approvalAdvice: readyAdvice,
+      approvalClass: { code: "C1", key: "routine" },
+    });
+
+    // Second visibility wakeup: stale in-flight snapshot must not overwrite newer live update.
+    seedPendingElicitations(id, [
+      {
+        elicitation_id: "adv_vis",
+        params: {
+          message: "Run isolated check?",
+          phase: "pre_tool_use",
+          policy_name: "claude_native_permission",
+          approval_class: { code: "C1", key: "routine" },
+          approval_advice: initialAdvice,
+        },
+      },
+    ]);
+    const stale = await defaultFetchHandler(`/v1/sessions/${id}`, {});
+    let finish!: (response: Response) => void;
+    const held = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (
+        input.toString().split("?")[0] === `/v1/sessions/${id}` &&
+        (init?.method ?? "GET") === "GET"
+      ) {
+        return held;
+      }
+      return defaultFetchHandler(input, init);
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    await tick();
+    const newer = {
+      source: "model" as const,
+      status: "ready" as const,
+      recommendation: "decline" as const,
+      explanation: "Newer live recommendation.",
+    };
+    entry.setState({
+      blocks: [
+        {
+          ...(entry.getState().blocks[0] as ElicitationBlock),
+          approvalAdvice: newer,
+        },
+      ],
+    });
+    finish(stale);
+    await tick();
+    await tick();
+    expect(entry.getState().blocks[0]).toMatchObject({ approvalAdvice: newer });
+  });
+
+  it("replaces a reused Codex command on visibility wakeup and clears stale advice and triage", async () => {
+    const id = "conv_codex_vis_replace";
+    seedSession(id, []);
+    seedPendingElicitations(id, [
+      {
+        elicitation_id: "elic_codex_vis",
+        params: {
+          message: "Codex wants to run ls",
+          phase: "codex_command_approval",
+          policy_name: "codex_native_command_approval",
+          command: "ls",
+          approval_request_fingerprint: "fp-vis-1",
+          approval_class: { code: "C1", key: "routine" },
+          approval_advice: {
+            source: "model",
+            status: "ready",
+            recommendation: "approve",
+            explanation: "Old safe command advice.",
+          },
+          triage: {
+            offer_id: "offer-vis-old",
+            root_session_id: "parent",
+            mode: "answer",
+            state: "passed",
+            note: "Old parent note",
+            recommend: "approve",
+          },
+        },
+      },
+    ]);
+    await useChatStore.getState().switchTo(id);
+    const entry = conversationRegistry.peek(id)!;
+    expect(entry.getState().blocks[0]).toMatchObject({
+      codexCommand: { requestFingerprint: "fp-vis-1" },
+      approvalAdvice: { recommendation: "approve" },
+      triage: { state: "passed" },
+    });
+
+    seedPendingElicitations(id, [
+      {
+        elicitation_id: "elic_codex_vis",
+        params: {
+          message: "Codex wants to run rm -rf /opt/work/tmp",
+          phase: "codex_command_approval",
+          policy_name: "codex_native_command_approval",
+          command: "rm -rf /opt/work/tmp",
+          approval_request_fingerprint: "fp-vis-2",
+        },
+      },
+    ]);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await tick();
+    await tick();
+    const updated = entry.getState().blocks[0] as ElicitationBlock;
+    expect(updated.codexCommand?.requestFingerprint).toBe("fp-vis-2");
+    expect(updated.message).toBe("Codex wants to run rm -rf /opt/work/tmp");
+    expect(updated.approvalAdvice).toBeUndefined();
+    expect(updated.triage).toBeUndefined();
   });
 
   it("does not resurrect the rebuilt Codex question card from a stale snapshot on tab focus", async () => {
@@ -17352,6 +17510,159 @@ describe("chatStore — handleSessionEvent (resource events)", () => {
       );
       expect(spy).toHaveBeenCalledWith({ queryKey: childSessionsQueryKey("conv_parent") });
     });
+
+    it("merges validated display_activity evidence onto an existing row", () => {
+      const key = childSessionsQueryKey("conv_parent");
+      client.setQueryData<ChildSessionInfo[]>(key, [
+        {
+          id: "conv_child1",
+          title: "researcher:auth",
+          task_summary: null,
+          tool: "researcher",
+          session_name: "auth",
+          current_task_status: "in_progress",
+          busy: true,
+          last_message_preview: null,
+          pending_elicitations_count: 0,
+        },
+      ]);
+      const activity = {
+        state: "test-queued",
+        observed_at_ms: 1_000,
+        test: "queued",
+        ahead: 1,
+        needs_response: true,
+      } as const;
+      handleSessionEvent({
+        type: "session_child_session_updated",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child1",
+        child: { id: "conv_child1", display_activity: activity },
+      });
+      expect(client.getQueryData<ChildSessionInfo[]>(key)?.[0].display_activity).toEqual(activity);
+
+      handleSessionEvent({
+        type: "session_child_session_updated",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child1",
+        child: {
+          id: "conv_child1",
+          display_activity: { state: "working", observed_at_ms: 2_000, test: "bogus" },
+        },
+      });
+      expect(client.getQueryData<ChildSessionInfo[]>(key)?.[0].display_activity).toBeNull();
+    });
+
+    it("clears previous delivered success on a lifecycle delta while keeping it on a preview delta", () => {
+      const key = childSessionsQueryKey("conv_parent");
+      const base: ChildSessionInfo = {
+        id: "conv_child1",
+        title: "researcher:auth",
+        task_summary: null,
+        tool: "researcher",
+        session_name: "auth",
+        current_task_status: "completed",
+        busy: false,
+        last_message_preview: "done",
+        pending_elicitations_count: 0,
+        display_activity: { state: "done", observed_at_ms: 1_000 },
+      };
+      client.setQueryData<ChildSessionInfo[]>(key, [base]);
+      handleSessionEvent({
+        type: "session_child_session_updated",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child1",
+        child: { id: "conv_child1", last_message_preview: "new preview" },
+      });
+      expect(client.getQueryData<ChildSessionInfo[]>(key)?.[0].display_activity).toEqual(
+        base.display_activity,
+      );
+
+      handleSessionEvent({
+        type: "session_child_session_updated",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child1",
+        child: { id: "conv_child1", busy: true, current_task_status: "in_progress" },
+      });
+      expect(client.getQueryData<ChildSessionInfo[]>(key)?.[0].display_activity).toBeNull();
+    });
+
+    it("rejects late evidence and does not resurrect cleared success after a newer SSE", () => {
+      const key = childSessionsQueryKey("conv_parent");
+      client.setQueryData<ChildSessionInfo[]>(key, [
+        {
+          id: "conv_child1",
+          title: "researcher:auth",
+          task_summary: null,
+          tool: "researcher",
+          session_name: "auth",
+          current_task_status: "in_progress",
+          busy: true,
+          last_message_preview: null,
+          pending_elicitations_count: 0,
+          display_activity: { state: "working", observed_at_ms: 2_000 },
+        },
+      ]);
+      handleSessionEvent({
+        type: "session_child_session_updated",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child1",
+        child: {
+          id: "conv_child1",
+          display_activity: { state: "done", observed_at_ms: 1_500 },
+        },
+      });
+      expect(client.getQueryData<ChildSessionInfo[]>(key)?.[0].display_activity).toEqual({
+        state: "working",
+        observed_at_ms: 2_000,
+      });
+
+      handleSessionEvent({
+        type: "session_child_session_updated",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child1",
+        child: { id: "conv_child1", busy: true, current_task_status: "in_progress" },
+      });
+      expect(client.getQueryData<ChildSessionInfo[]>(key)?.[0].display_activity?.state).toBe(
+        "working",
+      );
+      handleSessionEvent({
+        type: "session_child_session_updated",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child1",
+        child: { id: "conv_child1", busy: false, current_task_status: "completed" },
+      });
+      expect(client.getQueryData<ChildSessionInfo[]>(key)?.[0].display_activity).toBeNull();
+
+      handleSessionEvent({
+        type: "session_child_session_updated",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child1",
+        child: {
+          id: "conv_child1",
+          display_activity: { state: "done", observed_at_ms: 1_500 },
+        },
+      });
+      expect(client.getQueryData<ChildSessionInfo[]>(key)?.[0].display_activity).toBeNull();
+    });
+
+    it("does not insert an unknown child carrying display_activity", () => {
+      const key = childSessionsQueryKey("conv_parent");
+      client.setQueryData<ChildSessionInfo[]>(key, []);
+      const spy = vi.spyOn(client, "invalidateQueries");
+      handleSessionEvent({
+        type: "session_child_session_updated",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child1",
+        child: {
+          id: "conv_child1",
+          busy: true,
+          display_activity: { state: "working", observed_at_ms: 1_000 },
+        },
+      });
+      expect(client.getQueryData<ChildSessionInfo[]>(key)).toEqual([]);
+      expect(spy).toHaveBeenCalledWith({ queryKey: key });
+    });
   });
 
   describe("session.changed_files.invalidated", () => {
@@ -18862,6 +19173,3422 @@ describe("chatStore — session configuration scope", () => {
         sandbox: null,
         profile: null,
       });
+    });
+    it.each([
+      {
+        observation: {
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "custom",
+          approval: "on-request",
+          reviewer: "auto_review",
+          sandbox: "workspace-write",
+          profile: "workspace",
+          uncertainty: "unsupported-value",
+          requested_mode: null,
+          received_at: 1792749200,
+          runner_id: "runner",
+        },
+        companion: "c1:0,1,1,1,2,2,2,2,0,1792749200,cnVubmVy",
+        expectedLabel: "Approve for me · Custom scope",
+      },
+      {
+        observation: {
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "custom",
+          approval: "on-request",
+          reviewer: "user",
+          sandbox: "workspace-write",
+          profile: "workspace",
+          uncertainty: "unsupported-value",
+          requested_mode: null,
+          received_at: 1792749200,
+          runner_id: "runner",
+        },
+        companion: "c1:0,1,1,1,1,2,2,2,0,1792749200,cnVubmVy",
+        expectedLabel: "Ask for approval · Custom scope",
+      },
+    ])(
+      "keeps $expectedLabel unchecked across SSE+GET race, reload, and runner rebind",
+      async ({ observation, companion, expectedLabel }) => {
+        const id = "native_custom_compat";
+        await open(id);
+        const serve = fetchMock.getMockImplementation()!;
+        let finishGet!: () => void;
+        let getStarted = false;
+        const gate = new Promise<void>((resolve) => {
+          finishGet = resolve;
+        });
+        fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const response = await serve(input, init);
+          if (
+            String(input).split("?")[0] === `/v1/sessions/${id}` &&
+            (init?.method ?? "GET") === "GET"
+          ) {
+            getStarted = true;
+            await gate;
+          }
+          return response;
+        });
+        handleSessionEvent({ type: "session_model_options", conversationId: id }, id);
+        await waitFor(() => expect(getStarted).toBe(true));
+        await deliver(id, "custom", observation, companion);
+        finishGet();
+        await waitFor(() =>
+          expect(useChatStore.getState().codexPermissionReadbacks[id]?.encoded).toBe(companion),
+        );
+        expect(readback(id)).toMatchObject({ value: expectedLabel, selectedValue: null });
+
+        const savedLabels = client.getQueryData<Session>(["session", id])!.labels;
+        fetchMock.mockImplementation(serve);
+        withSnapshot(id, { labels: savedLabels, harness: "codex-native", runner_id: "runner" });
+        releaseConversation(id);
+        client.removeQueries({ queryKey: ["session", id], exact: true });
+        await useChatStore.getState().switchTo("reload-away");
+        await useChatStore.getState().switchTo(id);
+        expect(readback(id)).toMatchObject({ value: expectedLabel, selectedValue: null });
+
+        client.setQueryData<Session>(["session", id], (session) => ({
+          ...session!,
+          runnerId: "runner-other",
+        }));
+        expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+      },
+    );
+    it.each([false, true])(
+      "surfaces 409 codex_helper_stop_pending and invalidates stale readback only without intervening SSE (sse=%s)",
+      async (withSse) => {
+        const id = withSse ? "native_409_sse" : "native_409_nosse";
+        await open(id);
+        const serve = fetchMock.getMockImplementation()!;
+        let finish!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+        fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (String(input) === `/v1/sessions/${id}` && init?.method === "PATCH") {
+            await gate;
+            return mockResponse(
+              {
+                error: "codex_helper_stop_pending",
+                detail: "Mode saved for the next turn; some helper stops are unconfirmed.",
+              },
+              { ok: false, status: 409 },
+            );
+          }
+          return serve(input, init);
+        });
+        const pending = useChatStore.getState().setCodexApprovalMode("ask-for-approval");
+        if (withSse) {
+          await deliver(id, "custom", raw);
+        }
+        finish();
+        await expect(pending).rejects.toMatchObject({
+          status: 409,
+          code: "codex_helper_stop_pending",
+          message: "Mode saved for the next turn; some helper stops are unconfirmed.",
+        });
+        if (withSse) {
+          expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).toBe(false);
+          expect(readback(id).value).toBe("Custom");
+        } else {
+          expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).toBe(true);
+          expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+        }
+      },
+    );
+    it("replaces stale 409 readback with delayed application-receipt SSE without claiming confirmed", async () => {
+      const id = "native_409_receipt_sse";
+      await open(id);
+      const serve = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === `/v1/sessions/${id}` && init?.method === "PATCH") {
+          return mockResponse(
+            {
+              error: "codex_helper_stop_pending",
+              detail: "Mode saved for the next turn; some helper stops are unconfirmed.",
+            },
+            { ok: false, status: 409 },
+          );
+        }
+        return serve(input, init);
+      });
+      await expect(
+        useChatStore.getState().setCodexApprovalMode("ask-for-approval"),
+      ).rejects.toMatchObject({ status: 409, code: "codex_helper_stop_pending" });
+      expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).toBe(true);
+      expect(readback(id)).toMatchObject({
+        value: "Unconfirmed",
+        selectedValue: null,
+      });
+      expect(readback(id).rows).toContainEqual({
+        label: "Context",
+        value: "Binding unconfirmed · Last reported",
+      });
+
+      const receipt = {
+        version: 1,
+        source: "application-receipt",
+        origin: "web-switch",
+        mode: "unknown",
+        approval: null,
+        reviewer: null,
+        sandbox: null,
+        profile: null,
+        uncertainty: "application-receipt",
+        requested_mode: "ask-for-approval",
+        received_at: 1792749201,
+        runner_id: "runner",
+      };
+      await deliver(id, "unknown", receipt, "c1:1,2,0,0,0,0,0,5,1,1792749201,cnVubmVy");
+      expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).toBe(false);
+      expect(readback(id)).toMatchObject({
+        value: "Unconfirmed",
+        selectedValue: null,
+        heading: "Application response received",
+      });
+      expect(readback(id).rows).toContainEqual({
+        label: "Requested",
+        value: "Ask for approval",
+      });
+    });
+    it("ignores delayed duplicate SSE carrying the invalidated report after HTTP 409", async () => {
+      const id = "native_409_dup_sse";
+      await open(id);
+      const serve = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === `/v1/sessions/${id}` && init?.method === "PATCH") {
+          return mockResponse(
+            {
+              error: "codex_helper_stop_pending",
+              detail: "Mode saved for the next turn; some helper stops are unconfirmed.",
+            },
+            { ok: false, status: 409 },
+          );
+        }
+        return serve(input, init);
+      });
+      await expect(
+        useChatStore.getState().setCodexApprovalMode("ask-for-approval"),
+      ).rejects.toMatchObject({ status: 409, code: "codex_helper_stop_pending" });
+      expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).toBe(true);
+
+      const duplicate = {
+        version: 1,
+        source: "native-settings",
+        origin: "settings-updated",
+        mode: "ask-for-approval",
+        approval: "on-request",
+        reviewer: "user",
+        sandbox: "workspace-write",
+        profile: "workspace",
+        uncertainty: null,
+        requested_mode: null,
+        received_at: 1792749199,
+        runner_id: "runner",
+      };
+      await deliver(id, "ask-for-approval", duplicate, encoded);
+      expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).toBe(true);
+      expect(readback(id)).toMatchObject({
+        value: "Unconfirmed",
+        selectedValue: null,
+      });
+    });
+    it.each(["invalidated", "receipt"] as const)(
+      "ignores delayed pre-409 SSE with older int63 received_at after %s state",
+      async (afterState) => {
+        const id = `native_409_older_${afterState}`;
+        await open(id);
+        const latestObservation = {
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "ask-for-approval",
+          approval: "on-request",
+          reviewer: "user",
+          sandbox: "workspace-write",
+          profile: "workspace",
+          uncertainty: null,
+          requested_mode: null,
+          received_at: Number("9223372036854775807"),
+          runner_id: "runner",
+        };
+        const latestCompanion = "c1:0,1,2,1,1,2,2,0,0,9223372036854775807,cnVubmVy";
+        await deliver(id, "ask-for-approval", latestObservation, latestCompanion);
+        expect(readback(id).value).toBe("Ask for approval · Reported");
+
+        const serve = fetchMock.getMockImplementation()!;
+        fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (String(input) === `/v1/sessions/${id}` && init?.method === "PATCH") {
+            return mockResponse(
+              {
+                error: "codex_helper_stop_pending",
+                detail: "Mode saved for the next turn; some helper stops are unconfirmed.",
+              },
+              { ok: false, status: 409 },
+            );
+          }
+          return serve(input, init);
+        });
+        await expect(
+          useChatStore.getState().setCodexApprovalMode("ask-for-approval"),
+        ).rejects.toMatchObject({ status: 409, code: "codex_helper_stop_pending" });
+
+        if (afterState === "receipt") {
+          await deliver(
+            id,
+            "unknown",
+            {
+              version: 1,
+              source: "application-receipt",
+              origin: "web-switch",
+              mode: "unknown",
+              approval: null,
+              reviewer: null,
+              sandbox: null,
+              profile: null,
+              uncertainty: "application-receipt",
+              requested_mode: "ask-for-approval",
+              received_at: Number("9223372036854775807"),
+              runner_id: "runner",
+            },
+            "c1:1,2,0,0,0,0,0,5,1,9223372036854775807,cnVubmVy",
+          );
+          expect(readback(id).heading).toBe("Application response received");
+        }
+
+        const olderObservation = {
+          ...latestObservation,
+          received_at: Number("9223372036854775806"),
+        };
+        const olderCompanion = "c1:0,1,2,1,1,2,2,0,0,9223372036854775806,cnVubmVy";
+        await deliver(id, "ask-for-approval", olderObservation, olderCompanion);
+        expect(readback(id)).toMatchObject({
+          value: "Unconfirmed",
+          selectedValue: null,
+          heading:
+            afterState === "receipt" ? "Application response received" : "Last reported settings",
+        });
+        expect(useChatStore.getState().codexPermissionReadbacks[id]?.encoded).toBe(
+          afterState === "receipt"
+            ? "c1:1,2,0,0,0,0,0,5,1,9223372036854775807,cnVubmVy"
+            : latestCompanion,
+        );
+      },
+    );
+    it.each([false, true])(
+      "invalidates uninitialized cache entry on 409 codex_helper_stop_pending (sameGet=%s)",
+      async (withSameGet) => {
+        const id = withSameGet ? "native_409_uninit_get" : "native_409_uninit";
+        await open(id);
+        const withoutEntry = Object.fromEntries(
+          Object.entries(useChatStore.getState().codexPermissionReadbacks).filter(
+            ([key]) => key !== id,
+          ),
+        );
+        useChatStore.setState({ codexPermissionReadbacks: withoutEntry });
+        expect(useChatStore.getState().codexPermissionReadbacks[id]).toBeUndefined();
+        expect(readback(id).value).toBe("Ask for approval · Reported");
+
+        const serve = fetchMock.getMockImplementation()!;
+        let finish!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+        fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (String(input) === `/v1/sessions/${id}` && init?.method === "PATCH") {
+            await gate;
+            return mockResponse(
+              {
+                error: "codex_helper_stop_pending",
+                detail: "Mode saved for the next turn; some helper stops are unconfirmed.",
+              },
+              { ok: false, status: 409 },
+            );
+          }
+          return serve(input, init);
+        });
+        const pending = useChatStore.getState().setCodexApprovalMode("ask-for-approval");
+        if (withSameGet) {
+          handleSessionEvent({ type: "session_model_options", conversationId: id }, id);
+          await waitFor(() =>
+            expect(useChatStore.getState().codexPermissionReadbacks[id]?.encoded).toBe(encoded),
+          );
+        }
+        finish();
+        await expect(pending).rejects.toMatchObject({
+          status: 409,
+          code: "codex_helper_stop_pending",
+        });
+        expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).toBe(true);
+        expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+      },
+    );
+    it("preserves confirmed readback on non-409 PATCH failure", async () => {
+      const id = "native_400_keep";
+      await open(id);
+      const serve = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === `/v1/sessions/${id}` && init?.method === "PATCH") {
+          return mockResponse({ detail: "Unsupported approval mode." }, { ok: false, status: 400 });
+        }
+        return serve(input, init);
+      });
+      await expect(
+        useChatStore.getState().setCodexApprovalMode("ask-for-approval"),
+      ).rejects.toMatchObject({ status: 400 });
+      expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).toBe(false);
+      expect(readback(id).value).toBe("Ask for approval · Reported");
+    });
+    it("renders Approve for me · Custom scope unchecked and flips to Unconfirmed after 409 without SSE", async () => {
+      const id = "native_dom_409";
+      await open(id);
+      renderPermissionDetails(id);
+      const customObs = {
+        version: 1,
+        source: "native-settings",
+        origin: "settings-updated",
+        mode: "custom",
+        approval: "on-request",
+        reviewer: "auto_review",
+        sandbox: "workspace-write",
+        profile: "workspace",
+        uncertainty: "unsupported-value",
+        requested_mode: null,
+        received_at: 1792749200,
+        runner_id: "runner",
+      };
+      const customCompanion = "c1:0,1,1,1,2,2,2,2,0,1792749200,cnVubmVy";
+      await act(async () => {
+        await deliver(id, "custom", customObs, customCompanion);
+      });
+      const chip = screen.getByTestId("terminal-permission-chip");
+      await waitFor(() =>
+        expect(chip).toHaveAccessibleName("Permission mode: Approve for me · Custom scope"),
+      );
+      fireEvent.keyDown(chip, { key: "Enter" });
+      for (const row of screen.getAllByRole("menuitemradio")) {
+        expect(row).toHaveAttribute("aria-checked", "false");
+      }
+      fireEvent.keyDown(chip, { key: "Escape" });
+
+      const serve = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === `/v1/sessions/${id}` && init?.method === "PATCH") {
+          return mockResponse(
+            {
+              error: "codex_helper_stop_pending",
+              detail: "Mode saved for the next turn; some helper stops are unconfirmed.",
+            },
+            { ok: false, status: 409 },
+          );
+        }
+        return serve(input, init);
+      });
+      await act(async () => {
+        await expect(
+          useChatStore.getState().setCodexApprovalMode("ask-for-approval"),
+        ).rejects.toMatchObject({ status: 409, code: "codex_helper_stop_pending" });
+      });
+      await waitFor(() => expect(chip).toHaveAccessibleName("Permission mode: Unconfirmed"));
+      fireEvent.keyDown(chip, { key: "Enter" });
+      expect(screen.getByText("Binding unconfirmed · Last reported")).toBeInTheDocument();
+      for (const row of screen.getAllByRole("menuitemradio")) {
+        expect(row).toHaveAttribute("aria-checked", "false");
+      }
+    });
+    it.each(["null-receipt", "tombstone"] as const)(
+      "keeps duplicate invalidated report suppressed after intervening %s SSE",
+      async (intervening) => {
+        const id = `native_409_watermark_${intervening}`;
+        await open(id);
+        const serve = fetchMock.getMockImplementation()!;
+        fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (String(input) === `/v1/sessions/${id}` && init?.method === "PATCH") {
+            return mockResponse(
+              {
+                error: "codex_helper_stop_pending",
+                detail: "Mode saved for the next turn; some helper stops are unconfirmed.",
+              },
+              { ok: false, status: 409 },
+            );
+          }
+          return serve(input, init);
+        });
+        await expect(
+          useChatStore.getState().setCodexApprovalMode("ask-for-approval"),
+        ).rejects.toMatchObject({ status: 409, code: "codex_helper_stop_pending" });
+        expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).toBe(true);
+
+        if (intervening === "null-receipt") {
+          const nullReceipt = {
+            version: 1,
+            source: "application-receipt",
+            origin: "web-switch",
+            mode: "unknown",
+            approval: null,
+            reviewer: null,
+            sandbox: null,
+            profile: null,
+            uncertainty: "application-receipt",
+            requested_mode: "ask-for-approval",
+            received_at: null,
+            runner_id: null,
+          };
+          await deliver(id, "unknown", nullReceipt, "c1:1,2,0,0,0,0,0,5,1,-,-");
+          expect(readback(id).heading).toBe("Application response received");
+        } else {
+          await deliver(id, "unknown");
+          expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+        }
+
+        const duplicate = {
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "ask-for-approval",
+          approval: "on-request",
+          reviewer: "user",
+          sandbox: "workspace-write",
+          profile: "workspace",
+          uncertainty: null,
+          requested_mode: null,
+          received_at: 1792749199,
+          runner_id: "runner",
+        };
+        await deliver(id, "ask-for-approval", duplicate, encoded);
+        expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+
+        // A genuinely newer native-settings frame still supersedes the watermark.
+        const newer = {
+          ...duplicate,
+          received_at: 1792749205,
+        };
+        await deliver(id, "ask-for-approval", newer, "c1:0,1,2,1,1,2,2,0,0,1792749205,cnVubmVy");
+        expect(readback(id)).toMatchObject({
+          value: "Ask for approval · Reported",
+          selectedValue: "ask-for-approval",
+        });
+      },
+    );
+    it("ignores delayed older observation with null runner_id and mismatched old runner_id", async () => {
+      const id = "native_409_runner_order";
+      await open(id);
+      const olderNullRunner = {
+        version: 1,
+        source: "native-settings",
+        origin: "resume",
+        mode: "unknown",
+        approval: null,
+        reviewer: null,
+        sandbox: null,
+        profile: null,
+        uncertainty: "no-settings",
+        requested_mode: null,
+        received_at: 1792749198,
+        runner_id: null,
+      };
+      await deliver(id, "unknown", olderNullRunner, "c1:0,0,0,0,0,0,0,4,0,1792749198,-");
+      expect(readback(id)).toMatchObject({
+        value: "Ask for approval · Reported",
+        selectedValue: "ask-for-approval",
+      });
+
+      const serve = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === `/v1/sessions/${id}` && init?.method === "PATCH") {
+          return mockResponse(
+            {
+              error: "codex_helper_stop_pending",
+              detail: "Mode saved for the next turn; some helper stops are unconfirmed.",
+            },
+            { ok: false, status: 409 },
+          );
+        }
+        return serve(input, init);
+      });
+      await expect(
+        useChatStore.getState().setCodexApprovalMode("ask-for-approval"),
+      ).rejects.toMatchObject({ status: 409, code: "codex_helper_stop_pending" });
+      expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).toBe(true);
+
+      const oldRunnerObs = {
+        version: 1,
+        source: "native-settings",
+        origin: "settings-updated",
+        mode: "custom",
+        approval: "never",
+        reviewer: "auto_review",
+        sandbox: "read-only",
+        profile: "read-only",
+        uncertainty: null,
+        requested_mode: null,
+        received_at: 1792749250,
+        runner_id: "runner-old",
+      };
+      await deliver(id, "custom", oldRunnerObs, "c1:0,1,1,2,2,1,1,0,0,1792749250,cnVubmVyLW9sZA");
+      expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).toBe(true);
+      expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+    });
+    it("does not mark a rebound session stale when a delayed 409 lands from the old binding", async () => {
+      const id = "native_409_rebind_uninit";
+      await open(id);
+      const withoutEntry = Object.fromEntries(
+        Object.entries(useChatStore.getState().codexPermissionReadbacks).filter(
+          ([key]) => key !== id,
+        ),
+      );
+      useChatStore.setState({ codexPermissionReadbacks: withoutEntry });
+      const serve = fetchMock.getMockImplementation()!;
+      let finish!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === `/v1/sessions/${id}` && init?.method === "PATCH") {
+          await gate;
+          return mockResponse(
+            {
+              error: "codex_helper_stop_pending",
+              detail: "Mode saved for the next turn; some helper stops are unconfirmed.",
+            },
+            { ok: false, status: 409 },
+          );
+        }
+        return serve(input, init);
+      });
+      const pending = useChatStore.getState().setCodexApprovalMode("ask-for-approval");
+      client.setQueryData<Session>(["session", id], (session) => ({
+        ...session!,
+        runnerId: "runner-new",
+      }));
+      finish();
+      await expect(pending).rejects.toMatchObject({
+        status: 409,
+        code: "codex_helper_stop_pending",
+      });
+      expect(useChatStore.getState().codexPermissionReadbacks[id]).toBeUndefined();
+    });
+    it.each(["null-receipt", "tombstone"] as const)(
+      "keeps invalidated and superseded reports suppressed after newer frame followed by %s",
+      async (intervening) => {
+        const id = `native_409_hwm_${intervening}`;
+        await open(id);
+        const serve = fetchMock.getMockImplementation()!;
+        fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (String(input) === `/v1/sessions/${id}` && init?.method === "PATCH") {
+            return mockResponse(
+              {
+                error: "codex_helper_stop_pending",
+                detail: "Mode saved for the next turn; some helper stops are unconfirmed.",
+              },
+              { ok: false, status: 409 },
+            );
+          }
+          return serve(input, init);
+        });
+        await expect(
+          useChatStore.getState().setCodexApprovalMode("ask-for-approval"),
+        ).rejects.toMatchObject({ status: 409, code: "codex_helper_stop_pending" });
+        expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).toBe(true);
+
+        const baseObs = {
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "ask-for-approval",
+          approval: "on-request",
+          reviewer: "user",
+          sandbox: "workspace-write",
+          profile: "workspace",
+          uncertainty: null,
+          requested_mode: null,
+          received_at: 1792749199,
+          runner_id: "runner",
+        };
+        const newerObs = { ...baseObs, received_at: 1792749205 };
+        const newerEncoded = "c1:0,1,2,1,1,2,2,0,0,1792749205,cnVubmVy";
+        await deliver(id, "ask-for-approval", newerObs, newerEncoded);
+        expect(readback(id)).toMatchObject({
+          value: "Ask for approval · Reported",
+          selectedValue: "ask-for-approval",
+        });
+
+        if (intervening === "null-receipt") {
+          const nullReceipt = {
+            version: 1,
+            source: "application-receipt",
+            origin: "web-switch",
+            mode: "unknown",
+            approval: null,
+            reviewer: null,
+            sandbox: null,
+            profile: null,
+            uncertainty: "application-receipt",
+            requested_mode: "ask-for-approval",
+            received_at: null,
+            runner_id: null,
+          };
+          await deliver(id, "unknown", nullReceipt, "c1:1,2,0,0,0,0,0,5,1,-,-");
+        } else {
+          await deliver(id, "unknown");
+        }
+        expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+
+        await deliver(id, "ask-for-approval", baseObs, encoded);
+        expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+
+        await deliver(id, "ask-for-approval", newerObs, newerEncoded);
+        expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+
+        const newestObs = { ...baseObs, received_at: 1792749210 };
+        await deliver(
+          id,
+          "ask-for-approval",
+          newestObs,
+          "c1:0,1,2,1,1,2,2,0,0,1792749210,cnVubmVy",
+        );
+        expect(readback(id)).toMatchObject({
+          value: "Ask for approval · Reported",
+          selectedValue: "ask-for-approval",
+        });
+      },
+    );
+    it.each(["null-receipt", "tombstone"] as const)(
+      "tracks multiple distinct same-second observations across %s without losing invalidated entries",
+      async (intervening) => {
+        const id = `native_same_sec_${intervening}`;
+        const obsA = {
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "ask-for-approval",
+          approval: "on-request",
+          reviewer: "user",
+          sandbox: "workspace-write",
+          profile: "workspace",
+          uncertainty: null,
+          requested_mode: null,
+          received_at: 1792749200,
+          runner_id: "runner",
+        };
+        const encA = "c1:0,1,2,1,1,2,2,0,0,1792749200,cnVubmVy";
+        const obsB = {
+          ...obsA,
+          mode: "approve-for-me",
+          reviewer: "auto_review",
+        };
+        const encB = "c1:0,1,3,1,2,2,2,0,0,1792749200,cnVubmVy";
+        const obsC = {
+          ...obsA,
+          mode: "full-access",
+          approval: "never",
+          reviewer: null,
+          sandbox: "danger-full-access",
+          profile: "full-access",
+        };
+        const encC = "c1:0,1,4,2,0,3,3,0,0,1792749200,cnVubmVy";
+        const obsNext = { ...obsA, received_at: 1792749201 };
+        const encNext = "c1:0,1,2,1,1,2,2,0,0,1792749201,cnVubmVy";
+        seedSession(id, []);
+        withSnapshot(id, {
+          labels: {
+            ...nativeLabels,
+            [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: encA,
+          },
+          harness: "codex-native",
+          runner_id: "runner",
+        });
+        await useChatStore.getState().switchTo(id);
+        const serve = fetchMock.getMockImplementation()!;
+        fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (String(input) === `/v1/sessions/${id}` && init?.method === "PATCH") {
+            return mockResponse(
+              {
+                error: "codex_helper_stop_pending",
+                detail: "Mode saved for the next turn; some helper stops are unconfirmed.",
+              },
+              { ok: false, status: 409 },
+            );
+          }
+          return serve(input, init);
+        });
+        await expect(useChatStore.getState().setCodexApprovalMode("full-access")).rejects.toThrow();
+        await deliver(id, "approve-for-me", obsB, encB);
+        expect(readback(id)).toMatchObject({
+          value: "Approve for me · Reported",
+          selectedValue: "approve-for-me",
+        });
+        if (intervening === "null-receipt") {
+          await deliver(
+            id,
+            "unknown",
+            {
+              version: 1,
+              source: "application-receipt",
+              origin: "web-switch",
+              mode: "unknown",
+              approval: null,
+              reviewer: null,
+              sandbox: null,
+              profile: null,
+              uncertainty: "application-receipt",
+              requested_mode: "ask-for-approval",
+              received_at: null,
+              runner_id: null,
+            },
+            "c1:1,2,0,0,0,0,0,5,1,-,-",
+          );
+        } else {
+          await deliver(id, "unknown");
+        }
+        expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+        await deliver(id, "approve-for-me", obsB, encB);
+        expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+        await deliver(id, "ask-for-approval", obsA, encA);
+        expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+        await deliver(id, "full-access", obsC, encC);
+        expect(readback(id)).toMatchObject({
+          value: "Full Access · Reported",
+          selectedValue: "full-access",
+        });
+        await deliver(id, "ask-for-approval", obsNext, encNext);
+        expect(readback(id)).toMatchObject({
+          value: "Ask for approval · Reported",
+          selectedValue: "ask-for-approval",
+        });
+        await deliver(id, "unknown");
+        await deliver(id, "full-access", obsC, encC);
+        expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+      },
+    );
+    it("advances a null-timestamp invalidation watermark when a timestamped report arrives", async () => {
+      const id = "native_null_ts_hwm";
+      const noSettings = "c1:0,0,0,0,0,0,0,4,0,-,cnVubmVy";
+      seedSession(id, []);
+      withSnapshot(id, {
+        labels: {
+          ...nativeLabels,
+          "omnigent.codex_native.approval_mode": "unknown",
+          [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: noSettings,
+        },
+        harness: "codex-native",
+        runner_id: "runner",
+      });
+      await useChatStore.getState().switchTo(id);
+      const serve = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === `/v1/sessions/${id}` && init?.method === "PATCH") {
+          return mockResponse(
+            {
+              error: "codex_helper_stop_pending",
+              detail: "Mode saved for the next turn; some helper stops are unconfirmed.",
+            },
+            { ok: false, status: 409 },
+          );
+        }
+        return serve(input, init);
+      });
+      await expect(useChatStore.getState().setCodexApprovalMode("full-access")).rejects.toThrow();
+      const obsB = {
+        version: 1,
+        source: "native-settings",
+        origin: "settings-updated",
+        mode: "approve-for-me",
+        approval: "on-request",
+        reviewer: "auto_review",
+        sandbox: "workspace-write",
+        profile: "workspace",
+        uncertainty: null,
+        requested_mode: null,
+        received_at: 1792749200,
+        runner_id: "runner",
+      };
+      const encB = "c1:0,1,3,1,2,2,2,0,0,1792749200,cnVubmVy";
+      await deliver(id, "approve-for-me", obsB, encB);
+      expect(readback(id)).toMatchObject({
+        value: "Approve for me · Reported",
+        selectedValue: "approve-for-me",
+      });
+      await deliver(id, "unknown");
+      await deliver(id, "approve-for-me", obsB, encB);
+      expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+      await deliver(
+        id,
+        "ask-for-approval",
+        {
+          ...obsB,
+          mode: "ask-for-approval",
+          reviewer: "user",
+          received_at: 1792749199,
+        },
+        encoded,
+      );
+      expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+    });
+    it("ignores a delayed same-second receipt for the confirmed mode but accepts a different mode", async () => {
+      const id = "native_same_sec_receipt";
+      const encConfirmed = "c1:0,1,3,1,2,2,2,0,0,1792749200,cnVubmVy";
+      seedSession(id, []);
+      withSnapshot(id, {
+        labels: {
+          ...nativeLabels,
+          "omnigent.codex_native.approval_mode": "approve-for-me",
+          [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: encConfirmed,
+        },
+        harness: "codex-native",
+        runner_id: "runner",
+      });
+      await useChatStore.getState().switchTo(id);
+      const sameReceipt = {
+        version: 1,
+        source: "application-receipt",
+        origin: "web-switch",
+        mode: "unknown",
+        approval: null,
+        reviewer: null,
+        sandbox: null,
+        profile: null,
+        uncertainty: "application-receipt",
+        requested_mode: "approve-for-me",
+        received_at: 1792749200,
+        runner_id: "runner",
+      };
+      await deliver(id, "unknown", sameReceipt, "c1:1,2,0,0,0,0,0,5,2,1792749200,cnVubmVy");
+      expect(readback(id)).toMatchObject({
+        value: "Approve for me · Reported",
+        selectedValue: "approve-for-me",
+      });
+      await deliver(
+        id,
+        "unknown",
+        { ...sameReceipt, requested_mode: "full-access" },
+        "c1:1,2,0,0,0,0,0,5,3,1792749200,cnVubmVy",
+      );
+      expect(readback(id)).toMatchObject({
+        value: "Unconfirmed",
+        selectedValue: null,
+        heading: "Application response received",
+      });
+    });
+    it.each(["visibility-reconcile", "model-options"] as const)(
+      "guards cacheSessionSnapshot against stale, older, and mismatched-runner reports via %s",
+      async (entry) => {
+        const id = `native_snap_guard_${entry}`;
+        await open(id);
+        let snapSeq = 0;
+        let snapEncoded = encoded;
+        const serve = fetchMock.getMockImplementation()!;
+        fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input).split("?")[0];
+          const method = init?.method ?? "GET";
+          if (url === `/v1/sessions/${id}` && method === "PATCH") {
+            return mockResponse(
+              {
+                error: "codex_helper_stop_pending",
+                detail: "Mode saved for the next turn; some helper stops are unconfirmed.",
+              },
+              { ok: false, status: 409 },
+            );
+          }
+          if (url === `/v1/sessions/${id}` && method === "GET") {
+            return mockResponse({
+              id,
+              title: `snap-${snapSeq}`,
+              agent_id: "agent_xyz",
+              harness: "codex-native",
+              status: "idle",
+              created_at: 0,
+              runner_id: "runner",
+              model_options: [
+                { id: "gpt-model", model: "gpt-model", displayName: "GPT model", isDefault: true },
+              ],
+              labels: {
+                ...nativeLabels,
+                [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: snapEncoded,
+              },
+            });
+          }
+          return serve(input, init);
+        });
+        await expect(useChatStore.getState().setCodexApprovalMode("full-access")).rejects.toThrow();
+        await deliver(id, "unknown");
+        expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+
+        async function refresh(nextEncoded: string) {
+          snapSeq += 1;
+          snapEncoded = nextEncoded;
+          if (entry === "visibility-reconcile") {
+            document.dispatchEvent(new Event("visibilitychange"));
+          } else {
+            handleSessionEvent({ type: "session_model_options", conversationId: id }, id);
+          }
+          await waitFor(() =>
+            expect(client.getQueryData<Session>(["session", id])?.title).toBe(`snap-${snapSeq}`),
+          );
+        }
+
+        await refresh(encoded);
+        expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+        expect(
+          client.getQueryData<Session>(["session", id])?.labels?.[
+            CODEX_PERMISSION_OBSERVATION_LABEL_KEY
+          ],
+        ).toBe("");
+
+        await refresh("c1:0,1,2,1,1,2,2,0,0,1792749195,cnVubmVy");
+        expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+
+        await refresh("c1:0,1,2,1,1,2,2,0,0,1792749210,cnVubmVyLW9sZA");
+        expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+
+        const newerEncoded = "c1:0,1,2,1,1,2,2,0,0,1792749210,cnVubmVy";
+        await refresh(newerEncoded);
+        expect(readback(id)).toMatchObject({
+          value: "Ask for approval · Reported",
+          selectedValue: "ask-for-approval",
+        });
+        expect(
+          client.getQueryData<Session>(["session", id])?.labels?.[
+            CODEX_PERMISSION_OBSERVATION_LABEL_KEY
+          ],
+        ).toBe(newerEncoded);
+
+        await deliver(id, "unknown");
+        await refresh(newerEncoded);
+        expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+        expect(
+          client.getQueryData<Session>(["session", id])?.labels?.[
+            CODEX_PERMISSION_OBSERVATION_LABEL_KEY
+          ],
+        ).toBe("");
+      },
+    );
+    it("keeps 409 invalidation across LRU registry eviction and re-open until a newer report arrives", async () => {
+      const id = "native_evict_409";
+      await open(id);
+      const serve = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === `/v1/sessions/${id}` && init?.method === "PATCH") {
+          return mockResponse(
+            {
+              error: "codex_helper_stop_pending",
+              detail: "Mode saved for the next turn; some helper stops are unconfirmed.",
+            },
+            { ok: false, status: 409 },
+          );
+        }
+        return serve(input, init);
+      });
+      await expect(useChatStore.getState().setCodexApprovalMode("full-access")).rejects.toThrow();
+      expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+
+      conversationRegistry.release(id);
+      client.removeQueries({ queryKey: ["session", id], exact: true });
+      await open("native_evict_other");
+      expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).toBe(true);
+
+      await useChatStore.getState().switchTo(id);
+      expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+      expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).toBe(true);
+
+      const newerEncoded = "c1:0,1,2,1,1,2,2,0,0,1792749210,cnVubmVy";
+      withSnapshot(id, {
+        labels: {
+          ...nativeLabels,
+          [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: newerEncoded,
+        },
+        harness: "codex-native",
+        runner_id: "runner",
+      });
+      conversationRegistry.release(id);
+      client.removeQueries({ queryKey: ["session", id], exact: true });
+      await useChatStore.getState().switchTo("native_evict_other");
+      await useChatStore.getState().switchTo(id);
+      expect(readback(id)).toMatchObject({
+        value: "Ask for approval · Reported",
+        selectedValue: "ask-for-approval",
+      });
+
+      releaseConversation(id);
+      expect(useChatStore.getState().codexPermissionReadbacks[id]).toBeUndefined();
+      releaseConversation("native_evict_other");
+    });
+
+    it("evicts oldest non-live invalidation watermark above 256 entries while preserving live entries", async () => {
+      const liveId = "native_live_keep";
+      const deadObs = (index: number) =>
+        encodeCodexPermissionObservation({
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "ask-for-approval",
+          approval: "on-request",
+          reviewer: "user",
+          sandbox: "workspace-write",
+          profile: "workspace",
+          uncertainty: null,
+          requested_mode: null,
+          received_at: String(1792749199 + index),
+          runner_id: "runner",
+        });
+
+      await open(liveId);
+      invalidateCodexPermissionReadback(liveId);
+      expect(useChatStore.getState().codexPermissionReadbacks[liveId]?.stale).toBe(true);
+
+      const firstDead = "native_dead_1";
+      const secondDead = "native_dead_2";
+      for (let i = 1; i <= 255; i += 1) {
+        const id = `native_dead_${i}`;
+        const obs = deadObs(i);
+        client.setQueryData<Session>(["session", id], {
+          id,
+          agentId: "agent_xyz",
+          agentName: null,
+          title: null,
+          items: [],
+          permissionLevel: null,
+          parentSessionId: null,
+          subAgentName: null,
+          kind: "default",
+          harness: "codex-native",
+          runnerId: "runner",
+          status: "idle",
+          createdAt: 0,
+          labels: {
+            "omnigent.wrapper": "codex-native-ui",
+            "omnigent.codex_native.approval_mode": "ask-for-approval",
+            [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obs,
+          },
+        });
+        invalidateCodexPermissionReadback(id, obs);
+      }
+      expect(useChatStore.getState().codexPermissionReadbacks[firstDead]?.stale).toBe(true);
+      expect(useChatStore.getState().codexPermissionReadbacks[liveId]?.stale).toBe(true);
+
+      // Refresh the oldest non-live entry so the 257th entry evicts dead_2 instead of dead_1.
+      const dead1Obs = deadObs(1);
+      invalidateCodexPermissionReadback(firstDead, dead1Obs);
+
+      const overflowId = "native_dead_256";
+      const overflowObs = deadObs(256);
+      client.setQueryData<Session>(["session", overflowId], {
+        id: overflowId,
+        agentId: "agent_xyz",
+        agentName: null,
+        title: null,
+        items: [],
+        permissionLevel: null,
+        parentSessionId: null,
+        subAgentName: null,
+        kind: "default",
+        harness: "codex-native",
+        runnerId: "runner",
+        status: "idle",
+        createdAt: 0,
+        labels: {
+          "omnigent.wrapper": "codex-native-ui",
+          "omnigent.codex_native.approval_mode": "ask-for-approval",
+          [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: overflowObs,
+        },
+      });
+      invalidateCodexPermissionReadback(overflowId, overflowObs);
+
+      // Size is 257 -> oldest non-live victim (dead_2) evicted; live_0 and refreshed dead_1 survive.
+      expect(useChatStore.getState().codexPermissionReadbacks[liveId]?.stale).toBe(true);
+      expect(useChatStore.getState().codexPermissionReadbacks[firstDead]?.stale).toBe(true);
+      expect(useChatStore.getState().codexPermissionReadbacks[secondDead]).toBeUndefined();
+
+      // Re-opening evicted dead_2 accepts the old observation because its watermark was evicted.
+      const dead2Obs = deadObs(2);
+      seedSession(secondDead, []);
+      withSnapshot(secondDead, {
+        harness: "codex-native",
+        runner_id: "runner",
+        labels: {
+          "omnigent.wrapper": "codex-native-ui",
+          "omnigent.codex_native.approval_mode": "ask-for-approval",
+          [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: dead2Obs,
+        },
+      });
+      await useChatStore.getState().switchTo(secondDead);
+      expect(readback(secondDead)).toMatchObject({
+        value: "Ask for approval · Reported",
+        selectedValue: "ask-for-approval",
+      });
+
+      // Live entry still suppresses its invalidated observation on snapshot refresh.
+      withSnapshot(liveId, {
+        harness: "codex-native",
+        runner_id: "runner",
+        labels: nativeLabels,
+      });
+      await useChatStore.getState().switchTo(liveId);
+      expect(readback(liveId)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+
+      releaseConversation(liveId);
+      releaseConversation(secondDead);
+    });
+
+    it("keeps live reports intact when all 257 watermarks belong to live entries", () => {
+      const peekSpy = vi
+        .spyOn(conversationRegistry, "peek")
+        .mockReturnValue({} as ReturnType<typeof conversationRegistry.peek>);
+      onTestFinished(() => peekSpy.mockRestore());
+
+      const makeObs = (index: number) =>
+        encodeCodexPermissionObservation({
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "ask-for-approval",
+          approval: "on-request",
+          reviewer: "user",
+          sandbox: "workspace-write",
+          profile: "workspace",
+          uncertainty: null,
+          requested_mode: null,
+          received_at: String(1792749500 + index),
+          runner_id: "runner",
+        });
+
+      for (let i = 0; i <= 256; i += 1) {
+        const id = `native_all_live_${i}`;
+        const obs = makeObs(i);
+        client.setQueryData<Session>(["session", id], {
+          id,
+          agentId: "agent_xyz",
+          agentName: null,
+          title: null,
+          items: [],
+          permissionLevel: null,
+          parentSessionId: null,
+          subAgentName: null,
+          kind: "default",
+          harness: "codex-native",
+          runnerId: "runner",
+          status: "idle",
+          createdAt: 0,
+          labels: {
+            "omnigent.wrapper": "codex-native-ui",
+            "omnigent.codex_native.approval_mode": "ask-for-approval",
+            [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obs,
+          },
+        });
+        invalidateCodexPermissionReadback(id, obs);
+      }
+      // Oldest watermark was dropped, but its live report stays stale instead of disappearing.
+      expect(useChatStore.getState().codexPermissionReadbacks["native_all_live_0"]?.stale).toBe(
+        true,
+      );
+      expect(useChatStore.getState().codexPermissionReadbacks["native_all_live_256"]?.stale).toBe(
+        true,
+      );
+    });
+
+    it("keeps newer host/runner state when session_sandbox_status GET responses resolve out of order", async () => {
+      const id = "native_sandbox_ooo";
+      await open(id);
+      const obsA = encodeCodexPermissionObservation({
+        version: 1,
+        source: "native-settings",
+        origin: "settings-updated",
+        mode: "ask-for-approval",
+        approval: "on-request",
+        reviewer: "user",
+        sandbox: "workspace-write",
+        profile: "workspace",
+        uncertainty: null,
+        requested_mode: null,
+        received_at: "1792749200",
+        runner_id: "runner-a",
+      });
+      const obsB = encodeCodexPermissionObservation({
+        version: 1,
+        source: "native-settings",
+        origin: "settings-updated",
+        mode: "approve-for-me",
+        approval: "on-request",
+        reviewer: "auto_review",
+        sandbox: "workspace-write",
+        profile: "workspace",
+        uncertainty: null,
+        requested_mode: null,
+        received_at: "1792749205",
+        runner_id: "runner-b",
+      });
+      const serve = fetchMock.getMockImplementation()!;
+      let getCount = 0;
+      let finishConnecting!: () => void;
+      let finishReady!: () => void;
+      const connectingGate = new Promise<void>((resolve) => {
+        finishConnecting = resolve;
+      });
+      const readyGate = new Promise<void>((resolve) => {
+        finishReady = resolve;
+      });
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (
+          String(input).split("?")[0] === `/v1/sessions/${id}` &&
+          (init?.method ?? "GET") === "GET"
+        ) {
+          getCount += 1;
+          const seq = getCount;
+          if (seq === 1) {
+            await connectingGate;
+            return mockResponse({
+              id,
+              agent_id: "agent_xyz",
+              harness: "codex-native",
+              host_id: "host-a",
+              runner_id: "runner-a",
+              status: "idle",
+              created_at: 0,
+              labels: {
+                "omnigent.wrapper": "codex-native-ui",
+                "omnigent.codex_native.approval_mode": "ask-for-approval",
+                [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsA,
+              },
+            });
+          }
+          await readyGate;
+          return mockResponse({
+            id,
+            agent_id: "agent_xyz",
+            harness: "codex-native",
+            host_id: "host-b",
+            runner_id: "runner-b",
+            status: "idle",
+            created_at: 0,
+            labels: {
+              "omnigent.wrapper": "codex-native-ui",
+              "omnigent.codex_native.approval_mode": "approve-for-me",
+              [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsB,
+            },
+          });
+        }
+        return serve(input, init);
+      });
+
+      handleSessionEvent(
+        { type: "session_sandbox_status", conversationId: id, stage: "connecting", error: null },
+        id,
+      );
+      handleSessionEvent(
+        { type: "session_sandbox_status", conversationId: id, stage: "ready", error: null },
+        id,
+      );
+      await waitFor(() => expect(getCount).toBeGreaterThanOrEqual(2));
+
+      finishReady();
+      await waitFor(() =>
+        expect(client.getQueryData<Session>(["session", id])?.hostId).toBe("host-b"),
+      );
+      expect(useChatStore.getState().sessionHostId).toBe("host-b");
+      expect(readback(id)).toMatchObject({
+        value: "Approve for me · Reported",
+        selectedValue: "approve-for-me",
+      });
+
+      finishConnecting();
+      await tick();
+      await tick();
+      expect(client.getQueryData<Session>(["session", id])).toMatchObject({
+        hostId: "host-b",
+        runnerId: "runner-b",
+      });
+      expect(useChatStore.getState().sessionHostId).toBe("host-b");
+      expect(readback(id)).toMatchObject({
+        value: "Approve for me · Reported",
+        selectedValue: "approve-for-me",
+      });
+    });
+
+    it("ignores pre-switch and out-of-order refreshSessionBinding snapshots after session_agent_changed", async () => {
+      const id = "native_agent_switch_ooo";
+      await open(id);
+      const obsB = encodeCodexPermissionObservation({
+        version: 1,
+        source: "native-settings",
+        origin: "settings-updated",
+        mode: "full-access",
+        approval: "never",
+        reviewer: null,
+        sandbox: "danger-full-access",
+        profile: "full-access",
+        uncertainty: null,
+        requested_mode: null,
+        received_at: "1792749210",
+        runner_id: "runner-b",
+      });
+      const obsC = encodeCodexPermissionObservation({
+        version: 1,
+        source: "native-settings",
+        origin: "settings-updated",
+        mode: "approve-for-me",
+        approval: "on-request",
+        reviewer: "auto_review",
+        sandbox: "workspace-write",
+        profile: "workspace",
+        uncertainty: null,
+        requested_mode: null,
+        received_at: "1792749220",
+        runner_id: "runner-c",
+      });
+      const serve = fetchMock.getMockImplementation()!;
+      const resolvers: (() => void)[] = [];
+      let getCount = 0;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (
+          String(input).split("?")[0] === `/v1/sessions/${id}` &&
+          (init?.method ?? "GET") === "GET"
+        ) {
+          getCount += 1;
+          const seq = getCount;
+          await new Promise<void>((resolve) => {
+            resolvers[seq - 1] = resolve;
+          });
+          if (seq === 1) {
+            return mockResponse({
+              id,
+              agent_id: "agent_a",
+              harness: "codex-native",
+              host_id: "host-a",
+              runner_id: "runner-a",
+              status: "idle",
+              created_at: 0,
+              labels: nativeLabels,
+            });
+          }
+          if (seq === 2) {
+            return mockResponse({
+              id,
+              agent_id: "agent_b",
+              harness: "codex-native",
+              host_id: "host-b",
+              runner_id: "runner-b",
+              status: "idle",
+              created_at: 0,
+              labels: {
+                "omnigent.wrapper": "codex-native-ui",
+                "omnigent.codex_native.approval_mode": "full-access",
+                [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsB,
+              },
+            });
+          }
+          return mockResponse({
+            id,
+            agent_id: "agent_c",
+            harness: "codex-native",
+            host_id: "host-c",
+            runner_id: "runner-c",
+            status: "idle",
+            created_at: 0,
+            labels: {
+              "omnigent.wrapper": "codex-native-ui",
+              "omnigent.codex_native.approval_mode": "approve-for-me",
+              [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsC,
+            },
+          });
+        }
+        return serve(input, init);
+      });
+
+      // Kick off pre-switch metadata read (seq 1) before any agent change.
+      handleSessionEvent({ type: "session_model_options", conversationId: id }, id);
+      await waitFor(() => expect(getCount).toBe(1));
+
+      // First agent change (seq 2) then second agent change (seq 3).
+      handleSessionEvent(
+        {
+          type: "session_agent_changed",
+          conversationId: id,
+          agentId: "agent_b",
+          agentName: "Agent B",
+        },
+        id,
+      );
+      await waitFor(() => expect(getCount).toBe(2));
+      handleSessionEvent(
+        {
+          type: "session_agent_changed",
+          conversationId: id,
+          agentId: "agent_c",
+          agentName: "Agent C",
+        },
+        id,
+      );
+      await waitFor(() => expect(getCount).toBe(3));
+
+      // Resolve newest (seq 3) first, then older seq 2 and pre-switch seq 1.
+      resolvers[2]!();
+      await waitFor(() =>
+        expect(client.getQueryData<Session>(["session", id])?.agentId).toBe("agent_c"),
+      );
+      resolvers[1]!();
+      resolvers[0]!();
+      await tick();
+      await tick();
+      expect(client.getQueryData<Session>(["session", id])).toMatchObject({
+        agentId: "agent_c",
+        hostId: "host-c",
+        runnerId: "runner-c",
+      });
+      expect(useChatStore.getState().boundAgentId).toBe("agent_c");
+      expect(readback(id)).toMatchObject({
+        value: "Approve for me · Reported",
+        selectedValue: "approve-for-me",
+      });
+    });
+
+    it.each(["200", "409"] as const)(
+      "ignores delayed PATCH %s after host/provider switch with null runnerId",
+      async (status) => {
+        const id = `native_host_patch_${status}`;
+        await open(id);
+        client.setQueryData<Session & { provider?: string | null }>(["session", id], (session) => ({
+          ...session!,
+          hostId: "host-a",
+          effectiveHostId: "host-a",
+          provider: "provider-a",
+          runnerId: null,
+          labels: {
+            ...session!.labels,
+            [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: encoded,
+          },
+        }));
+        useChatStore.setState({ sessionHostId: "host-a" });
+
+        const serve = fetchMock.getMockImplementation()!;
+        let finish!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+        fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (String(input) === `/v1/sessions/${id}` && init?.method === "PATCH") {
+            await gate;
+            if (status === "409") {
+              return mockResponse(
+                { error: "codex_helper_stop_pending", detail: "Old host conflict" },
+                { ok: false, status: 409 },
+              );
+            }
+            return mockResponse({
+              id,
+              agent_id: "agent_xyz",
+              harness: "codex-native",
+              host_id: "host-a",
+              runner_id: null,
+              status: "idle",
+              created_at: 0,
+              labels: {
+                ...nativeLabels,
+                [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]:
+                  "c1:0,1,4,2,0,3,3,0,0,1792749205,cnVubmVy",
+              },
+            });
+          }
+          return serve(input, init);
+        });
+
+        const pending = useChatStore.getState().setCodexApprovalMode("full-access");
+        client.setQueryData<Session & { provider?: string | null }>(["session", id], (session) => ({
+          ...session!,
+          hostId: "host-b",
+          effectiveHostId: "host-b",
+          provider: "provider-b",
+          runnerId: null,
+        }));
+        useChatStore.setState({ sessionHostId: "host-b" });
+        const sessionAfterSwitch = client.getQueryData<Session>(["session", id]);
+        const reportAfterSwitch = useChatStore.getState().codexPermissionReadbacks[id];
+
+        finish();
+        if (status === "409") await expect(pending).rejects.toThrow();
+        else await pending;
+
+        expect(client.getQueryData(["session", id])).toBe(sessionAfterSwitch);
+        expect(useChatStore.getState().codexPermissionReadbacks[id]).toBe(reportAfterSwitch);
+        expect(useChatStore.getState().sessionHostId).toBe("host-b");
+      },
+    );
+
+    it("does not un-stale an invalidated readback when PATCH 200 echoes the invalidated observation", async () => {
+      const id = "native_patch_200_stale";
+      await open(id);
+      invalidateCodexPermissionReadback(id);
+      expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).toBe(true);
+      const serve = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === `/v1/sessions/${id}` && init?.method === "PATCH") {
+          return mockResponse({
+            id,
+            agent_id: "agent_xyz",
+            harness: "codex-native",
+            runner_id: "runner",
+            status: "idle",
+            created_at: 0,
+            labels: nativeLabels,
+          });
+        }
+        return serve(input, init);
+      });
+      await useChatStore.getState().setCodexApprovalMode("full-access");
+      expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).toBe(true);
+      expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+    });
+
+    it("ignores delayed old-runner SSE after host/runner switch before the new runner reports", async () => {
+      const id = "native_old_runner_sse";
+      await open(id);
+      client.setQueryData<Session>(["session", id], (session) => ({
+        ...session!,
+        hostId: "host-b",
+        runnerId: "runner-b",
+        labels: {
+          "omnigent.wrapper": "codex-native-ui",
+          "omnigent.codex_native.approval_mode": "unknown",
+          [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: "",
+        },
+      }));
+      useChatStore.setState({
+        codexPermissionReadbacks: {},
+        codexApprovalMode: "",
+      });
+
+      await deliver(id, "full-access", {
+        version: 1,
+        source: "native-settings",
+        origin: "settings-updated",
+        mode: "full-access",
+        approval: "never",
+        reviewer: null,
+        sandbox: "danger-full-access",
+        profile: "full-access",
+        uncertainty: null,
+        requested_mode: null,
+        received_at: 1792749300,
+        runner_id: "runner-a",
+      });
+
+      expect(useChatStore.getState().codexPermissionReadbacks[id]).toBeUndefined();
+      expect(useChatStore.getState().codexApprovalMode).toBe("");
+      expect(
+        client.getQueryData<Session>(["session", id])?.labels?.[
+          CODEX_PERMISSION_OBSERVATION_LABEL_KEY
+        ],
+      ).toBe("");
+    });
+
+    it("isolates active route state when switching conversations while conv-a PATCH/GET is in flight", async () => {
+      await open("native_route_a");
+      const serve = fetchMock.getMockImplementation()!;
+      let finishPatchA!: () => void;
+      const patchGateA = new Promise<void>((resolve) => {
+        finishPatchA = resolve;
+      });
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === "/v1/sessions/native_route_a" && init?.method === "PATCH") {
+          await patchGateA;
+          return mockResponse(
+            { error: "codex_helper_stop_pending", detail: "Late conv-a 409" },
+            { ok: false, status: 409 },
+          );
+        }
+        return serve(input, init);
+      });
+
+      const pendingA = useChatStore.getState().setCodexApprovalMode("full-access");
+      await open("native_route_b");
+      expect(useChatStore.getState().conversationId).toBe("native_route_b");
+      const readbackB = readback("native_route_b");
+
+      finishPatchA();
+      await expect(pendingA).rejects.toThrow();
+
+      expect(useChatStore.getState().conversationId).toBe("native_route_b");
+      expect(readback("native_route_b")).toEqual(readbackB);
+      expect(readback("native_route_b")).toMatchObject({
+        value: "Ask for approval · Reported",
+        selectedValue: "ask-for-approval",
+      });
+      expect(useChatStore.getState().codexPermissionReadbacks["native_route_a"]?.stale).toBe(true);
+    });
+
+    it("preserves confirmed readback when child permission ceiling returns HTTP 403", async () => {
+      const id = "native_ceiling_403";
+      await open(id);
+      const serve = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === `/v1/sessions/${id}` && init?.method === "PATCH") {
+          return mockResponse(
+            {
+              error: "forbidden",
+              detail:
+                "Permission 'full-access' exceeds the configured parent delegation ceiling ('plan').",
+            },
+            { ok: false, status: 403 },
+          );
+        }
+        return serve(input, init);
+      });
+      await expect(useChatStore.getState().setCodexApprovalMode("full-access")).rejects.toThrow(
+        "Permission 'full-access' exceeds the configured parent delegation ceiling ('plan').",
+      );
+      expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).not.toBe(true);
+      expect(readback(id)).toMatchObject({
+        value: "Ask for approval · Reported",
+        selectedValue: "ask-for-approval",
+      });
+    });
+
+    it.each(["model-options", "agent-changed"] as const)(
+      "keeps newer session_sandbox_status host/runner state when an earlier %s GET resolves later",
+      async (earlierSource) => {
+        const id = `native_cross_sandbox_wins_${earlierSource}`;
+        await open(id);
+        const obsOld = encodeCodexPermissionObservation({
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "ask-for-approval",
+          approval: "on-request",
+          reviewer: "user",
+          sandbox: "workspace-write",
+          profile: "workspace",
+          uncertainty: null,
+          requested_mode: null,
+          received_at: "1792749200",
+          runner_id: "runner-a",
+        });
+        const obsNew = encodeCodexPermissionObservation({
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "approve-for-me",
+          approval: "on-request",
+          reviewer: "auto_review",
+          sandbox: "workspace-write",
+          profile: "workspace",
+          uncertainty: null,
+          requested_mode: null,
+          received_at: "1792749210",
+          runner_id: "runner-b",
+        });
+        const serve = fetchMock.getMockImplementation()!;
+        const resolvers: (() => void)[] = [];
+        let getCount = 0;
+        fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (
+            String(input).split("?")[0] === `/v1/sessions/${id}` &&
+            (init?.method ?? "GET") === "GET"
+          ) {
+            getCount += 1;
+            const seq = getCount;
+            await new Promise<void>((resolve) => {
+              resolvers[seq - 1] = resolve;
+            });
+            if (seq === 1) {
+              return mockResponse({
+                id,
+                agent_id: "agent_a",
+                harness: "codex-native",
+                host_id: "host-a",
+                runner_id: "runner-a",
+                status: "idle",
+                created_at: 0,
+                labels: {
+                  "omnigent.wrapper": "codex-native-ui",
+                  "omnigent.codex_native.approval_mode": "ask-for-approval",
+                  [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsOld,
+                },
+              });
+            }
+            return mockResponse({
+              id,
+              agent_id: "agent_b",
+              harness: "codex-native",
+              host_id: "host-b",
+              runner_id: "runner-b",
+              status: "idle",
+              created_at: 0,
+              labels: {
+                "omnigent.wrapper": "codex-native-ui",
+                "omnigent.codex_native.approval_mode": "approve-for-me",
+                [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsNew,
+              },
+            });
+          }
+          return serve(input, init);
+        });
+
+        if (earlierSource === "model-options") {
+          handleSessionEvent({ type: "session_model_options", conversationId: id }, id);
+        } else {
+          handleSessionEvent(
+            {
+              type: "session_agent_changed",
+              conversationId: id,
+              agentId: "agent_a",
+              agentName: "Agent A",
+            },
+            id,
+          );
+        }
+        await waitFor(() => expect(getCount).toBe(1));
+
+        handleSessionEvent(
+          { type: "session_sandbox_status", conversationId: id, stage: "ready", error: null },
+          id,
+        );
+        await waitFor(() => expect(getCount).toBe(2));
+
+        resolvers[1]!();
+        await waitFor(() =>
+          expect(client.getQueryData<Session>(["session", id])?.hostId).toBe("host-b"),
+        );
+        expect(useChatStore.getState().sessionHostId).toBe("host-b");
+        expect(readback(id)).toMatchObject({
+          value: "Approve for me · Reported",
+          selectedValue: "approve-for-me",
+        });
+
+        resolvers[0]!();
+        await tick();
+        await tick();
+        expect(client.getQueryData<Session>(["session", id])).toMatchObject({
+          agentId: "agent_b",
+          hostId: "host-b",
+          runnerId: "runner-b",
+        });
+        expect(useChatStore.getState().sessionHostId).toBe("host-b");
+        expect(readback(id)).toMatchObject({
+          value: "Approve for me · Reported",
+          selectedValue: "approve-for-me",
+        });
+      },
+    );
+
+    it("keeps newer refreshSessionBinding state when an earlier session_sandbox_status GET resolves later", async () => {
+      const id = "native_cross_binding_wins";
+      await open(id);
+      const obsOld = encodeCodexPermissionObservation({
+        version: 1,
+        source: "native-settings",
+        origin: "settings-updated",
+        mode: "ask-for-approval",
+        approval: "on-request",
+        reviewer: "user",
+        sandbox: "workspace-write",
+        profile: "workspace",
+        uncertainty: null,
+        requested_mode: null,
+        received_at: "1792749200",
+        runner_id: "runner-a",
+      });
+      const obsNew = encodeCodexPermissionObservation({
+        version: 1,
+        source: "native-settings",
+        origin: "settings-updated",
+        mode: "approve-for-me",
+        approval: "on-request",
+        reviewer: "auto_review",
+        sandbox: "workspace-write",
+        profile: "workspace",
+        uncertainty: null,
+        requested_mode: null,
+        received_at: "1792749215",
+        runner_id: "runner-b",
+      });
+      const serve = fetchMock.getMockImplementation()!;
+      const resolvers: (() => void)[] = [];
+      let getCount = 0;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (
+          String(input).split("?")[0] === `/v1/sessions/${id}` &&
+          (init?.method ?? "GET") === "GET"
+        ) {
+          getCount += 1;
+          const seq = getCount;
+          await new Promise<void>((resolve) => {
+            resolvers[seq - 1] = resolve;
+          });
+          if (seq === 1) {
+            return mockResponse({
+              id,
+              agent_id: "agent_a",
+              harness: "codex-native",
+              host_id: "host-a",
+              runner_id: "runner-a",
+              status: "idle",
+              created_at: 0,
+              labels: {
+                "omnigent.wrapper": "codex-native-ui",
+                "omnigent.codex_native.approval_mode": "ask-for-approval",
+                [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsOld,
+              },
+            });
+          }
+          return mockResponse({
+            id,
+            agent_id: "agent_b",
+            harness: "codex-native",
+            host_id: "host-b",
+            runner_id: "runner-b",
+            status: "idle",
+            created_at: 0,
+            labels: {
+              "omnigent.wrapper": "codex-native-ui",
+              "omnigent.codex_native.approval_mode": "approve-for-me",
+              [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsNew,
+            },
+          });
+        }
+        return serve(input, init);
+      });
+
+      handleSessionEvent(
+        { type: "session_sandbox_status", conversationId: id, stage: "connecting", error: null },
+        id,
+      );
+      await waitFor(() => expect(getCount).toBe(1));
+
+      handleSessionEvent(
+        {
+          type: "session_agent_changed",
+          conversationId: id,
+          agentId: "agent_b",
+          agentName: "Agent B",
+        },
+        id,
+      );
+      await waitFor(() => expect(getCount).toBe(2));
+
+      resolvers[1]!();
+      await waitFor(() =>
+        expect(client.getQueryData<Session>(["session", id])?.agentId).toBe("agent_b"),
+      );
+      expect(readback(id)).toMatchObject({
+        value: "Approve for me · Reported",
+        selectedValue: "approve-for-me",
+      });
+
+      resolvers[0]!();
+      await tick();
+      await tick();
+      expect(client.getQueryData<Session>(["session", id])).toMatchObject({
+        agentId: "agent_b",
+        hostId: "host-b",
+        runnerId: "runner-b",
+      });
+      expect(useChatStore.getState().boundAgentId).toBe("agent_b");
+      expect(readback(id)).toMatchObject({
+        value: "Approve for me · Reported",
+        selectedValue: "approve-for-me",
+      });
+    });
+
+    it.each(["without-watermark", "with-watermark"] as const)(
+      "ignores delayed old-runner SSE while replacement host has null runnerId (%s) and accepts the replacement runner once bound",
+      async (mode) => {
+        const id = `native_null_runner_old_sse_${mode}`;
+        await open(id);
+        if (mode === "with-watermark") {
+          const oldObs = encodeCodexPermissionObservation({
+            version: 1,
+            source: "native-settings",
+            origin: "settings-updated",
+            mode: "ask-for-approval",
+            approval: "on-request",
+            reviewer: "user",
+            sandbox: "workspace-write",
+            profile: "workspace",
+            uncertainty: null,
+            requested_mode: null,
+            received_at: "1792749200",
+            runner_id: "runner-a",
+          });
+          invalidateCodexPermissionReadback(id, oldObs);
+        } else {
+          useChatStore.setState({ codexPermissionReadbacks: {}, codexApprovalMode: "" });
+        }
+        client.setQueryData<Session>(["session", id], (session) => ({
+          ...session!,
+          hostId: "host-b",
+          runnerId: null,
+          labels: {
+            "omnigent.wrapper": "codex-native-ui",
+            "omnigent.codex_native.approval_mode": "unknown",
+            [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: "",
+          },
+        }));
+        useChatStore.setState({
+          sessionHostId: "host-b",
+          codexApprovalMode: "",
+          ...(mode === "without-watermark" ? { codexPermissionReadbacks: {} } : {}),
+        });
+        const reportBefore = useChatStore.getState().codexPermissionReadbacks[id];
+
+        await deliver(id, "full-access", {
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "full-access",
+          approval: "never",
+          reviewer: null,
+          sandbox: "danger-full-access",
+          profile: "full-access",
+          uncertainty: null,
+          requested_mode: null,
+          received_at: 1792749300,
+          runner_id: "runner-a",
+        });
+
+        expect(useChatStore.getState().codexPermissionReadbacks[id]).toBe(reportBefore);
+        expect(useChatStore.getState().codexApprovalMode).toBe("");
+        expect(
+          client.getQueryData<Session>(["session", id])?.labels?.[
+            CODEX_PERMISSION_OBSERVATION_LABEL_KEY
+          ],
+        ).toBe("");
+        expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+
+        client.setQueryData<Session>(["session", id], (session) => ({
+          ...session!,
+          hostId: "host-b",
+          runnerId: "runner-b",
+        }));
+        await deliver(id, "approve-for-me", {
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "approve-for-me",
+          approval: "on-request",
+          reviewer: "auto_review",
+          sandbox: "workspace-write",
+          profile: "workspace",
+          uncertainty: null,
+          requested_mode: null,
+          received_at: 1792749305,
+          runner_id: "runner-b",
+        });
+
+        expect(readback(id)).toMatchObject({
+          value: "Approve for me · Reported",
+          selectedValue: "approve-for-me",
+        });
+      },
+    );
+
+    it.each(["foreground", "background"] as const)(
+      "hydrates codexModelOptions from a newer session_sandbox_status snapshot when it supersedes an earlier session_model_options read (%s)",
+      async (mode) => {
+        const id = `native_cross_hydrate_${mode}`;
+        const fgId = "native_cross_hydrate_fg";
+        await open(id);
+        if (mode === "background") {
+          await open(fgId);
+          expect(conversationRegistry.peek(id)).toBeDefined();
+        }
+        onTestFinished(() => {
+          releaseConversation(id);
+          if (mode === "background") releaseConversation(fgId);
+        });
+        const oldModel = {
+          id: "model-old",
+          model: "model-old",
+          displayName: "Old model",
+          isDefault: true,
+        };
+        const newModel = {
+          id: "model-new",
+          model: "model-new",
+          displayName: "New model",
+          isDefault: true,
+        };
+        const obsOld = encodeCodexPermissionObservation({
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "ask-for-approval",
+          approval: "on-request",
+          reviewer: "user",
+          sandbox: "workspace-write",
+          profile: "workspace",
+          uncertainty: null,
+          requested_mode: null,
+          received_at: "1792749200",
+          runner_id: "runner-a",
+        });
+        const obsNew = encodeCodexPermissionObservation({
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "approve-for-me",
+          approval: "on-request",
+          reviewer: "auto_review",
+          sandbox: "workspace-write",
+          profile: "workspace",
+          uncertainty: null,
+          requested_mode: null,
+          received_at: "1792749210",
+          runner_id: "runner-b",
+        });
+        const serve = fetchMock.getMockImplementation()!;
+        const resolvers: (() => void)[] = [];
+        let getCount = 0;
+        fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (
+            String(input).split("?")[0] === `/v1/sessions/${id}` &&
+            (init?.method ?? "GET") === "GET"
+          ) {
+            getCount += 1;
+            const seq = getCount;
+            await new Promise<void>((resolve) => {
+              resolvers[seq - 1] = resolve;
+            });
+            if (seq === 1) {
+              return mockResponse({
+                id,
+                agent_id: "agent_a",
+                harness: "codex-native",
+                host_id: "host-a",
+                runner_id: "runner-a",
+                status: "idle",
+                created_at: 0,
+                labels: {
+                  "omnigent.wrapper": "codex-native-ui",
+                  "omnigent.codex_native.approval_mode": "ask-for-approval",
+                  [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsOld,
+                },
+                model_options: [oldModel],
+              });
+            }
+            return mockResponse({
+              id,
+              agent_id: "agent_b",
+              harness: "codex-native",
+              host_id: "host-b",
+              runner_id: "runner-b",
+              status: "idle",
+              created_at: 0,
+              labels: {
+                "omnigent.wrapper": "codex-native-ui",
+                "omnigent.codex_native.approval_mode": "approve-for-me",
+                [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsNew,
+              },
+              model_options: [newModel],
+            });
+          }
+          return serve(input, init);
+        });
+
+        handleSessionEvent({ type: "session_model_options", conversationId: id }, id);
+        await waitFor(() => expect(getCount).toBe(1));
+
+        handleSessionEvent(
+          { type: "session_sandbox_status", conversationId: id, stage: "ready", error: null },
+          id,
+        );
+        await waitFor(() => expect(getCount).toBe(2));
+
+        const targetState = () =>
+          mode === "background"
+            ? conversationRegistry.peek(id)?.getState()
+            : useChatStore.getState();
+
+        resolvers[1]!();
+        await waitFor(() =>
+          expect(client.getQueryData<Session>(["session", id])?.hostId).toBe("host-b"),
+        );
+        expect(targetState()?.sessionHostId).toBe("host-b");
+        expect(targetState()?.codexModelOptions).toEqual([newModel]);
+        expect(readback(id)).toMatchObject({
+          value: "Approve for me · Reported",
+          selectedValue: "approve-for-me",
+        });
+
+        resolvers[0]!();
+        await tick();
+        await tick();
+        expect(client.getQueryData<Session>(["session", id])).toMatchObject({
+          hostId: "host-b",
+          runnerId: "runner-b",
+        });
+        expect(targetState()?.sessionHostId).toBe("host-b");
+        expect(targetState()?.codexModelOptions).toEqual([newModel]);
+        expect(readback(id)).toMatchObject({
+          value: "Approve for me · Reported",
+          selectedValue: "approve-for-me",
+        });
+        expect(getCount).toBe(2);
+      },
+    );
+
+    it("applies fresh codexModelOptions when overlapping session_model_options events dedupe on a real QueryClient with stale cached options", async () => {
+      const id = "native_overlap_stale_dedupe";
+      await open(id);
+      const staleModel = {
+        id: "model-stale",
+        model: "model-stale",
+        displayName: "Stale model",
+        isDefault: true,
+      };
+      const midModel = {
+        id: "model-mid",
+        model: "model-mid",
+        displayName: "Mid model",
+        isDefault: true,
+      };
+      const freshModel = {
+        id: "model-fresh",
+        model: "model-fresh",
+        displayName: "Fresh model",
+        isDefault: true,
+      };
+      client.setQueryData<Session>(["session", id], (session) => ({
+        ...session!,
+        codexModelOptions: [staleModel],
+      }));
+      useChatStore.setState({ codexModelOptions: [staleModel] });
+
+      const serve = fetchMock.getMockImplementation()!;
+      const resolvers: (() => void)[] = [];
+      let getCount = 0;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (
+          String(input).split("?")[0] === `/v1/sessions/${id}` &&
+          (init?.method ?? "GET") === "GET"
+        ) {
+          getCount += 1;
+          const seq = getCount;
+          await new Promise<void>((resolve) => {
+            resolvers[seq - 1] = resolve;
+          });
+          return mockResponse({
+            id,
+            agent_id: "agent_xyz",
+            harness: "codex-native",
+            runner_id: "runner",
+            status: "idle",
+            created_at: 0,
+            labels: nativeLabels,
+            model_options: seq === 1 ? [midModel] : [freshModel],
+          });
+        }
+        return serve(input, init);
+      });
+
+      handleSessionEvent({ type: "session_model_options", conversationId: id }, id);
+      await waitFor(() => expect(getCount).toBe(1));
+      expect(client.getQueryState(["session", id])?.fetchStatus).toBe("fetching");
+
+      handleSessionEvent({ type: "session_model_options", conversationId: id }, id);
+      handleSessionEvent({ type: "session_model_options", conversationId: id }, id);
+      await tick();
+      expect(getCount).toBe(1);
+
+      resolvers[0]!();
+      await waitFor(() => expect(getCount).toBe(2));
+
+      resolvers[1]!();
+      await waitFor(() => expect(useChatStore.getState().codexModelOptions).toEqual([freshModel]));
+      await tick();
+      await tick();
+      expect(client.getQueryData<Session>(["session", id])?.codexModelOptions).toEqual([
+        freshModel,
+      ]);
+      expect(getCount).toBe(2);
+    });
+
+    it("recovers overlapping session_model_options when cache is empty and preserves live SSE precedence during follow-up", async () => {
+      const id = "native_overlap_empty_sse";
+      await open(id);
+      client.removeQueries({ queryKey: ["session", id], exact: true });
+      useChatStore.setState({ codexModelOptions: [], codexPermissionReadbacks: {} });
+      const midModel = {
+        id: "model-mid",
+        model: "model-mid",
+        displayName: "Mid model",
+        isDefault: true,
+      };
+      const freshModel = {
+        id: "model-fresh",
+        model: "model-fresh",
+        displayName: "Fresh model",
+        isDefault: true,
+      };
+      const obsV1 = encodeCodexPermissionObservation({
+        version: 1,
+        source: "native-settings",
+        origin: "settings-updated",
+        mode: "ask-for-approval",
+        approval: "on-request",
+        reviewer: "user",
+        sandbox: "workspace-write",
+        profile: "workspace",
+        uncertainty: null,
+        requested_mode: null,
+        received_at: "1792749205",
+        runner_id: "runner",
+      });
+      const obsV2 = encodeCodexPermissionObservation({
+        version: 1,
+        source: "native-settings",
+        origin: "settings-updated",
+        mode: "approve-for-me",
+        approval: "on-request",
+        reviewer: "auto_review",
+        sandbox: "workspace-write",
+        profile: "workspace",
+        uncertainty: null,
+        requested_mode: null,
+        received_at: "1792749210",
+        runner_id: "runner",
+      });
+      const serve = fetchMock.getMockImplementation()!;
+      const resolvers: (() => void)[] = [];
+      let getCount = 0;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (
+          String(input).split("?")[0] === `/v1/sessions/${id}` &&
+          (init?.method ?? "GET") === "GET"
+        ) {
+          getCount += 1;
+          const seq = getCount;
+          await new Promise<void>((resolve) => {
+            resolvers[seq - 1] = resolve;
+          });
+          return mockResponse({
+            id,
+            agent_id: "agent_xyz",
+            harness: "codex-native",
+            runner_id: "runner",
+            status: "idle",
+            created_at: 0,
+            labels: {
+              "omnigent.wrapper": "codex-native-ui",
+              "omnigent.codex_native.approval_mode":
+                seq === 1 ? "ask-for-approval" : "approve-for-me",
+              [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: seq === 1 ? obsV1 : obsV2,
+            },
+            model_options: seq === 1 ? [midModel] : [freshModel],
+          });
+        }
+        return serve(input, init);
+      });
+
+      handleSessionEvent({ type: "session_model_options", conversationId: id }, id);
+      await waitFor(() => expect(getCount).toBe(1));
+      handleSessionEvent({ type: "session_model_options", conversationId: id }, id);
+      await tick();
+      expect(getCount).toBe(1);
+
+      resolvers[0]!();
+      await waitFor(() => expect(getCount).toBe(2));
+
+      await deliver(id, "custom", {
+        version: 1,
+        source: "native-settings",
+        origin: "settings-updated",
+        mode: "custom",
+        approval: "never",
+        reviewer: "auto_review",
+        sandbox: "read-only",
+        profile: "read-only",
+        uncertainty: null,
+        requested_mode: null,
+        received_at: 1792749400,
+        runner_id: "runner",
+      });
+      const liveEncoded = useChatStore.getState().codexPermissionReadbacks[id]?.encoded;
+      expect(liveEncoded).toBeTruthy();
+      expect(useChatStore.getState().codexPermissionReadbacks[id]).toMatchObject({
+        stale: false,
+        observation: expect.objectContaining({
+          mode: "custom",
+          reviewer: "auto_review",
+          runner_id: "runner",
+        }),
+      });
+
+      resolvers[1]!();
+      await waitFor(() => expect(useChatStore.getState().codexModelOptions).toEqual([freshModel]));
+      await tick();
+      await tick();
+      expect(readback(id)).toMatchObject({ value: "Custom", selectedValue: null });
+      expect(
+        client.getQueryData<Session>(["session", id])?.labels?.[
+          CODEX_PERMISSION_OBSERVATION_LABEL_KEY
+        ],
+      ).toBe(liveEncoded);
+      expect(getCount).toBe(2);
+    });
+
+    it("drops overlapping session_model_options follow-up if conversation is released mid-flight", async () => {
+      const id = "native_overlap_disposed";
+      await open(id);
+      const serve = fetchMock.getMockImplementation()!;
+      const resolvers: (() => void)[] = [];
+      let getCount = 0;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (
+          String(input).split("?")[0] === `/v1/sessions/${id}` &&
+          (init?.method ?? "GET") === "GET"
+        ) {
+          getCount += 1;
+          const seq = getCount;
+          await new Promise<void>((resolve) => {
+            resolvers[seq - 1] = resolve;
+          });
+          return mockResponse({
+            id,
+            agent_id: "agent_xyz",
+            harness: "codex-native",
+            runner_id: "runner",
+            status: "idle",
+            created_at: 0,
+            labels: nativeLabels,
+            model_options: [
+              { id: "model-fresh", model: "model-fresh", displayName: "Fresh", isDefault: true },
+            ],
+          });
+        }
+        return serve(input, init);
+      });
+
+      handleSessionEvent({ type: "session_model_options", conversationId: id }, id);
+      await waitFor(() => expect(getCount).toBe(1));
+      handleSessionEvent({ type: "session_model_options", conversationId: id }, id);
+      await tick();
+      expect(getCount).toBe(1);
+
+      resolvers[0]!();
+      await waitFor(() => expect(getCount).toBe(2));
+
+      releaseConversation(id);
+      resolvers[1]!();
+      await tick();
+      await tick();
+      expect(conversationRegistry.peek(id)).toBeUndefined();
+      expect(useChatStore.getState().codexPermissionReadbacks[id]).toBeUndefined();
+    });
+
+    it.each(["200", "409"] as const)(
+      "ignores delayed PATCH %s while an in-flight refreshSessionBinding GET is pending and preserves the refreshed binding",
+      async (status) => {
+        const id = `native_refresh_inflight_patch_${status}`;
+        await open(id);
+        client.setQueryData<Session>(["session", id], (session) => ({
+          ...session!,
+          hostId: "host-a",
+          runnerId: "runner-a",
+          labels: {
+            ...session!.labels,
+            [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: encoded,
+          },
+        }));
+        useChatStore.setState({ sessionHostId: "host-a" });
+        const obsB = encodeCodexPermissionObservation({
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "approve-for-me",
+          approval: "on-request",
+          reviewer: "auto_review",
+          sandbox: "workspace-write",
+          profile: "workspace",
+          uncertainty: null,
+          requested_mode: null,
+          received_at: "1792749260",
+          runner_id: "runner-b",
+        });
+        const serve = fetchMock.getMockImplementation()!;
+        let finishPatch!: () => void;
+        let finishGet!: () => void;
+        let getCount = 0;
+        const patchGate = new Promise<void>((resolve) => {
+          finishPatch = resolve;
+        });
+        const getGate = new Promise<void>((resolve) => {
+          finishGet = resolve;
+        });
+        fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (String(input) === `/v1/sessions/${id}` && init?.method === "PATCH") {
+            await patchGate;
+            if (status === "409") {
+              return mockResponse(
+                { error: "codex_helper_stop_pending", detail: "Old binding conflict" },
+                { ok: false, status: 409 },
+              );
+            }
+            return mockResponse({
+              id,
+              agent_id: "agent_xyz",
+              harness: "codex-native",
+              host_id: "host-a",
+              runner_id: "runner-a",
+              status: "idle",
+              created_at: 0,
+              labels: {
+                "omnigent.wrapper": "codex-native-ui",
+                "omnigent.codex_native.approval_mode": "full-access",
+                [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]:
+                  "c1:0,1,4,2,0,3,3,0,0,1792749250,cnVubmVyLWE",
+              },
+            });
+          }
+          if (
+            String(input).split("?")[0] === `/v1/sessions/${id}` &&
+            (init?.method ?? "GET") === "GET"
+          ) {
+            getCount += 1;
+            await getGate;
+            return mockResponse({
+              id,
+              agent_id: "agent_b",
+              harness: "codex-native",
+              host_id: "host-b",
+              runner_id: "runner-b",
+              status: "idle",
+              created_at: 0,
+              labels: {
+                "omnigent.wrapper": "codex-native-ui",
+                "omnigent.codex_native.approval_mode": "approve-for-me",
+                [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsB,
+              },
+            });
+          }
+          return serve(input, init);
+        });
+
+        const pending = useChatStore.getState().setCodexApprovalMode("full-access");
+        handleSessionEvent(
+          {
+            type: "session_agent_changed",
+            conversationId: id,
+            agentId: "agent_b",
+            agentName: "Agent B",
+          },
+          id,
+        );
+        await waitFor(() => expect(getCount).toBe(1));
+
+        finishPatch();
+        if (status === "409") await expect(pending).rejects.toThrow();
+        else await pending;
+
+        expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+        expect(useChatStore.getState().boundAgentId).toBe("agent_b");
+
+        finishGet();
+        await waitFor(() =>
+          expect(client.getQueryData<Session>(["session", id])?.agentId).toBe("agent_b"),
+        );
+        expect(client.getQueryData<Session>(["session", id])).toMatchObject({
+          agentId: "agent_b",
+          hostId: "host-b",
+          runnerId: "runner-b",
+        });
+        expect(readback(id)).toMatchObject({
+          value: "Approve for me · Reported",
+          selectedValue: "approve-for-me",
+        });
+        expect(getCount).toBe(1);
+      },
+    );
+
+    it.each(["200", "409"] as const)(
+      "ignores delayed PATCH %s when same-agent refreshSessionBinding is in flight over an already-stale readback",
+      async (status) => {
+        const id = `native_refresh_same_agent_stale_patch_${status}`;
+        await open(id);
+        const obsA = encodeCodexPermissionObservation({
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "ask-for-approval",
+          approval: "on-request",
+          reviewer: "user",
+          sandbox: "workspace-write",
+          profile: "workspace",
+          uncertainty: null,
+          requested_mode: null,
+          received_at: "1792749200",
+          runner_id: "runner-a",
+        });
+        const obsPatch = encodeCodexPermissionObservation({
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "full-access",
+          approval: "never",
+          reviewer: null,
+          sandbox: "danger-full-access",
+          profile: "full-access",
+          uncertainty: null,
+          requested_mode: null,
+          received_at: "1792749250",
+          runner_id: "runner-a",
+        });
+        const obsB = encodeCodexPermissionObservation({
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "approve-for-me",
+          approval: "on-request",
+          reviewer: "auto_review",
+          sandbox: "workspace-write",
+          profile: "workspace",
+          uncertainty: null,
+          requested_mode: null,
+          received_at: "1792749260",
+          runner_id: "runner-b",
+        });
+        client.setQueryData<Session>(["session", id], (session) => ({
+          ...session!,
+          agentId: "agent_xyz",
+          hostId: "host-a",
+          runnerId: "runner-a",
+          labels: {
+            "omnigent.wrapper": "codex-native-ui",
+            "omnigent.codex_native.approval_mode": "ask-for-approval",
+            [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsA,
+          },
+        }));
+        useChatStore.setState({ sessionHostId: "host-a", boundAgentId: "agent_xyz" });
+        invalidateCodexPermissionReadback(id);
+        expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).toBe(true);
+
+        const serve = fetchMock.getMockImplementation()!;
+        let finishPatch!: () => void;
+        let finishGet!: () => void;
+        let getCount = 0;
+        const patchGate = new Promise<void>((resolve) => {
+          finishPatch = resolve;
+        });
+        const getGate = new Promise<void>((resolve) => {
+          finishGet = resolve;
+        });
+        fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (String(input) === `/v1/sessions/${id}` && init?.method === "PATCH") {
+            await patchGate;
+            if (status === "409") {
+              return mockResponse(
+                { error: "codex_helper_stop_pending", detail: "Old binding conflict" },
+                { ok: false, status: 409 },
+              );
+            }
+            return mockResponse({
+              id,
+              agent_id: "agent_xyz",
+              harness: "codex-native",
+              host_id: "host-a",
+              runner_id: "runner-a",
+              status: "idle",
+              created_at: 0,
+              labels: {
+                "omnigent.wrapper": "codex-native-ui",
+                "omnigent.codex_native.approval_mode": "full-access",
+                [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsPatch,
+              },
+            });
+          }
+          if (
+            String(input).split("?")[0] === `/v1/sessions/${id}` &&
+            (init?.method ?? "GET") === "GET"
+          ) {
+            getCount += 1;
+            await getGate;
+            return mockResponse({
+              id,
+              agent_id: "agent_xyz",
+              harness: "codex-native",
+              host_id: "host-b",
+              runner_id: "runner-b",
+              status: "idle",
+              created_at: 0,
+              labels: {
+                "omnigent.wrapper": "codex-native-ui",
+                "omnigent.codex_native.approval_mode": "approve-for-me",
+                [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsB,
+              },
+            });
+          }
+          return serve(input, init);
+        });
+
+        const pending = useChatStore.getState().setCodexApprovalMode("full-access");
+        handleSessionEvent(
+          {
+            type: "session_agent_changed",
+            conversationId: id,
+            agentId: "agent_xyz",
+            agentName: "Agent XYZ",
+          },
+          id,
+        );
+        await waitFor(() => expect(getCount).toBe(1));
+
+        finishPatch();
+        if (status === "409") await expect(pending).rejects.toThrow();
+        else await pending;
+        expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).toBe(true);
+        expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+
+        finishGet();
+        await waitFor(() =>
+          expect(client.getQueryData<Session>(["session", id])?.hostId).toBe("host-b"),
+        );
+        expect(readback(id)).toMatchObject({
+          value: "Approve for me · Reported",
+          selectedValue: "approve-for-me",
+        });
+        expect(getCount).toBe(1);
+      },
+    );
+
+    it.each(["failed", "empty"] as const)(
+      "recovers codexModelOptions once when a same-binding session_sandbox_status GET (%s) supersedes an earlier fresh session_model_options read",
+      async (sandboxOutcome) => {
+        const id = `native_sandbox_edge_${sandboxOutcome}`;
+        await open(id);
+        onTestFinished(() => releaseConversation(id));
+        const earlierModel = {
+          id: "model-earlier",
+          model: "model-earlier",
+          displayName: "Earlier model",
+          isDefault: true,
+        };
+        const recoveredModel = {
+          id: "model-recovered",
+          model: "model-recovered",
+          displayName: "Recovered model",
+          isDefault: true,
+        };
+        const obsEarlier = encodeCodexPermissionObservation({
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "ask-for-approval",
+          approval: "on-request",
+          reviewer: "user",
+          sandbox: "workspace-write",
+          profile: "workspace",
+          uncertainty: null,
+          requested_mode: null,
+          received_at: "1792749205",
+          runner_id: "runner-a",
+        });
+        const obsSandbox = encodeCodexPermissionObservation({
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "ask-for-approval",
+          approval: "on-request",
+          reviewer: "user",
+          sandbox: "workspace-write",
+          profile: "workspace",
+          uncertainty: null,
+          requested_mode: null,
+          received_at: "1792749215",
+          runner_id: "runner-a",
+        });
+        const obsRecovered = encodeCodexPermissionObservation({
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "approve-for-me",
+          approval: "on-request",
+          reviewer: "auto_review",
+          sandbox: "workspace-write",
+          profile: "workspace",
+          uncertainty: null,
+          requested_mode: null,
+          received_at: "1792749220",
+          runner_id: "runner-a",
+        });
+        client.setQueryData<Session>(["session", id], (session) => ({
+          ...session!,
+          agentId: "agent_xyz",
+          hostId: "host-a",
+          effectiveHostId: "host-a",
+          runnerId: "runner-a",
+          harness: "codex-native",
+          codexModelOptions: [],
+          labels: {
+            "omnigent.wrapper": "codex-native-ui",
+            "omnigent.codex_native.approval_mode": "ask-for-approval",
+            [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsEarlier,
+          },
+        }));
+        useChatStore.setState({ sessionHostId: "host-a", codexModelOptions: [] });
+
+        const serve = fetchMock.getMockImplementation()!;
+        const resolvers: (() => void)[] = [];
+        let getCount = 0;
+        fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (
+            String(input).split("?")[0] === `/v1/sessions/${id}` &&
+            (init?.method ?? "GET") === "GET"
+          ) {
+            getCount += 1;
+            const seq = getCount;
+            await new Promise<void>((resolve) => {
+              resolvers[seq - 1] = resolve;
+            });
+            if (seq === 1) {
+              return mockResponse({
+                id,
+                agent_id: "agent_xyz",
+                harness: "codex-native",
+                host_id: "host-a",
+                effective_host_id: "host-a",
+                runner_id: "runner-a",
+                status: "idle",
+                created_at: 0,
+                labels: {
+                  "omnigent.wrapper": "codex-native-ui",
+                  "omnigent.codex_native.approval_mode": "ask-for-approval",
+                  [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsEarlier,
+                },
+                model_options: [earlierModel],
+              });
+            }
+            if (seq === 2) {
+              if (sandboxOutcome === "failed") {
+                return mockResponse({}, { ok: false, status: 503 });
+              }
+              return mockResponse({
+                id,
+                agent_id: "agent_xyz",
+                harness: "codex-native",
+                host_id: "host-a",
+                effective_host_id: "host-a",
+                runner_id: "runner-a",
+                status: "idle",
+                created_at: 0,
+                labels: {
+                  "omnigent.wrapper": "codex-native-ui",
+                  "omnigent.codex_native.approval_mode": "ask-for-approval",
+                  [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsSandbox,
+                },
+              });
+            }
+            return mockResponse({
+              id,
+              agent_id: "agent_xyz",
+              harness: "codex-native",
+              host_id: "host-a",
+              effective_host_id: "host-a",
+              runner_id: "runner-a",
+              status: "idle",
+              created_at: 0,
+              labels: {
+                "omnigent.wrapper": "codex-native-ui",
+                "omnigent.codex_native.approval_mode": "approve-for-me",
+                [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsRecovered,
+              },
+              model_options: [recoveredModel],
+            });
+          }
+          return serve(input, init);
+        });
+
+        handleSessionEvent({ type: "session_model_options", conversationId: id }, id);
+        await waitFor(() => expect(getCount).toBe(1));
+        handleSessionEvent(
+          { type: "session_sandbox_status", conversationId: id, stage: "ready", error: null },
+          id,
+        );
+        await waitFor(() => expect(getCount).toBe(2));
+
+        // Earlier model-options GET lands first but is stale; must not be adopted.
+        resolvers[0]!();
+        await tick();
+        await tick();
+        expect(useChatStore.getState().codexModelOptions).toEqual([]);
+
+        // Later same-binding sandbox GET fails or omits model_options; must recover once.
+        resolvers[1]!();
+        await waitFor(() => expect(getCount).toBe(3));
+
+        resolvers[2]!();
+        await waitFor(() =>
+          expect(useChatStore.getState().codexModelOptions).toEqual([recoveredModel]),
+        );
+        await tick();
+        await tick();
+        expect(client.getQueryData<Session>(["session", id])?.codexModelOptions).toEqual([
+          recoveredModel,
+        ]);
+        expect(useChatStore.getState().sessionHostId).toBe("host-a");
+        expect(readback(id)).toMatchObject({
+          value: "Approve for me · Reported",
+          selectedValue: "approve-for-me",
+        });
+        expect(getCount).toBe(3);
+      },
+    );
+
+    it("preserves authoritative empty codexModelOptions after one bounded sandbox recovery without looping", async () => {
+      const id = "native_sandbox_edge_auth_clear";
+      await open(id);
+      onTestFinished(() => releaseConversation(id));
+      const staleModel = {
+        id: "model-stale",
+        model: "model-stale",
+        displayName: "Stale model",
+        isDefault: true,
+      };
+      client.setQueryData<Session>(["session", id], (session) => ({
+        ...session!,
+        agentId: "agent_xyz",
+        hostId: "host-a",
+        effectiveHostId: "host-a",
+        runnerId: "runner-a",
+        harness: "codex-native",
+        codexModelOptions: [staleModel],
+      }));
+      useChatStore.setState({ sessionHostId: "host-a", codexModelOptions: [staleModel] });
+
+      const serve = fetchMock.getMockImplementation()!;
+      const resolvers: (() => void)[] = [];
+      let getCount = 0;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (
+          String(input).split("?")[0] === `/v1/sessions/${id}` &&
+          (init?.method ?? "GET") === "GET"
+        ) {
+          getCount += 1;
+          const seq = getCount;
+          await new Promise<void>((resolve) => {
+            resolvers[seq - 1] = resolve;
+          });
+          return mockResponse({
+            id,
+            agent_id: "agent_xyz",
+            harness: "codex-native",
+            host_id: "host-a",
+            effective_host_id: "host-a",
+            runner_id: "runner-a",
+            status: "idle",
+            created_at: 0,
+            labels: nativeLabels,
+            model_options: seq === 1 ? [staleModel] : [],
+          });
+        }
+        return serve(input, init);
+      });
+
+      handleSessionEvent({ type: "session_model_options", conversationId: id }, id);
+      await waitFor(() => expect(getCount).toBe(1));
+      handleSessionEvent(
+        { type: "session_sandbox_status", conversationId: id, stage: "connecting", error: null },
+        id,
+      );
+      await waitFor(() => expect(getCount).toBe(2));
+
+      resolvers[1]!();
+      await waitFor(() => expect(getCount).toBe(3));
+
+      resolvers[2]!();
+      await waitFor(() => expect(useChatStore.getState().codexModelOptions).toEqual([]));
+
+      // Stale earlier GET carrying [staleModel] must not overwrite the authoritative clear.
+      resolvers[0]!();
+      await tick();
+      await tick();
+      expect(useChatStore.getState().codexModelOptions).toEqual([]);
+      expect(client.getQueryData<Session>(["session", id])?.codexModelOptions).toEqual([]);
+      expect(getCount).toBe(3);
+    });
+
+    it.each(["rebind", "disposed"] as const)(
+      "skips or drops sandbox model-options recovery when a genuine %s supersedes or disposes the conversation",
+      async (control) => {
+        const id = `native_sandbox_edge_ctrl_${control}`;
+        await open(id);
+        onTestFinished(() => releaseConversation(id));
+        const oldModel = {
+          id: "model-old",
+          model: "model-old",
+          displayName: "Old model",
+          isDefault: true,
+        };
+        const agentBModel = {
+          id: "model-agent-b",
+          model: "model-agent-b",
+          displayName: "Agent B model",
+          isDefault: true,
+        };
+        const obsB = encodeCodexPermissionObservation({
+          version: 1,
+          source: "native-settings",
+          origin: "settings-updated",
+          mode: "approve-for-me",
+          approval: "on-request",
+          reviewer: "auto_review",
+          sandbox: "workspace-write",
+          profile: "workspace",
+          uncertainty: null,
+          requested_mode: null,
+          received_at: "1792749240",
+          runner_id: "runner-b",
+        });
+        client.setQueryData<Session>(["session", id], (session) => ({
+          ...session!,
+          agentId: "agent_xyz",
+          hostId: "host-a",
+          effectiveHostId: "host-a",
+          runnerId: "runner-a",
+          harness: "codex-native",
+          codexModelOptions: [oldModel],
+        }));
+        useChatStore.setState({ sessionHostId: "host-a", codexModelOptions: [oldModel] });
+
+        const serve = fetchMock.getMockImplementation()!;
+        const resolvers: (() => void)[] = [];
+        let getCount = 0;
+        fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (
+            String(input).split("?")[0] === `/v1/sessions/${id}` &&
+            (init?.method ?? "GET") === "GET"
+          ) {
+            getCount += 1;
+            const seq = getCount;
+            await new Promise<void>((resolve) => {
+              resolvers[seq - 1] = resolve;
+            });
+            if (seq === 2) {
+              return mockResponse({}, { ok: false, status: 503 });
+            }
+            if (seq === 4) {
+              return mockResponse({
+                id,
+                agent_id: "agent_b",
+                harness: "codex-native",
+                host_id: "host-b",
+                effective_host_id: "host-b",
+                runner_id: "runner-b",
+                status: "idle",
+                created_at: 0,
+                labels: {
+                  "omnigent.wrapper": "codex-native-ui",
+                  "omnigent.codex_native.approval_mode": "approve-for-me",
+                  [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsB,
+                },
+                model_options: [agentBModel],
+              });
+            }
+            return mockResponse({
+              id,
+              agent_id: "agent_xyz",
+              harness: "codex-native",
+              host_id: "host-a",
+              effective_host_id: "host-a",
+              runner_id: "runner-a",
+              status: "idle",
+              created_at: 0,
+              labels: nativeLabels,
+              model_options: [oldModel],
+            });
+          }
+          return serve(input, init);
+        });
+
+        handleSessionEvent({ type: "session_model_options", conversationId: id }, id);
+        await waitFor(() => expect(getCount).toBe(1));
+        handleSessionEvent(
+          { type: "session_sandbox_status", conversationId: id, stage: "ready", error: null },
+          id,
+        );
+        await waitFor(() => expect(getCount).toBe(2));
+
+        if (control === "disposed") {
+          releaseConversation(id);
+          resolvers[1]!();
+          resolvers[0]!();
+          await tick();
+          await tick();
+          expect(getCount).toBe(2);
+          expect(conversationRegistry.peek(id)).toBeUndefined();
+          expect(useChatStore.getState().codexPermissionReadbacks[id]).toBeUndefined();
+          return;
+        }
+
+        resolvers[1]!();
+        await waitFor(() => expect(getCount).toBe(3));
+        handleSessionEvent(
+          {
+            type: "session_agent_changed",
+            conversationId: id,
+            agentId: "agent_b",
+            agentName: "Agent B",
+          },
+          id,
+        );
+        await waitFor(() => expect(getCount).toBe(4));
+
+        resolvers[3]!();
+        await waitFor(() =>
+          expect(client.getQueryData<Session>(["session", id])?.agentId).toBe("agent_b"),
+        );
+        resolvers[2]!();
+        resolvers[0]!();
+        await tick();
+        await tick();
+        expect(client.getQueryData<Session>(["session", id])).toMatchObject({
+          agentId: "agent_b",
+          hostId: "host-b",
+          runnerId: "runner-b",
+        });
+        expect(useChatStore.getState().codexModelOptions).toEqual([agentBModel]);
+        expect(readback(id)).toMatchObject({
+          value: "Approve for me · Reported",
+          selectedValue: "approve-for-me",
+        });
+        expect(getCount).toBe(4);
+      },
+    );
+
+    it("invalidates pre-switch readback on delayed PATCH 409 even when a same-binding refreshSessionState GET is in flight", async () => {
+      const id = "native_same_binding_refresh_409";
+      await open(id);
+      onTestFinished(() => releaseConversation(id));
+      const obsAData = {
+        version: 1 as const,
+        source: "native-settings" as const,
+        origin: "settings-updated" as const,
+        mode: "ask-for-approval" as const,
+        approval: "on-request" as const,
+        reviewer: "user" as const,
+        sandbox: "workspace-write" as const,
+        profile: "workspace" as const,
+        uncertainty: null,
+        requested_mode: null,
+        received_at: "1792749200",
+        runner_id: "runner-a",
+      };
+      const obsA = encodeCodexPermissionObservation(obsAData);
+      client.setQueryData<Session>(["session", id], (session) => ({
+        ...session!,
+        agentId: "agent_xyz",
+        hostId: "host-a",
+        runnerId: "runner-a",
+        labels: {
+          "omnigent.wrapper": "codex-native-ui",
+          "omnigent.codex_native.approval_mode": "ask-for-approval",
+          [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsA,
+        },
+      }));
+      useChatStore.setState({
+        sessionHostId: "host-a",
+        boundAgentId: "agent_xyz",
+        codexPermissionReadbacks: {},
+      });
+      handleSessionEvent(
+        {
+          type: "session_codex_approval_mode",
+          conversationId: id,
+          approvalMode: "ask-for-approval",
+          permissionObservation: obsAData,
+        },
+        id,
+      );
+      expect(useChatStore.getState().codexPermissionReadbacks[id]).toMatchObject({
+        encoded: obsA,
+        stale: false,
+      });
+      expect(readback(id)).toMatchObject({
+        value: "Ask for approval · Reported",
+        selectedValue: "ask-for-approval",
+      });
+
+      const serve = fetchMock.getMockImplementation()!;
+      let finishPatch!: () => void;
+      let finishGet!: () => void;
+      let getCount = 0;
+      const patchGate = new Promise<void>((resolve) => {
+        finishPatch = resolve;
+      });
+      const getGate = new Promise<void>((resolve) => {
+        finishGet = resolve;
+      });
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === `/v1/sessions/${id}` && init?.method === "PATCH") {
+          await patchGate;
+          return mockResponse(
+            { error: "codex_helper_stop_pending", detail: "Helper stop pending" },
+            { ok: false, status: 409 },
+          );
+        }
+        if (
+          String(input).split("?")[0] === `/v1/sessions/${id}` &&
+          (init?.method ?? "GET") === "GET"
+        ) {
+          getCount += 1;
+          await getGate;
+          return mockResponse({
+            id,
+            agent_id: "agent_xyz",
+            harness: "codex-native",
+            host_id: "host-a",
+            runner_id: "runner-a",
+            status: "idle",
+            created_at: 0,
+            labels: {
+              "omnigent.wrapper": "codex-native-ui",
+              "omnigent.codex_native.approval_mode": "ask-for-approval",
+              [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsA,
+            },
+          });
+        }
+        return serve(input, init);
+      });
+
+      const pendingPatch = useChatStore.getState().setCodexApprovalMode("full-access");
+      const pendingRefresh = useChatStore.getState().refreshSessionState(id);
+      await waitFor(() => expect(getCount).toBe(1));
+
+      finishPatch();
+      await expect(pendingPatch).rejects.toThrow();
+      expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).toBe(true);
+      expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+
+      finishGet();
+      await pendingRefresh;
+      expect(useChatStore.getState().codexPermissionReadbacks[id]?.stale).toBe(true);
+      expect(readback(id)).toMatchObject({ value: "Unconfirmed", selectedValue: null });
+      expect(getCount).toBe(1);
+    });
+
+    it("accepts a pre-binding observation when runnerId is undefined and later rejects stale runner after binding", async () => {
+      const id = "native_undefined_runner_id";
+      await open(id);
+      onTestFinished(() => releaseConversation(id));
+      const obsAData = {
+        version: 1 as const,
+        source: "native-settings" as const,
+        origin: "settings-updated" as const,
+        mode: "ask-for-approval" as const,
+        approval: "on-request" as const,
+        reviewer: "user" as const,
+        sandbox: "workspace-write" as const,
+        profile: "workspace" as const,
+        uncertainty: null,
+        requested_mode: null,
+        received_at: "1792749200",
+        runner_id: "runner-a",
+      };
+      const obsA = encodeCodexPermissionObservation(obsAData);
+      const obsB = encodeCodexPermissionObservation({
+        version: 1,
+        source: "native-settings",
+        origin: "settings-updated",
+        mode: "approve-for-me",
+        approval: "on-request",
+        reviewer: "auto_review",
+        sandbox: "workspace-write",
+        profile: "workspace",
+        uncertainty: null,
+        requested_mode: null,
+        received_at: "1792749220",
+        runner_id: "runner-b",
+      });
+      client.setQueryData<Session>(["session", id], (session) => ({
+        ...session!,
+        runnerId: undefined,
+        labels: {
+          "omnigent.wrapper": "codex-native-ui",
+        },
+      }));
+      useChatStore.setState({ codexPermissionReadbacks: {} });
+
+      handleSessionEvent(
+        {
+          type: "session_codex_approval_mode",
+          conversationId: id,
+          approvalMode: "ask-for-approval",
+          permissionObservation: obsAData,
+        },
+        id,
+      );
+      expect(useChatStore.getState().codexPermissionReadbacks[id]).toMatchObject({
+        encoded: obsA,
+        stale: false,
+      });
+
+      const serve = fetchMock.getMockImplementation()!;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (
+          String(input).split("?")[0] === `/v1/sessions/${id}` &&
+          (init?.method ?? "GET") === "GET"
+        ) {
+          return mockResponse({
+            id,
+            agent_id: "agent_xyz",
+            harness: "codex-native",
+            host_id: "host-b",
+            runner_id: "runner-b",
+            status: "idle",
+            created_at: 0,
+            labels: {
+              "omnigent.wrapper": "codex-native-ui",
+              "omnigent.codex_native.approval_mode": "approve-for-me",
+              [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsB,
+            },
+          });
+        }
+        return serve(input, init);
+      });
+      await useChatStore.getState().refreshSessionState(id);
+      expect(readback(id)).toMatchObject({
+        value: "Approve for me · Reported",
+        selectedValue: "approve-for-me",
+      });
+
+      handleSessionEvent(
+        {
+          type: "session_codex_approval_mode",
+          conversationId: id,
+          approvalMode: "ask-for-approval",
+          permissionObservation: obsAData,
+        },
+        id,
+      );
+      expect(readback(id)).toMatchObject({
+        value: "Approve for me · Reported",
+        selectedValue: "approve-for-me",
+      });
+    });
+
+    it("hydrates codexModelOptions positively when refreshSessionBinding supersedes an earlier pending session_model_options read", async () => {
+      const id = "native_refresh_hydrates_models";
+      await open(id);
+      onTestFinished(() => releaseConversation(id));
+      const agentBModel = {
+        id: "model-agent-b",
+        model: "model-agent-b",
+        displayName: "Agent B model",
+        isDefault: true,
+      };
+      const obsB = encodeCodexPermissionObservation({
+        version: 1,
+        source: "native-settings",
+        origin: "settings-updated",
+        mode: "approve-for-me",
+        approval: "on-request",
+        reviewer: "auto_review",
+        sandbox: "workspace-write",
+        profile: "workspace",
+        uncertainty: null,
+        requested_mode: null,
+        received_at: "1792749240",
+        runner_id: "runner-b",
+      });
+      client.setQueryData<Session>(["session", id], (session) => ({
+        ...session!,
+        agentId: "agent_a",
+        hostId: "host-a",
+        runnerId: "runner-a",
+        harness: "codex-native",
+        codexModelOptions: [],
+      }));
+      useChatStore.setState({ sessionHostId: "host-a", codexModelOptions: [] });
+
+      const serve = fetchMock.getMockImplementation()!;
+      const resolvers: (() => void)[] = [];
+      let getCount = 0;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (
+          String(input).split("?")[0] === `/v1/sessions/${id}` &&
+          (init?.method ?? "GET") === "GET"
+        ) {
+          getCount += 1;
+          const seq = getCount;
+          await new Promise<void>((resolve) => {
+            resolvers[seq - 1] = resolve;
+          });
+          if (seq === 1) {
+            return mockResponse({
+              id,
+              agent_id: "agent_a",
+              harness: "codex-native",
+              host_id: "host-a",
+              runner_id: "runner-a",
+              status: "idle",
+              created_at: 0,
+              labels: nativeLabels,
+              model_options: [],
+            });
+          }
+          return mockResponse({
+            id,
+            agent_id: "agent_b",
+            harness: "codex-native",
+            host_id: "host-b",
+            runner_id: "runner-b",
+            status: "idle",
+            created_at: 0,
+            labels: {
+              "omnigent.wrapper": "codex-native-ui",
+              "omnigent.codex_native.approval_mode": "approve-for-me",
+              [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: obsB,
+            },
+            model_options: seq === 2 ? [agentBModel] : [],
+          });
+        }
+        return serve(input, init);
+      });
+
+      handleSessionEvent({ type: "session_model_options", conversationId: id }, id);
+      await waitFor(() => expect(getCount).toBe(1));
+      handleSessionEvent(
+        {
+          type: "session_agent_changed",
+          conversationId: id,
+          agentId: "agent_b",
+          agentName: "Agent B",
+        },
+        id,
+      );
+      await waitFor(() => expect(getCount).toBe(2));
+
+      resolvers[0]!();
+      await tick();
+      await tick();
+      expect(useChatStore.getState().codexModelOptions).toEqual([]);
+
+      resolvers[1]!();
+      await waitFor(() =>
+        expect(client.getQueryData<Session>(["session", id])?.codexModelOptions).toEqual([
+          agentBModel,
+        ]),
+      );
+      expect(useChatStore.getState().codexModelOptions).toEqual([agentBModel]);
+      expect(readback(id)).toMatchObject({
+        value: "Approve for me · Reported",
+        selectedValue: "approve-for-me",
+      });
+
+      // A follow-up empty sandbox GET on the settled binding must NOT re-trigger
+      // model-options recovery or clear [agentBModel]; proves pendingModelOptionsHydration
+      // was deleted on the winning refreshSessionBinding path.
+      handleSessionEvent(
+        { type: "session_sandbox_status", conversationId: id, stage: "ready", error: null },
+        id,
+      );
+      await waitFor(() => expect(getCount).toBe(3));
+      resolvers[2]!();
+      await tick();
+      await tick();
+      expect(useChatStore.getState().codexModelOptions).toEqual([agentBModel]);
+      expect(getCount).toBe(3);
     });
   });
 
@@ -20525,6 +24252,232 @@ describe("chatStore — pumpStreamEvents frame batching", () => {
       explanation: "Confirm backup first.",
     });
     expect(afterLive[0]?.approvalClass?.code).toBe("C2");
+    controller.abort();
+  });
+
+  it("preserves request fields on partial advice_update and replaces card when Codex fingerprint changes", async () => {
+    useChatStore.setState({ conversationId: "conv_partial_codex", blocks: [] });
+    const sink = pushableStream();
+    const controller = new AbortController();
+    const manual = manualScheduler();
+    void pumpStreamEvents(
+      "conv_partial_codex",
+      sink.stream,
+      controller,
+      setState,
+      getState,
+      manual.scheduler,
+    );
+
+    // Buffered partial advice_update must preserve initial request controls and metadata.
+    sink.push(
+      sse("response.elicitation_request", {
+        elicitation_id: "elic_partial",
+        params: {
+          message: "Apply migration?",
+          content_preview: "sql_step_1",
+          phase: "pre_tool_use",
+          policy_name: "claude_native_permission",
+          requestedSchema: { type: "object", properties: { confirm: { type: "boolean" } } },
+          target_session_id: "child_partial",
+          reviewer_reason: "Check scratch target",
+          allow_all_edits: true,
+          interruptible: true,
+          allow_auto_mode: true,
+          remember_scope: { tool: "Bash" },
+          url: "https://example.test/approve/1",
+          ask_user_question: { questions: [{ question: "Proceed?", options: [] }] },
+          exit_plan_mode: { plan: "Step 1" },
+          _meta: { codex_approval_kind: "mcp_tool_call", persist: ["session"] },
+          approval_class: { code: "C2", key: "destructive" },
+          approval_expiry: { timeout_s: 3600, timeout_action: "deny", window_label: "60 min" },
+          approval_advice: { source: "self", status: "awaiting_self" },
+        },
+      }),
+    );
+    sink.push(
+      sse("response.elicitation_request", {
+        elicitation_id: "elic_partial",
+        advice_update: true,
+        params: {
+          approval_advice: {
+            source: "self",
+            status: "ready",
+            recommendation: "approve",
+            explanation: "Scratch database verified.",
+          },
+        },
+      }),
+    );
+    await tick();
+    manual.fire();
+    const partialCards = useChatStore
+      .getState()
+      .blocks.filter(
+        (b): b is ElicitationBlock =>
+          b.type === "elicitation" && b.elicitationId === "elic_partial",
+      );
+    expect(partialCards).toHaveLength(1);
+    expect(partialCards[0]).toMatchObject({
+      message: "Apply migration?",
+      contentPreview: "sql_step_1",
+      phase: "pre_tool_use",
+      policyName: "claude_native_permission",
+      targetSessionId: "child_partial",
+      reviewerReason: "Check scratch target",
+      allowAllEdits: true,
+      interruptible: true,
+      allowAutoMode: true,
+      rememberScope: { tool: "Bash" },
+      url: "https://example.test/approve/1",
+      askUserQuestion: { questions: [{ question: "Proceed?", options: [] }] },
+      exitPlanMode: { plan: "Step 1" },
+      codexPersistModes: ["session"],
+      requestedSchema: { type: "object", properties: { confirm: { type: "boolean" } } },
+      approvalClass: { code: "C2", key: "destructive" },
+      approvalAdvice: {
+        source: "self",
+        status: "ready",
+        recommendation: "approve",
+        explanation: "Scratch database verified.",
+      },
+    });
+
+    // A blind update must clear any inherited triage and reviewerReason.
+    sink.push(
+      sse("response.elicitation_request", {
+        elicitation_id: "elic_blind_clear",
+        params: {
+          message: "Read secret?",
+          phase: "pre_tool_use",
+          policy_name: "claude_native_permission",
+          reviewer_reason: "Prior reviewer note",
+          triage: {
+            offer_id: "offer-prior",
+            root_session_id: "parent",
+            mode: "answer",
+            state: "offered",
+          },
+        },
+      }),
+    );
+    await tick();
+    manual.fire();
+    sink.push(
+      sse("response.elicitation_request", {
+        elicitation_id: "elic_blind_clear",
+        advice_update: true,
+        params: {
+          approval_blind: true,
+          approval_advice: { source: "blind", status: "blind" },
+        },
+      }),
+    );
+    await tick();
+    manual.fire();
+    const blindCards = useChatStore
+      .getState()
+      .blocks.filter(
+        (b): b is ElicitationBlock =>
+          b.type === "elicitation" && b.elicitationId === "elic_blind_clear",
+      );
+    expect(blindCards).toHaveLength(1);
+    expect(blindCards[0]?.approvalBlind).toBe(true);
+    expect(blindCards[0]?.triage).toBeUndefined();
+    expect(blindCards[0]?.reviewerReason).toBeUndefined();
+
+    // Reused elicitation_id with a different Codex command fingerprint must NOT inherit stale advice or triage.
+    sink.push(
+      sse("response.elicitation_request", {
+        elicitation_id: "elic_codex_reuse",
+        params: {
+          message: "Codex wants to run ls",
+          phase: "codex_command_approval",
+          policy_name: "codex_native_command_approval",
+          command: "ls",
+          approval_request_fingerprint: "fp-cmd-1",
+          approval_class: { code: "C1", key: "routine" },
+          approval_advice: {
+            source: "model",
+            status: "ready",
+            recommendation: "approve",
+            explanation: "Safe read-only command.",
+          },
+          triage: {
+            offer_id: "offer-old",
+            root_session_id: "parent",
+            mode: "answer",
+            state: "passed",
+            note: "Old note",
+            recommend: "approve",
+          },
+        },
+      }),
+    );
+    await tick();
+    manual.fire();
+    sink.push(
+      sse("response.elicitation_request", {
+        elicitation_id: "elic_codex_reuse",
+        params: {
+          message: "Codex wants to run rm -rf /opt/work/tmp",
+          phase: "codex_command_approval",
+          policy_name: "codex_native_command_approval",
+          command: "rm -rf /opt/work/tmp",
+          approval_request_fingerprint: "fp-cmd-2",
+        },
+      }),
+    );
+    await tick();
+    manual.fire();
+    const reusedCards = useChatStore
+      .getState()
+      .blocks.filter(
+        (b): b is ElicitationBlock =>
+          b.type === "elicitation" && b.elicitationId === "elic_codex_reuse",
+      );
+    expect(reusedCards).toHaveLength(1);
+    expect(reusedCards[0]?.codexCommand?.requestFingerprint).toBe("fp-cmd-2");
+    expect(reusedCards[0]?.approvalAdvice).toBeUndefined();
+    expect(reusedCards[0]?.triage).toBeUndefined();
+
+    // Same collision in the buffered queue before flush must also replace instead of merging.
+    sink.push(
+      sse("response.elicitation_request", {
+        elicitation_id: "elic_codex_buf_reuse",
+        params: {
+          message: "Codex wants to run pwd",
+          phase: "codex_command_approval",
+          policy_name: "codex_native_command_approval",
+          command: "pwd",
+          approval_request_fingerprint: "fp-buf-1",
+          approval_advice: { source: "model", status: "ready", explanation: "Old buffered advice" },
+        },
+      }),
+    );
+    sink.push(
+      sse("response.elicitation_request", {
+        elicitation_id: "elic_codex_buf_reuse",
+        params: {
+          message: "Codex wants to run uname -a",
+          phase: "codex_command_approval",
+          policy_name: "codex_native_command_approval",
+          command: "uname -a",
+          approval_request_fingerprint: "fp-buf-2",
+        },
+      }),
+    );
+    await tick();
+    manual.fire();
+    const bufReused = useChatStore
+      .getState()
+      .blocks.filter(
+        (b): b is ElicitationBlock =>
+          b.type === "elicitation" && b.elicitationId === "elic_codex_buf_reuse",
+      );
+    expect(bufReused).toHaveLength(1);
+    expect(bufReused[0]?.codexCommand?.requestFingerprint).toBe("fp-buf-2");
+    expect(bufReused[0]?.approvalAdvice).toBeUndefined();
     controller.abort();
   });
 
@@ -28607,6 +32560,74 @@ describe("chatStore — elicitations across stream drops and re-publishes", () =
       await abortLoop(sinks, controller, loop);
     },
   );
+
+  it("replaces a reused Codex command on reconnect snapshot without leaking stale advice or triage", async () => {
+    const sid = "conv_codex_reconn_replace";
+    seedSession(sid, []);
+    const { sinks, controller, loop } = await openLoop(sid);
+
+    sinks[0]!.push(
+      sse("response.elicitation_request", {
+        elicitation_id: "elic_codex_reconn",
+        params: {
+          mode: "form",
+          message: "Codex wants to run ls",
+          phase: "codex_command_approval",
+          policy_name: "codex_native_command_approval",
+          command: "ls",
+          approval_request_fingerprint: "fp-reconn-1",
+          approval_class: { code: "C1", key: "routine" },
+          approval_advice: {
+            source: "model",
+            status: "ready",
+            recommendation: "approve",
+            explanation: "Old read-only command advice.",
+          },
+          triage: {
+            offer_id: "offer-reconn-old",
+            root_session_id: "parent",
+            mode: "answer",
+            state: "passed",
+            note: "Old parent note",
+            recommend: "approve",
+          },
+        },
+      }),
+    );
+    await drainAsync();
+    expect(elicitationCards()[0]).toMatchObject({
+      codexCommand: { requestFingerprint: "fp-reconn-1" },
+      approvalAdvice: { recommendation: "approve" },
+      triage: { state: "passed" },
+    });
+
+    seedPendingElicitations(sid, [
+      {
+        type: "response.elicitation_request",
+        elicitation_id: "elic_codex_reconn",
+        params: {
+          mode: "form",
+          message: "Codex wants to run rm -rf /opt/work/tmp",
+          phase: "codex_command_approval",
+          policy_name: "codex_native_command_approval",
+          command: "rm -rf /opt/work/tmp",
+          approval_request_fingerprint: "fp-reconn-2",
+        },
+      },
+    ]);
+    sinks[0]!.error();
+    await vi.advanceTimersByTimeAsync(1_500);
+    await drainAsync();
+    expect(sinks.length).toBeGreaterThanOrEqual(2);
+    const cards = elicitationCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]?.codexCommand?.requestFingerprint).toBe("fp-reconn-2");
+    expect(cards[0]?.message).toBe("Codex wants to run rm -rf /opt/work/tmp");
+    expect(cards[0]?.approvalAdvice).toBeUndefined();
+    expect(cards[0]?.triage).toBeUndefined();
+
+    await abortLoop(sinks, controller, loop);
+  });
 
   it("does not close a replacement Codex card with the old verdict's timeout", async () => {
     seedSession("conv_codex_timeout", []);

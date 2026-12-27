@@ -356,6 +356,321 @@ def test_antigravity_skill_tools_load_gemini_and_plugin_skills(
     )
 
 
+def _write_skill_with_resources(
+    skills_dir: Path, name: str, body: str, notes: str, guide: str
+) -> None:
+    """Write a skill with distinguishable body and resource files."""
+    _write_skill(skills_dir, name, body)
+    skill_dir = skills_dir / name
+    (skill_dir / "NOTES.md").write_text(notes)
+    refs = skill_dir / "references"
+    refs.mkdir()
+    (refs / "guide.md").write_text(guide)
+
+
+@pytest.mark.parametrize("harness", ["antigravity-native", "ag-acp", "pi-native", "pi"])
+def test_antigravity_and_pi_skill_tools_resolve_home_collisions_consistently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    """HOME portable ``~/.agents/skills`` never shadows AG ``~/.gemini`` or Pi ``~/.pi/agent``."""
+    from omnigent.spec.types import SkillSpec
+
+    home = tmp_path / "home"
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
+
+    ancestor = tmp_path / "org"
+    workspace = ancestor / "workspace"
+    (workspace / ".git").mkdir(parents=True)
+    pi_agent_dir = home / ".pi" / "agent"
+    pi_agent_dir.mkdir(parents=True)
+    (pi_agent_dir / "settings.json").write_text('{"defaultProjectTrust":"always"}')
+
+    for mount, label in (
+        (home / ".gemini" / "skills", "gemini"),
+        (pi_agent_dir / "skills", "pi-home"),
+        (home / ".agents" / "skills", "agents-home"),
+        (home / ".claude" / "skills", "claude-home"),
+    ):
+        _write_skill_with_resources(
+            mount, "shared-skill", f"{label} shared body", f"{label} notes", f"{label} guide"
+        )
+        _write_skill_with_resources(
+            mount, "bundled-skill", f"{label} bundled", f"{label} bnotes", f"{label} bguide"
+        )
+
+    _write_skill_with_resources(
+        workspace / ".agents" / "skills",
+        "project-skill",
+        "ws agents project",
+        "ws agents pnotes",
+        "ws agents pguide",
+    )
+    _write_skill_with_resources(
+        workspace / ".pi" / "skills",
+        "project-skill",
+        "ws pi project",
+        "ws pi pnotes",
+        "ws pi pguide",
+    )
+    _write_skill_with_resources(
+        home / ".gemini" / "skills",
+        "project-skill",
+        "gemini project",
+        "gemini pnotes",
+        "gemini pguide",
+    )
+    _write_skill_with_resources(
+        home / ".agents" / "skills",
+        "project-skill",
+        "agents project",
+        "agents pnotes",
+        "agents pguide",
+    )
+    _write_skill_with_resources(
+        ancestor / ".agents" / "skills",
+        "ancestor-skill",
+        "ancestor agents body",
+        "ancestor anotes",
+        "ancestor aguide",
+    )
+    _write_skill_with_resources(
+        home / ".gemini" / "skills",
+        "ancestor-skill",
+        "gemini ancestor",
+        "gemini anotes",
+        "gemini aguide",
+    )
+    _write_skill_with_resources(
+        home / ".agents" / "skills",
+        "ancestor-skill",
+        "agents ancestor",
+        "agents anotes",
+        "agents aguide",
+    )
+    _write_skill_with_resources(
+        home / ".agents" / "skills",
+        "portable-only",
+        "agents portable body",
+        "agents portable notes",
+        "agents portable guide",
+    )
+
+    bundled = SkillSpec(name="bundled-skill", description="bundled desc", content="bundled winner")
+    spec = AgentSpec(
+        spec_version=1,
+        executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
+        skills=[bundled],
+    )
+    registry = session_skill_registry(spec, harness, workspace, None)
+    schemas = build_native_relay_tool_schemas(spec, skill_registry=registry)
+    load_desc = next(schema for schema in schemas if schema["name"] == "load_skill")["description"]
+
+    is_pi = harness in ("pi-native", "pi")
+    expected_shared = "pi-home" if is_pi else "gemini"
+    expected_project = "ws pi" if is_pi else "ws agents"
+
+    for name in ("shared-skill", "project-skill", "portable-only", "bundled-skill"):
+        assert name in load_desc
+    assert (
+        _execute_skill_tool(
+            "load_skill", {"name": "shared-skill"}, agent_spec=spec, runner_workspace=workspace
+        ).splitlines()[0]
+        == f"{expected_shared} shared body"
+    )
+    assert (
+        _execute_skill_tool(
+            "read_skill_file",
+            {"skill_name": "shared-skill", "path": "NOTES.md"},
+            agent_spec=spec,
+            runner_workspace=workspace,
+        )
+        == f"{expected_shared} notes"
+    )
+    assert (
+        _execute_skill_tool(
+            "read_skill_file",
+            {"skill_name": "shared-skill", "path": "references/guide.md"},
+            agent_spec=spec,
+            runner_workspace=workspace,
+        )
+        == f"{expected_shared} guide"
+    )
+    assert (
+        _execute_skill_tool(
+            "load_skill", {"name": "project-skill"}, agent_spec=spec, runner_workspace=workspace
+        ).splitlines()[0]
+        == f"{expected_project} project"
+    )
+    assert (
+        _execute_skill_tool(
+            "read_skill_file",
+            {"skill_name": "project-skill", "path": "NOTES.md"},
+            agent_spec=spec,
+            runner_workspace=workspace,
+        )
+        == f"{expected_project} pnotes"
+    )
+    assert (
+        _execute_skill_tool(
+            "read_skill_file",
+            {"skill_name": "project-skill", "path": "references/guide.md"},
+            agent_spec=spec,
+            runner_workspace=workspace,
+        )
+        == f"{expected_project} pguide"
+    )
+    assert (
+        _execute_skill_tool(
+            "load_skill", {"name": "portable-only"}, agent_spec=spec, runner_workspace=workspace
+        ).splitlines()[0]
+        == "agents portable body"
+    )
+    assert (
+        _execute_skill_tool(
+            "read_skill_file",
+            {"skill_name": "portable-only", "path": "NOTES.md"},
+            agent_spec=spec,
+            runner_workspace=workspace,
+        )
+        == "agents portable notes"
+    )
+    assert (
+        _execute_skill_tool(
+            "load_skill", {"name": "bundled-skill"}, agent_spec=spec, runner_workspace=workspace
+        )
+        == "bundled winner"
+    )
+
+    if is_pi:
+        # Scoped reads stay active for trusted Pi project skills.
+        assert (
+            _execute_skill_tool(
+                "read_skill_file",
+                {"skill_name": "project-skill", "path": "../outside.md"},
+                agent_spec=spec,
+                runner_workspace=workspace,
+            )
+            == "Error: path traversal not allowed"
+        )
+        # Untrusted Pi project drops project skills, falling back to HOME ~/.agents
+        # while keeping ~/.pi/agent over ~/.agents.
+        (pi_agent_dir / "settings.json").write_text('{"defaultProjectTrust":"ask"}')
+        assert (
+            _execute_skill_tool(
+                "load_skill",
+                {"name": "project-skill"},
+                agent_spec=spec,
+                runner_workspace=workspace,
+            ).splitlines()[0]
+            == "agents project"
+        )
+        assert (
+            _execute_skill_tool(
+                "read_skill_file",
+                {"skill_name": "project-skill", "path": "NOTES.md"},
+                agent_spec=spec,
+                runner_workspace=workspace,
+            )
+            == "agents pnotes"
+        )
+        assert (
+            _execute_skill_tool(
+                "load_skill", {"name": "shared-skill"}, agent_spec=spec, runner_workspace=workspace
+            ).splitlines()[0]
+            == "pi-home shared body"
+        )
+        assert (
+            _execute_skill_tool(
+                "load_skill",
+                {"name": "portable-only"},
+                agent_spec=spec,
+                runner_workspace=workspace,
+            ).splitlines()[0]
+            == "agents portable body"
+        )
+    else:
+        plugin_root = home / ".gemini" / "config" / "plugins" / "toolkit"
+        plugin_root.mkdir(parents=True)
+        (plugin_root / "plugin.json").write_text('{"name":"toolkit"}')
+        plugin_dir = plugin_root / "skills" / "plugin-skill"
+        plugin_dir.mkdir(parents=True)
+        (plugin_dir / "SKILL.md").write_text(
+            "---\nname: plugin-skill\ndescription: plugin desc\n---\ngemini plugin body\n"
+        )
+        (plugin_dir / "GUIDE.md").write_text("gemini plugin guide")
+        _write_skill(home / ".agents" / "skills", "plugin-skill", "agents plugin body")
+        (home / ".agents" / "skills" / "plugin-skill" / "GUIDE.md").write_text(
+            "agents plugin guide"
+        )
+        ns_fallback = home / ".agents" / "skills" / "plugin-ns-fallback"
+        ns_fallback.mkdir(parents=True)
+        (ns_fallback / "SKILL.md").write_text(
+            "---\nname: toolkit:plugin-skill\ndescription: ns desc\n---\nagents ns body\n"
+        )
+        (ns_fallback / "GUIDE.md").write_text("agents ns guide")
+
+        assert "ancestor-skill" in load_desc
+        assert (
+            _execute_skill_tool(
+                "load_skill",
+                {"name": "ancestor-skill"},
+                agent_spec=spec,
+                runner_workspace=workspace,
+            ).splitlines()[0]
+            == "ancestor agents body"
+        )
+        assert (
+            _execute_skill_tool(
+                "read_skill_file",
+                {"skill_name": "ancestor-skill", "path": "NOTES.md"},
+                agent_spec=spec,
+                runner_workspace=workspace,
+            )
+            == "ancestor anotes"
+        )
+        assert (
+            _execute_skill_tool(
+                "load_skill",
+                {"name": "toolkit:plugin-skill"},
+                agent_spec=spec,
+                runner_workspace=workspace,
+            ).splitlines()[0]
+            == "gemini plugin body"
+        )
+        assert (
+            _execute_skill_tool(
+                "read_skill_file",
+                {"skill_name": "toolkit:plugin-skill", "path": "GUIDE.md"},
+                agent_spec=spec,
+                runner_workspace=workspace,
+            )
+            == "gemini plugin guide"
+        )
+        assert (
+            _execute_skill_tool(
+                "load_skill",
+                {"name": "plugin-skill"},
+                agent_spec=spec,
+                runner_workspace=workspace,
+            ).splitlines()[0]
+            == "agents plugin body"
+        )
+        assert (
+            _execute_skill_tool(
+                "read_skill_file",
+                {"skill_name": "plugin-skill", "path": "GUIDE.md"},
+                agent_spec=spec,
+                runner_workspace=workspace,
+            )
+            == "agents plugin guide"
+        )
+
+
 def test_relayed_load_skill_description_uses_the_given_registry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

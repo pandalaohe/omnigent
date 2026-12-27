@@ -853,7 +853,7 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
           routing={routing || undefined}
         />
       )}
-      {renderIcon?.(<ComposerAgentIcon agent={iconAgent} />)}
+      {renderIcon?.(<ComposerAgentIcon agent={iconAgent} showSdkMark={false} />)}
       {picker}
     </>
   );

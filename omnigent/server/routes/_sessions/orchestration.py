@@ -16353,7 +16353,12 @@ def _enrich_router_error_with_pool(
         "message": formatted,
     }
     if diag is not None:
-        if not error.title or parse_router_refusal(error.title) is not None:
+        previous_diag = diagnose_router_refusal(error.message) if error.title else None
+        if (
+            not error.title
+            or parse_router_refusal(error.title) is not None
+            or (previous_diag is not None and error.title == previous_diag.title)
+        ):
             updates["title"] = diag.title
         if not error.cause or parse_router_refusal(error.cause) is not None:
             updates["cause"] = diag.cause
@@ -23448,6 +23453,9 @@ async def _child_session_summaries_from_conversations(
         cold_after_by_session: Mapping[str, int | None] = (
             sweeper.cold_after_for_many(children, preferences_store) if sweeper is not None else {}
         )
+        from omnigent.server.child_display import ChildDisplay
+
+        display = ChildDisplay(children)
         memo: dict[str, Agent | None] = {}
         summaries: list[ChildSessionSummary] = []
         for child in children:
@@ -23474,6 +23482,10 @@ async def _child_session_summaries_from_conversations(
                         and child_rev != current_choice_rev
                     ),
                 )
+            )
+            items = message_items_by_child.get(child.id, [])
+            summaries[-1].display_activity = display.project(
+                child, summaries[-1], items[0] if items else None
             )
         return summaries
 

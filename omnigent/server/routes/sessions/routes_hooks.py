@@ -1801,6 +1801,16 @@ def _park_detached_card(
     payload_advice = card.payload.get("approval_advice")
     if isinstance(payload_advice, dict):
         params["approval_advice"] = dict(payload_advice)
+    advice = params.get("approval_advice")
+    if (
+        restored
+        and card.kind == "approval"
+        and isinstance(advice, dict)
+        and advice.get("source") == "mother"
+        and advice.get("status") == "loading"
+    ):
+        # A restart does not reissue the parent offer, so its loading state is stale.
+        params["approval_advice"] = {**advice, "status": "unavailable"}
     triage = card.payload.get("triage")
     if isinstance(triage, dict):
         if restored and triage.get("state") == "offered":

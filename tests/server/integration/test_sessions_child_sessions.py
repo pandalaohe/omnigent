@@ -4881,8 +4881,10 @@ async def test_child_sessions_descendants_too_big_answers_one_level(
 ) -> None:
     """A spawn tree past the read cap gets the plain one-level listing, which
     clients already walk, instead of a partial tree."""
+    from omnigent.server import child_display
     from omnigent.server.routes.sessions import routes_items
 
+    monkeypatch.setattr(child_display.time, "time_ns", lambda: 1_700_000_000_000_000_000)
     monkeypatch.setattr(routes_items, "_SPAWN_TREE_READ_CAP", 2)
     session = await _create_parent_session(client)
     ids = _seed_tree(SqlAlchemyConversationStore(db_uri), session["id"])

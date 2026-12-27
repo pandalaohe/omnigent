@@ -1,3 +1,4 @@
+import type { ComponentProps } from "react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
@@ -32,6 +33,13 @@ import { useChatStore } from "@/store/chatStore";
 import { ApprovalCard, ElicitationCard } from "./ApprovalCard";
 
 const terminalViewer = vi.hoisted(() => ({ id: "alice" as string | null }));
+const language = vi.hoisted(() => ({ value: "en" }));
+vi.mock("@/lib/uiLanguage", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  get uiLanguage() {
+    return language.value;
+  },
+}));
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => terminalViewer.id }));
 
 // jsdom has no layout or media queries, so check the classes that set the button's
@@ -49,6 +57,7 @@ function expectOneLinePrefixButton(button: HTMLElement, prefix: string) {
 
 afterEach(() => {
   cleanup();
+  language.value = "en";
 });
 
 describe("ApprovalCard — raise time", () => {
@@ -84,6 +93,186 @@ describe("ApprovalCard — raise time", () => {
 });
 
 describe("ApprovalCard — binary approve/reject", () => {
+  it("shows waiting only for a live parent offer and updates when advice arrives", () => {
+    const triage = {
+      offer_id: "offer",
+      root_session_id: "parent",
+      mode: "note_only",
+      state: "unanswered",
+    };
+    const advice = { source: "mother", status: "loading" };
+    function card(params: Record<string, unknown>) {
+      const [event] = parseEventLines([
+        JSON.stringify({
+          event: "response.elicitation_request",
+          data: {
+            elicitation_id: "waiting",
+            params: {
+              message: "Run the check?",
+              phase: "pre_tool_use",
+              policy_name: "permission",
+              content_preview: "",
+              requestedSchema: {},
+              ...params,
+            },
+          },
+        }),
+      ]);
+      if (event?.type !== "elicitation_request") throw new Error("Expected approval request");
+      return (
+        <ApprovalCard
+          elicitationId={event.elicitationId}
+          message={event.message}
+          phase={event.phase}
+          policyName={event.policyName}
+          contentPreview={event.contentPreview}
+          requestedSchema={event.requestedSchema}
+          triage={event.triage}
+          approvalAdvice={event.approvalAdvice}
+          approvalExpiry={event.approvalExpiry}
+          approvalBlind={event.approvalBlind}
+          status="pending"
+          response={null}
+        />
+      );
+    }
+    const pending = { triage, approval_advice: advice };
+    const view = render(card(pending));
+    expect(screen.getAllByText("Waiting for parent session advice")).toHaveLength(1);
+    expect(screen.getByText("Only you can answer this")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Reject" })).toBeVisible();
+
+    for (const params of [
+      {
+        ...pending,
+        approval_advice: { source: "mother", status: "ready", explanation: "Review complete" },
+      },
+      { ...pending, triage: { ...triage, state: "passed", note: "Review complete" } },
+      { ...pending, approval_expiry: { expires_at: 1 } },
+      { ...pending, approval_advice: { source: "mother", status: "unavailable" } },
+      { approval_advice: advice },
+      { ...pending, approval_advice: { source: "model", status: "loading" } },
+      { ...pending, approval_advice: { source: "mother", status: "unknown" } },
+      { ...pending, triage: { ...triage, state: "rejected" } },
+      { ...pending, approval_blind: true },
+    ]) {
+      view.rerender(card(params));
+      expect(screen.queryByText("Waiting for parent session advice")).toBeNull();
+    }
+    view.rerender(card({ ...pending, approval_advice: { ...advice, c4_redacted: true } }));
+    expect(screen.getByText("Waiting for parent session advice")).toBeVisible();
+    expect(screen.getByText("Based on redacted content")).toBeVisible();
+
+    language.value = "zh-CN";
+    view.rerender(card(pending));
+    expect(screen.getByText("等待母会话建议")).toBeVisible();
+    expect(screen.getByText("只有你可以处理此审批")).toBeVisible();
+    view.rerender(card({ ...pending, approval_advice: { source: "self", status: "unavailable" } }));
+    expect(screen.queryByText("等待母会话建议")).toBeNull();
+    expect(screen.getByText("母会话可以提供审批建议。")).toBeVisible();
+    view.rerender(
+      card({
+        ...pending,
+        triage: { ...triage, state: "passed", note: "完成", recommend: "decline" },
+      }),
+    );
+    expect(screen.getByText("母会话已将此审批转交给你")).toBeVisible();
+    expect(screen.getByText("母会话建议：拒绝")).toBeVisible();
+  });
+
+  it("updates a timed parent offer as it expires", () => {
+    vi.useFakeTimers();
+    const client = new QueryClient();
+    client.setQueryData(["session", "parent"], { title: "" });
+    const now = Date.now();
+    const view = render(
+      <QueryClientProvider client={client}>
+        <ApprovalCard
+          elicitationId="timed-offer"
+          message="Run the check?"
+          phase="pre_tool_use"
+          policyName="permission"
+          contentPreview=""
+          requestedSchema={{}}
+          status="pending"
+          response={null}
+          triage={{ offerId: "offer", rootSessionId: "parent", mode: "answer", state: "offered" }}
+          approvalAdvice={{ source: "mother", status: "loading" }}
+          approvalExpiry={{ expiresAt: (now + 1000) / 1000 }}
+        />
+      </QueryClientProvider>,
+    );
+    try {
+      expect(screen.getByText("The parent session")).toBeVisible();
+      fireEvent.click(screen.getByText("No action needed from you"));
+      expect(screen.getAllByText("Waiting for parent session advice")).toHaveLength(1);
+      act(() => vi.advanceTimersByTime(999));
+      expect(screen.getAllByText("Waiting for parent session advice")).toHaveLength(1);
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.queryByText("Waiting for parent session advice")).toBeNull();
+    } finally {
+      view.unmount();
+      client.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it("localizes the offered summary and named or unnamed answers", () => {
+    language.value = "zh-CN";
+    const client = new QueryClient();
+    client.setQueryData(["session", "parent"], { title: "" });
+    const props = {
+      elicitationId: "localized-offer",
+      message: "Run?",
+      phase: "pre_tool_use",
+      policyName: "permission",
+      contentPreview: "",
+      requestedSchema: {},
+      triage: {
+        offerId: "offer",
+        rootSessionId: "parent",
+        mode: "answer" as const,
+        state: "offered" as const,
+      },
+    };
+    const wrap = (card: React.ReactNode) => (
+      <QueryClientProvider client={client}>{card}</QueryClientProvider>
+    );
+    const view = render(wrap(<ApprovalCard {...props} status="pending" response={null} />));
+    expect(screen.getByText("你无需操作")).toBeVisible();
+    expect(screen.getByTestId("approval-offer").querySelector("summary")).toHaveTextContent(
+      "母会话正在处理此审批",
+    );
+    view.rerender(
+      wrap(
+        <ApprovalCard
+          {...props}
+          status="responded"
+          response={{
+            action: "accept",
+            answeredBy: { sessionId: "parent", title: "", reason: "" },
+          }}
+        />,
+      ),
+    );
+    expect(screen.getByText("母会话已批准")).toBeVisible();
+    view.rerender(
+      wrap(
+        <ApprovalCard
+          {...props}
+          status="responded"
+          response={{
+            action: "decline",
+            answeredBy: { sessionId: "parent", title: "审查会话", reason: "" },
+          }}
+        />,
+      ),
+    );
+    expect(screen.getByText("审查会话已拒绝")).toBeVisible();
+    client.clear();
+  });
+
   it("keeps an offered card expandable, then shows the parent's handoff and answer", () => {
     const client = new QueryClient();
     client.setQueryData(["session", "parent"], { title: "Parent review" });
@@ -3597,6 +3786,132 @@ describe("ElicitationCard — prompts mirrored from a sub-agent", () => {
     useChatStore.setState({ conversationId: "conv_parent", blocks: [] });
   });
 
+  it.each([
+    { note: "Check scope first." },
+    { recommend: "decline" },
+    { note: "Check scope first.", recommend: "decline" },
+    {},
+  ])("shows the complete mirrored handoff once with triage %j", (fields) => {
+    const events = parseEventLines([
+      JSON.stringify({
+        event: "response.elicitation_request",
+        data: {
+          elicitation_id: "handoff",
+          advice_update: true,
+          params: {
+            message: "Run the check?",
+            target_session_id: "conv_child",
+            requestedSchema: {},
+            triage: {
+              state: "passed",
+              mode: "note_only",
+              offer_id: "offer",
+              root_session_id: "conv_parent",
+              ...fields,
+            },
+            approval_advice: {
+              source: "mother",
+              status: "ready",
+              explanation: "Check scope first.",
+              recommendation: "decline",
+              c4_redacted: true,
+            },
+          },
+        },
+      }),
+    ]);
+    const [bubble] = buildBubbles(new BlockStream().reduceSync([...events]), null);
+    const item = bubble?.kind === "assistant" ? bubble.items[0] : null;
+    if (item?.kind !== "elicitation") throw new Error("Expected approval request");
+    renderCard(item, { conv_parent: [childSession()] });
+    expect(screen.getByText("Check scope first.")).toBeVisible();
+    expect(screen.getByText("Parent recommends: reject")).toBeVisible();
+    expect(screen.getByText("Based on redacted content")).toBeVisible();
+  });
+
+  it("keeps compact folding on fallback parent notes and tall cap on approval body", () => {
+    const longAdvice = Array.from({ length: 6 }, (_, i) => `Advice line ${i + 1}`).join("\n");
+    const longBody = Array.from({ length: 14 }, (_, i) => `Command line ${i + 1}`).join("\n");
+    renderCard(
+      elicitationItem({
+        phase: "acp_permission",
+        policyName: "acp_permission",
+        message: longBody,
+        triage: {
+          state: "passed",
+          mode: "note_only",
+          rootSessionId: "conv_parent",
+          offerId: "offer",
+        },
+        approvalAdvice: {
+          source: "mother",
+          status: "ready",
+          explanation: longAdvice,
+          recommendation: "decline",
+        },
+      }),
+      { conv_parent: [childSession()] },
+    );
+    const noteScroller = screen
+      .getByText(/Advice line 1/)
+      .closest('[data-testid="card-body-scroller"]');
+    expect(noteScroller).toHaveClass("max-h-[3.5rem]");
+    const body = screen.getByTestId("approval-card-body");
+    expect(within(body).getByTestId("card-body-scroller")).toHaveClass("max-h-[10lh]");
+    const recommendation = screen.getByText("Parent recommends: reject");
+    expect(body).not.toContainElement(recommendation);
+    expect(noteScroller).not.toContainElement(recommendation);
+    expect(body).not.toContainElement(screen.getByRole("button", { name: "Approve" }));
+  });
+
+  it("keeps a blind mirror free of parent, model and reviewer notes", () => {
+    renderCard(
+      elicitationItem({
+        approvalBlind: true,
+        triage: {
+          state: "passed",
+          mode: "note_only",
+          rootSessionId: "conv_parent",
+          offerId: "offer",
+          note: "Parent note",
+          recommend: "approve",
+        },
+        reviewerReason: "Reviewer note",
+        approvalAdvice: { source: "model", status: "ready", explanation: "Model note" },
+      }),
+      { conv_parent: [childSession()] },
+    );
+    expect(screen.getByText(/Blind mode/)).toBeVisible();
+    expect(screen.queryByText(/Parent note|Reviewer note|Model note|Parent recommends/)).toBeNull();
+  });
+
+  it("labels a parent fallback without inventing a decision", () => {
+    renderCard(
+      elicitationItem({
+        triage: {
+          state: "passed",
+          mode: "note_only",
+          rootSessionId: "conv_parent",
+          offerId: "offer",
+        },
+        approvalAdvice: { source: "mother", status: "fallback", reason: "Check scope first." },
+      }),
+      { conv_parent: [childSession()] },
+    );
+    expect(screen.getByText("Check scope first.")).toBeVisible();
+    expect(screen.getByText("Explanation only")).toBeVisible();
+    expect(screen.getByText("Fallback from tool context")).toBeVisible();
+    expect(screen.queryByText(/Parent recommends/)).toBeNull();
+  });
+
+  it("reports missing advice on a detached approval but leaves legacy prompts alone", () => {
+    const view = renderCard(elicitationItem(), { conv_parent: [childSession()] });
+    expect(screen.queryByText("Advice unavailable")).toBeNull();
+    view.unmount();
+    renderCard(elicitationItem({ asyncKind: "approval" }), { conv_parent: [childSession()] });
+    expect(screen.getByText("Advice unavailable")).toBeVisible();
+  });
+
   it("names and links the child session on pending and responded cards", () => {
     // WHY: the parent can run a different harness than the child, so a card
     // tagged "Claude Code" in a Codex chat must say which sub-agent asked.
@@ -3918,6 +4233,38 @@ describe("ApprovalCard — 26PRM-024 class, expiry, blind, and unified advice", 
     expect(screen.queryByTestId("approval-card-advice")).toBeNull();
   });
 
+  it.each([
+    [{ source: "off", status: "off" }, "Advice is off for this card."],
+    [undefined, "Advice unavailable"],
+    [
+      { source: "blind", status: "blind" },
+      "Blind mode: agents cannot view or advise on this card.",
+    ],
+    [{ source: "model", status: "ready" }, "Advice unavailable"],
+    [{ source: "model", status: "loading" }, "Generating advice…"],
+    [
+      { source: "model", status: "unavailable", reason: "No advice model is selected." },
+      "Advice unavailable: No advice model is selected.",
+    ],
+  ] as const)("explains the advice state %j on a classified card", (advice, text) => {
+    render(
+      <ApprovalCard
+        elicitationId="advice-state"
+        message="Run the check?"
+        phase="pre_tool_use"
+        policyName="claude_native_permission"
+        contentPreview=""
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        approvalClass={{ code: "C1" }}
+        approvalAdvice={advice}
+      />,
+    );
+    expect(screen.getByText(text)).toBeVisible();
+    expect(screen.queryByText(/Recommends:/)).toBeNull();
+  });
+
   it("renders awaiting_self, fallback, and dedupes matching reviewerReason / mother triage notes", () => {
     const view = render(
       <ApprovalCard
@@ -3959,6 +4306,7 @@ describe("ApprovalCard — 26PRM-024 class, expiry, blind, and unified advice", 
     );
     const box = screen.getByTestId("approval-card-advice");
     expect(box).toHaveTextContent("Fallback from tool context");
+    expect(box).toHaveTextContent("Explanation only");
     expect(box).toHaveTextContent("Based on redacted content");
     expect(box).toHaveTextContent("Request reason: check template keys");
 
@@ -4387,6 +4735,630 @@ describe("ApprovalCard — unified 10-line scroll body and hidden/short states",
       ).toBe(false);
     } finally {
       copySpy.mockRestore();
+    }
+  });
+
+  it("transitions stale note_only mother waiting advice to can-recommend on expiry in EN and zh-CN", () => {
+    vi.useFakeTimers();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(["session", "parent"], { title: "" });
+    const now = Date.now();
+    const makeCard = () => (
+      <QueryClientProvider client={client}>
+        <ApprovalCard
+          elicitationId="note-only-expiry"
+          message="Check deployment log?"
+          phase="pre_tool_use"
+          policyName="claude_native_permission"
+          contentPreview=""
+          requestedSchema={{}}
+          status="pending"
+          response={null}
+          triage={{
+            offerId: "offer-note",
+            rootSessionId: "parent",
+            mode: "note_only",
+            state: "unanswered",
+          }}
+          approvalAdvice={{ source: "mother", status: "loading" }}
+          approvalExpiry={{ expiresAt: (now + 1000) / 1000, timeoutAction: "deny" }}
+        />
+      </QueryClientProvider>
+    );
+    try {
+      const view = render(makeCard());
+      expect(screen.getAllByText("Waiting for parent session advice")).toHaveLength(1);
+      act(() => vi.advanceTimersByTime(999));
+      expect(screen.getAllByText("Waiting for parent session advice")).toHaveLength(1);
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.queryByText("Waiting for parent session advice")).toBeNull();
+      expect(screen.getByText("The parent session can recommend a decision.")).toBeVisible();
+
+      language.value = "zh-CN";
+      view.rerender(makeCard());
+      expect(screen.queryByText("等待母会话建议")).toBeNull();
+      expect(screen.getByText("母会话可以提供审批建议。")).toBeVisible();
+    } finally {
+      cleanup();
+      client.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it("renders all expiry actions, fallback timeout minutes, and missing-advice states in EN and zh-CN", () => {
+    const cases: {
+      action: "deny" | "keep_waiting" | "approve";
+      en: string;
+      zh: string;
+    }[] = [
+      { action: "deny", en: "Expires in 45m · Deny on expiry", zh: "45m后过期 · 超时拒绝" },
+      {
+        action: "keep_waiting",
+        en: "Expires in 45m · Keep waiting",
+        zh: "45m后过期 · 保持等待",
+      },
+      { action: "approve", en: "Expires in 45m · Approve on expiry", zh: "45m后过期 · 超时通过" },
+    ];
+    const view = render(
+      <ApprovalCard
+        elicitationId="expiry-i18n"
+        message="Run check?"
+        phase="pre_tool_use"
+        policyName="claude_native_permission"
+        contentPreview=""
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+      />,
+    );
+    for (const item of cases) {
+      language.value = "en";
+      view.rerender(
+        <ApprovalCard
+          elicitationId="expiry-i18n"
+          message="Run check?"
+          phase="pre_tool_use"
+          policyName="claude_native_permission"
+          contentPreview=""
+          requestedSchema={{}}
+          status="pending"
+          response={null}
+          approvalClass={{ code: "C2", key: "destructive" }}
+          approvalExpiry={{ timeoutS: 2700, timeoutAction: item.action }}
+          approvalAdvice={{ source: "off", status: "off" }}
+        />,
+      );
+      expect(screen.getByTestId("approval-card-expiry-badge")).toHaveTextContent(item.en);
+      expect(screen.getByText("Advice is off for this card.")).toBeVisible();
+
+      language.value = "zh-CN";
+      view.rerender(
+        <ApprovalCard
+          elicitationId="expiry-i18n"
+          message="Run check?"
+          phase="pre_tool_use"
+          policyName="claude_native_permission"
+          contentPreview=""
+          requestedSchema={{}}
+          status="pending"
+          response={null}
+          approvalClass={{ code: "C2", key: "destructive" }}
+          approvalExpiry={{ timeoutS: 2700, timeoutAction: item.action }}
+          approvalAdvice={{ source: "off", status: "off" }}
+        />,
+      );
+      expect(screen.getByTestId("approval-card-expiry-badge")).toHaveTextContent(item.zh);
+      expect(screen.getByText("此卡片已关闭建议。")).toBeVisible();
+    }
+
+    // Empty ready advice, unavailable (with/without reason), awaiting_self, fallback explanation-only, c4Redacted, and blind suppression in zh-CN.
+    view.rerender(
+      <ApprovalCard
+        elicitationId="advice-zh"
+        message="Run check?"
+        phase="pre_tool_use"
+        policyName="claude_native_permission"
+        contentPreview=""
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        approvalClass={{ code: "C4", key: "secrets" }}
+        approvalAdvice={{ source: "self", status: "ready" }}
+      />,
+    );
+    expect(screen.getByText("暂无建议")).toBeVisible();
+
+    view.rerender(
+      <ApprovalCard
+        elicitationId="advice-zh"
+        message="Run check?"
+        phase="pre_tool_use"
+        policyName="claude_native_permission"
+        contentPreview=""
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        approvalAdvice={{ source: "model", status: "unavailable", reason: "provider offline" }}
+      />,
+    );
+    expect(screen.getByTestId("approval-card-advice")).toHaveTextContent(
+      "暂无建议: provider offline",
+    );
+
+    view.rerender(
+      <ApprovalCard
+        elicitationId="advice-zh"
+        message="Run check?"
+        phase="pre_tool_use"
+        policyName="claude_native_permission"
+        contentPreview=""
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        approvalAdvice={{ source: "self", status: "unavailable" }}
+      />,
+    );
+    expect(screen.getByTestId("approval-card-advice")).toHaveTextContent("暂无建议");
+
+    view.rerender(
+      <ApprovalCard
+        elicitationId="advice-zh"
+        message="Run check?"
+        phase="pre_tool_use"
+        policyName="claude_native_permission"
+        contentPreview=""
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        approvalAdvice={{ source: "self", status: "awaiting_self" }}
+      />,
+    );
+    expect(screen.getByTestId("approval-card-advice")).toHaveTextContent("等待当前会话说明原因…");
+
+    view.rerender(
+      <ApprovalCard
+        elicitationId="advice-zh"
+        message="Run check?"
+        phase="pre_tool_use"
+        policyName="claude_native_permission"
+        contentPreview=""
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        approvalAdvice={{
+          source: "self",
+          status: "fallback",
+          explanation: "仅作参考说明",
+          c4Redacted: true,
+        }}
+      />,
+    );
+    expect(screen.getByTestId("approval-card-advice")).toHaveTextContent(
+      "仅有说明，未建议通过或拒绝",
+    );
+    expect(screen.getByTestId("approval-card-advice")).toHaveTextContent(
+      "由工具调用上下文回退生成",
+    );
+    expect(screen.getByTestId("approval-card-advice")).toHaveTextContent("基于脱敏内容");
+
+    view.rerender(
+      <ApprovalCard
+        elicitationId="advice-zh"
+        message="Read credential?"
+        phase="pre_tool_use"
+        policyName="claude_native_permission"
+        contentPreview=""
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        approvalBlind
+        reviewerReason="Should stay hidden"
+        approvalAdvice={{ source: "model", status: "ready", explanation: "Hidden advice" }}
+        triage={{
+          offerId: "offer-hidden",
+          rootSessionId: "parent",
+          mode: "answer",
+          state: "passed",
+          note: "Hidden parent note",
+          recommend: "approve",
+        }}
+      />,
+    );
+    expect(screen.getByTestId("approval-card-blind-banner")).toHaveTextContent(
+      "盲审保护：Agent 不可查看且不可建议此卡片。",
+    );
+    expect(screen.queryByTestId("approval-card-advice")).toBeNull();
+    expect(screen.queryByTestId("approval-card-reviewer-reason")).toBeNull();
+    expect(screen.queryByText("Hidden parent note")).toBeNull();
+    expect(screen.queryByText("Should stay hidden")).toBeNull();
+    expect(screen.queryByText("Hidden advice")).toBeNull();
+
+    // Blind mode must also suppress offered and unanswered parent-triage chrome.
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(["session", "parent-blind"], { title: "Secret Parent" });
+    view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <ApprovalCard
+          elicitationId="blind-offered"
+          message="Read credential?"
+          phase="pre_tool_use"
+          policyName="claude_native_permission"
+          contentPreview=""
+          requestedSchema={{}}
+          status="pending"
+          response={null}
+          approvalBlind
+          triage={{
+            offerId: "offer-blind",
+            rootSessionId: "parent-blind",
+            mode: "answer",
+            state: "offered",
+          }}
+        />
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByTestId("approval-offer")).toBeNull();
+    expect(screen.queryByText("Secret Parent")).toBeNull();
+    expect(screen.queryByText(/正在处理此审批|is handling this/)).toBeNull();
+    expect(screen.getByTestId("approval-card-blind-banner")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Reject" })).toBeVisible();
+
+    view.rerender(
+      <QueryClientProvider client={queryClient}>
+        <ApprovalCard
+          elicitationId="blind-unanswered"
+          message="Read credential?"
+          phase="pre_tool_use"
+          policyName="claude_native_permission"
+          contentPreview=""
+          requestedSchema={{}}
+          status="pending"
+          response={null}
+          approvalBlind
+          approvalAdvice={{ source: "mother", status: "loading" }}
+          triage={{
+            offerId: "offer-blind-note",
+            rootSessionId: "parent-blind",
+            mode: "note_only",
+            state: "unanswered",
+          }}
+        />
+      </QueryClientProvider>,
+    );
+    expect(screen.queryByText("等待母会话建议")).toBeNull();
+    expect(screen.queryByText("母会话可以提供审批建议。")).toBeNull();
+    expect(screen.queryByText("只有你可以处理此审批")).toBeNull();
+    expect(screen.getByTestId("approval-card-blind-banner")).toBeVisible();
+    queryClient.clear();
+  });
+
+  it("keeps compact container stamps, mobile action classes, schema form inputs, and plan feedback outside the scrollable body", () => {
+    const onSubmit = vi.fn();
+    const { rerender } = render(
+      <ApprovalCard
+        elicitationId="compact-schema"
+        message={`Fill details before continuing.\n${longSyntheticScript}`}
+        phase="mcp_elicitation"
+        policyName="mcp_policy"
+        contentPreview=""
+        requestedSchema={{
+          type: "object",
+          properties: {
+            branch: { type: "string", title: "Target branch" },
+          },
+          required: ["branch"],
+        }}
+        status="pending"
+        response={null}
+        approvalClass={{ code: "C3", key: "external" }}
+        approvalExpiry={{ windowLabel: "60 min", timeoutAction: "deny" }}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    const stamps = screen.getByTestId("approval-card-policy-stamps");
+    expect(stamps).toHaveClass("@container", "flex", "flex-wrap", "items-center", "gap-1.5");
+    expect(screen.getByTestId("approval-card-expiry-badge")).toHaveClass(
+      "order-last",
+      "@lg:order-none",
+    );
+
+    const body = screen.getByTestId("approval-card-body");
+    expect(within(body).getByTestId("card-body-scroller")).toHaveClass("max-h-[10lh]");
+    const schemaForm = screen.getByTestId("elicitation-schema-form");
+    expect(body.contains(schemaForm)).toBe(false);
+    const branchInput = screen.getByLabelText(/Target branch/);
+    act(() => branchInput.focus());
+    expect(document.activeElement).toBe(branchInput);
+    fireEvent.keyDown(branchInput, { key: "Escape", code: "Escape" });
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    rerender(
+      <ApprovalCard
+        elicitationId="compact-binary"
+        message={`Approve long command?\n${longSyntheticScript}`}
+        phase="pre_tool_use"
+        policyName="claude_native_permission"
+        contentPreview=""
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        onSubmit={onSubmit}
+      />,
+    );
+    const approveBtn = screen.getByRole("button", { name: "Approve" });
+    const rejectBtn = screen.getByRole("button", { name: "Reject" });
+    expect(approveBtn).toHaveClass("mobile-touch-target", "mobile-app:w-full");
+    expect(rejectBtn).toHaveClass("mobile-touch-target", "mobile-app:w-full");
+    expect(approveBtn.parentElement).toHaveClass("mobile-app:flex-col", "mobile-app:items-stretch");
+    expect(screen.getByTestId("approval-card-body").contains(approveBtn)).toBe(false);
+
+    rerender(
+      <ApprovalCard
+        elicitationId="compact-plan-feedback"
+        message="ExitPlanMode"
+        phase="pre_tool_use"
+        policyName="claude_native_permission"
+        contentPreview=""
+        requestedSchema={{}}
+        exitPlanMode={{
+          plan: Array.from({ length: 16 }, (_, i) => `- Plan item ${i + 1}`).join("\n"),
+        }}
+        status="pending"
+        response={null}
+        onSubmit={onSubmit}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Reject with feedback" }));
+    const feedback = screen.getByTestId("exit-plan-mode-feedback");
+    const planScroller = within(screen.getByTestId("exit-plan-mode-review")).getByTestId(
+      "card-body-scroller",
+    );
+    expect(planScroller.contains(feedback)).toBe(false);
+    expect(within(feedback).getByRole("textbox")).toBeVisible();
+  });
+
+  it("shows ordinary questions in full by default and keeps permission approvals capped at 10lh", () => {
+    const onSubmit = vi.fn();
+    const sixteenLines = Array.from({ length: 16 }, (_, i) => `Header line ${i + 1}`).join("\n");
+    const twentyFourLines = Array.from({ length: 24 }, (_, i) => `Header line ${i + 1}`).join("\n");
+    const discussionsInfo = {
+      ...FALLBACK_SERVER_INFO,
+      features: { ...FALLBACK_SERVER_INFO.features, discussions: true },
+    };
+
+    const { rerender } = render(
+      <CapabilitiesProvider info={discussionsInfo}>
+        <ApprovalCard
+          elicitationId="ordinary-ask-16"
+          message="Choose one"
+          phase="async_question"
+          policyName="claude_async_question"
+          contentPreview=""
+          requestedSchema={{}}
+          askUserQuestion={{
+            context: sixteenLines,
+            questions: [
+              {
+                id: "q1",
+                header: "Choice",
+                question: "Pick one?",
+                options: [{ label: "Yes", description: "Short." }],
+              },
+            ],
+          }}
+          status="pending"
+          response={null}
+          onSubmit={onSubmit}
+        />
+      </CapabilitiesProvider>,
+    );
+    const askCtx16 = within(screen.getByTestId("ask-user-question-context"));
+    expect(askCtx16.getByTestId("card-body-scroller")).not.toHaveClass("max-h-[18lh]");
+    expect(
+      askCtx16.getByTestId("card-body-scroller").closest("[data-card-body-capped]"),
+    ).toHaveAttribute("data-card-body-capped", "false");
+    expect(
+      askCtx16
+        .getByTestId("card-body-scroller")
+        .contains(screen.getByTestId("ask-user-question-submit")),
+    ).toBe(false);
+
+    rerender(
+      <CapabilitiesProvider info={discussionsInfo}>
+        <ApprovalCard
+          elicitationId="ordinary-ask-24"
+          message="Choose one"
+          phase="async_question"
+          policyName="claude_async_question"
+          contentPreview=""
+          requestedSchema={{}}
+          askUserQuestion={{
+            context: twentyFourLines,
+            questions: [
+              {
+                id: "q2",
+                header: "Choice",
+                question: "Pick one?",
+                options: [{ label: "Yes", description: "Short." }],
+              },
+            ],
+          }}
+          status="pending"
+          response={null}
+          onSubmit={onSubmit}
+        />
+      </CapabilitiesProvider>,
+    );
+    const askCtx24 = within(screen.getByTestId("ask-user-question-context"));
+    expect(askCtx24.getByTestId("card-body-scroller")).not.toHaveClass("max-h-[18lh]");
+    expect(
+      askCtx24.getByTestId("card-body-scroller").closest("[data-card-body-capped]"),
+    ).toHaveAttribute("data-card-body-capped", "false");
+
+    for (const ordinaryCase of [
+      {
+        id: "ordinary-multichoice",
+        phase: "ask_user_question",
+        policyName: "claude_native_ask_user_question",
+        requestedSchema: {
+          type: "object",
+          properties: { answer: { type: "string", enum: ["Alpha", "Beta"] } },
+        },
+        controlTestId: "approval-card-options",
+      },
+      {
+        id: "ordinary-schema",
+        phase: "mcp_elicitation",
+        policyName: "mcp_elicitation",
+        requestedSchema: {
+          type: "object",
+          properties: { branch: { type: "string", title: "Target branch" } },
+          required: ["branch"],
+        },
+        controlTestId: "elicitation-schema-form",
+      },
+      {
+        id: "ordinary-discussion",
+        phase: "discussion_ask",
+        policyName: "discussion_ask",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            choice: {
+              type: "string",
+              enum: ["extend_minutes", "wrap_up"],
+              enumNames: ["+5 minutes", "Wrap up"],
+            },
+          },
+          required: ["choice"],
+        },
+        controlTestId: null,
+      },
+    ]) {
+      rerender(
+        <CapabilitiesProvider info={discussionsInfo}>
+          <ApprovalCard
+            elicitationId={`${ordinaryCase.id}-16`}
+            message={sixteenLines}
+            phase={ordinaryCase.phase}
+            policyName={ordinaryCase.policyName}
+            contentPreview=""
+            requestedSchema={ordinaryCase.requestedSchema}
+            status="pending"
+            response={null}
+            onSubmit={onSubmit}
+          />
+        </CapabilitiesProvider>,
+      );
+      const body16 = screen.getByTestId("approval-card-body");
+      expect(body16).toHaveAttribute("data-card-body-capped", "false");
+      expect(within(body16).queryByTestId("card-body-expand")).toBeNull();
+      if (ordinaryCase.controlTestId) {
+        expect(body16.contains(screen.getByTestId(ordinaryCase.controlTestId))).toBe(false);
+      } else {
+        expect(body16.contains(screen.getByRole("button", { name: "+5 minutes" }))).toBe(false);
+      }
+
+      rerender(
+        <CapabilitiesProvider info={discussionsInfo}>
+          <ApprovalCard
+            elicitationId={`${ordinaryCase.id}-24`}
+            message={twentyFourLines}
+            phase={ordinaryCase.phase}
+            policyName={ordinaryCase.policyName}
+            contentPreview=""
+            requestedSchema={ordinaryCase.requestedSchema}
+            status="pending"
+            response={null}
+            onSubmit={onSubmit}
+          />
+        </CapabilitiesProvider>,
+      );
+      const body24 = screen.getByTestId("approval-card-body");
+      expect(body24).toHaveAttribute("data-card-body-capped", "false");
+      expect(within(body24).getByTestId("card-body-scroller")).not.toHaveClass("max-h-[18lh]");
+      fireEvent.click(within(body24).getByTestId("card-body-expand"));
+      expect(screen.getByRole("heading", { name: "Question context" })).toBeVisible();
+      fireEvent.click(screen.getByTestId("card-body-dialog-close"));
+    }
+
+    const permCases: (Pick<
+      ComponentProps<typeof ApprovalCard>,
+      | "phase"
+      | "policyName"
+      | "approvalClass"
+      | "approvalBlind"
+      | "codexCommand"
+      | "requestedSchema"
+    > & { id: string; buttonName: string })[] = [
+      {
+        id: "perm-acp-multichoice",
+        phase: "acp_permission",
+        policyName: "acp_permission",
+        requestedSchema: {
+          type: "object",
+          properties: { answer: { type: "string", enum: ["Allow once", "Reject once"] } },
+        },
+        buttonName: "Allow once",
+      },
+      {
+        id: "perm-acp-blind",
+        phase: "acp_permission",
+        policyName: "acp_permission",
+        approvalClass: { code: "C4", key: "secrets", hardLockedNoAuto: true },
+        approvalBlind: true,
+        requestedSchema: {},
+        buttonName: "Approve",
+      },
+      {
+        id: "perm-pre-tool",
+        phase: "pre_tool_use",
+        policyName: "claude_native_permission",
+        requestedSchema: {},
+        buttonName: "Approve",
+      },
+      {
+        id: "perm-codex-cmd",
+        phase: "codex_command_approval",
+        policyName: "codex_native_command_approval",
+        codexCommand: {
+          command: twentyFourLines,
+          reason: "Run check",
+          cwd: null,
+          execPolicyAmendment: null,
+        },
+        requestedSchema: {},
+        buttonName: "Approve",
+      },
+    ];
+    for (const permCase of permCases) {
+      rerender(
+        <CapabilitiesProvider info={discussionsInfo}>
+          <ApprovalCard
+            elicitationId={permCase.id}
+            message={sixteenLines}
+            phase={permCase.phase}
+            policyName={permCase.policyName}
+            approvalClass={permCase.approvalClass}
+            approvalBlind={permCase.approvalBlind}
+            codexCommand={permCase.codexCommand}
+            contentPreview=""
+            requestedSchema={permCase.requestedSchema}
+            status="pending"
+            response={null}
+            onSubmit={onSubmit}
+          />
+        </CapabilitiesProvider>,
+      );
+      const body = screen.getByTestId("approval-card-body");
+      expect(body).toHaveAttribute("data-card-body-capped", "true");
+      expect(within(body).getByTestId("card-body-scroller")).toHaveClass("max-h-[10lh]");
+      expect(body.contains(screen.getByRole("button", { name: permCase.buttonName }))).toBe(false);
+      fireEvent.click(within(body).getByTestId("card-body-expand"));
+      expect(screen.getByRole("heading", { name: "Approval request" })).toBeVisible();
+      fireEvent.click(screen.getByTestId("card-body-dialog-close"));
     }
   });
 });

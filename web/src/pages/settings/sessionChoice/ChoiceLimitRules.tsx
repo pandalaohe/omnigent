@@ -46,6 +46,12 @@ function ScopeFields({
   const agent = agents.data?.find((item) => item.id === scope.agent);
   const agentOptions = agents.data ?? [];
   const hostOptions = hosts.data ?? [];
+  const selectedAgentLabel =
+    agent?.display_name ?? (scope.agent ? `${scope.agent} (unavailable)` : "Choose an agent");
+  const selectedHostLabel =
+    hosts.data?.find((item) => item.host_id === scope.host)?.name ??
+    (scope.host ? `${scope.host} (unavailable)` : "All hosts");
+  const selectedModelLabel = scope.model || "All models";
   const queryClient = useQueryClient();
   const refresh = useMutation({
     mutationFn: () =>
@@ -69,8 +75,8 @@ function ScopeFields({
     ),
   ];
   return (
-    <div className="grid gap-3 sm:grid-cols-3">
-      <label className="grid min-w-0 gap-1 text-sm">
+    <div className="grid gap-3 @[40rem]/settings:grid-cols-3">
+      <label className="grid min-w-0 gap-1 text-sm" title={selectedAgentLabel}>
         Agent
         {agentOptions.length > COMBOBOX_OPTION_THRESHOLD ? (
           <SettingsOwner entry={SESSION_CHOICE_ENTRY} part="scopeAgent">
@@ -120,7 +126,7 @@ function ScopeFields({
           {agent?.display_name ?? scope.agent}
         </span>
       </label>
-      <label className="grid min-w-0 gap-1 text-sm">
+      <label className="grid min-w-0 gap-1 text-sm" title={selectedHostLabel}>
         Host
         {hostOptions.length > COMBOBOX_OPTION_THRESHOLD ? (
           <SettingsOwner entry={SESSION_CHOICE_ENTRY} part="scopeHost">
@@ -174,13 +180,9 @@ function ScopeFields({
             ))}
           </select>
         )}
-        <span className="break-words text-muted-foreground">
-          {hosts.data?.find((item) => item.host_id === scope.host)?.name ??
-            scope.host ??
-            "All hosts"}
-        </span>
+        <span className="break-words text-muted-foreground">{selectedHostLabel}</span>
       </label>
-      <label className="grid min-w-0 gap-1 text-sm">
+      <label className="grid min-w-0 gap-1 text-sm" title={selectedModelLabel}>
         Model
         <select
           {...settingsControlProps(SESSION_CHOICE_ENTRY, "scopeModel", {

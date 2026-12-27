@@ -22,6 +22,7 @@ export const MOBILE_MENU_PIN_IDS = [
   "find-in-chat",
   "export",
   "instructions",
+  "receive-annotations",
   "peer-messages",
   "agent-info",
   "worktree",

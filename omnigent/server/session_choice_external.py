@@ -54,15 +54,23 @@ class PoolAdmissionState:
         accepted: list[PoolAdmissionObservation] = []
         with self._lock:
             for observation in observations:
+                if observation.observed_at.timestamp() + POOL_ADMISSION_MAX_AGE_SECONDS <= now:
+                    continue
                 key = (owner, observation.host)
                 by_pool = self._observations.get(key, {})
                 current = by_pool.get(observation.pool)
-                if observation.observed_at.timestamp() + POOL_ADMISSION_MAX_AGE_SECONDS > now and (
-                    current is None or observation.observed_at > current.observed_at
-                ):
+                if current is None or observation.observed_at > current.observed_at:
                     # Keep the latest ready observation until older unavailable reports age out.
                     self._observations[key] = {**by_pool, observation.pool: observation}
                     accepted.append(observation)
+                elif (
+                    observation.observed_at == current.observed_at
+                    and observation.admission == current.admission == "unavailable"
+                    and current.reason is not None
+                    and observation.reason != current.reason
+                ):
+                    # Keep the accepted timing and cache expiry. Only the reason is ambiguous.
+                    by_pool[observation.pool] = current.model_copy(update={"reason": None})
         if accepted and self._on_record is not None:
             self._on_record(owner, tuple(accepted), now)
 

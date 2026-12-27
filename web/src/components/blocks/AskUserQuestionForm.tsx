@@ -964,9 +964,8 @@ function QuestionForm({
       e.target instanceof HTMLTextAreaElement ||
       (e.target instanceof Element && composerTargetOf(e.target) !== null);
     const isButtonLike = e.target instanceof Element && e.target.closest("button, a") !== null;
-    const isContextControl =
-      isButtonLike &&
-      (e.target as Element).closest('[data-testid="ask-user-question-context"]') !== null;
+    const inCardBody =
+      e.target instanceof Element && e.target.closest("[data-card-body-capped]") !== null;
     const isOptionInput =
       e.target instanceof HTMLInputElement &&
       (e.target.type === "radio" || e.target.type === "checkbox");
@@ -1001,8 +1000,8 @@ function QuestionForm({
     }
     // Space on a button stays native activation.
     if (isButtonLike && actionId === "questionCardSelectOption") return;
-    // Context controls (code-block actions, links) keep their own keys; only Leave applies.
-    if (isContextControl && actionId !== "questionCardLeave") return;
+    // Focused body scrollers, code actions and links keep their own keys. Only Leave applies.
+    if (inCardBody && actionId !== "questionCardLeave") return;
 
     e.preventDefault();
     e.stopPropagation();
@@ -1053,7 +1052,7 @@ function QuestionForm({
       case "questionCardLeave":
         if (isCustomInput) {
           setHighlight(current.options.length);
-          rootRef.current?.focus();
+          rootRef.current?.focus({ preventScroll: true });
         } else {
           leaveQuestionCard(rootRef.current);
         }
@@ -1211,6 +1210,7 @@ function QuestionForm({
           data-testid="ask-user-question-context"
         >
           <CollapsibleCardBody
+            size="question"
             dialogTitle={interfaceText("cardBodyQuestionContextTitle")}
             copyText={context}
           >
@@ -1227,6 +1227,7 @@ function QuestionForm({
       <fieldset
         key={currentKey}
         ref={questionSectionRef}
+        aria-label={current.question}
         disabled={submitting}
         className="mb-2 flex min-w-0 flex-col gap-2 scroll-mt-[var(--chat-header-fade-end,0px)]"
         data-testid="ask-user-question-section"
@@ -1239,9 +1240,14 @@ function QuestionForm({
           });
         }}
       >
-        <legend className="mb-2 flex min-w-0 max-w-full items-center gap-2 text-ui font-medium text-foreground wrap-anywhere">
-          {current.question}
-        </legend>
+        <CollapsibleCardBody
+          size="question"
+          className="mb-2 text-ui font-medium text-foreground"
+          dialogTitle={interfaceText("cardBodyQuestionTitle")}
+          copyText={current.question}
+        >
+          <div className="whitespace-pre-wrap wrap-anywhere">{current.question}</div>
+        </CollapsibleCardBody>
         <div className="flex flex-col gap-2">
           {current.options.map((opt, index) => {
             const inputId = `${groupName}-${opt.label}`;

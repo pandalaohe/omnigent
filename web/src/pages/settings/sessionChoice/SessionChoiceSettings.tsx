@@ -4,8 +4,11 @@ import { Link } from "@/lib/routing";
 import { Button } from "@/components/ui/button";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
 import { Input } from "@/components/ui/input";
+import { OverflowTooltip } from "@/components/ui/overflow-tooltip";
 import { Switch } from "@/components/ui/switch";
 import { useHosts } from "@/hooks/useHosts";
+import { SESSION_CHOICE_ENTRY } from "../search/catalog/general";
+import { settingsControlProps } from "../search/settingsControl";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { usageBoardAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -16,14 +19,12 @@ import {
   useChoiceLines,
   useSessionChoiceDocument,
   type ChoiceEnvelope,
-  type ChoiceConversionPlan,
   type ChoiceLimit,
   type SessionChoiceDocument,
 } from "./sessionChoiceData";
 import { t as usageText } from "@/pages/usageBoard/usageText";
 import { ChoicePolicySettings } from "./ChoicePolicySettings";
 import { ChoiceLimitRules } from "./ChoiceLimitRules";
-import { ChoiceConversion } from "./ChoiceConversion";
 import { choiceDocumentForSave, choiceMaxRunningErrors, limitRuleErrors } from "./choiceLimitEdits";
 import { refreshChoiceConsumers, useChoicePreviewEpoch } from "./choiceInvalidation";
 import { choiceDocumentLinks, referencedChoicePools } from "./sessionChoiceEdits";
@@ -102,11 +103,6 @@ export function SessionChoiceSettings() {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState<string | null>(null);
-  const [conversion, setConversion] = useState<{
-    plan: ChoiceConversionPlan;
-    source: SessionChoiceDocument;
-    pending: boolean;
-  } | null>(null);
   const meters = useChoiceMeters(host);
   const lines = useChoiceLines();
   const savedSettings = document.data?.settings;
@@ -130,10 +126,6 @@ export function SessionChoiceSettings() {
   }, [host, hosts.data]);
   async function save() {
     if (!draft || !wireDraft || !document.data) return;
-    if (conversion?.pending && JSON.stringify(draft) !== JSON.stringify(conversion.plan.settings)) {
-      setError("Save the conversion before making other edits, or discard the conversion draft.");
-      return;
-    }
     const errors = [...limitRuleErrors(draft), ...choiceMaxRunningErrors(draft)];
     if (errors.length) {
       setError(errors.join(" "));
@@ -153,23 +145,12 @@ export function SessionChoiceSettings() {
         body: JSON.stringify({
           settings: wireDraft,
           expected_revision: draftRevision.current,
-          ...(conversion?.pending
-            ? {
-                conversion_proof: {
-                  source_revision: conversion.plan.sourceRevision,
-                  mapping_fingerprint: conversion.plan.mappingFingerprint,
-                  replaced_paths: conversion.plan.replacedPaths,
-                  new_rule_ids: conversion.plan.newRuleIds,
-                },
-              }
-            : {}),
         }),
       });
       setDraft(result.settings ?? structuredClone(EMPTY_CHOICE));
       dirty.current = false;
       draftRevision.current = result.revision;
       draftBaseline.current = result.settings;
-      if (conversion?.pending) setConversion({ ...conversion, pending: false });
       await document.refetch();
       await refreshChoiceConsumers(queryClient);
       setSaved(
@@ -253,7 +234,11 @@ export function SessionChoiceSettings() {
         <div className="flex flex-wrap items-center gap-4">
           <label className="flex items-center gap-2 text-sm font-medium">
             Session routing
-            <Switch checked={draft.enabled} onCheckedChange={(enabled) => patch({ enabled })} />
+            <Switch
+              {...settingsControlProps(SESSION_CHOICE_ENTRY, "open")}
+              checked={draft.enabled}
+              onCheckedChange={(enabled) => patch({ enabled })}
+            />
           </label>
           <label className="flex items-center gap-2 text-sm">
             Spending
@@ -288,20 +273,26 @@ export function SessionChoiceSettings() {
                 className="h-auto w-56 max-w-full rounded-none! bg-transparent p-0"
               />
             ) : (
-              <select
-                className="h-9 max-w-56 rounded-md border border-input bg-background px-2 text-sm"
-                value={host}
-                onChange={(event) => setHost(event.target.value)}
-              >
-                <option value="" disabled>
-                  Choose a host
-                </option>
-                {hostIds.map((id) => (
-                  <option key={id} value={id}>
-                    {hosts.data?.find((item) => item.host_id === id)?.name ?? id}
-                  </option>
-                ))}
-              </select>
+              <OverflowTooltip text={selectedHost?.name ?? (host || "Choose a host")}>
+                <span className="flex min-w-0">
+                  {/* Keep the native picker click from closing the touch tooltip. */}
+                  <select
+                    className="h-9 max-w-56 rounded-md border border-input bg-background px-2 text-sm"
+                    value={host}
+                    onClick={(event) => event.stopPropagation()}
+                    onChange={(event) => setHost(event.target.value)}
+                  >
+                    <option value="" disabled>
+                      Choose a host
+                    </option>
+                    {hostIds.map((id) => (
+                      <option key={id} value={id}>
+                        {hosts.data?.find((item) => item.host_id === id)?.name ?? id}
+                      </option>
+                    ))}
+                  </select>
+                </span>
+              </OverflowTooltip>
             )}
           </label>
         </div>
@@ -354,68 +345,6 @@ export function SessionChoiceSettings() {
             setSaved(null);
           }}
         />
-        {document.data?.capabilities?.limitRules && (
-          <ChoiceConversion
-            host={host}
-            revision={draftRevision.current}
-            dirty={dirty.current}
-            onApply={(plan) => {
-              if (!plan.settings || plan.sourceRevision !== draftRevision.current || dirty.current)
-                return;
-              setConversion({ plan, source: structuredClone(draft), pending: true });
-              dirty.current = true;
-              setDraft(plan.settings);
-              setSaved("Conversion applied to draft. Save session routing to confirm.");
-            }}
-          />
-        )}
-        {conversion && (
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => {
-              if (conversion.pending) {
-                setDraft(conversion.source);
-                dirty.current = false;
-                setConversion(null);
-                setSaved("Conversion draft discarded.");
-                return;
-              }
-              const changed = conversion.plan.newRules.some((rule) => {
-                const current = draft.limitRules?.find((item) => item.id === rule.id);
-                return current && JSON.stringify(current) !== JSON.stringify(rule);
-              });
-              if (
-                changed ||
-                conversion.plan.replacedPaths.some((path) => Object.hasOwn(draft.limits, path[1]))
-              ) {
-                setError(
-                  "Converted constraints were edited. Resolve them before undoing conversion.",
-                );
-                return;
-              }
-              const limits = { ...draft.limits };
-              for (const path of conversion.plan.replacedPaths)
-                limits[path[1]] = conversion.source.limits[path[1]];
-              setDraft({
-                ...draft,
-                schemaVersion: 2,
-                limits,
-                limitRules:
-                  draft.limitRules?.filter(
-                    (rule) => !conversion.plan.newRuleIds.includes(rule.id),
-                  ) ?? [],
-              });
-              dirty.current = true;
-              setConversion(null);
-              setSaved(
-                "Undo applied to draft. Save session routing to restore legacy constraints.",
-              );
-            }}
-          >
-            {conversion.pending ? "Discard conversion draft" : "Undo last conversion"}
-          </Button>
-        )}
         <details className="border-t border-border pt-3">
           <summary className="cursor-pointer text-sm font-medium">
             Legacy pool limits and current readings
@@ -834,7 +763,6 @@ export function SessionChoiceSettings() {
             disabled={saving}
             onClick={() => {
               dirty.current = true;
-              setConversion(null);
               setDraft(
                 draft.schemaVersion === 2
                   ? { ...structuredClone(EMPTY_CHOICE), schemaVersion: 2, limitRules: [] }
@@ -876,7 +804,6 @@ export function SessionChoiceSettings() {
                   dirty.current = false;
                   draftRevision.current = result.data.revision;
                   draftBaseline.current = result.data.settings;
-                  setConversion(null);
                   setDraft(result.data.settings ?? structuredClone(EMPTY_CHOICE));
                 }
               }}

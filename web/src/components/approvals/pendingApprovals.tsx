@@ -43,6 +43,23 @@ export interface ApprovalVerdict {
 
 type RespondedMap = Record<string, ApprovalVerdict>;
 
+function hasInFlightApprovalAdvice(events: Record<string, unknown>[] | undefined): boolean {
+  if (!events?.length) return false;
+  const nowMs = Date.now();
+  return events.some((event) => {
+    const params = event.params as Record<string, unknown> | undefined;
+    if (!params || params.approval_blind === true) return false;
+    const advice = params.approval_advice as { status?: unknown } | undefined;
+    if (advice?.status !== "loading" && advice?.status !== "awaiting_self") return false;
+    const expiry = params.approval_expiry as { expires_at?: unknown } | undefined;
+    return !(
+      typeof expiry?.expires_at === "number" &&
+      Number.isFinite(expiry.expires_at) &&
+      nowMs >= expiry.expires_at * 1000
+    );
+  });
+}
+
 /**
  * The pending prompts of `rows`, newest first: one snapshot fetch per row that reports pending
  * prompts. The count and the pending revision ride in the query key. The revision changes on every
@@ -79,6 +96,7 @@ export function usePendingApprovalItems(rows: Conversation[], { enabled = true }
                 return event.elicitation_id === id && triage?.state !== "offered";
               }),
           )) ||
+        hasInFlightApprovalAdvice(query.state.data?.pendingElicitations) ||
         query.state.data?.pendingElicitations?.some((event) => {
           const params = event.params as Record<string, unknown> | undefined;
           return params?.native_delivery !== undefined;

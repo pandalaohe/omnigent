@@ -33,12 +33,22 @@ import { RearrangeableGrid } from "./GridWorkspace";
 import { splitGrid } from "./gridLayout";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useTerminalFirst } from "@/shell/TerminalFirstContext";
-import { retrySession, updateSession } from "@/lib/sessionsApi";
+import { ApiError, retrySession, updateSession } from "@/lib/sessionsApi";
+import {
+  CODEX_NATIVE_DISABLED_RUNTIME_OPTIONS,
+  CODEX_PERMISSION_OBSERVATION_LABEL_KEY,
+  decodeCodexPermissionObservation,
+} from "@/lib/codexApprovalMode";
 import { toast } from "sonner";
 import { revealFolderInFilesPanel } from "@/shell/FilesPanel";
 import { selectPullRequestInPanel } from "@/shell/PullRequestPanel";
 import { conversationRegistry } from "@/store/conversationRegistry";
-import { gridCellComposerKey, useChatStore } from "@/store/chatStore";
+import {
+  gridCellComposerKey,
+  initChatStore,
+  releaseConversation,
+  useChatStore,
+} from "@/store/chatStore";
 import { clearSessionDrafts, setSessionDraft } from "@/lib/sessionDrafts";
 
 const queryClient = new QueryClient();
@@ -55,6 +65,7 @@ function render(ui: ReactElement) {
 const fixture = vi.hoisted(() => ({
   labels: {} as Record<string, string>,
   harness: "claude-native",
+  runnerId: undefined as string | undefined,
   permissionLevel: null as number | null,
   terminals: [] as TerminalsModule.TerminalInfo[],
   terminalPending: false,
@@ -146,24 +157,28 @@ vi.mock("@/hooks/useSidebarData", () => ({
   useOptionalLoadedConversations: () => undefined,
 }));
 
-vi.mock("@/hooks/useSession", () => ({
-  useSession: (id: string) => ({
-    session: {
-      id,
-      title: id,
-      harness: fixture.harness,
-      agentId: `agent-${id}`,
-      labels: fixture.labels,
-      permissionLevel: fixture.permissionLevel,
-      inferenceConfigured: fixture.inferenceConfigured,
-    },
-  }),
-  useRootSessionId: (id: string) => id,
-  sessionQueryOptions: (id: string) => ({
-    queryKey: ["session", id],
-    queryFn: async () => ({ id, title: id }),
-  }),
-}));
+vi.mock("@/hooks/useSession", () => {
+  const mockSession = (id: string) => ({
+    id,
+    title: id,
+    harness: fixture.harness,
+    runnerId: fixture.runnerId,
+    agentId: `agent-${id}`,
+    labels: fixture.labels,
+    permissionLevel: fixture.permissionLevel,
+    inferenceConfigured: fixture.inferenceConfigured,
+  });
+  return {
+    useSession: (id: string) => ({
+      session: mockSession(id),
+    }),
+    useRootSessionId: (id: string) => id,
+    sessionQueryOptions: (id: string) => ({
+      queryKey: ["session", id],
+      queryFn: async () => mockSession(id),
+    }),
+  };
+});
 vi.mock("@/hooks/usePermissions", () => ({
   useCanEdit: (id: string) => !fixture.readOnlySessions.includes(id),
 }));
@@ -173,6 +188,8 @@ vi.mock("@/hooks/useConversationEntryState", async (importOriginal) => ({
   useConversationEntryState: (id: string) => ({
     terminalPending: fixture.terminalPending,
     claudePermissionMode: "default",
+    codexApprovalMode: conversationRegistry.peek(id)?.getState().codexApprovalMode ?? "",
+    sessionHarness: conversationRegistry.peek(id)?.getState().sessionHarness,
     sandboxStatus: fixture.launches[id] ?? null,
   }),
 }));
@@ -360,6 +377,7 @@ afterEach(() => {
   sessionStorage.clear();
   fixture.labels = {};
   fixture.harness = "claude-native";
+  fixture.runnerId = undefined;
   fixture.permissionLevel = null;
   fixture.terminals = [];
   fixture.terminalPending = false;
@@ -447,6 +465,231 @@ it("uses native readback and blocks startup-only Codex permission modes", () => 
     "aria-disabled",
     "true",
   );
+});
+
+function renderCodexCells(encoded: string, scalarMode = "full-access") {
+  fixture.harness = "codex-native";
+  fixture.runnerId = "runner";
+  fixture.labels = {
+    "omnigent.wrapper": "codex-native-ui",
+    "omnigent.codex_native.approval_mode": scalarMode,
+    [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: encoded,
+  };
+  initChatStore(queryClient);
+  for (const id of ["first", "second"]) {
+    queryClient.setQueryData(["session", id], {
+      id,
+      title: id,
+      harness: "codex-native",
+      agentId: `agent-${id}`,
+      runnerId: "runner",
+      labels: { ...fixture.labels },
+    });
+    conversationRegistry.acquire(id).setState({
+      sessionHarness: "codex-native",
+      codexApprovalMode: scalarMode,
+    });
+  }
+  onTestFinished(() => {
+    releaseConversation("first");
+    releaseConversation("second");
+    conversationRegistry.clear();
+    useChatStore.setState({ codexPermissionReadbacks: {} });
+  });
+  vi.mocked(updateSession).mockClear();
+  return render(twoCellGrid());
+}
+
+it("keeps Approve for me · Custom scope unchecked and blocks Shift+Tab despite stale scalar", () => {
+  const view = renderCodexCells("c1:0,0,1,1,2,2,4,0,0,1792749199,cnVubmVy", "full-access");
+  const second = within(screen.getByRole("region", { name: "second" }));
+  const chip = second.getByRole("button", {
+    name: "Permission mode: Approve for me · Custom scope",
+  });
+  fireEvent.pointerDown(chip, { button: 0 });
+  for (const row of screen.getAllByRole("menuitemradio")) {
+    expect(row).toHaveAttribute("aria-checked", "false");
+  }
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  expect(pressShiftTab("second (active)")).toBe(true);
+  expect(updateSession).not.toHaveBeenCalled();
+  view.unmount();
+});
+
+it("toasts 409 codex_helper_stop_pending detail, flips to Unconfirmed, and blocks Shift+Tab", async () => {
+  const toastError = vi.spyOn(toast, "error").mockReturnValue("error");
+  const view = renderCodexCells("c1:0,1,2,1,1,2,2,0,0,1792749199,cnVubmVy", "ask-for-approval");
+  vi.mocked(updateSession).mockRejectedValueOnce(
+    new ApiError(
+      "Mode saved for the next turn; some helper stops are unconfirmed.",
+      409,
+      "codex_helper_stop_pending",
+    ),
+  );
+  expect(pressShiftTab("second")).toBe(false);
+  await waitFor(() =>
+    expect(toastError).toHaveBeenCalledWith(
+      "Mode saved for the next turn; some helper stops are unconfirmed.",
+    ),
+  );
+  await waitFor(() =>
+    expect(
+      within(screen.getByRole("region", { name: "second" })).getByRole("button", {
+        name: "Permission mode: Unconfirmed",
+      }),
+    ).toBeInTheDocument(),
+  );
+  expect(pressShiftTab("second")).toBe(true);
+  expect(updateSession).toHaveBeenCalledTimes(1);
+  view.unmount();
+});
+
+it("skips disabled read-only and configured modes when cycling from full-access", async () => {
+  const view = renderCodexCells("c1:0,1,4,2,0,3,3,0,0,1792749199,cnVubmVy", "full-access");
+  vi.mocked(updateSession).mockResolvedValueOnce({
+    id: "second",
+    harness: "codex-native",
+    runnerId: "runner",
+    labels: {
+      "omnigent.wrapper": "codex-native-ui",
+      "omnigent.codex_native.approval_mode": "ask-for-approval",
+      [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: "c1:0,1,2,1,1,2,2,0,0,1792749200,cnVubmVy",
+    },
+  } as unknown as Session);
+  pressShiftTab("second");
+  await waitFor(() =>
+    expect(updateSession).toHaveBeenCalledWith("second", { codexApprovalMode: "ask-for-approval" }),
+  );
+  view.unmount();
+});
+
+it("uses live readback rather than stale scalar when recording a missed Shift+Tab switch", async () => {
+  const view = renderCodexCells("c1:0,1,2,1,1,2,2,0,0,1792749199,cnVubmVy", "ask-for-approval");
+  let resolveSwitch!: (session: Session) => void;
+  vi.mocked(updateSession).mockReturnValueOnce(
+    new Promise<Session>((resolve) => {
+      resolveSwitch = resolve;
+    }),
+  );
+  expect(pressShiftTab("second")).toBe(false);
+  await waitFor(() =>
+    expect(updateSession).toHaveBeenCalledWith("second", { codexApprovalMode: "approve-for-me" }),
+  );
+  await act(async () => {
+    resolveSwitch({
+      id: "second",
+      harness: "codex-native",
+      runnerId: "runner",
+      labels: {
+        "omnigent.wrapper": "codex-native-ui",
+        "omnigent.codex_native.approval_mode": "approve-for-me",
+        [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: "c1:0,1,2,1,1,2,2,0,0,1792749200,cnVubmVy",
+      },
+    } as unknown as Session);
+  });
+  expect(conversationRegistry.peek("second")?.getState().codexApprovalMode).toBe("approve-for-me");
+  expect(
+    within(screen.getByRole("region", { name: "second" })).getByRole("button", {
+      name: "Permission mode: Ask for approval · Reported",
+    }),
+  ).toBeInTheDocument();
+  expect(pressShiftTab("second")).toBe(false);
+  await waitFor(() =>
+    expect(updateSession).toHaveBeenLastCalledWith("second", { codexApprovalMode: "full-access" }),
+  );
+  view.unmount();
+});
+
+it.each([
+  {
+    name: "ask-for-approval",
+    encoded: "c1:0,1,2,1,1,2,2,0,0,1792749199,cnVubmVy",
+    stale: false,
+    chipName: "Permission mode: Ask for approval · Reported",
+  },
+  {
+    name: "full-access",
+    encoded: "c1:0,1,4,2,0,3,3,0,0,1792749199,cnVubmVy",
+    stale: false,
+    chipName: "Permission mode: Full Access · Reported",
+  },
+  {
+    name: "read-only",
+    encoded: "c1:0,1,5,1,1,1,1,0,0,1792749199,cnVubmVy",
+    stale: false,
+    chipName: "Permission mode: Read Only · Reported",
+  },
+  {
+    name: "Approve for me · Custom scope",
+    encoded: "c1:0,0,1,1,2,2,4,0,0,1792749199,cnVubmVy",
+    stale: false,
+    chipName: "Permission mode: Approve for me · Custom scope",
+  },
+  {
+    name: "Unconfirmed (stale)",
+    encoded: "c1:0,1,2,1,1,2,2,0,0,1792749199,cnVubmVy",
+    stale: true,
+    chipName: "Permission mode: Unconfirmed",
+  },
+])(
+  "disables launch-only Codex options consistently in GridPermissionPicker ($name)",
+  ({ encoded, stale, chipName }) => {
+    const view = renderCodexCells(encoded, "ask-for-approval");
+    if (stale) {
+      act(() => {
+        useChatStore.setState({
+          codexPermissionReadbacks: {
+            second: {
+              encoded,
+              observation: decodeCodexPermissionObservation(encoded),
+              stale: true,
+            },
+          },
+        });
+      });
+    }
+    const second = within(screen.getByRole("region", { name: "second" }));
+    const chip = second.getByRole("button", { name: chipName });
+    fireEvent.pointerDown(chip, { button: 0 });
+    for (const option of CODEX_NATIVE_DISABLED_RUNTIME_OPTIONS) {
+      const row = screen.getByTestId(`composer-permission-option-${option}`);
+      expect(row).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(row);
+    }
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    expect(updateSession).not.toHaveBeenCalled();
+    view.unmount();
+  },
+);
+
+it("toasts HTTP 403 child permission ceiling refusal while preserving confirmed readback and Shift+Tab", async () => {
+  const ceilingMsg =
+    "Permission 'approve-for-me' exceeds the configured parent delegation ceiling ('plan').";
+  const toastError = vi.spyOn(toast, "error").mockReturnValue("error");
+  const view = renderCodexCells("c1:0,1,2,1,1,2,2,0,0,1792749199,cnVubmVy", "ask-for-approval");
+  vi.mocked(updateSession).mockRejectedValueOnce(new ApiError(ceilingMsg, 403, "forbidden"));
+  expect(pressShiftTab("second")).toBe(false);
+  await waitFor(() => expect(toastError).toHaveBeenCalledWith(ceilingMsg));
+  expect(
+    within(screen.getByRole("region", { name: "second" })).getByRole("button", {
+      name: "Permission mode: Ask for approval · Reported",
+    }),
+  ).toBeInTheDocument();
+  vi.mocked(updateSession).mockResolvedValueOnce({
+    id: "second",
+    harness: "codex-native",
+    runnerId: "runner",
+    labels: {
+      "omnigent.wrapper": "codex-native-ui",
+      "omnigent.codex_native.approval_mode": "ask-for-approval",
+      [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: "c1:0,1,2,1,1,2,2,0,0,1792749200,cnVubmVy",
+    },
+  } as unknown as Session);
+  expect(pressShiftTab("second")).toBe(false);
+  await waitFor(() =>
+    expect(updateSession).toHaveBeenLastCalledWith("second", { codexApprovalMode: "full-access" }),
+  );
+  view.unmount();
 });
 
 it("gives each cell its own host-switch access and launch progress", () => {

@@ -104,12 +104,25 @@ export function ApprovePage() {
         if (cancelled) return;
         data.native_delivery = parseNativePermissionDelivery(data.native_delivery);
         nativeDeliverySeen ||= Boolean(data.native_delivery) || data.resolution === "unanswered";
+        const parsedAdvice = parseApprovalAdvice(data.approval_advice);
+        const parsedExpiry = parseApprovalExpiryStamp(data.approval_expiry);
+        const adviceWaiting =
+          data.status === "pending" &&
+          data.approval_blind !== true &&
+          (parsedAdvice?.status === "loading" || parsedAdvice?.status === "awaiting_self") &&
+          !(
+            typeof parsedExpiry?.expiresAt === "number" &&
+            Number.isFinite(parsedExpiry.expiresAt) &&
+            Date.now() >= parsedExpiry.expiresAt * 1000
+          );
+        const nativePolling = nativeDeliverySeen && data.resolution !== "confirmed";
         polling =
-          (nativeDeliverySeen && data.resolution !== "confirmed") ||
+          nativePolling ||
+          adviceWaiting ||
           (data.status !== "resolved" && revision !== submission.current.revision);
         if (data.status === "resolved") {
           submission.current = { revision: submission.current.revision + 1, pending: false };
-          setState({ kind: polling ? "recovering" : "resolved" });
+          setState({ kind: nativePolling ? "recovering" : "resolved" });
         } else if (revision === submission.current.revision) {
           // A new server attempt supersedes the POST still waiting on its response.
           if (

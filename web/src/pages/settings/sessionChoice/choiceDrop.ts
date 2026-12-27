@@ -3,8 +3,6 @@ export type ChoiceDragData =
   | { kind: "row"; tier: number; row: number }
   | { kind: "work"; work: string }
   | { kind: "tier"; tier: number }
-  | { kind: "ability"; level: number; preset: string }
-  | { kind: "ability-level"; level: number }
   | { kind: "rule"; rule: string };
 
 export interface ChoiceDragItem {
@@ -25,7 +23,6 @@ export function resolveDropIntent(
   source: ChoiceDragItem,
   target: ChoiceDragItem,
   edge: DropIntent["edge"],
-  abilityOrder: string[][] = [],
 ): DropIntent {
   const from = source.data;
   const to = target.data;
@@ -33,16 +30,8 @@ export function resolveDropIntent(
   const allowed =
     (from.kind === "work" && to.kind === "work") ||
     (from.kind === "rule" && to.kind === "rule") ||
-    ((from.kind === "row" || from.kind === "preset") &&
-      (to.kind === "row" || to.kind === "tier")) ||
-    ((from.kind === "ability" || from.kind === "preset") &&
-      (to.kind === "ability" || to.kind === "ability-level"));
-  const duplicate =
-    from.kind === "preset" &&
-    (to.kind === "ability" || to.kind === "ability-level") &&
-    abilityOrder.some((level) => level.includes(from.preset));
-  const valid = allowed && !duplicate;
-  const container = to.kind === "tier" || to.kind === "ability-level";
+    ((from.kind === "row" || from.kind === "preset") && (to.kind === "row" || to.kind === "tier"));
+  const container = to.kind === "tier";
   const placement =
     edge === "empty"
       ? "into"
@@ -56,12 +45,10 @@ export function resolveDropIntent(
     target,
     edge,
     operation,
-    valid,
-    message: duplicate
-      ? "Already in ability order. Move the existing entry instead."
-      : !allowed
-        ? "Cannot drop here."
-        : `${operation === "copy" ? "Copy" : "Move"} ${source.label} ${placement} ${target.label}${edge === "empty" ? " as the first entry" : ""}`,
+    valid: allowed,
+    message: !allowed
+      ? "Cannot drop here."
+      : `${operation === "copy" ? "Copy" : "Move"} ${source.label} ${placement} ${target.label}${edge === "empty" ? " as the first entry" : ""}`,
   };
 }
 

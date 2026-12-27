@@ -42,8 +42,11 @@ export function HeaderTitle({ conversationId, title }: { conversationId: string;
         </TooltipTrigger>
         {/* Bottom placement: the header sits at top-0, so a top-side tooltip
             would clip above the viewport edge. */}
-        <TooltipContent side="bottom" shortcut={shortcut.keys}>
-          Rename
+        <TooltipContent side="bottom" shortcut={shortcut.keys} className="max-w-80">
+          <div className="flex flex-col gap-0.5 text-left">
+            <span className="break-words font-medium">{title}</span>
+            <span className="text-muted-foreground">Rename</span>
+          </div>
         </TooltipContent>
       </Tooltip>
     );

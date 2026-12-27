@@ -397,8 +397,8 @@ def test_reserve_width_persists_and_settings_fit(
 @pytest.mark.parametrize(
     ("old", "destination"),
     [
-        ("keep-warm", "/settings/general#keep-warm"),
-        ("context-usage", "/settings/general#context-usage"),
+        ("keep-warm", "/settings/sessions#keep-warm"),
+        ("context-usage", "/settings/sessions#context-usage"),
         ("runtime-resources", "/system"),
         ("calling-defaults", "/settings/agents#calling-defaults"),
         # Agents is a current navigation entry, not a legacy link.
@@ -408,7 +408,7 @@ def test_legacy_links_open_the_new_group(
     page: Page, appearance_url: str, browser_contract: BrowserContract, old: str, destination: str
 ) -> None:
     browser_contract.json("/v1/calling-defaults/catalogs", {"rows": []})
-    if destination.startswith("/settings/general"):
+    if destination.startswith("/settings/sessions"):
         browser_contract.json("/v1/model-connections", {"connections": [], "can_manage": False})
     if old == "keep-warm":
         browser_contract.json(
@@ -570,7 +570,7 @@ def test_keep_warm_table_convert_and_cell_persist_with_support_reasons(
     ).to_have_attribute("aria-label", re.compile("main on"))
     assert conversion_calls == [True]
     add_agent = section.get_by_role("button", name="Show agents with no sessions (1)", exact=True)
-    # Center the trigger before clicking in the long General section.
+    # Center the trigger before clicking in the session settings section.
     add_agent.evaluate("element => element.scrollIntoView({block: 'center'})")
     add_agent.click()
     expect(section.get_by_text("No keep-warm:", exact=True)).to_be_visible()

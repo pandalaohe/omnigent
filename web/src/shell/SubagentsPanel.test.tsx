@@ -23,6 +23,7 @@ import type * as UseAgentCostsModule from "@/hooks/useAgentCosts";
 import type { AgentCosts } from "@/hooks/useAgentCosts";
 import { SubagentPanelOpenerContext } from "./subagentPanelOpener";
 import { iconForAgentType, SubagentsPanel } from "./SubagentsPanel";
+import type { ChildDisplayActivity } from "./subagentStatus";
 
 const { stopSessionMutate, stopSessionState, hostsState, pastState } = vi.hoisted(() => {
   const mutate = vi.fn();
@@ -125,9 +126,11 @@ function renderPanel({
   return { ...result, rerenderPanel: () => result.rerender(buildElement()) };
 }
 
+type ChildFixture = ChildSessionInfo & { display_activity?: ChildDisplayActivity | null };
+
 /** Build a full ChildSessionInfo, defaulting the fields a given test
  *  doesn't care about so each case states only what it exercises. */
-function childInfo(overrides: Partial<ChildSessionInfo> & { id: string }): ChildSessionInfo {
+function childInfo(overrides: Partial<ChildFixture> & { id: string }): ChildFixture {
   return {
     title: null,
     task_summary: null,
@@ -168,7 +171,7 @@ function expandSubagentsZone(container: HTMLElement): void {
  *  fetches a list per rendered row (the tree levels), so ids absent
  *  from the map — every leaf the recursive rows probe — get no
  *  children, mirroring the real hook's empty default. */
-function mockChildTree(tree: Record<string, ChildSessionInfo[]>) {
+function mockChildTree(tree: Record<string, ChildFixture[]>) {
   useChildSessionsMock.mockImplementation((id) => ({
     children: id !== null ? (tree[id] ?? []) : [],
     isLoading: false,
@@ -1205,7 +1208,7 @@ describe("SubagentsPanel", () => {
     expect(rows[1].className.split(/\s+/)).not.toContain("bg-accent");
   });
 
-  it("renders a destructive status avatar for a failed child", () => {
+  it("renders a failed status avatar and visible label for a failed child", () => {
     mockChildTree({
       conv_parent: [
         {
@@ -1226,10 +1229,12 @@ describe("SubagentsPanel", () => {
 
     const row = screen.getByTestId("subagent-row");
     const avatar = within(row).getByTestId("subagent-status-avatar");
-    expect(row).not.toHaveTextContent(/Failed/);
-    expect(avatar).toHaveAttribute("aria-label", "Failed");
+    expect(within(row).getByTestId("subagent-status-label")).toHaveTextContent("Failed");
+    expect(within(row).getByTestId("subagent-status-reason")).toHaveTextContent(
+      "Stopped with an error",
+    );
+    expect(avatar).toHaveAttribute("aria-label", "Failed: Stopped with an error");
     expect(avatar).toHaveAttribute("data-activity", "failed");
-    expect(avatar).toHaveClass("bg-destructive/10", "text-destructive");
     expect(avatar.querySelector(".lucide-circle-alert")).not.toBeNull();
   });
 
@@ -1255,7 +1260,10 @@ describe("SubagentsPanel", () => {
 
     const row = childRow(container, "conv_child");
     const avatar = within(row).getByTestId("subagent-status-avatar");
-    expect(row).not.toHaveTextContent(/Failed/);
+    expect(within(row).getByTestId("subagent-status-label")).toHaveTextContent("Failed");
+    expect(within(row).getByTestId("subagent-status-reason")).toHaveTextContent(
+      "Required terminal exited unexpectedly; the session runtime is no longer available.",
+    );
     expect(avatar).toHaveAttribute(
       "aria-label",
       "Failed: Required terminal exited unexpectedly; the session runtime is no longer available.",
@@ -1291,9 +1299,10 @@ describe("SubagentsPanel", () => {
 
     const row = childRow(container, "conv_child");
     const avatar = within(row).getByTestId("subagent-status-avatar");
-    expect(row).not.toHaveTextContent(/Disconnected/);
+    expect(within(row).getByTestId("subagent-status-label")).toHaveTextContent("Disconnected");
+    expect(within(row).getByTestId("subagent-status-reason")).toHaveTextContent(message);
     expect(row).not.toHaveTextContent(/Failed/);
-    expect(avatar).toHaveClass("bg-muted", "text-muted-foreground");
+    expect(avatar).toHaveAttribute("data-activity", "disconnected");
     expect(avatar).not.toHaveClass("text-warning", "text-destructive");
     expect(avatar.querySelector(".lucide-unplug")).not.toBeNull();
     expect(avatar).toHaveAttribute("aria-label", `Disconnected: ${message}`);
@@ -1320,9 +1329,9 @@ describe("SubagentsPanel", () => {
 
     const row = childRow(container, "conv_child");
     const avatar = within(row).getByTestId("subagent-status-avatar");
-    expect(row).not.toHaveTextContent(/Failed/);
+    expect(within(row).getByTestId("subagent-status-label")).toHaveTextContent("Failed");
     expect(row).not.toHaveTextContent(/Disconnected/);
-    expect(avatar).toHaveClass("bg-destructive/10", "text-destructive");
+    expect(avatar).toHaveAttribute("data-activity", "failed");
     expect(avatar.querySelector(".lucide-circle-alert")).not.toBeNull();
   });
 
@@ -1432,45 +1441,61 @@ describe("SubagentsPanel", () => {
     expect(within(mainRow).queryByTestId("subagent-status-avatar")).toBeNull();
   });
 
-  it("renders the last_message_preview underneath the title when present", () => {
+  it("shows the status reason on the second line and keeps the preview in the tooltip", async () => {
     mockChildTree({
       conv_parent: [
-        {
+        childInfo({
           id: "conv_child",
           title: "researcher:auth",
-          task_summary: null,
           tool: "researcher",
           session_name: "auth",
-          current_task_status: "in_progress",
-          busy: true,
+          display_activity: { state: "working", observed_at_ms: 1 },
           last_message_preview: "Searching the codebase for references to the old API…",
-          pending_elicitations_count: 0,
-        },
+        }),
       ],
     });
 
-    renderPanel();
+    const { container } = renderPanel();
+    const row = childRow(container, "conv_child");
+    expect(within(row).getByTestId("subagent-status-reason")).toHaveTextContent("Active work");
+    expect(row).not.toHaveTextContent("Searching the codebase for references to the old API…");
 
-    expect(
-      screen.getByText("Searching the codebase for references to the old API…"),
-    ).toBeInTheDocument();
+    fireEvent.focus(row);
+    const tooltip = await screen.findByRole("tooltip");
+    expect(tooltip).toHaveTextContent("Searching the codebase for references to the old API…");
   });
 
-  it("renders tokenized state avatars with distinct icons", () => {
+  it("renders distinct status icons and rotates only confirmed working", () => {
     mockChildTree({
       conv_parent: [
         childInfo({
           id: "c_work",
           tool: "researcher",
+          display_activity: { state: "working", observed_at_ms: 1 },
+        }),
+        childInfo({
+          id: "c_launch",
+          tool: "researcher",
+          display_activity: { state: "launching", observed_at_ms: 1 },
+        }),
+        childInfo({
+          id: "c_done",
+          tool: "researcher",
+          display_activity: { state: "done", observed_at_ms: 1 },
+        }),
+        childInfo({
+          id: "c_idle",
+          tool: "researcher",
+          display_activity: { state: "idle", observed_at_ms: 1 },
+        }),
+        childInfo({ id: "c_cancel", tool: "researcher", current_task_status: "cancelled" }),
+        childInfo({ id: "c_fail", tool: "researcher", current_task_status: "failed" }),
+        childInfo({
+          id: "c_legacy",
+          tool: "researcher",
           busy: true,
           current_task_status: "in_progress",
         }),
-        childInfo({ id: "c_launch", tool: "researcher", current_task_status: "launching" }),
-        childInfo({ id: "c_done", tool: "researcher", current_task_status: "completed" }),
-        childInfo({ id: "c_idle", tool: "researcher" }),
-        // A verbatim "other status" fallthrough — the GREY exception.
-        childInfo({ id: "c_other", tool: "researcher", current_task_status: "cancelled" }),
-        childInfo({ id: "c_fail", tool: "researcher", current_task_status: "failed" }),
       ],
     });
 
@@ -1479,16 +1504,17 @@ describe("SubagentsPanel", () => {
     const avatarOf = (id: string) =>
       within(childRow(container, id)).getByTestId("subagent-status-avatar");
 
-    expect(avatarOf("c_work")).toHaveClass("bg-muted", "text-muted-foreground");
-    expect(avatarOf("c_work").querySelector('[data-testid="running-dot"]')).not.toBeNull();
-    expect(avatarOf("c_launch").querySelector('[data-testid="running-dot"]')).not.toBeNull();
-    expect(avatarOf("c_done")).toHaveClass("bg-success/10", "text-success");
+    expect(avatarOf("c_work")).toHaveAttribute("data-activity", "working");
+    expect(avatarOf("c_work").querySelector("svg")).toHaveClass("motion-safe:animate-spin");
+    expect(avatarOf("c_launch")).toHaveAttribute("data-activity", "launching");
+    expect(avatarOf("c_launch").querySelector("svg")).not.toHaveClass("motion-safe:animate-spin");
     expect(avatarOf("c_done").querySelector(".lucide-check")).not.toBeNull();
-    expect(avatarOf("c_idle")).toHaveClass("bg-muted", "text-muted-foreground");
-    expect(avatarOf("c_idle").querySelector(".lucide-pause")).not.toBeNull();
-    expect(avatarOf("c_other").querySelector(".lucide-ellipsis")).not.toBeNull();
-    expect(avatarOf("c_fail")).toHaveClass("bg-destructive/10", "text-destructive");
+    expect(avatarOf("c_idle").querySelector(".lucide-coffee")).not.toBeNull();
+    expect(avatarOf("c_cancel")).toHaveAttribute("data-activity", "cancelled");
+    expect(avatarOf("c_fail")).toHaveAttribute("data-activity", "failed");
     expect(avatarOf("c_fail").querySelector(".lucide-circle-alert")).not.toBeNull();
+    expect(avatarOf("c_legacy")).toHaveAttribute("data-activity", "unverified");
+    expect(avatarOf("c_legacy").querySelector("svg")).not.toHaveClass("motion-safe:animate-spin");
 
     expect(container.querySelector(".bg-amber-500")).toBeNull();
     expect(container.querySelector(".bg-emerald-500")).toBeNull();
@@ -1513,43 +1539,85 @@ describe("SubagentsPanel", () => {
 
     const row = childRow(container, "c_await");
     const avatar = within(row).getByTestId("subagent-status-avatar");
-    expect(row).not.toHaveTextContent(/Needs response/);
-    expect(avatar).toHaveAttribute("aria-label", "Needs response");
-    expect(avatar).toHaveClass("bg-warning/15", "text-warning");
+    expect(within(row).getByTestId("subagent-status-label")).toHaveTextContent("Needs response");
+    expect(within(row).getByTestId("subagent-status-reason")).toHaveTextContent(
+      "Waiting for your reply",
+    );
+    expect(avatar).toHaveAttribute("aria-label", "Needs response: Waiting for your reply");
+    expect(avatar).toHaveAttribute("data-activity", "awaiting");
     expect(avatar.querySelector(".lucide-circle-question-mark")).not.toBeNull();
+    expect(avatar.querySelector("svg")).not.toHaveClass("motion-safe:animate-spin");
     expect(row.querySelector('[data-testid="running-dot"]')).toBeNull();
   });
 
-  it("keeps state names out of row copy while preserving accessible labels", () => {
+  it("shows localized status labels and reasons while preserving accessible labels", () => {
     mockChildTree({
       conv_parent: [
         childInfo({ id: "c_launch", tool: "researcher", current_task_status: "launching" }),
-        childInfo({ id: "c_work", tool: "researcher", busy: true }),
+        childInfo({
+          id: "c_work",
+          tool: "researcher",
+          display_activity: { state: "working", observed_at_ms: 1 },
+        }),
         childInfo({ id: "c_done", tool: "researcher", current_task_status: "completed" }),
-        childInfo({ id: "c_idle", tool: "researcher" }),
+        childInfo({
+          id: "c_idle",
+          tool: "researcher",
+          display_activity: { state: "idle", observed_at_ms: 1 },
+        }),
         childInfo({ id: "c_cancel", tool: "researcher", current_task_status: "cancelled" }),
       ],
     });
 
     const { container } = renderPanel();
 
-    expect(childRow(container, "c_launch")).not.toHaveTextContent(/Launching/);
-    expect(childRow(container, "c_work")).not.toHaveTextContent(/Working/);
-    expect(childRow(container, "c_done")).not.toHaveTextContent(/Done/);
-    expect(childRow(container, "c_idle")).not.toHaveTextContent(/Idle/);
-    expect(childRow(container, "c_cancel")).not.toHaveTextContent(/cancelled/);
-    expect(
-      within(childRow(container, "c_launch")).getByTestId("subagent-status-avatar"),
-    ).toHaveAttribute("aria-label", "Launching");
-    expect(
-      within(childRow(container, "c_work")).getByTestId("subagent-status-avatar"),
-    ).toHaveAttribute("aria-label", "Working");
-    expect(
-      within(childRow(container, "c_idle")).getByTestId("subagent-status-avatar"),
-    ).toHaveAttribute("aria-label", "Idle");
-    expect(
-      within(childRow(container, "c_cancel")).getByTestId("subagent-status-avatar"),
-    ).toHaveAttribute("aria-label", "cancelled");
+    const expectStatus = (id: string, label: string, reason: string) => {
+      const row = childRow(container, id);
+      expect(within(row).getByTestId("subagent-status-label")).toHaveTextContent(label);
+      expect(within(row).getByTestId("subagent-status-reason")).toHaveTextContent(reason);
+      expect(within(row).getByTestId("subagent-status-avatar")).toHaveAttribute(
+        "aria-label",
+        `${label}: ${reason}`,
+      );
+    };
+    expectStatus("c_launch", "Launching", "Starting up");
+    expectStatus("c_work", "Working", "Active work");
+    expectStatus("c_done", "Unverified", "Status unconfirmed");
+    expectStatus("c_idle", "Idle", "No active work");
+    expectStatus("c_cancel", "Cancelled", "Work cancelled");
+  });
+
+  it("shows parallel question and test work and test rank alongside working", () => {
+    mockChildTree({
+      conv_parent: [
+        childInfo({
+          id: "c_parallel",
+          tool: "researcher",
+          display_activity: {
+            state: "working",
+            observed_at_ms: 1,
+            needs_response: true,
+            test: "running",
+          },
+        }),
+        childInfo({
+          id: "c_tests",
+          tool: "researcher",
+          display_activity: { state: "test-queued", observed_at_ms: 1, ahead: 3 },
+        }),
+      ],
+    });
+
+    const { container } = renderPanel();
+
+    const parallel = childRow(container, "c_parallel");
+    expect(within(parallel).getByTestId("subagent-status-label")).toHaveTextContent("Working");
+    expect(within(parallel).getByTestId("subagent-status-reason")).toHaveTextContent(
+      "Needs response · Tests running",
+    );
+    const tests = childRow(container, "c_tests");
+    expect(within(tests).getByTestId("subagent-status-label")).toHaveTextContent("Tests queued");
+    expect(within(tests).getByTestId("subagent-status-reason")).toHaveTextContent("#3");
   });
 
   it("renders the status avatar before the title-line agent avatar", () => {
@@ -1569,9 +1637,17 @@ describe("SubagentsPanel", () => {
   it("de-emphasizes settled (done/idle) rows, but never the working or active row", () => {
     mockChildTree({
       conv_root: [
-        childInfo({ id: "c_work", tool: "researcher", busy: true }),
+        childInfo({
+          id: "c_work",
+          tool: "researcher",
+          display_activity: { state: "working", observed_at_ms: 1 },
+        }),
         childInfo({ id: "c_done", tool: "researcher", current_task_status: "completed" }),
-        childInfo({ id: "c_idle", tool: "researcher" }),
+        childInfo({
+          id: "c_idle",
+          tool: "researcher",
+          display_activity: { state: "idle", observed_at_ms: 1 },
+        }),
       ],
     });
 
@@ -1580,8 +1656,10 @@ describe("SubagentsPanel", () => {
 
     // Working stays full-strength so it dominates the list.
     expect(childRow(container, "c_work").className.split(/\s+/)).not.toContain("opacity-60");
-    // Settled-and-not-active row is dimmed.
-    expect(childRow(container, "c_idle").className.split(/\s+/)).toContain("opacity-60");
+    // Only the name dims. The settled status and reason keep their contrast.
+    const idle = childRow(container, "c_idle");
+    expect(idle).not.toHaveClass("opacity-60");
+    expect(within(idle).getByText("researcher")).toHaveClass("opacity-60");
     // Settled row you're viewing is not dimmed (active beats dim).
     expect(childRow(container, "c_done").className.split(/\s+/)).not.toContain("opacity-60");
   });
@@ -1610,7 +1688,7 @@ describe("SubagentsPanel", () => {
     expect(within(childRow(container, "c_code")).queryByTestId("rail-agent-badge")).toBeNull();
   });
 
-  it("indents the secondary line past a badge and closes the gap without one", () => {
+  it("aligns the reason line structurally under the title with or without a badge", () => {
     localStorage.setItem(
       "omnigent:agent-badge-preferences",
       JSON.stringify({
@@ -1625,9 +1703,13 @@ describe("SubagentsPanel", () => {
           id: "c_badged",
           tool: "reviewer",
           agent_id: "ag_badged",
-          last_message_preview: "Working.",
+          display_activity: { state: "working", observed_at_ms: 1 },
         }),
-        childInfo({ id: "c_plain", tool: "reviewer", last_message_preview: "Idle." }),
+        childInfo({
+          id: "c_plain",
+          tool: "reviewer",
+          display_activity: { state: "working", observed_at_ms: 1 },
+        }),
       ],
     });
 
@@ -1849,7 +1931,13 @@ describe("SubagentsPanel", () => {
     expect(childRow(container, "conv_ggchild")).toHaveAttribute("data-depth", "3");
     // Each level steps its left gutter in by one unit so the rows read
     // as a tree, with each child connector aligned to its parent label.
-    const pad = (id: string) => parseInt(childRow(container, id).style.paddingLeft, 10);
+    const pad = (id: string) => {
+      const row = childRow(container, id);
+      expect(row.style.paddingLeft).toBe("var(--child-inset)");
+      const inset = row.parentElement!.style.getPropertyValue("--child-inset");
+      expect(inset).toContain("280px");
+      return Number(inset.match(/(\d+)px\)$/)?.[1]);
+    };
     expect(pad("conv_grandchild") - pad("conv_child")).toBe(64);
     expect(pad("conv_ggchild") - pad("conv_grandchild")).toBe(90);
   });
@@ -2031,7 +2119,7 @@ describe("SubagentsPanel", () => {
     expect(childRow(container, "conv_child").className.split(/\s+/)).not.toContain("bg-accent");
   });
 
-  it("prefers the child's stored name over the task summary, which becomes the second line", () => {
+  it("prefers the child's stored name over the task summary, keeping the summary in the tooltip", async () => {
     mockChildTree({
       conv_parent: [
         childInfo({
@@ -2055,9 +2143,12 @@ describe("SubagentsPanel", () => {
 
     const named = childRow(container, "conv_named");
     expect(within(named).getByText("auth")).toBeInTheDocument();
-    // Line 2 falls back to the task summary when there is no preview.
-    expect(within(named).getByText("Investigate")).toBeInTheDocument();
+    expect(within(named).queryByText("Investigate")).toBeNull();
     expect(within(childRow(container, "conv_suffix")).getByText("fix-sse")).toBeInTheDocument();
+
+    fireEvent.focus(named);
+    const tooltip = await screen.findByRole("tooltip");
+    expect(tooltip).toHaveTextContent("Investigate");
   });
 
   it("groups active children by host then cwd, newest first, with counts", () => {
@@ -2164,7 +2255,14 @@ describe("SubagentsPanel", () => {
           id: "mirror",
           title: "Explore:a1",
           tool: "Explore",
-          busy: true,
+          display_activity: { state: "working", observed_at_ms: 1 },
+          labels: { "omnigent.wrapper": "claude-code-native-ui-subagent" },
+        }),
+        childInfo({
+          id: "mirror_launch",
+          title: "Explore:a2",
+          tool: "Explore",
+          display_activity: { state: "launching", observed_at_ms: 1 },
           labels: { "omnigent.wrapper": "claude-code-native-ui-subagent" },
         }),
       ],
@@ -2172,17 +2270,19 @@ describe("SubagentsPanel", () => {
 
     const { container } = renderPanel({ rootSessionId: "conv_root" });
 
-    // The mirror is not an ACTIVE child and is not rendered while collapsed.
+    // The mirrors are not ACTIVE children and are not rendered while collapsed.
     expect(screen.getByTestId("subagent-active-zone")).toHaveTextContent("Active · 1");
     expect(container.querySelector('[data-child-session-id="mirror"]')).toBeNull();
     const header = screen.getByTestId("subagent-subagents-zone");
-    expect(header).toHaveTextContent("Subagents · 1");
+    expect(header).toHaveTextContent("Subagents · 2");
+    // Launching is excluded from the confirmed-working count.
     expect(header).toHaveTextContent("1 running");
     expect(header).toHaveAttribute("aria-expanded", "false");
 
     fireEvent.click(header);
     expect(header).toHaveAttribute("aria-expanded", "true");
     expect(childRow(container, "mirror")).toHaveAttribute("data-depth", "1");
+    expect(childRow(container, "mirror_launch")).toHaveAttribute("data-depth", "1");
   });
 
   it("orders the brand icon before the badge before the title, and gives mirrors no badge", () => {
@@ -2286,7 +2386,7 @@ describe("SubagentsPanel", () => {
     expect(screen.getByTestId("subagent-active-zone")).not.toHaveTextContent("warm");
   });
 
-  it("shows agent, host, full cwd, branch and task summary in the row tooltip", async () => {
+  it("shows agent, host, full cwd, branch, preview and task summary in the row tooltip", async () => {
     hostsState.hosts = [{ host_id: "host-1", name: "laptop" }];
     mockChildTree({
       conv_parent: [
@@ -2298,6 +2398,7 @@ describe("SubagentsPanel", () => {
           host_id: "host-1",
           cwd: "/opt/work/dev/omnigent/fork/rail",
           git_branch: "feature/rail",
+          last_message_preview: "Latest preview",
           task_summary: "Investigate auth",
         }),
       ],
@@ -2310,6 +2411,7 @@ describe("SubagentsPanel", () => {
     expect(tooltip).toHaveTextContent("researcher · laptop");
     expect(tooltip).toHaveTextContent("/opt/work/dev/omnigent/fork/rail");
     expect(tooltip).toHaveTextContent("branch feature/rail");
+    expect(tooltip).toHaveTextContent("Latest preview");
     expect(tooltip).toHaveTextContent("Investigate auth");
   });
 
@@ -2456,5 +2558,71 @@ describe("SubagentsPanel", () => {
     const header = screen.getByTestId("subagent-cwd-group");
     expect(header).toHaveTextContent(shortenPath(cwd));
     expect(header).toHaveAttribute("title", cwd);
+  });
+
+  it("keeps the SDK mark outside the MainRow icon box and yields it to a user badge", () => {
+    useChildSessionsMock.mockReturnValue({ children: [], isLoading: false, error: null });
+    useSessionMock.mockReturnValue({
+      session: {
+        id: "conv_root",
+        agentId: "ag_codex_sdk",
+        agentName: "codex-sdk",
+        harness: "codex",
+        runnerId: null,
+        status: "idle",
+        createdAt: 0,
+        title: null,
+        labels: {},
+        items: [],
+        pendingElicitations: [],
+        permissionLevel: 4,
+        parentSessionId: null,
+        subAgentName: null,
+        kind: "default",
+      },
+      isLoading: false,
+      error: null,
+    });
+
+    const first = renderPanel({ rootSessionId: "conv_root" });
+    const main = screen.getByTestId("subagent-main-row");
+    const box = within(main).getByTestId("subagent-main-harness-icon");
+    const mark = within(main).getByTestId("sdk-mark");
+    expect(box).not.toContainElement(mark);
+    expect(within(main).queryByTestId("rail-agent-badge")).toBeNull();
+    first.unmount();
+
+    localStorage.setItem(
+      "omnigent:agent-badge-preferences",
+      JSON.stringify({
+        version: 1,
+        enabled: true,
+        entries: { ag_codex_sdk: { label: "XS", borderColor: "#f59e0b", textColor: "theme" } },
+      }),
+    );
+    renderPanel({ rootSessionId: "conv_root" });
+    const badgedMain = screen.getByTestId("subagent-main-row");
+    expect(within(badgedMain).getByTestId("rail-agent-badge")).toHaveTextContent("XS");
+    expect(within(badgedMain).queryByTestId("sdk-mark")).toBeNull();
+    expect(within(badgedMain).getByTestId("subagent-main-harness-icon")).not.toContainElement(
+      within(badgedMain).getByTestId("rail-agent-badge"),
+    );
+  });
+
+  it("truncates long archived child titles cleanly in PastChildRow", () => {
+    useChildSessionsMock.mockReturnValue({ children: [], isLoading: false, error: null });
+    pastState.children = [
+      childInfo({
+        id: "past-long",
+        task_summary: "A very long synthetic archived agent name that must truncate",
+      }),
+    ];
+    renderPanel();
+    fireEvent.click(screen.getByTestId("subagent-past-zone"));
+    const title = within(screen.getByTestId("subagent-past-row")).getByText(
+      "A very long synthetic archived agent name that must truncate",
+    );
+    expect(title).toHaveClass("min-w-0", "flex-1", "truncate");
+    expect(title).not.toHaveClass("shrink-0");
   });
 });

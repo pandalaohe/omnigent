@@ -1625,10 +1625,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/pages/settings/sessionChoice/ChoiceConversion.tsx › ChoiceConversion › Button": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/pages/settings/sessionChoice/ChoiceDrag.tsx › ChoiceDraggable › button": {
     count: 1,
     reason: FORK_CONTROL_REASON,
@@ -1710,7 +1706,7 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/sessionChoice/ChoicePolicyEditor.tsx › ChoicePolicyEditor › button": {
-    count: 7,
+    count: 5,
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/sessionChoice/ChoicePolicyEditor.tsx › ChoicePolicyEditor › option": {
@@ -1719,10 +1715,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
   },
   "src/pages/settings/sessionChoice/ChoicePolicyEditor.tsx › ChoicePolicyEditor › select": {
     count: 4,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/settings/sessionChoice/ChoicePolicyEditor.tsx › ChoicePolicyEditor › summary": {
-    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/sessionChoice/ProjectSessionChoiceField.tsx › ProjectSessionChoiceField › option":
@@ -1754,7 +1746,7 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/sessionChoice/SessionChoiceSettings.tsx › SessionChoiceSettings › Button": {
-    count: 6,
+    count: 5,
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/sessionChoice/SessionChoiceSettings.tsx › SessionChoiceSettings › Input": {
@@ -1762,10 +1754,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/sessionChoice/SessionChoiceSettings.tsx › SessionChoiceSettings › Link": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/settings/sessionChoice/SessionChoiceSettings.tsx › SessionChoiceSettings › Switch": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },

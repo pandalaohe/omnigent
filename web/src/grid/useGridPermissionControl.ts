@@ -2,7 +2,10 @@ import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { useCodexPermissionReadback } from "@/hooks/useCodexPermissionReadback";
 import { useConversationEntryState } from "@/hooks/useConversationEntryState";
-import { CODEX_NATIVE_RUNTIME_PERMISSION_OPTIONS } from "@/lib/codexApprovalMode";
+import {
+  CODEX_NATIVE_RUNTIME_PERMISSION_OPTIONS,
+  isCodexNativeRuntimeOptionDisabled,
+} from "@/lib/codexApprovalMode";
 import {
   nextPermissionModePress,
   permissionChip,
@@ -11,7 +14,7 @@ import {
 } from "@/lib/permissionModeCycle";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import type { Session } from "@/lib/types";
-import { useChatStore } from "@/store/chatStore";
+import { liveCodexPermissionSelectedValue, useChatStore } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
 
 /**
@@ -43,6 +46,9 @@ export function useGridPermissionControl(
   const options = usesCodexReadback
     ? CODEX_NATIVE_RUNTIME_PERMISSION_OPTIONS
     : (chip?.options ?? []);
+  const cycleOptions = usesCodexReadback
+    ? options.filter((option) => !isCodexNativeRuntimeOptionDisabled(option.value))
+    : options;
   const disabled = !owner || unreachable || (usesCodexReadback && (runnerOffline || !readback));
   const [busy, setBusy] = useState(false);
   // Refs gate a second press in the same tick, before the busy state re-renders.
@@ -51,27 +57,42 @@ export function useGridPermissionControl(
 
   // Read the live entry, not this render: a switch may have landed since.
   const liveMode = (): string => {
-    const state = sessionId === null ? undefined : conversationRegistry.peek(sessionId)?.getState();
+    if (sessionId === null) return "";
+    if (usesCodexReadback) {
+      return liveCodexPermissionSelectedValue(sessionId, session, runnerOffline || unreachable);
+    }
+    const state = conversationRegistry.peek(sessionId)?.getState();
     if (state === undefined) return "";
-    return kind === "codex" ? state.codexApprovalMode : state.claudePermissionMode;
+    return state.claudePermissionMode;
   };
 
   /** Switches the cell's session to *mode*; resolves whether it landed there. */
-  const switchMode = async (mode: string): Promise<boolean> => {
-    if (sessionId === null || kind === null || disabled || busyRef.current) return false;
+  const switchMode = async (mode: string, recordMiss = false): Promise<boolean> => {
+    if (
+      sessionId === null ||
+      kind === null ||
+      disabled ||
+      busyRef.current ||
+      (usesCodexReadback && isCodexNativeRuntimeOptionDisabled(mode))
+    )
+      return false;
     busyRef.current = true;
     setBusy(true);
+    let landed = false;
     try {
       const store = useChatStore.getState();
       if (kind === "codex") await store.setCodexApprovalMode(mode, sessionId);
       else await store.setClaudePermissionMode(mode, sessionId);
-      const landed = liveMode() === mode;
+      landed = liveMode() === mode;
       if (landed) missRef.current = null;
       return landed;
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Unable to change permissions");
       return false;
     } finally {
+      if (recordMiss && !landed) {
+        missRef.current = { sessionId, from: liveMode(), past: mode };
+      }
       busyRef.current = false;
       setBusy(false);
     }
@@ -82,13 +103,11 @@ export function useGridPermissionControl(
     if (disabled || chip === null || sessionId === null) return false;
     // Hold the key while a switch is in flight so focus doesn't jump away.
     if (busyRef.current) return true;
-    const selected = usesCodexReadback ? readback?.selectedValue : liveMode();
-    if (!selected || !options.some((option) => option.value === selected)) return false;
-    const next = nextPermissionModePress(options, selected, sessionId, missRef.current);
+    const selected = liveMode();
+    if (!selected || !cycleOptions.some((option) => option.value === selected)) return false;
+    const next = nextPermissionModePress(cycleOptions, selected, sessionId, missRef.current);
     if (next === null) return false;
-    void switchMode(next).then((landed) => {
-      if (!landed) missRef.current = { sessionId, from: liveMode(), past: next };
-    });
+    void switchMode(next, true);
     return true;
   };
 

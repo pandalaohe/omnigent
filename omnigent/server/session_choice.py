@@ -45,6 +45,7 @@ from omnigent.models.model_reference import (
 )
 from omnigent.quota_pace import AgentQuota, QuotaTiers, Window, agent_quota
 from omnigent.router_refusal import (
+    QUOTA_REFUSAL_REASONS,
     RouterRefusalInfo,
     format_pool_recovery_message,
     format_router_refusal_info,
@@ -650,6 +651,7 @@ class SessionChoice(_DocumentModel):
     presets: tuple[Preset, ...] = ()
     limits: dict[str, TileLimits] = Field(default_factory=dict)
     hosts: dict[str, dict[str, tuple[tuple[Row, ...], ...]]] = Field(default_factory=dict)
+    # Retain legacy documents for round trips. Candidate order comes from the work tiers.
     ability_order: tuple[tuple[Identifier, ...], ...] = ()
     external_admission: tuple[ExternalAdmission, ...] = ()
     codex_route_pools: dict[RoutePrefix, PoolName] = Field(default_factory=dict)
@@ -1388,6 +1390,9 @@ class ChoiceRequest:
     calling_models: Mapping[str, ModelResolution] = field(default_factory=dict)
     pool_admission_blocks: Mapping[str, float] = field(default_factory=dict)
     pool_admission_retry_at: Mapping[str, float] = field(default_factory=dict)
+    pool_admission_reason_valid_until: Mapping[str, Mapping[str | None, float]] = field(
+        default_factory=dict
+    )
     pool_refusals: Mapping[str, RouterRefusalInfo] = field(default_factory=dict)
     codex_relay_route: LiveRoute | None = None
     effort_catalogs: Mapping[str, Sequence[Mapping[str, Any]]] = field(default_factory=dict)
@@ -2980,7 +2985,6 @@ _FAILURE_TO_ADMISSION: dict[str, PoolAdmissionStateLiteral] = {
     "identity_unavailable": "unavailable",
     "model_unavailable": "unavailable",
     "count_unavailable": "unavailable",
-    "above_caller": "unavailable",
     "same_family": "unavailable",
 }
 
@@ -3800,28 +3804,6 @@ def resolve_work_type(
     return default, ("work_type_omitted" if not name else "unknown_work_type",)
 
 
-def _ability(
-    settings: SessionChoice, product: str | None, model: str | None, request: ChoiceRequest
-):
-    def identity(value: str | None) -> str | None:
-        if value and codex_route_pool(settings, value, product):
-            value = value.partition("/")[2]
-        return canonical_model(value, request.provider_groups) if value else value
-
-    levels = {
-        preset: index for index, level in enumerate(settings.ability_order) for preset in level
-    }
-    for preset in settings.presets:
-        if preset.id in levels:
-            for configured_link in preset.links:
-                link = resolved_link(settings, configured_link, request)
-                if request.products.get(link.agent_id, link.agent_id) == product and identity(
-                    _effective_model(settings, link, request)
-                ) == identity(model):
-                    return levels[preset.id]
-    return None
-
-
 def _launcher_refuses(settings: SessionChoice, link: Link, request: ChoiceRequest) -> bool:
     """The routing host's launcher reports it would not admit this link's launch now."""
     entry = request.launcher_admission.get(link.agent_id)
@@ -3928,10 +3910,6 @@ def evaluate_candidate_link(
                 raw_pool,
                 (),
             )
-    caller_level = _ability(settings, request.caller_product, request.caller_model, request)
-    level = _ability(settings, product, link.model, request)
-    if caller_level is not None and level is not None and level < caller_level:
-        return Skipped(link, "above_caller", pool=pool, raw_pool=raw_pool), pool, raw_pool, ()
     if (
         request.differ_family
         and model_family(link.model or product or link.agent_id) == request.differ_family
@@ -4046,20 +4024,35 @@ def pool_block_skip(
     if (matched_key := _matched_admission_block_key(request, keys, now)) is not None:
         valid_until = request.pool_admission_blocks[matched_key]
         refusal = request.pool_refusals.get(matched_key) or request.pool_refusals.get(pool)
+        if refusal is None:
+            reasons = {
+                reason
+                for key in keys
+                if (block_until := request.pool_admission_blocks.get(key, 0)) > now
+                for reason, reason_until in request.pool_admission_reason_valid_until.get(
+                    key, {None: block_until}
+                ).items()
+                if reason_until > now
+            }
+            # A legacy unavailable marker may cover any cause. Use exact,
+            # agreeing evidence before labeling a block as capability or quota.
+            reason = next(iter(reasons)) if len(reasons) == 1 else None
+            if reason != "capability" and reason not in QUOTA_REFUSAL_REASONS:
+                reason = "unavailable"
+            refusal = RouterRefusalInfo(pool=matched_key, reason=reason)
         retry_at = request.pool_admission_retry_at.get(matched_key)
         if retry_at is None and matched_key != pool:
             retry_at = request.pool_admission_retry_at.get(pool)
-        if retry_at is None and refusal is not None:
+        if retry_at is None:
             retry_at = refusal.clears_at
-        account = refusal.earliest_candidate if refusal is not None else None
         return _pool_recovery_skip(
             "pool_unavailable",
             link,
             pool,
             until=valid_until,
             clears_at=retry_at,
-            earliest_candidate=account,
-            display_pool=(refusal.pool if refusal and refusal.pool else None) or matched_key,
+            earliest_candidate=refusal.earliest_candidate,
+            display_pool=refusal.pool or matched_key,
             raw_pool=raw_pool,
             lines=lines,
             refusal=refusal,
@@ -4416,7 +4409,6 @@ def plan_choice(
             "blocked_for_project",
             "unavailable",
             "model_mismatch",
-            "above_caller",
             "same_family",
             "excluded",
         }

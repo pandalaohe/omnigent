@@ -597,12 +597,14 @@ const GENERAL_WEB_HIDES = {
   "task-board-attention": TASK_BOARD_ATTENTION_OFF,
   "test-run-notices": TASK_BOARD_NOTICES_OFF,
 };
-const GENERAL_STATES = {
+const APPROVAL_STATES = {
   "approval-timeout": ["simple mode"],
+  "question-cards": ["approvals folded"],
   "auto-reviewer": ["no providers"],
+};
+const GENERAL_STATES = {
   "sound-alerts": ["secondary device"],
   "voice-input": ["separate cleanup"],
-  "file-link-access": ["loaded"],
 };
 const TITLES_LOADED = "0 / 500 characters";
 const TITLES_SAVED = "16 / 500 characters";
@@ -776,9 +778,9 @@ function harnessPageScenario(harness: NativeHarnessId): SettingsAuditScenario {
 
 const SCENARIOS: readonly SettingsAuditScenario[] = [
   {
-    section: "general",
+    section: "access",
     scenario: "desktop trusted hosts",
-    ready: [TITLES_LOADED, "https://server.example.com/"],
+    ready: ["https://server.example.com/"],
     hides: {
       ...Object.fromEntries(
         Object.entries(GENERAL_WEB_HIDES).filter(
@@ -788,7 +790,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
       ),
       "open-in-desktop-app": "Already running in the desktop app.",
     },
-    states: { ...GENERAL_STATES, "session-title-instructions": ["loaded"] },
+    states: { "file-link-access": ["loaded"] },
     setup: () => {
       vi.stubGlobal("omnigentDesktop", {
         kind: "electron",
@@ -924,9 +926,47 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   {
     section: "general",
     scenario: "web",
+    ready: [{ row: "sound-alerts" }],
+    hides: GENERAL_WEB_HIDES,
+    states: GENERAL_STATES,
+  },
+  {
+    section: "devices",
+    scenario: "web",
+    ready: [{ row: "terminal-clipboard" }],
+    hides: GENERAL_WEB_HIDES,
+  },
+  {
+    section: "approvals",
+    scenario: "web",
+    ready: [{ row: "approval-timeout" }],
+    states: APPROVAL_STATES,
+  },
+  {
+    section: "routing",
+    scenario: "web",
+    ready: [{ label: "Session routing" }],
+    states: { "session-choice": ["session choice open"] },
+    routes: [
+      { url: "/v1/me/session-choice", body: { settings: null, revision: "sample" } },
+      {
+        url: "/v1/me/session-choice/meters?host_id=host_1",
+        body: { meters: [], running: {}, floors: {} },
+      },
+      { url: "/v1/me/usage/lines?running=1", body: { tiles: {} } },
+    ],
+  },
+  {
+    section: "sessions",
+    scenario: "web",
     ready: [TITLES_LOADED],
     hides: GENERAL_WEB_HIDES,
-    states: { ...GENERAL_STATES, "session-title-instructions": ["loaded"] },
+    states: { "session-title-instructions": ["loaded"] },
+  },
+  {
+    section: "snippets",
+    scenario: "web",
+    ready: [{ row: "prompt-snippets" }],
     inlineActions: [
       {
         name: "the saved prompt editor",
@@ -950,14 +990,12 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   },
   {
     section: "general",
-    scenario: "web › title instructions saved",
-    ready: [TITLES_SAVED],
+    scenario: "web › muted sessions",
+    ready: [{ row: "sound-alerts" }],
     hides: GENERAL_WEB_HIDES,
     states: {
       ...GENERAL_STATES,
-      "session-title-instructions": ["saved"],
       "sound-alerts": ["secondary device", "has muted sessions"],
-      "file-link-access": ["loaded", "code set"],
     },
     setup: () =>
       localStorage.setItem(
@@ -967,8 +1005,22 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
           mutedSessionIds: ["sample"],
         }),
       ),
+  },
+  {
+    section: "access",
+    scenario: "web › sharing code",
+    ready: [{ row: "file-link-access" }],
+    hides: GENERAL_WEB_HIDES,
+    states: { "file-link-access": ["loaded", "code set"] },
+    routes: [{ url: "/v1/artifact-sharing", body: { external: true, share_code_set: true } }],
+  },
+  {
+    section: "sessions",
+    scenario: "web › title instructions saved",
+    ready: [TITLES_SAVED],
+    hides: GENERAL_WEB_HIDES,
+    states: { "session-title-instructions": ["saved"] },
     routes: [
-      { url: "/v1/artifact-sharing", body: { external: true, share_code_set: true } },
       {
         url: "/v1/settings/session-title-instructions",
         body: { instructions: "Use short titles", max_chars: 500 },
@@ -976,17 +1028,22 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ],
   },
   {
-    section: "general",
+    section: "access",
+    scenario: "web › sharing unavailable",
+    ready: [{ row: "file-link-access" }],
+    hides: GENERAL_WEB_HIDES,
+    states: { "file-link-access": ["load failed"] },
+    routes: [{ url: "/v1/artifact-sharing", status: 400, body: { detail: "Unavailable" } }],
+  },
+  {
+    section: "sessions",
     scenario: "web › title instructions failed to load",
     ready: [TITLES_FAILED],
     hides: GENERAL_WEB_HIDES,
     states: {
-      ...GENERAL_STATES,
       "session-title-instructions": ["load failed"],
-      "file-link-access": ["load failed"],
     },
     routes: [
-      { url: "/v1/artifact-sharing", status: 400, body: { detail: "Unavailable" } },
       {
         url: "/v1/settings/session-title-instructions",
         body: { detail: "Unavailable" },
@@ -995,11 +1052,12 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ],
   },
   {
-    section: "general",
+    section: "approvals",
     scenario: "web › advanced approval policy",
-    ready: [TITLES_LOADED],
+    ready: [{ row: "approval-timeout" }],
     hides: GENERAL_WEB_HIDES,
-    setup: () =>
+    setup: () => {
+      localStorage.setItem("omnigent:question-card-fold", "true");
       localStorage.setItem(
         APPROVAL_TIMEOUT_STORAGE_KEY,
         JSON.stringify({
@@ -1008,21 +1066,21 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
           asyncApprovals: true,
           policy: { ...createDefaultApprovalCardPolicy(), mode: "advanced" },
         }),
-      ),
+      );
+    },
     states: {
-      ...GENERAL_STATES,
+      ...APPROVAL_STATES,
       "approval-timeout": ["advanced mode"],
-      "session-title-instructions": ["loaded"],
+      "question-cards": ["questions folded", "approvals folded"],
     },
   },
   {
     section: "general",
     scenario: "web › third-party voice provider",
-    ready: [TITLES_LOADED, { label: "Also clean up in the same request" }],
+    ready: [{ label: "Also clean up in the same request" }],
     hides: GENERAL_WEB_HIDES,
     states: {
       ...GENERAL_STATES,
-      "session-title-instructions": ["loaded"],
       "voice-input": ["third-party speech", "speech supports audio chat", "separate cleanup"],
     },
     routes: [
@@ -1387,6 +1445,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     hides: {
       "proactive-agent-workspace": OMNI_ADVISOR_OFF,
       "session-archive-retention": "Server did not advertise session_archive_available.",
+      "session-archive-auto": "Server did not advertise session_archive_available.",
     },
   },
   {
@@ -1414,6 +1473,18 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
           cutoff: 1790812800,
           cutoff_iso: "2026-10-01T00:00:00Z",
           last_run: null,
+          auto_archive: {
+            days: 7,
+            days_config_default: 7,
+            days_override: null,
+            child_days: 7,
+            child_days_config_default: 7,
+            child_days_override: null,
+            max_days: 3650,
+            dry_run: false,
+            state: "running",
+            last_run: null,
+          },
           months: [],
         },
       },
@@ -1430,6 +1501,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ready: [{ row: "nested-agent-destinations" }],
     hides: {
       "session-archive-retention": "Server did not advertise session_archive_available.",
+      "session-archive-auto": "Server did not advertise session_archive_available.",
     },
     states: { "proactive-agent-workspace": ["prompt loaded", "settings loaded"] },
   },
@@ -1441,6 +1513,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ready: [{ row: "nested-agent-destinations" }],
     hides: {
       "session-archive-retention": "Server did not advertise session_archive_available.",
+      "session-archive-auto": "Server did not advertise session_archive_available.",
     },
     states: { "proactive-agent-workspace": ["load failed", "prompt loaded"] },
   },
@@ -1677,14 +1750,35 @@ const COLOR_SPECTRUM = "src/components/theme/ColorSpectrum.tsx › ColorSpectrum
  * Those controls by section, tag and accessible name, each mapped to its baseline key. The picker's
  * trigger is owned under the Settings page, so only the popover's controls can be unowned here.
  */
-const COLOR_PICKER_CONTROLS: Readonly<Record<string, string>> = Object.fromEntries(
-  ["Accent", "Background tint"].flatMap((label) => [
-    [`appearance › button › Randomize ${label.toLowerCase()}`, `${COLOR_PICKER} › button`],
-    [`appearance › div › ${label} saturation and brightness`, `${COLOR_SPECTRUM} › div`],
-    [`appearance › input › ${label} hue`, `${COLOR_SPECTRUM} › input`],
-    [`appearance › input › ${label} hex value`, `${COLOR_PICKER} › input`],
-  ]),
-);
+const ROUTING_EDITOR =
+  "src/pages/settings/sessionChoice/SessionChoiceSettings.tsx › SessionChoiceSettings";
+const POLICY_EDITOR =
+  "src/pages/settings/sessionChoice/ChoicePolicyEditor.tsx › ChoicePolicyEditor";
+const LIMIT_RULES = "src/pages/settings/sessionChoice/ChoiceLimitRules.tsx › ChoiceLimitRules";
+const BASELINE_CONTROLS: Readonly<Record<string, string>> = {
+  "general › button › Compact progress":
+    "src/pages/SettingsPage.tsx › CompactProgressIndicatorControl › Switch",
+  "routing › select › Spending": `${ROUTING_EDITOR} › select`,
+  "routing › select › Host": `${ROUTING_EDITOR} › select`,
+  "routing › button › Recommended": `${POLICY_EDITOR} › Button`,
+  "routing › button › Simple": `${POLICY_EDITOR} › Button`,
+  "routing › button › + Work type": `${POLICY_EDITOR} › Button`,
+  "routing › button › + New preset": `${POLICY_EDITOR} › Button`,
+  "routing › summary › Limits": `${LIMIT_RULES} › summary`,
+  "routing › button › Add rule": `${LIMIT_RULES} › Button`,
+  "routing › summary › Legacy pool limits and current readings": `${ROUTING_EDITOR} › summary`,
+  "routing › select › Add legacy pool limit": `${ROUTING_EDITOR} › select`,
+  "routing › button › Save session routing": `${ROUTING_EDITOR} › Button`,
+  "routing › button › Clear": `${ROUTING_EDITOR} › Button`,
+  ...Object.fromEntries(
+    ["Accent", "Background tint"].flatMap((label) => [
+      [`appearance › button › Randomize ${label.toLowerCase()}`, `${COLOR_PICKER} › button`],
+      [`appearance › div › ${label} saturation and brightness`, `${COLOR_SPECTRUM} › div`],
+      [`appearance › input › ${label} hue`, `${COLOR_SPECTRUM} › input`],
+      [`appearance › input › ${label} hex value`, `${COLOR_PICKER} › input`],
+    ]),
+  ),
+};
 
 /**
  * Drops the unowned findings that the baseline accepts, as many as its count allows, from one
@@ -1699,7 +1793,7 @@ function withoutBaselineControls(
     const { element } = finding;
     if (finding.kind !== "unowned" || element === undefined) return true;
     const key = `${section} › ${element.tagName.toLowerCase()} › ${accessibleName(element)}`;
-    const baseline = COLOR_PICKER_CONTROLS[key];
+    const baseline = BASELINE_CONTROLS[key];
     if (baseline === undefined) return true;
     const count = (used.get(baseline) ?? 0) + 1;
     used.set(baseline, count);
@@ -2045,6 +2139,7 @@ const LEFT_OUT_SECTIONS: Partial<Record<SettingsSectionId, string>> = {
   updates: "Its rows need the desktop shell's update bridge.",
   "cold-archive": "Dedicated cold-archive browser reached from Admin settings.",
   system: "Its usage-telemetry setting has no catalog row yet.",
+  "admin-view": ADMIN_VIEW_NOT_LOADED,
   "api-keys": "Its key list has no catalog rows yet.",
   instructions: "The startup prompts page has no catalog rows yet.",
   "model-providers": "The model providers split view has no catalog rows yet.",
@@ -2133,12 +2228,25 @@ const LEFT_OUT_ENTRIES: Readonly<Record<string, string>> = {
 };
 
 describe("every Settings section, rendered by the real page", () => {
-  it("answers to the catalog in audited sections outside Agents", async () => {
+  it("answers to the catalog in audited sections outside Agents and Shortcuts", async () => {
     const own = { ...ALL_AUDITS, problems: [] as string[] };
     await auditScenarios(
       SCENARIOS.filter(
-        (scenario) => scenario.section !== "harnesses" && scenario.section !== "custom-agents",
+        (scenario) =>
+          scenario.section !== "harnesses" &&
+          scenario.section !== "custom-agents" &&
+          scenario.section !== "shortcuts",
       ),
+      own,
+    );
+    ALL_AUDITS.problems.push(...own.problems);
+    expect(own.problems).toEqual([]);
+  }, 300_000);
+
+  it("answers to the catalog on the Shortcuts page", async () => {
+    const own = { ...ALL_AUDITS, problems: [] as string[] };
+    await auditScenarios(
+      SCENARIOS.filter((scenario) => scenario.section === "shortcuts"),
       own,
     );
     ALL_AUDITS.problems.push(...own.problems);
@@ -2250,7 +2358,7 @@ describe("every Settings section, rendered by the real page", () => {
     ]);
     vi.stubGlobal("fetch", routes.fetch);
     const entry = OPEN_SUBAGENTS_IN_PANEL_ENTRY;
-    renderSettingsPage(`/settings/general#${entry.id}`);
+    renderSettingsPage(`/settings/${entry.section}#${entry.id}`);
     const toggle = await screen.findByRole("switch", { name: entry.label });
     expect(toggle).toHaveAttribute("data-settings-control", `${entry.id}:`);
     const row = toggle.closest(rowSelector(entry.id));
@@ -2268,7 +2376,7 @@ describe("every Settings section, rendered by the real page", () => {
     ]);
     vi.stubGlobal("fetch", routes.fetch);
     const entry = QUOTA_RECOVERY_ENTRY;
-    renderSettingsPage(`/settings/general#${entry.id}`);
+    renderSettingsPage(`/settings/${entry.section}#${entry.id}`);
     const toggle = await screen.findByRole("switch", { name: entry.parts.report });
     expect(toggle).toHaveAttribute("data-settings-control", `${entry.id}:report`);
     const row = toggle.closest(rowSelector(entry.id));

@@ -20,10 +20,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
-    from omnigent.codex_approval_modes import CodexPermissionObservation
+    from omnigent.codex_approval_modes import CodexPermissionObservation, CodexPermissionPreset
     from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
     from omnigent.harnesses.codex_native.app_server import CodexNativeAppServer
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
+    from omnigent.inner.terminal import TerminalInstance
 
 import httpx
 import psutil
@@ -67,6 +68,11 @@ if TYPE_CHECKING:
     pass
 
 _logger = logging.getLogger("omnigent.runner.app")
+
+_CODEX_APPROVAL_BUSY_DETAIL = (
+    "Codex is working on a turn. Change the approval mode after "
+    "it finishes, or stop the turn first."
+)
 
 
 # After a stale-pane recreate the TUI reboots with ``--resume``. Poll until
@@ -1151,6 +1157,21 @@ def build_native_controls(
         conv_id: str,
         mode: str,
     ) -> Response:
+        # A turn started between popup selection and confirmation can inherit
+        # the old workspace sandbox and the new "never" policy. Codex then
+        # refuses MCP calls even though the thread reports Full Access.
+        return await _run_idle_control(
+            conv_id,
+            "codex_native_approval_mode_session_gone",
+            "codex_native_approval_mode_busy",
+            lambda: _switch_codex_native_approval_mode(conv_id, mode),
+            busy_detail=_CODEX_APPROVAL_BUSY_DETAIL,
+        )
+
+    async def _switch_codex_native_approval_mode(
+        conv_id: str,
+        mode: str,
+    ) -> Response:
         # Codex switches approval stance through its own /permissions popup, not
         # thread/settings/update (that RPC drives model/effort but no-ops for
         # approval). So drive the popup by keystroke into the codex tmux pane —
@@ -1186,10 +1207,7 @@ def build_native_controls(
                 status_code=409,
                 content={
                     "error": "codex_native_approval_mode_busy",
-                    "detail": (
-                        "Codex is working on a turn. Change the approval mode after "
-                        "it finishes, or stop the turn first."
-                    ),
+                    "detail": _CODEX_APPROVAL_BUSY_DETAIL,
                 },
             )
         previous_mode = await _current_codex_native_approval_mode(conv_id)
@@ -1201,6 +1219,29 @@ def build_native_controls(
                     "detail": "Current mode could not be read; retry the switch.",
                 },
             )
+        # Cancelling a request cannot retract keystrokes in a worker thread.
+        # Keep the input gate until confirmation and any helper revocation finish.
+        switch = asyncio.create_task(
+            _apply_codex_permission_preset(conv_id, instance, state, preset, previous_mode)
+        )
+        try:
+            return await asyncio.shield(switch)
+        except asyncio.CancelledError:
+            # Tunnel teardown can cancel the same dispatch again.
+            while not switch.done():
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await asyncio.shield(switch)
+            if not switch.cancelled():
+                switch.exception()
+            raise
+
+    async def _apply_codex_permission_preset(
+        conv_id: str,
+        instance: TerminalInstance,
+        state: CodexNativeBridgeState | None,
+        preset: CodexPermissionPreset,
+        previous_mode: str | None,
+    ) -> Response:
         try:
             offered = await asyncio.to_thread(
                 _inject_codex_permission_mode,
@@ -3352,13 +3393,15 @@ def build_native_controls(
         _background_tasks.add(task)
         task.add_done_callback(_background_tasks.discard)
 
-    async def _run_idle_clear(
+    async def _run_idle_control(
         conv_id: str,
         gone_error: str,
         busy_error: str,
         on_idle: Callable[[], Coroutine[Any, Any, Response]],
+        *,
+        busy_detail: str = "A turn is running; stop it before /clear.",
     ) -> Response:
-        """Serialize a clear control through the session ingest gate when idle."""
+        """Keep new input behind the control until it finishes on the idle session."""
         _seq = _ingest_next_seq.get(conv_id, 0)
         _ingest_next_seq[conv_id] = _seq + 1
         _cond = _ingest_cond.setdefault(conv_id, asyncio.Condition())
@@ -3387,14 +3430,15 @@ def build_native_controls(
                     status_code=409,
                     content={
                         "error": busy_error,
-                        "detail": "A turn is running; stop it before /clear.",
+                        "detail": busy_detail,
                     },
                 )
             return await on_idle()
         finally:
             async with _cond:
-                _ingest_now_serving[conv_id] = _seq + 1
-                _cond.notify_all()
+                if _ingest_cond.get(conv_id) is _cond:
+                    _ingest_now_serving[conv_id] = _seq + 1
+                    _cond.notify_all()
 
     async def _handle_claude_sdk_clear(conv_id: str) -> Response:
         """Drop a claude-sdk session's live client and history before ``/clear``.
@@ -3411,7 +3455,7 @@ def build_native_controls(
             await _release_session_harness(conv_id)
             return Response(status_code=200)
 
-        return await _run_idle_clear(
+        return await _run_idle_control(
             conv_id,
             "claude_sdk_clear_session_gone",
             "claude_sdk_clear_busy",
@@ -3602,6 +3646,6 @@ def build_native_controls(
         handle_qwen_native_compact=_handle_qwen_native_compact,
         is_sdk_compact_body=_is_sdk_compact_body,
         opencode_native_model_options=_opencode_native_model_options,
-        run_idle_clear=_run_idle_clear,
+        run_idle_clear=_run_idle_control,
         teardown_session_terminals=_teardown_session_terminals,
     )

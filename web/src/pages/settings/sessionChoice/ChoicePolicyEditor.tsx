@@ -1,7 +1,6 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { XIcon } from "lucide-react";
-import { HelpTip } from "@/components/HelpTip";
 import { linkPaused } from "./choiceLimitEdits";
 import { applyPolicyDrop } from "./choicePolicyDrop";
 import { Button } from "@/components/ui/button";
@@ -61,8 +60,6 @@ export function ChoicePolicyEditor({
   const work = document.workTypes.find((w) => w.id === selected) ?? document.workTypes[0];
   const [workLabel, setWorkLabel] = useState<{ id: string; value: string } | null>(null);
   const [presetId, setPresetId] = useState<string | null>(null);
-  const presetEditor = useRef<HTMLDivElement>(null);
-  const [abilityPreset, setAbilityPreset] = useState<string | null>(null);
   const [editRow, setEditRow] = useState<{ tier: number; row: number } | null>(null);
   const [copyHost, setCopyHost] = useState("");
   const [copyWork, setCopyWork] = useState("");
@@ -76,7 +73,6 @@ export function ChoicePolicyEditor({
   const [lastAdded, setLastAdded] = useState<{ preset: string; tier: number } | null>(null);
   const [rowIds] = useState(() => new WeakMap<ChoiceRow, string>());
   const [containerIds] = useState(() => new WeakMap<object, string>());
-  const [addAbilityLevel] = useState<string[]>([]);
   function containerId(container: object) {
     if (!containerIds.has(container))
       containerIds.set(container, `container:${crypto.randomUUID()}`);
@@ -103,10 +99,6 @@ export function ChoicePolicyEditor({
           const previousId = rowIds.get(previous[rowIndex]);
           if (!rowIds.has(row) && previousId) rowIds.set(row, previousId);
         });
-    });
-    next.abilityOrder.forEach((level, index) => {
-      const previous = document.abilityOrder[index];
-      if (previous && !containerIds.has(level)) containerIds.set(level, containerId(previous));
     });
     setError(null);
     setMessage(null);
@@ -152,8 +144,6 @@ export function ChoicePolicyEditor({
         focus = id;
       }
       setLastAdded({ preset: from.preset, tier: to.tier });
-    } else if (from.kind === "preset" && (to.kind === "ability" || to.kind === "ability-level")) {
-      focus = `ability:${from.preset}`;
     }
     return { focus, message: `${intent.message}. Not saved yet.` };
   }
@@ -193,12 +183,7 @@ export function ChoicePolicyEditor({
           ))}
         </div>
       )}
-      <ChoiceDragContext
-        scope={`${host}:${work?.id}`}
-        reset={document}
-        abilityOrder={document.abilityOrder}
-        onDrop={dropped}
-      >
+      <ChoiceDragContext scope={`${host}:${work?.id}`} reset={document} onDrop={dropped}>
         <div className="grid min-w-0 gap-3 md:grid-cols-[172px_minmax(0,1fr)]">
           <div className="min-w-0 space-y-2">
             <p className="text-sm font-medium">Work types</p>
@@ -268,17 +253,28 @@ export function ChoicePolicyEditor({
                     className="h-auto w-full rounded-none! bg-transparent p-0"
                   />
                 ) : (
-                  <select
-                    className={CHOICE_SELECT}
-                    value={document.defaultWorkType ?? document.workTypes[0].id}
-                    onChange={(e) => change({ ...document, defaultWorkType: e.target.value })}
+                  <OverflowTooltip
+                    text={
+                      document.workTypes.find((w) => w.id === document.defaultWorkType)?.label ??
+                      document.workTypes[0].label
+                    }
                   >
-                    {document.workTypes.map((w) => (
-                      <option key={w.id} value={w.id}>
-                        {w.label}
-                      </option>
-                    ))}
-                  </select>
+                    <span className="flex min-w-0">
+                      {/* Keep the native picker click from closing the touch tooltip. */}
+                      <select
+                        className={CHOICE_SELECT}
+                        value={document.defaultWorkType ?? document.workTypes[0].id}
+                        onClick={(event) => event.stopPropagation()}
+                        onChange={(e) => change({ ...document, defaultWorkType: e.target.value })}
+                      >
+                        {document.workTypes.map((w) => (
+                          <option key={w.id} value={w.id}>
+                            {w.label}
+                          </option>
+                        ))}
+                      </select>
+                    </span>
+                  </OverflowTooltip>
                 )}
               </label>
             )}
@@ -287,7 +283,7 @@ export function ChoicePolicyEditor({
             {work && (
               <>
                 <div className="flex flex-wrap items-end gap-2">
-                  <label className="flex min-w-32 flex-1 flex-col gap-1 text-xs">
+                  <label className="flex min-w-48 flex-1 flex-col gap-1 text-xs">
                     Name
                     <Input
                       className="h-8"
@@ -375,18 +371,30 @@ export function ChoicePolicyEditor({
                       className="h-auto w-44 rounded-none! bg-transparent p-0"
                     />
                   ) : (
-                    <select
-                      aria-label="Copy from host"
-                      className={CHOICE_SELECT}
-                      value={copyHost || host}
-                      onChange={(e) => setCopyHost(e.target.value)}
+                    <OverflowTooltip
+                      text={
+                        hosts.find((h) => h.host_id === (copyHost || host))?.name ??
+                        hosts[0]?.name ??
+                        ""
+                      }
                     >
-                      {hosts.map((h) => (
-                        <option key={h.host_id} value={h.host_id}>
-                          {h.name}
-                        </option>
-                      ))}
-                    </select>
+                      <span className="flex min-w-0">
+                        {/* Keep the native picker click from closing the touch tooltip. */}
+                        <select
+                          aria-label="Copy from host"
+                          className={CHOICE_SELECT}
+                          value={copyHost || host}
+                          onClick={(event) => event.stopPropagation()}
+                          onChange={(e) => setCopyHost(e.target.value)}
+                        >
+                          {hosts.map((h) => (
+                            <option key={h.host_id} value={h.host_id}>
+                              {h.name}
+                            </option>
+                          ))}
+                        </select>
+                      </span>
+                    </OverflowTooltip>
                   )}
                   {document.workTypes.length > COMBOBOX_OPTION_THRESHOLD ? (
                     <Combobox
@@ -404,19 +412,30 @@ export function ChoicePolicyEditor({
                       className="h-auto w-44 rounded-none! bg-transparent p-0"
                     />
                   ) : (
-                    <select
-                      aria-label="Copy from work type"
-                      className={CHOICE_SELECT}
-                      value={copyWork || work.id}
-                      onChange={(e) => setCopyWork(e.target.value)}
+                    <OverflowTooltip
+                      text={
+                        document.workTypes.find((w) => w.id === (copyWork || work.id))?.label ??
+                        "All work types"
+                      }
                     >
-                      <option value="*">All work types</option>
-                      {document.workTypes.map((w) => (
-                        <option key={w.id} value={w.id}>
-                          {w.label}
-                        </option>
-                      ))}
-                    </select>
+                      <span className="flex min-w-0">
+                        {/* Keep the native picker click from closing the touch tooltip. */}
+                        <select
+                          aria-label="Copy from work type"
+                          className={CHOICE_SELECT}
+                          value={copyWork || work.id}
+                          onClick={(event) => event.stopPropagation()}
+                          onChange={(e) => setCopyWork(e.target.value)}
+                        >
+                          <option value="*">All work types</option>
+                          {document.workTypes.map((w) => (
+                            <option key={w.id} value={w.id}>
+                              {w.label}
+                            </option>
+                          ))}
+                        </select>
+                      </span>
+                    </OverflowTooltip>
                   )}
                   <span>to here</span>
                   <Button
@@ -762,22 +781,7 @@ export function ChoicePolicyEditor({
             </div>
           </SortableContext>
           {preset && (
-            <div
-              ref={presetEditor}
-              className="max-w-xl space-y-2 rounded-lg border border-border p-3"
-            >
-              {abilityPreset === preset.id && (
-                <p className="text-xs text-muted-foreground" role="note">
-                  This shared preset is used in{" "}
-                  {Object.values(document.hosts)
-                    .flatMap((types) => Object.values(types).flat(2))
-                    .filter((row) => row.preset === preset.id).length +
-                    document.abilityOrder.flat().filter((id) => id === preset.id).length -
-                    1}{" "}
-                  other places. Edits affect the shared preset. Use Apply below to update its
-                  unadjusted tier rows; adjusted rows keep their own links.
-                </p>
-              )}
+            <div className="max-w-xl space-y-2 rounded-lg border border-border p-3">
               <div className="flex items-end gap-2">
                 <label className="flex min-w-0 flex-1 flex-col gap-1 text-xs">
                   Preset name
@@ -834,94 +838,6 @@ export function ChoicePolicyEditor({
             </div>
           )}
         </div>
-        <details className="border-t border-border pt-3">
-          <summary className="cursor-pointer text-sm font-medium">
-            Ability order · Delegation ceiling
-          </summary>
-          <div className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
-            {document.abilityOrder.some((level) => level.length)
-              ? "Higher ability has a lower level number"
-              : "No delegation ceiling configured"}
-            <HelpTip label="About Ability order">
-              <p>
-                Lower numbers mean higher ability. A caller can delegate to the same or a lower
-                ability level.
-              </p>
-              <p className="mt-2">
-                For example, Codex at Level 2 cannot delegate to Claude at Level 1.
-              </p>
-              <p className="mt-2">
-                If either side has no level mapping, this condition does not block it. Tier order,
-                weights and availability checks still apply.
-              </p>
-              <p className="mt-2">
-                Each entry names a preset. Its Agent and Model links share that preset's ability
-                level. Entries in one level have equal ability; their order is not a preference.
-              </p>
-            </HelpTip>
-          </div>
-          <div className="mt-2 flex flex-wrap items-start gap-2">
-            {[...document.abilityOrder, addAbilityLevel].map((level, index) => (
-              <ChoiceDropZone
-                key={containerId(level)}
-                id={containerId(level)}
-                data={{ kind: "ability-level", level: index }}
-                label={`Ability level ${index + 1}`}
-                className="min-h-20 w-52 space-y-1"
-              >
-                <p className="text-xs font-medium">
-                  Level {index + 1}
-                  {index === document.abilityOrder.length ? " · add" : ""}
-                </p>
-                <p className="text-xs text-muted-foreground">
-                  {index === document.abilityOrder.length
-                    ? "Drop a preset here to add a lower ability level."
-                    : `Callers at Level ${index + 1} can delegate to this level or a higher-numbered level.`}
-                </p>
-                <SortableContext items={level.map((p) => `ability:${p}`)}>
-                  {level.map((p) => (
-                    <ChoiceDraggable
-                      key={p}
-                      id={`ability:${p}`}
-                      data={{ kind: "ability", level: index, preset: p }}
-                      label={`${p} ability`}
-                    >
-                      <button
-                        type="button"
-                        className="min-w-0 flex-1 break-words text-left text-sm"
-                        aria-label={`Edit ${document.presets.find((item) => item.id === p)?.name ?? p} preset from ability order`}
-                        onClick={() => {
-                          setPresetId(p);
-                          setAbilityPreset(p);
-                          requestAnimationFrame(() => {
-                            presetEditor.current?.scrollIntoView?.({ block: "nearest" });
-                            presetEditor.current?.querySelector<HTMLInputElement>("input")?.focus();
-                          });
-                        }}
-                      >
-                        {document.presets.find((item) => item.id === p)?.name ?? p}
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`Remove ${p} from ability order`}
-                        onClick={() =>
-                          change({
-                            ...document,
-                            abilityOrder: document.abilityOrder.map((ids) =>
-                              ids.filter((id) => id !== p),
-                            ),
-                          })
-                        }
-                      >
-                        <XIcon className="size-3.5" />
-                      </button>
-                    </ChoiceDraggable>
-                  ))}
-                </SortableContext>
-              </ChoiceDropZone>
-            ))}
-          </div>
-        </details>
       </ChoiceDragContext>
       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
         <span>About {choiceTokenEstimate(document)} tokens at each session start</span>

@@ -7296,6 +7296,11 @@ def _publish_child_status_to_parent(session_id: str, status: str | None) -> None
             harness=harness,
             cold_after_s=cold_after_for_session(conv),
         )
+        from omnigent.server.child_display import ChildDisplay
+
+        items = items_by_child.get(conv.id, [])
+        latest = items[0] if items else None
+        summary.display_activity = ChildDisplay().project(conv, summary, latest)
         event = SessionChildSessionUpdatedEvent(
             type="session.child_session.updated",
             conversation_id=parent_id,

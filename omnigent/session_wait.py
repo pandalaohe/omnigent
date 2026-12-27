@@ -37,6 +37,9 @@ from omnigent.server.json_labels import decode_json_labels, encode_json_labels
 
 WAIT_LABEL_PREFIX: str = f"{CHECKIN_LABEL_PREFIX}wait."
 WAIT_SPEC_KEY: str = f"{CHECKIN_LABEL_PREFIX}wait.spec"
+# The optional display join stays private and out of the executable spec, so
+# existing probe workers can still read and clear the same wait.
+WAIT_TEST_KEY: str = f"{WAIT_SPEC_KEY}.test"
 WAIT_META_KEY: str = f"{CHECKIN_LABEL_PREFIX}wait.meta"
 WAIT_STATE_KEY: str = f"{CHECKIN_LABEL_PREFIX}wait.state"
 
@@ -635,6 +638,24 @@ WaitSpec = Annotated[
 ]
 
 _WAIT_SPEC_ADAPTER: TypeAdapter[WaitSpec] = TypeAdapter(WaitSpec)
+
+
+def validate_test_run(value: object) -> tuple[str, str]:
+    """Accept exact, bounded reporter keys without normalizing either id."""
+    if not isinstance(value, dict) or set(value) != {"environment", "id"}:
+        raise ValueError("test_run requires environment and id")
+    for key, limit in (("environment", 64), ("id", 128)):
+        part = value[key]
+        if (
+            not isinstance(part, str)
+            or not part.strip()
+            or not part.isprintable()
+            or len(part) > limit
+            or "\\" in part
+            or '"' in part
+        ):
+            raise ValueError(f"Invalid test_run {key}")
+    return value["environment"], value["id"]
 
 
 def parse_wait_spec(data: Any) -> WaitSpec:

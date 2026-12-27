@@ -1117,7 +1117,10 @@ async def test_restore_detached_self_fallback_and_generation_scoped_advice_cance
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Restoring awaiting_self card restarts timer; stale cancel skips replacement task."""
+    from dataclasses import replace
+
     from omnigent.server import approval_advice, child_approvals
+    from omnigent.server.standing_approval import StandingApprovalService
     from omnigent.stores.conversation_store import DetachedCard
 
     pending_elicitations.reset_for_tests()
@@ -1156,9 +1159,122 @@ async def test_restore_detached_self_fallback_and_generation_scoped_advice_cance
         expires_at=now + 60,
     )
     store.add_detached_card(card)
+    mother = store.create_conversation(
+        conversation_id=uuid.uuid4().hex,
+        title="Parent",
+        host_id=None,
+        workspace="/opt/work/project",
+    )
+    StandingApprovalService(store).change(
+        mother, "grant", ["answer-child-approvals"], source="test"
+    )
+    child = store.create_conversation(
+        conversation_id=uuid.uuid4().hex, title="Child", parent_conversation_id=mother.id
+    )
+    stale_advice = {"source": "mother", "status": "loading", "c4_redacted": True}
+    parent_params = {
+        **card.params,
+        "approval_advice": stale_advice,
+        "policy_name": "claude_native_permission",
+        "command": "echo ok",
+        "approval_class": {"code": "C4", "key": "secrets"},
+        "approval_mother_first": True,
+        "approval_policy_degree": "advise",
+        "approval_advice_source": "session_explanation",
+    }
+    parent_eid = "elicit_restore_parent"
+    ticket = await child_approvals.prepare_offer(child.id, parent_eid, parent_params, store)
+    assert ticket is not None
+    triage = parent_params["triage"]
+    assert triage == {
+        "state": "unanswered",
+        "mode": "note_only",
+        "offer_id": ticket.offer_id,
+        "root_session_id": mother.id,
+    }
+    restored_card = replace(
+        card,
+        elicitation_id=parent_eid,
+        session_id=child.id,
+        params=parent_params,
+        payload={
+            **card.payload,
+            "approval_class": "C4",
+            "triage": triage,
+            "approval_advice": stale_advice,
+        },
+    )
+    store.add_detached_card(restored_card)
+    ready_child = store.create_conversation(
+        conversation_id=uuid.uuid4().hex, title="Ready child", parent_conversation_id=mother.id
+    )
+    ready_advice = {"source": "mother", "status": "ready", "explanation": "Reviewed"}
+    ready_card = replace(
+        restored_card,
+        elicitation_id="elicit_restore_ready",
+        session_id=ready_child.id,
+        payload={**restored_card.payload, "approval_advice": ready_advice},
+    )
+    store.add_detached_card(ready_card)
+    model_child = store.create_conversation(
+        conversation_id=uuid.uuid4().hex, title="Model child", parent_conversation_id=mother.id
+    )
+    model_loading_advice = {"source": "model", "status": "loading", "c4_redacted": False}
+    model_loading_card = replace(
+        restored_card,
+        elicitation_id="elicit_restore_model_loading",
+        session_id=model_child.id,
+        payload={**restored_card.payload, "approval_advice": model_loading_advice},
+    )
+    store.add_detached_card(model_loading_card)
+
+    parked_advice: dict[str, Any] = {}
+    orig_start = hooks_routes.start_detached_elicitation
+
+    def _record_start(
+        session_id: str, params: ElicitationRequestParams, *args: Any, **kwargs: Any
+    ) -> Any:
+        eid = kwargs.get("elicitation_id")
+        if isinstance(eid, str):
+            parked_advice[eid] = params.approval_advice
+        return orig_start(session_id, params, *args, **kwargs)
+
+    monkeypatch.setattr(hooks_routes, "start_detached_elicitation", _record_start)
 
     try:
         await hooks_routes.restore_detached_cards(store, runner_router=None)
+        assert parked_advice[restored_card.elicitation_id] == {
+            **stale_advice,
+            "status": "unavailable",
+        }
+        assert parked_advice[ready_card.elicitation_id] == ready_advice
+        assert parked_advice[model_loading_card.elicitation_id] == model_loading_advice
+        restored = pending_elicitations.lookup(
+            restored_card.elicitation_id, conversation_id=child.id
+        )
+        assert restored is not None
+        assert restored[1]["params"]["triage"] == triage
+        assert restored[1]["params"]["approval_advice"] == {
+            **stale_advice,
+            "status": "unavailable",
+        }
+        stored_parent = next(
+            c
+            for c in store.list_detached_cards()
+            if c.elicitation_id == restored_card.elicitation_id
+        )
+        assert stored_parent.payload["approval_advice"] == stale_advice
+        assert (child.id, restored_card.elicitation_id) not in child_approvals._active_offer_ids
+        ready = pending_elicitations.lookup(
+            ready_card.elicitation_id, conversation_id=ready_child.id
+        )
+        assert ready is not None
+        assert ready[1]["params"]["approval_advice"] == ready_advice
+        model_restored = pending_elicitations.lookup(
+            model_loading_card.elicitation_id, conversation_id=model_child.id
+        )
+        assert model_restored is not None
+        assert model_restored[1]["params"]["approval_advice"]["source"] == "model"
         deadline = time.monotonic() + budget(8.0)
         while time.monotonic() < deadline:
             live = pending_elicitations.lookup(card.elicitation_id, conversation_id=conv.id)

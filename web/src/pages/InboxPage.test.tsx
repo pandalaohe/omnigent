@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
+const ui = vi.hoisted(() => ({ language: "en" as "en" | "zh-CN" }));
+vi.mock("@/lib/uiLanguage", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  get uiLanguage() {
+    return ui.language;
+  },
+}));
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 // Tests for the Inbox page (`/inbox`) — the cross-session list of pending
 // approval prompts and unseen file comments.
@@ -117,6 +124,9 @@ vi.mock("@/components/blocks/ApprovalCard", async (importActual) => {
       props.codexCommand ||
       props.permissionDirectories ||
       props.triage ||
+      props.approvalBlind ||
+      props.approvalAdvice ||
+      props.approvalClass ||
       props.askUserQuestion ? (
         <actual.ApprovalCard {...props} />
       ) : (
@@ -352,6 +362,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  ui.language = "en";
   resetReadStateForTests();
   resetLocalElicitationResolutionsForTests();
   localStorage.clear();
@@ -456,6 +467,146 @@ describe("InboxPage approval items", () => {
     expect(screen.getByRole("button", { name: "Approve" })).toBeVisible();
   });
 
+  it("shows off, unavailable, and explanation-only advice in Inbox in EN and zh-CN", async () => {
+    const row = conversation({ id: "child-adv", title: "Advice worker" });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.getSession).mockResolvedValueOnce({
+      pendingElicitations: [
+        rawElicitation("adv-off", "Check off?", {
+          approval_class: { code: "C2", key: "destructive" },
+          approval_advice: { source: "off", status: "off" },
+        }),
+      ],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    const view = renderPage();
+    expect(await screen.findByText("Advice is off for this card.")).toBeVisible();
+    view.unmount();
+
+    ui.language = "zh-CN";
+    vi.mocked(sessionsApi.getSession).mockResolvedValueOnce({
+      pendingElicitations: [
+        rawElicitation("adv-unavail", "Check unavailable?", {
+          approval_class: { code: "C4", key: "secrets" },
+          approval_advice: { source: "model", status: "unavailable", reason: "offline" },
+        }),
+      ],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    const viewZh = renderPage();
+    expect(await screen.findByTestId("approval-card-advice")).toHaveTextContent(
+      "暂无建议: offline",
+    );
+    viewZh.unmount();
+
+    vi.mocked(sessionsApi.getSession).mockResolvedValueOnce({
+      pendingElicitations: [
+        rawElicitation("adv-expl", "Check explanation only?", {
+          approval_class: { code: "C3", key: "external" },
+          approval_advice: {
+            source: "self",
+            status: "fallback",
+            explanation: "仅作说明",
+          },
+        }),
+      ],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    renderPage();
+    const box = await screen.findByTestId("approval-card-advice");
+    expect(box).toHaveTextContent("仅有说明，未建议通过或拒绝");
+    expect(box).toHaveTextContent("仅作说明");
+  });
+
+  it("polls Inbox approvals while advice or note_only handoff is in flight and stops once settled or expired", async () => {
+    vi.useFakeTimers();
+    const row = conversation({ id: "sess_adv_poll", title: "Polling worker" });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    let phase = 0;
+    vi.mocked(sessionsApi.getSession).mockImplementation(async () => {
+      phase += 1;
+      if (phase === 1) {
+        return {
+          pendingElicitations: [
+            rawElicitation("eli_adv_poll", "Run check?", {
+              approval_class: { code: "C1", key: "routine" },
+              approval_advice: { source: "self", status: "awaiting_self" },
+            }),
+          ],
+        } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>;
+      }
+      return {
+        pendingElicitations: [
+          rawElicitation("eli_adv_poll", "Run check?", {
+            approval_class: { code: "C1", key: "routine" },
+            approval_advice: {
+              source: "self",
+              status: "ready",
+              recommendation: "approve",
+              explanation: "Verified isolated run.",
+            },
+          }),
+        ],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>;
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 30_000, refetchOnWindowFocus: false } },
+    });
+    const flush = () =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+    const poll = () =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(1001);
+      });
+    try {
+      await act(async () => {
+        renderPage(queryClient);
+      });
+      await flush();
+      expect(screen.getByTestId("approval-card-advice")).toHaveTextContent(
+        "Waiting for the session's explanation…",
+      );
+      await poll();
+      expect(screen.getAllByTestId("inbox-item")).toHaveLength(1);
+      expect(screen.getByTestId("approval-card-advice")).toHaveTextContent(
+        "Verified isolated run.",
+      );
+      expect(sessionsApi.getSession).toHaveBeenCalledTimes(2);
+      await poll();
+      await poll();
+      expect(sessionsApi.getSession).toHaveBeenCalledTimes(2);
+
+      // Expired mother/loading stops polling immediately.
+      cleanup();
+      queryClient.clear();
+      vi.mocked(sessionsApi.getSession).mockClear();
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [
+          rawElicitation("eli_adv_exp", "Expired loading?", {
+            approval_expiry: { expires_at: Math.floor(Date.now() / 1000) - 30 },
+            approval_advice: { source: "mother", status: "loading" },
+            triage: {
+              offer_id: "offer-exp",
+              root_session_id: "parent",
+              mode: "note_only",
+              state: "unanswered",
+            },
+          }),
+        ],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      await act(async () => {
+        renderPage(queryClient);
+      });
+      await flush();
+      await poll();
+      await poll();
+      expect(sessionsApi.getSession).toHaveBeenCalledTimes(1);
+    } finally {
+      cleanup();
+      queryClient.clear();
+      vi.useRealTimers();
+    }
+  });
+
   it("caps long expanded AG ACP C4 blind requests in Inbox while hiding collapsed rows until opened", async () => {
     const longBody = Array.from(
       { length: 22 },
@@ -503,7 +654,8 @@ describe("InboxPage approval items", () => {
     expect(firstBody).toHaveAttribute("data-card-body-capped", "true");
     expect(within(firstBody).getByTestId("card-body-scroller")).toHaveClass("max-h-[10lh]");
     expect(screen.getByTestId("approval-card-blind-banner")).toBeVisible();
-    expect(screen.getByText("Parent recommends: approve")).toBeVisible();
+    expect(screen.queryByText("Parent recommends: approve")).toBeNull();
+    expect(screen.queryByText("Synthetic forwarded note")).toBeNull();
     expect(firstBody.contains(screen.getByRole("button", { name: "Approve" }))).toBe(false);
 
     const items = screen.getAllByTestId("inbox-item");

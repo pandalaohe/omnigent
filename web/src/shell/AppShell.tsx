@@ -786,7 +786,8 @@ function AppShellImpl() {
   const mobileViewport = useIsMobileViewport();
   const previousSettingsMobileRef = useRef(mobileViewport);
   const sidebarOpenBeforeSettingsRef = useRef<boolean | null>(null);
-  const settingsLanding = location.pathname.replace(/\/$/, "") === rebasePath("/settings");
+  const settingsLanding =
+    location.pathname.replace(/\/$/, "") === rebasePath("/settings") && location.hash === "";
   useEffect(() => {
     const enteringMobile = mobileViewport && !previousSettingsMobileRef.current;
     previousSettingsMobileRef.current = mobileViewport;
@@ -830,7 +831,9 @@ function AppShellImpl() {
   const railControlsWidth = useRailControlsWidth(conversationId);
   const sideBySideSidebar = useIsSideBySideSidebarViewport();
   const atSettingsRoot =
-    inSettings && location.pathname.replace(/\/$/, "") === rebasePath("/settings");
+    inSettings &&
+    location.pathname.replace(/\/$/, "") === rebasePath("/settings") &&
+    location.hash === "";
   const lastMobileViewportRef = useRef(mobileViewport);
   const lastSidebarOpenRef = useRef(sidebarOpenPreference);
   const sidebarOpenBeforeNarrowRef = useRef(false);

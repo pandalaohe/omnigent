@@ -52,6 +52,11 @@ from omnigent.sdk_peer_delivery import (
     sdk_attempt_reason,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, RESERVED_USER_LOCAL
+from omnigent.server.child_reply_wait import (
+    REPLY_WAIT_SECONDS_HEADER,
+    note_reply_wait_poll,
+    parse_reply_wait_seconds,
+)
 from omnigent.server.child_session_recovery import is_parent_owned_subagent
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.routes._auth_helpers import (
@@ -2255,6 +2260,21 @@ def register_peer_routes(
         if sender is not None and _runner_authorized_for_sender(
             request, sender, runner_tunnel_tokens
         ):
+            remaining = parse_reply_wait_seconds(request.headers.get(REPLY_WAIT_SECONDS_HEADER))
+            if remaining is not None and sender.parent_conversation_id:
+                try:
+                    note_reply_wait_poll(
+                        record,
+                        sender,
+                        remaining,
+                        first_poll=request.headers.get("X-Omnigent-Reply-Wait-Start") == "1",
+                    )
+                except Exception:
+                    _logger.warning(
+                        "Peer reply-wait display update failed",
+                        exc_info=True,
+                        extra={"session_id": sender.id, "peer_id": peer_id},
+                    )
             return _record_to_dict(record)
         user_id = _get_user_id(request, auth_provider)
         if permission_store is None:

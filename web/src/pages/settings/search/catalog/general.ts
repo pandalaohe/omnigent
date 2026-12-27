@@ -25,7 +25,7 @@ export const ALWAYS_STEER_ENTRY = settingsEntry({
 
 export const PROMPT_SNIPPETS_ENTRY = settingsEntry({
   id: "prompt-snippets",
-  section: "general",
+  section: "snippets",
   label: "Saved prompts",
   description:
     "Save reusable prompts with short abbreviations and direct keyboard shortcuts for the chat composer.",
@@ -81,7 +81,7 @@ export const SEND_VIEWING_MARKER_ENTRY = settingsEntry({
 
 export const BACKGROUND_SESSION_TITLES_ENTRY = settingsEntry({
   id: "background-session-titles",
-  section: "general",
+  section: "sessions",
   label: "Automatically name new sessions",
   description: "Name sessions after the first message. Turn off to keep default names.",
   keywords: ["sessions", "titles", "rename", "auto name"],
@@ -89,7 +89,7 @@ export const BACKGROUND_SESSION_TITLES_ENTRY = settingsEntry({
 
 export const SESSION_TITLE_INSTRUCTIONS_ENTRY = settingsEntry({
   id: "session-title-instructions",
-  section: "general",
+  section: "sessions",
   available: (availability) => availability.sessionTitleInstructions,
   label: "Title instructions",
   description:
@@ -117,7 +117,7 @@ export const SESSION_TITLE_INSTRUCTIONS_ENTRY = settingsEntry({
 
 export const OPEN_SUBAGENTS_IN_PANEL_ENTRY = settingsEntry({
   id: "open-subagents-in-panel",
-  section: "general",
+  section: "sessions",
   label: "Open sub-agents in the Workspace panel",
   description: "Open sub-agent chats beside the main chat. On phones, they still open full screen.",
   keywords: ["sessions", "sub-agents", "subagents", "workspace", "panel", "side by side"],
@@ -126,7 +126,7 @@ export const OPEN_SUBAGENTS_IN_PANEL_ENTRY = settingsEntry({
 
 export const QUOTA_RECOVERY_ENTRY = settingsEntry({
   id: "quota-recovery",
-  section: "general",
+  section: "sessions",
   label: "Quota recovery",
   description:
     "Choose whether child sessions wait for a confirmed quota reset or report stops to the parent.",
@@ -145,7 +145,7 @@ export const QUOTA_RECOVERY_ENTRY = settingsEntry({
 
 export const OPEN_AT_LATEST_ENTRY = settingsEntry({
   id: "open-session-at-latest",
-  section: "general",
+  section: "sessions",
   label: "Open at latest",
   description: "Scroll to the newest content when you open a session.",
   parts: { toggle: "Scroll to the bottom when opening a session" },
@@ -153,7 +153,7 @@ export const OPEN_AT_LATEST_ENTRY = settingsEntry({
 
 export const ADVANCE_AFTER_SEND_ENTRY = settingsEntry({
   id: "advance-after-send",
-  section: "general",
+  section: "sessions",
   label: "Move to next session after sending",
   description:
     "After sending a message, open the next session waiting for your answer or with unread replies, using the same order and skip rules as Poll sessions. Stays put when nothing needs you.",
@@ -196,7 +196,7 @@ const TIMEOUT_LOCKED_CHOICES = ["Deny on expiry", "Keep waiting (up to 24 h)"] a
 
 export const APPROVAL_TIMEOUT_ENTRY = settingsEntry({
   id: "approval-timeout",
-  section: "general",
+  section: "approvals",
   label: "Approval policy",
   description:
     "Set approval expiry, agent advice sources, mother-first delegation, and per-class rules.",
@@ -303,9 +303,42 @@ export const APPROVAL_TIMEOUT_ENTRY = settingsEntry({
   focus: "minutes",
 });
 
+const CARD_FOLD_LABELS = {
+  question: interfaceText("cardFoldQuestion"),
+  questionLines: interfaceText("cardFoldQuestionLines"),
+  approval: interfaceText("cardFoldApproval"),
+  approvalLines: interfaceText("cardFoldApprovalLines"),
+};
+
+export const CARD_FOLD_ENTRY = settingsEntry({
+  id: "question-cards",
+  section: APPROVAL_TIMEOUT_ENTRY.section,
+  label: interfaceText("cardFoldTitle"),
+  description: interfaceText("cardFoldDescription"),
+  keywords: [
+    "question cards",
+    "approval",
+    "collapse",
+    "fold",
+    "lines",
+    "问答卡",
+    "授权卡",
+    "折叠",
+    "保留行数",
+  ],
+  parts: CARD_FOLD_LABELS,
+  partLabels: CARD_FOLD_LABELS,
+  presence: {
+    questionLines: { states: ["questions folded"] },
+    approvalLines: { states: ["approvals folded"] },
+  },
+  reachedBy: { questionLines: "question", approvalLines: "approval" },
+  focus: "question",
+});
+
 export const STANDING_APPROVAL_DEFAULTS_ENTRY = settingsEntry({
   id: "standing-approval-defaults",
-  section: "general",
+  section: "approvals",
   label: "Standing approval",
   description: "Pre-approve standing actions for new parent sessions and their children.",
   keywords: ["standing approval", "child approvals", "install", "merge", "release"],
@@ -372,7 +405,7 @@ export const SOUND_ALERTS_ENTRY = settingsEntry({
 
 export const FILE_LINK_ACCESS_ENTRY = settingsEntry({
   id: "file-link-access",
-  section: "general",
+  section: "access",
   label: "External access",
   description: "Choose who can open shared file links and whether visitors can comment.",
   parts: {
@@ -398,9 +431,9 @@ const PARENT_SESSIONS_LABEL = autoRotationText("parentSessionsTitle");
 
 export const GENERAL_JUMP_LINKS_ENTRY = settingsEntry({
   id: "general-section-links",
-  section: "general",
-  label: "General",
-  description: "Jump to a group of General settings.",
+  section: "sessions",
+  label: "Session settings",
+  description: "Jump to a group of session settings.",
   regions: {
     sections: {
       rowActions: { jump: { dataName: true } },
@@ -410,7 +443,7 @@ export const GENERAL_JUMP_LINKS_ENTRY = settingsEntry({
 
 export const PARENT_SESSIONS_ENTRY = settingsEntry({
   id: "parent-sessions",
-  section: "general",
+  section: "sessions",
   label: PARENT_SESSIONS_LABEL,
   description: "Configure parent sessions and their rotation.",
   parts: { open: PARENT_SESSIONS_LABEL },
@@ -418,7 +451,7 @@ export const PARENT_SESSIONS_ENTRY = settingsEntry({
 
 export const CHILD_SESSIONS_ENTRY = settingsEntry({
   id: "child-sessions",
-  section: "general",
+  section: "sessions",
   label: "Child sessions",
   description: "Choose how child sessions open, recover after a quota reset, and check in.",
   parts: { open: "Child sessions" },
@@ -426,7 +459,7 @@ export const CHILD_SESSIONS_ENTRY = settingsEntry({
 
 export const KEEP_WARM_ENTRY = settingsEntry({
   id: "keep-warm",
-  section: "general",
+  section: "sessions",
   label: "Keep-warm",
   description: "Choose which agents and hosts keep sessions warm.",
   parts: { open: "Keep-warm" },
@@ -434,7 +467,7 @@ export const KEEP_WARM_ENTRY = settingsEntry({
 
 export const CONTEXT_LIMITS_ENTRY = settingsEntry({
   id: "context-usage",
-  section: "general",
+  section: "sessions",
   label: "Context limits",
   description: "Set context limits and how context use is displayed.",
   parts: { open: "Context limits", refreshModelCatalog: "Refresh models" },
@@ -452,7 +485,7 @@ export const HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY = settingsEntry({
 
 export const TERMINAL_CLIPBOARD_ENTRY = settingsEntry({
   id: "terminal-clipboard",
-  section: "general",
+  section: "devices",
   label: "Copying from terminals",
   description:
     "Control copying from all sessions and terminals on this server, in this browser or app. Allowing it lets terminal programs silently replace your clipboard with unwanted text or commands.",
@@ -464,7 +497,7 @@ export const TERMINAL_CLIPBOARD_ENTRY = settingsEntry({
 export const OPEN_IN_DESKTOP_APP_ENTRY = settingsEntry({
   id: "open-in-desktop-app",
   available: (availability) => availability.desktopAppHandoff,
-  section: "general",
+  section: "devices",
   label: "Open conversations in the desktop app",
   description:
     "When a conversation link opens in this browser and the Omnigent desktop app is running, open it there. Your browser may ask once to let this site reach apps on this device.",
@@ -474,7 +507,7 @@ export const OPEN_IN_DESKTOP_APP_ENTRY = settingsEntry({
 export const ADMIN_VIEW_ENTRY = settingsEntry({
   id: "admin-view",
   available: (availability) => availability.adminView,
-  section: "general",
+  section: "admin-view",
   label: "Admin view",
   description: "Turn off to use your normal session access.",
   keywords: ["admin", "administrator", "access", "permissions", "view"],
@@ -491,7 +524,7 @@ export const PROJECT_KANBAN_BOARD_ENTRY = settingsEntry({
 
 export const BROWSER_AGENT_TOOLS_ENTRY = settingsEntry({
   id: "browser-agent-tools",
-  section: "general",
+  section: "access",
   available: (availability) => availability.inAppBrowser,
   label: "Advanced browser tools for agents",
   description:
@@ -501,7 +534,7 @@ export const BROWSER_AGENT_TOOLS_ENTRY = settingsEntry({
 
 export const TRUSTED_REMOTE_HOSTS_ENTRY = settingsEntry({
   id: "trusted-remote-hosts",
-  section: "general",
+  section: "access",
   available: (availability) => availability.inAppBrowser,
   label: "Trusted remote hosts for localhost previews",
   description:
@@ -518,7 +551,7 @@ export const TRUSTED_REMOTE_HOSTS_ENTRY = settingsEntry({
 
 export const PROACTIVE_AGENT_ENTRY = settingsEntry({
   id: "proactive-agent",
-  section: "general",
+  section: "sessions",
   available: (availability) => availability.proactiveAgent,
   label: PROACTIVE_AGENT_DISPLAY_NAME,
   description:
@@ -592,7 +625,7 @@ export const FLOATING_COMPOSER_SHORTCUT_ENTRY = settingsEntry({
 export const WIDEN_WINDOW_FOR_RIGHT_SIDEBAR_ENTRY = settingsEntry({
   id: "widen-window-for-right-sidebar",
   available: (availability) => availability.widenWindowForRightSidebar,
-  section: "general",
+  section: "devices",
   label: "Fit the window to the right panel",
   description:
     "Grows within the screen for wide content and shrinks back. Maximized and full-screen windows keep their size.",
@@ -629,7 +662,7 @@ const EDITING_LIMIT_SCOPE = { states: ["editing a limit scope"] } as const;
 
 export const SESSION_CHOICE_ENTRY = settingsEntry({
   id: "session-choice",
-  section: "general",
+  section: "routing",
   label: "Session routing",
   description: "Choose agents, permission tiers and running limits for the sessions agents open.",
   keywords: ["session choice"],
@@ -677,7 +710,7 @@ export const SESSION_CHOICE_ENTRY = settingsEntry({
 
 export const AUTO_REVIEWER_ENTRY = settingsEntry({
   id: "auto-reviewer",
-  section: "general",
+  section: "approvals",
   label: "Auto reviewer",
   description:
     "Configure the auto-permission reviewer for Pi's Auto mode and Antigravity's Omni auto (provider, model, fallback, reasoning effort, and review rules).",
@@ -887,6 +920,7 @@ export const GENERAL_SETTINGS = [
   SESSION_CHOICE_ENTRY,
   OPEN_AT_LATEST_ENTRY,
   ADVANCE_AFTER_SEND_ENTRY,
+  CARD_FOLD_ENTRY,
   APPROVAL_TIMEOUT_ENTRY,
   STANDING_APPROVAL_DEFAULTS_ENTRY,
   SOUND_ALERTS_ENTRY,

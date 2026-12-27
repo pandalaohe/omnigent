@@ -146,7 +146,12 @@ import {
   type SseStreamResult,
 } from "@/lib/sse";
 import { clearSseLog, pushSseEvent } from "@/lib/sseEventLog";
-import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
+import {
+  childSessionsQueryKey,
+  isOlderActivity,
+  parseChildDisplayActivity,
+  type ChildSessionInfo,
+} from "@/hooks/useChildSessions";
 import { applyJournalEntry } from "@/hooks/useSessionJournal";
 import { isFirstPlan } from "@/lib/sessionJournal";
 import { showTasksTabBesideChat } from "@/store/sessionTasksActions";
@@ -243,11 +248,14 @@ import { fetchHarnessCatalog, isAcpHarness, type HarnessCatalog } from "@/lib/ag
 import { claudePermissionModeFromSession } from "@/lib/claudePermissionMode";
 import {
   codexApprovalModeFromSession,
+  codexPermissionObservationFromSession,
+  codexPermissionReadback,
   decodeCodexPermissionObservation,
   encodeCodexPermissionObservation,
   CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
   CODEX_PERMISSION_OBSERVATION_LABEL_KEY,
   type CodexPermissionCachedReport,
+  type CodexPermissionObservation,
 } from "@/lib/codexApprovalMode";
 import { sdkPermissionModeFromSession } from "@/lib/sdkPermissionModes";
 import { codexPlanModeFromSession, isCodexNativeSession } from "@/lib/codexPlanMode";
@@ -1850,6 +1858,11 @@ conversationRegistry.subscribeDisposed((id) => {
   streamEventRevisions.delete(id);
   streamTurnEdgeRevisions.delete(id);
   clearStreamModelDisplay(id);
+  sessionMetadataReads.delete(id);
+  pendingModelOptionsHydration.delete(id);
+  if (!codexPermissionInvalidations.has(id)) {
+    clearCodexPermissionReport(id);
+  }
 });
 conversationRegistry.subscribeDisposed(clearArtifactOpenRequest);
 
@@ -1873,11 +1886,83 @@ const nativePreviewTombstonesByController = new WeakMap<AbortController, Set<str
  */
 export function releaseConversation(id: string): void {
   clearArtifactOpenRequest(id);
+  codexPermissionInvalidations.delete(id);
   conversationRegistry.release(id);
-  const reports = Object.fromEntries(
-    Object.entries(useChatStore.getState().codexPermissionReadbacks).filter(([key]) => key !== id),
+  clearCodexPermissionReport(id);
+}
+
+// Invalidated Codex readback watermarks outlive receipt/tombstone cache replacements
+// and LRU registry eviction; only permanent releaseConversation/initChatStore clears them.
+const MAX_CODEX_PERMISSION_INVALIDATIONS = 256;
+
+let sessionMetadataReadCount = 0;
+const sessionMetadataReads = new Map<string, number>();
+function nextSessionMetadataRead(id: string): number {
+  sessionMetadataReadCount += 1;
+  sessionMetadataReads.set(id, sessionMetadataReadCount);
+  return sessionMetadataReadCount;
+}
+function isCurrentSessionMetadataRead(
+  id: string,
+  readGeneration: number,
+  entryBefore: ConversationEntry | undefined,
+): boolean {
+  return (
+    sessionMetadataReads.get(id) === readGeneration &&
+    (entryBefore === undefined || conversationRegistry.peek(id) === entryBefore)
   );
-  useChatStore.setState({ codexPermissionReadbacks: reports });
+}
+const pendingModelOptionsHydration = new Set<string>();
+function isSameSessionBinding(
+  before: (Session & { provider?: string | null }) | undefined,
+  after: Session & { provider?: string | null },
+): boolean {
+  if (before === undefined) return true;
+  return (
+    (before.agentId ?? null) === (after.agentId ?? null) &&
+    (before.hostId ?? null) === (after.hostId ?? null) &&
+    (before.effectiveHostId ?? null) === (after.effectiveHostId ?? null) &&
+    (before.provider ?? null) === (after.provider ?? null) &&
+    (before.runnerId ?? null) === (after.runnerId ?? null) &&
+    (before.harness ?? null) === (after.harness ?? null)
+  );
+}
+
+interface CodexInvalidationWatermark {
+  runnerId: string | null;
+  receivedAt: bigint | null;
+  encodedAtWatermark: Set<string>;
+  nullTimestampEncoded: Set<string>;
+}
+const codexPermissionInvalidations = new Map<string, CodexInvalidationWatermark>();
+
+function setCodexPermissionWatermark(id: string, watermark: CodexInvalidationWatermark): void {
+  codexPermissionInvalidations.delete(id);
+  codexPermissionInvalidations.set(id, watermark);
+  if (codexPermissionInvalidations.size <= MAX_CODEX_PERMISSION_INVALIDATIONS) return;
+  let victim: string | undefined;
+  for (const key of codexPermissionInvalidations.keys()) {
+    if (key === id) continue;
+    if (conversationRegistry.peek(key) === undefined) {
+      victim = key;
+      break;
+    }
+    if (victim === undefined) victim = key;
+  }
+  if (victim !== undefined) {
+    codexPermissionInvalidations.delete(victim);
+    if (conversationRegistry.peek(victim) === undefined) {
+      clearCodexPermissionReport(victim);
+    }
+  }
+}
+
+function clearCodexPermissionReport(id: string): void {
+  const reports = useChatStore.getState().codexPermissionReadbacks;
+  if (Object.hasOwn(reports, id)) {
+    const nextReports = Object.fromEntries(Object.entries(reports).filter(([key]) => key !== id));
+    useChatStore.setState({ codexPermissionReadbacks: nextReports });
+  }
 }
 
 // Catalogs that resolved while their bind snapshot was still hydrating.
@@ -2567,6 +2652,10 @@ export function initChatStore(client: QueryClient): void {
   // Drop every live conversation: their streams must not outlive the app (or,
   // in tests, leak into the next case).
   conversationRegistry.clear();
+  codexPermissionInvalidations.clear();
+  sessionMetadataReads.clear();
+  pendingModelOptionsHydration.clear();
+  useChatStore.setState({ codexPermissionReadbacks: {} });
   // Drop this tab's held stream slots; disposed pumps release their own locks,
   // and a boot/reset starts from an empty set.
   heldStreamSlots.clear();
@@ -5588,15 +5677,35 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const entryBefore = conversationRegistry.peek(conversationId);
     const reportBefore = get().codexPermissionReadbacks[conversationId];
     const sessionBefore = queryClient?.getQueryData<Session>(["session", conversationId]);
-    const contextBefore = JSON.stringify([
-      sessionBefore?.runnerId,
-      sessionBefore?.harness,
-      sessionBefore?.agentId,
-      sessionBefore?.labels?.["omnigent.wrapper"],
-      sessionBefore?.labels?.[CODEX_PERMISSION_OBSERVATION_LABEL_KEY],
-      origin?.sessionHarness,
-      origin?.boundAgentId,
-    ]);
+    const encodedBefore =
+      reportBefore?.encoded ??
+      sessionBefore?.labels?.[CODEX_PERMISSION_OBSERVATION_LABEL_KEY] ??
+      "";
+    const permissionContext = (
+      session: (Session & { provider?: string | null }) | undefined,
+      state:
+        | {
+            sessionHarness?: string | null;
+            boundAgentId?: string | null;
+            sessionHostId?: string | null;
+          }
+        | null
+        | undefined,
+    ) =>
+      JSON.stringify([
+        session?.runnerId ?? null,
+        session?.hostId ?? null,
+        session?.effectiveHostId ?? null,
+        session?.provider ?? null,
+        session?.harness ?? null,
+        session?.agentId ?? null,
+        session?.labels?.["omnigent.wrapper"] ?? null,
+        session?.labels?.[CODEX_PERMISSION_OBSERVATION_LABEL_KEY] ?? null,
+        state?.sessionHarness ?? null,
+        state?.boundAgentId ?? null,
+        state?.sessionHostId ?? null,
+      ]);
+    const contextBefore = permissionContext(sessionBefore, origin);
     if (!native) patchSet({ codexApprovalMode: mode });
     try {
       const session = await updateSession(conversationId, { codexApprovalMode: mode });
@@ -5605,23 +5714,49 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         const currentSession = queryClient?.getQueryData<Session>(["session", conversationId]);
         if (
           !currentState ||
+          (independentMetadataReadsInFlight.get(conversationId) ?? 0) > 0 ||
           conversationRegistry.peek(conversationId) !== entryBefore ||
           get().codexPermissionReadbacks[conversationId] !== reportBefore ||
-          contextBefore !==
-            JSON.stringify([
-              currentSession?.runnerId,
-              currentSession?.harness,
-              currentSession?.agentId,
-              currentSession?.labels?.["omnigent.wrapper"],
-              currentSession?.labels?.[CODEX_PERMISSION_OBSERVATION_LABEL_KEY],
-              currentState.sessionHarness,
-              currentState.boundAgentId,
-            ])
+          contextBefore !== permissionContext(currentSession, currentState)
         )
           return;
+        const nextEncoded = session.labels?.[CODEX_PERMISSION_OBSERVATION_LABEL_KEY] ?? "";
+        const nextObservation = decodeCodexPermissionObservation(nextEncoded);
+        const currentObs =
+          reportBefore !== undefined
+            ? reportBefore.observation
+            : decodeCodexPermissionObservation(
+                currentSession?.labels?.[CODEX_PERMISSION_OBSERVATION_LABEL_KEY],
+              );
+        const watermark = codexPermissionInvalidations.get(conversationId);
+        const boundRunnerId =
+          session.runnerId !== undefined ? session.runnerId : currentSession?.runnerId;
+        if (
+          nextObservation !== null &&
+          shouldIgnoreCodexPermissionObservation(
+            nextEncoded,
+            nextObservation,
+            boundRunnerId,
+            reportBefore,
+            currentObs,
+            watermark,
+          )
+        ) {
+          if (reportBefore === undefined) {
+            cacheCodexPermissionReport(conversationId, nextEncoded, true);
+          }
+          return;
+        }
+        advanceCodexPermissionWatermark(
+          conversationId,
+          nextEncoded,
+          nextObservation,
+          boundRunnerId ?? null,
+        );
         cacheCodexPermissionReport(
           conversationId,
-          session.labels?.[CODEX_PERMISSION_OBSERVATION_LABEL_KEY] ?? "",
+          nextEncoded,
+          reportBefore?.encoded === nextEncoded && reportBefore.stale,
         );
         queryClient?.setQueryData(["session", conversationId], {
           ...(currentSession ?? session),
@@ -5629,8 +5764,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             ...(currentSession?.labels ?? session.labels),
             [CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY]:
               session.labels?.[CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY] ?? null,
-            [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]:
-              session.labels?.[CODEX_PERMISSION_OBSERVATION_LABEL_KEY] ?? "",
+            [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: nextEncoded,
           },
         });
         patchSet({
@@ -5645,7 +5779,26 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           "",
       });
     } catch (err) {
-      if (!native) patchSet({ codexApprovalMode: previous });
+      if (!native) {
+        patchSet({ codexApprovalMode: previous });
+      } else {
+        const reportAfter = get().codexPermissionReadbacks[conversationId];
+        const currentSession = queryClient?.getQueryData<Session>(["session", conversationId]);
+        const currentState = setterForState(conversationId);
+        if (
+          err instanceof ApiError &&
+          (err.status === 409 || err.code === "codex_helper_stop_pending") &&
+          conversationRegistry.peek(conversationId) === entryBefore &&
+          contextBefore === permissionContext(currentSession, currentState) &&
+          (reportAfter === reportBefore ||
+            (reportBefore === undefined &&
+              encodedBefore !== "" &&
+              reportAfter?.encoded === encodedBefore &&
+              !reportAfter.stale))
+        ) {
+          invalidateCodexPermissionReadback(conversationId, encodedBefore);
+        }
+      }
       throw err;
     }
   },
@@ -6220,13 +6373,163 @@ export function invalidateCodexPermissionReadback(
 ): void {
   const report = useChatStore.getState().codexPermissionReadbacks[conversationId];
   const session = queryClient?.getQueryData<Session>(["session", conversationId]);
-  cacheCodexPermissionReport(
-    conversationId,
+  const invalidatedEncoded =
     report?.encoded ??
-      fallbackEncoded ??
-      session?.labels?.[CODEX_PERMISSION_OBSERVATION_LABEL_KEY] ??
-      "",
-    true,
+    fallbackEncoded ??
+    session?.labels?.[CODEX_PERMISSION_OBSERVATION_LABEL_KEY] ??
+    "";
+  if (invalidatedEncoded !== "") {
+    const invalidated = decodeCodexPermissionObservation(invalidatedEncoded);
+    const runnerId = invalidated?.runner_id ?? null;
+    const receivedAt = invalidated?.received_at != null ? BigInt(invalidated.received_at) : null;
+    const prior = codexPermissionInvalidations.get(conversationId);
+    if (
+      prior === undefined ||
+      (prior.runnerId !== null && runnerId !== null && prior.runnerId !== runnerId)
+    ) {
+      setCodexPermissionWatermark(conversationId, {
+        runnerId,
+        receivedAt,
+        encodedAtWatermark: receivedAt !== null ? new Set([invalidatedEncoded]) : new Set(),
+        nullTimestampEncoded: receivedAt === null ? new Set([invalidatedEncoded]) : new Set(),
+      });
+    } else {
+      if (prior.runnerId === null && runnerId !== null) prior.runnerId = runnerId;
+      if (receivedAt === null) {
+        prior.nullTimestampEncoded.add(invalidatedEncoded);
+      } else if (prior.receivedAt === null || receivedAt > prior.receivedAt) {
+        prior.receivedAt = receivedAt;
+        prior.encodedAtWatermark = new Set([invalidatedEncoded]);
+      } else if (receivedAt === prior.receivedAt) {
+        prior.encodedAtWatermark.add(invalidatedEncoded);
+      }
+      setCodexPermissionWatermark(conversationId, prior);
+    }
+  }
+  cacheCodexPermissionReport(conversationId, invalidatedEncoded, true);
+}
+
+function shouldIgnoreCodexPermissionObservation(
+  encoded: string,
+  observation: CodexPermissionObservation,
+  boundRunnerId: string | null | undefined,
+  currentReport: CodexPermissionCachedReport | undefined,
+  currentObs: CodexPermissionObservation | null,
+  watermark: CodexInvalidationWatermark | undefined,
+): boolean {
+  const obsReceivedAt = observation.received_at != null ? BigInt(observation.received_at) : null;
+  if (
+    observation.runner_id !== null &&
+    (boundRunnerId === null ||
+      (boundRunnerId !== undefined && observation.runner_id !== boundRunnerId))
+  ) {
+    return true;
+  }
+  if (
+    currentObs !== null &&
+    (observation.runner_id === currentObs.runner_id ||
+      observation.runner_id === null ||
+      currentObs.runner_id === null) &&
+    obsReceivedAt !== null &&
+    currentObs.received_at !== null &&
+    obsReceivedAt < BigInt(currentObs.received_at)
+  ) {
+    return true;
+  }
+  if (
+    observation.source === "application-receipt" &&
+    currentObs !== null &&
+    currentObs.source === "native-settings" &&
+    currentReport?.stale !== true &&
+    (boundRunnerId == null || currentObs.runner_id === boundRunnerId) &&
+    (observation.runner_id === currentObs.runner_id ||
+      observation.runner_id === null ||
+      currentObs.runner_id === null) &&
+    obsReceivedAt !== null &&
+    currentObs.received_at !== null &&
+    obsReceivedAt === BigInt(currentObs.received_at) &&
+    observation.requested_mode !== null &&
+    observation.requested_mode === currentObs.mode
+  ) {
+    return true;
+  }
+  if (
+    watermark !== undefined &&
+    (watermark.encodedAtWatermark.has(encoded) ||
+      watermark.nullTimestampEncoded.has(encoded) ||
+      ((observation.runner_id === watermark.runnerId ||
+        observation.runner_id === null ||
+        watermark.runnerId === null) &&
+        obsReceivedAt !== null &&
+        watermark.receivedAt !== null &&
+        obsReceivedAt < watermark.receivedAt))
+  ) {
+    return true;
+  }
+  if (encoded !== "" && currentReport?.stale === true && currentReport.encoded === encoded) {
+    return true;
+  }
+  return false;
+}
+
+function advanceCodexPermissionWatermark(
+  conversationId: string,
+  encoded: string,
+  observation: CodexPermissionObservation | null,
+  boundRunnerId: string | null,
+): void {
+  const watermark = codexPermissionInvalidations.get(conversationId);
+  if (watermark === undefined || observation === null || observation.source !== "native-settings") {
+    return;
+  }
+  if (
+    boundRunnerId == null
+      ? observation.runner_id !== watermark.runnerId
+      : observation.runner_id !== boundRunnerId
+  ) {
+    return;
+  }
+  const obsReceivedAt = observation.received_at != null ? BigInt(observation.received_at) : null;
+  if (watermark.runnerId !== null && observation.runner_id !== watermark.runnerId) {
+    setCodexPermissionWatermark(conversationId, {
+      runnerId: observation.runner_id,
+      receivedAt: obsReceivedAt,
+      encodedAtWatermark: obsReceivedAt !== null ? new Set([encoded]) : new Set(),
+      nullTimestampEncoded: obsReceivedAt === null ? new Set([encoded]) : new Set(),
+    });
+    return;
+  }
+  if (watermark.runnerId === null && observation.runner_id !== null) {
+    watermark.runnerId = observation.runner_id;
+  }
+  if (obsReceivedAt === null) {
+    watermark.nullTimestampEncoded.add(encoded);
+  } else if (watermark.receivedAt === null || obsReceivedAt > watermark.receivedAt) {
+    watermark.receivedAt = obsReceivedAt;
+    watermark.encodedAtWatermark = new Set([encoded]);
+  } else if (obsReceivedAt === watermark.receivedAt) {
+    watermark.encodedAtWatermark.add(encoded);
+  }
+  setCodexPermissionWatermark(conversationId, watermark);
+}
+
+/** Live confirmed Codex preset for imperative switch/cycle checks, never the stale scalar. */
+export function liveCodexPermissionSelectedValue(
+  sessionId: string | null,
+  fallbackSession: Pick<Session, "id" | "runnerId" | "labels"> | null | undefined,
+  offline: boolean,
+): string {
+  if (!sessionId) return "";
+  const session =
+    queryClient?.getQueryData<Session>(["session", sessionId]) ??
+    (fallbackSession?.id === sessionId ? fallbackSession : null);
+  if (!session || session.id !== sessionId) return "";
+  const cached = useChatStore.getState().codexPermissionReadbacks[sessionId];
+  const observation =
+    cached !== undefined ? cached.observation : codexPermissionObservationFromSession(session);
+  return (
+    codexPermissionReadback(session, observation, { offline, stale: cached?.stale })
+      .selectedValue ?? ""
   );
 }
 
@@ -6235,7 +6538,10 @@ function cacheCodexPermissionReport(id: string, encoded: string, stale = false):
   if (reports[id]?.encoded === encoded && reports[id]?.stale === stale) return;
   const liveReports = Object.fromEntries(
     Object.entries(reports).filter(
-      ([key]) => key === id || conversationRegistry.peek(key) !== undefined,
+      ([key]) =>
+        key === id ||
+        conversationRegistry.peek(key) !== undefined ||
+        codexPermissionInvalidations.has(key),
     ),
   );
   useChatStore.setState({
@@ -6261,8 +6567,70 @@ function cacheSessionSnapshot(
         labels: { ...session.labels, [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: report.encoded },
       };
     } else {
+      const cached = queryClient?.getQueryData<Session>(["session", session.id]);
       const encoded = session.labels?.[CODEX_PERMISSION_OBSERVATION_LABEL_KEY] ?? "";
-      cacheCodexPermissionReport(session.id, encoded, report?.encoded === encoded && report.stale);
+      const observation = decodeCodexPermissionObservation(encoded);
+      const currentObs =
+        report !== undefined
+          ? report.observation
+          : decodeCodexPermissionObservation(
+              cached?.labels?.[CODEX_PERMISSION_OBSERVATION_LABEL_KEY],
+            );
+      const watermark = codexPermissionInvalidations.get(session.id);
+      const boundRunnerId = session.runnerId !== undefined ? session.runnerId : cached?.runnerId;
+      if (
+        observation !== null &&
+        shouldIgnoreCodexPermissionObservation(
+          encoded,
+          observation,
+          boundRunnerId,
+          report,
+          currentObs,
+          watermark,
+        )
+      ) {
+        if (report !== undefined) {
+          snapshot = {
+            ...session,
+            labels: {
+              ...session.labels,
+              [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: report.encoded,
+            },
+          };
+        } else {
+          const cachedEncoded = cached?.labels?.[CODEX_PERMISSION_OBSERVATION_LABEL_KEY] ?? "";
+          const cachedObs = decodeCodexPermissionObservation(cachedEncoded);
+          const keepCached =
+            cachedObs !== null &&
+            !shouldIgnoreCodexPermissionObservation(
+              cachedEncoded,
+              cachedObs,
+              boundRunnerId,
+              undefined,
+              null,
+              watermark,
+            );
+          if (keepCached) {
+            snapshot = {
+              ...session,
+              labels: {
+                ...session.labels,
+                [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: cachedEncoded,
+              },
+            };
+            cacheCodexPermissionReport(session.id, cachedEncoded, false);
+          } else {
+            cacheCodexPermissionReport(session.id, encoded, true);
+          }
+        }
+      } else {
+        advanceCodexPermissionWatermark(session.id, encoded, observation, boundRunnerId ?? null);
+        cacheCodexPermissionReport(
+          session.id,
+          encoded,
+          report?.encoded === encoded && report.stale,
+        );
+      }
     }
   }
   snapshot = preserveStreamModelDisplay(snapshot, modelDisplayBeforeFetch);
@@ -6736,13 +7104,15 @@ async function reconcilePendingElicitations(id: string): Promise<void> {
           (card): card is ElicitationBlock =>
             card.type === "elicitation" && card.elicitationId === b.elicitationId,
         );
-        if (
-          incoming &&
-          (b.triage || incoming.triage) &&
-          cardsBeforeFetch.get(b.elicitationId) === b
-        ) {
-          changed = true;
-          return { ...incoming, ctx: b.ctx };
+        if (incoming && !b.nativeDelivery && cardsBeforeFetch.get(b.elicitationId) === b) {
+          if (isChangedCodexRequest(b, incoming)) {
+            changed = true;
+            return { ...incoming, ctx: b.ctx, status: "pending" as const, response: null };
+          }
+          if (hasApprovalMetadataRefresh(b, incoming)) {
+            changed = true;
+            return mergePendingElicitationUpdate(b, incoming);
+          }
         }
       }
       if (
@@ -7024,6 +7394,8 @@ export function withoutFailedInputs(
  */
 async function refreshSessionBinding(id: string): Promise<void> {
   if (queryClient === null) return;
+  const entryBefore = conversationRegistry.peek(id);
+  const readGeneration = nextSessionMetadataRead(id);
   const stateBeforeFetch = setterForState(id);
   const launchBeforeFetch = mcpStartupBeforeSnapshot(id, stateBeforeFetch);
   const permissionBeforeFetch = useChatStore.getState().codexPermissionReadbacks[id];
@@ -7034,7 +7406,13 @@ async function refreshSessionBinding(id: string): Promise<void> {
   } catch {
     return;
   }
+  if (!isCurrentSessionMetadataRead(id, readGeneration, entryBefore)) {
+    return;
+  }
   cacheSessionSnapshot(session, permissionBeforeFetch, modelDisplayBeforeFetch);
+  if (pendingModelOptionsHydration.delete(id) && (session.codexModelOptions ?? []).length > 0) {
+    racedNativeModelOptions.set(id, session.codexModelOptions ?? []);
+  }
   void queryClient?.invalidateQueries({ queryKey: ["skills", id] });
   // Apply to the conversation this refresh was for, not whichever is on screen:
   // an agent switch in a backgrounded conversation must still re-derive its
@@ -8163,13 +8541,23 @@ function reconcileElicitationBlocks(
         candidate.type === "elicitation" && candidate.elicitationId === b.elicitationId,
     );
     if (
+      currentDelivery !== undefined &&
+      !b.nativeDelivery &&
+      preGapCards.get(b.elicitationId) === b &&
+      isChangedCodexRequest(b, currentDelivery)
+    ) {
+      // A reused id now carries a different Codex command request.
+      changed = true;
+      return { ...currentDelivery, ctx: b.ctx, status: "pending" as const, response: null };
+    }
+    if (
       b.status === "pending" &&
       currentDelivery &&
-      (b.triage || currentDelivery.triage) &&
+      hasApprovalMetadataRefresh(b, currentDelivery) &&
       preGapCards.get(b.elicitationId) === b
     ) {
       changed = true;
-      return { ...currentDelivery, ctx: b.ctx };
+      return mergePendingElicitationUpdate(b, currentDelivery);
     }
     if (b.nativeDelivery && preGapCards.get(b.elicitationId) !== b) return b;
     if (
@@ -8177,17 +8565,6 @@ function reconcileElicitationBlocks(
       !b.nativeDeliveryResolved &&
       (b.status === "pending" || b.response?.action === "auto_resolved")
     ) {
-      changed = true;
-      return { ...currentDelivery, ctx: b.ctx };
-    }
-    if (
-      currentDelivery !== undefined &&
-      !b.nativeDelivery &&
-      preGapCards.get(b.elicitationId) === b &&
-      currentDelivery.codexCommand?.requestFingerprint &&
-      currentDelivery.codexCommand.requestFingerprint !== b.codexCommand?.requestFingerprint
-    ) {
-      // A reused id now carries a different Codex command request.
       changed = true;
       return { ...currentDelivery, ctx: b.ctx };
     }
@@ -10045,6 +10422,105 @@ async function recheckAnsweredElicitation(
  * server re-publishes `response.elicitation_request` for its id; see
  * `isRevivableElicitation` for which cards qualify.
  */
+function hasApprovalMetadataRefresh(
+  existing: ElicitationBlock,
+  incoming: ElicitationBlock,
+): boolean {
+  if (
+    !existing.triage &&
+    !incoming.triage &&
+    !existing.approvalAdvice &&
+    !incoming.approvalAdvice &&
+    !existing.approvalClass &&
+    !incoming.approvalClass &&
+    !existing.approvalExpiry &&
+    !incoming.approvalExpiry &&
+    existing.approvalBlind === undefined &&
+    incoming.approvalBlind === undefined &&
+    !existing.reviewerReason &&
+    !incoming.reviewerReason
+  ) {
+    return false;
+  }
+  return (
+    JSON.stringify(existing.triage ?? null) !== JSON.stringify(incoming.triage ?? null) ||
+    JSON.stringify(existing.approvalAdvice ?? null) !==
+      JSON.stringify(incoming.approvalAdvice ?? null) ||
+    JSON.stringify(existing.approvalClass ?? null) !==
+      JSON.stringify(incoming.approvalClass ?? null) ||
+    JSON.stringify(existing.approvalExpiry ?? null) !==
+      JSON.stringify(incoming.approvalExpiry ?? null) ||
+    existing.approvalBlind !== incoming.approvalBlind ||
+    existing.reviewerReason !== incoming.reviewerReason
+  );
+}
+
+function isChangedCodexRequest(target: ElicitationBlock, incoming: ElicitationBlock): boolean {
+  return Boolean(
+    incoming.codexCommand?.requestFingerprint &&
+    incoming.codexCommand.requestFingerprint !== target.codexCommand?.requestFingerprint,
+  );
+}
+
+function mergePendingElicitationUpdate(
+  target: ElicitationBlock,
+  incoming: ElicitationBlock,
+): ElicitationBlock {
+  if (isChangedCodexRequest(target, incoming)) {
+    return {
+      ...incoming,
+      ctx: target.ctx,
+      status: "pending",
+      response: null,
+    };
+  }
+  const incomingBlind =
+    Boolean(incoming.approvalBlind) ||
+    incoming.approvalAdvice?.source === "blind" ||
+    incoming.approvalAdvice?.status === "blind";
+  return {
+    ...target,
+    ...incoming,
+    ctx: target.ctx,
+    message: incoming.message || target.message,
+    contentPreview: incoming.contentPreview || target.contentPreview,
+    phase: incoming.phase || target.phase,
+    policyName: incoming.policyName || target.policyName,
+    requestedSchema:
+      Object.keys(incoming.requestedSchema).length > 0
+        ? incoming.requestedSchema
+        : target.requestedSchema,
+    targetSessionId: incoming.targetSessionId ?? target.targetSessionId,
+    source: incoming.source ?? target.source,
+    reviewerReason: incomingBlind ? undefined : (incoming.reviewerReason ?? target.reviewerReason),
+    fileEdit: incoming.fileEdit ?? target.fileEdit,
+    codexCommand: incoming.codexCommand ?? target.codexCommand,
+    permissionDirectories: incoming.permissionDirectories ?? target.permissionDirectories,
+    terminalAccess: incoming.terminalAccess ?? target.terminalAccess,
+    askUserQuestion: incoming.askUserQuestion ?? target.askUserQuestion,
+    exitPlanMode: incoming.exitPlanMode ?? target.exitPlanMode,
+    allowAllEdits: incoming.allowAllEdits || target.allowAllEdits,
+    interruptible: incoming.interruptible || target.interruptible,
+    allowAutoMode: incoming.allowAutoMode || target.allowAutoMode,
+    rememberScope: incoming.rememberScope ?? target.rememberScope,
+    codexPersistModes: incoming.codexPersistModes?.length
+      ? incoming.codexPersistModes
+      : target.codexPersistModes,
+    agyPermission: incoming.agyPermission ?? target.agyPermission,
+    url: incoming.url ?? target.url,
+    asyncKind: incoming.asyncKind ?? target.asyncKind,
+    context: incoming.context ?? target.context,
+    approvalRef: incoming.approvalRef ?? target.approvalRef,
+    toolName: incoming.toolName ?? target.toolName,
+    cwd: incoming.cwd ?? target.cwd,
+    approvalClass: incoming.approvalClass ?? target.approvalClass,
+    approvalAdvice: incoming.approvalAdvice ?? target.approvalAdvice,
+    approvalExpiry: incoming.approvalExpiry ?? target.approvalExpiry,
+    approvalBlind: incoming.approvalBlind ?? target.approvalBlind,
+    triage: incomingBlind ? undefined : (incoming.triage ?? target.triage),
+  };
+}
+
 function revivePendingElicitationBlock(
   set: Setter,
   elicitationId: string,
@@ -10057,6 +10533,17 @@ function revivePendingElicitationBlock(
     if (idx === -1) return {};
     const target = s.blocks[idx] as ElicitationBlock;
     if (target.nativeDeliveryResolved) return {};
+    // A reused id carrying a different Codex command request replaces the card,
+    // including a pending card or one with an in-flight verdict for the old request.
+    if (isChangedCodexRequest(target, incoming)) {
+      const updated: ElicitationBlock = {
+        ...incoming,
+        ctx: target.ctx,
+        status: "pending",
+        response: null,
+      };
+      return { blocks: [...s.blocks.slice(0, idx), updated, ...s.blocks.slice(idx + 1)] };
+    }
     if (
       target.status === "pending" &&
       (target.triage ||
@@ -10066,35 +10553,12 @@ function revivePendingElicitationBlock(
         incoming.approvalExpiry ||
         incoming.approvalBlind !== undefined)
     ) {
-      const updated = {
-        ...target,
-        ...incoming,
-        ctx: target.ctx,
-        approvalClass: incoming.approvalClass ?? target.approvalClass,
-        approvalAdvice: incoming.approvalAdvice ?? target.approvalAdvice,
-        approvalExpiry: incoming.approvalExpiry ?? target.approvalExpiry,
-        approvalBlind: incoming.approvalBlind ?? target.approvalBlind,
-        triage: incoming.triage ?? target.triage,
-      };
+      const updated = mergePendingElicitationUpdate(target, incoming);
       return { blocks: [...s.blocks.slice(0, idx), updated, ...s.blocks.slice(idx + 1)] };
     }
     if (incoming.nativeDelivery) {
       if (target.status === "responded" && target.response?.action !== "auto_resolved") return {};
       const updated = { ...incoming, ctx: target.ctx };
-      return { blocks: [...s.blocks.slice(0, idx), updated, ...s.blocks.slice(idx + 1)] };
-    }
-    // A reused id carrying a different Codex command request replaces the card,
-    // including a pending card or one with an in-flight verdict for the old request.
-    const changedCodexRequest =
-      incoming.codexCommand?.requestFingerprint &&
-      incoming.codexCommand.requestFingerprint !== target.codexCommand?.requestFingerprint;
-    if (changedCodexRequest) {
-      const updated: ElicitationBlock = {
-        ...incoming,
-        ctx: target.ctx,
-        status: "pending",
-        response: null,
-      };
       return { blocks: [...s.blocks.slice(0, idx), updated, ...s.blocks.slice(idx + 1)] };
     }
     if (!isRevivableElicitation(target)) return {};
@@ -10380,29 +10844,28 @@ export async function pumpStreamEvents(
         );
         if (buffered !== -1) {
           const target = buffer[buffered];
-          if (
-            target.type === "elicitation" &&
-            target.status === "pending" &&
-            (block.nativeDelivery ||
-              block.triage ||
-              target.triage ||
-              block.approvalAdvice ||
-              block.approvalClass ||
-              block.approvalExpiry ||
-              block.approvalBlind !== undefined ||
-              block.codexCommand?.requestFingerprint ||
-              target.codexCommand?.requestFingerprint)
-          ) {
-            buffer[buffered] = {
-              ...target,
-              ...block,
-              ctx: target.ctx,
-              approvalClass: block.approvalClass ?? target.approvalClass,
-              approvalAdvice: block.approvalAdvice ?? target.approvalAdvice,
-              approvalExpiry: block.approvalExpiry ?? target.approvalExpiry,
-              approvalBlind: block.approvalBlind ?? target.approvalBlind,
-              triage: block.triage ?? target.triage,
-            };
+          if (target.type === "elicitation") {
+            if (isChangedCodexRequest(target, block)) {
+              buffer[buffered] = {
+                ...block,
+                ctx: target.ctx,
+                status: "pending",
+                response: null,
+              };
+            } else if (
+              target.status === "pending" &&
+              (block.nativeDelivery ||
+                block.triage ||
+                target.triage ||
+                block.approvalAdvice ||
+                block.approvalClass ||
+                block.approvalExpiry ||
+                block.approvalBlind !== undefined ||
+                block.codexCommand?.requestFingerprint ||
+                target.codexCommand?.requestFingerprint)
+            ) {
+              buffer[buffered] = mergePendingElicitationUpdate(target, block);
+            }
           }
           continue;
         }
@@ -12079,6 +12542,10 @@ async function refetchRunnerBackedSessionState(
   // re-bound on return — dropping the nudge here would leave its
   // model catalog empty for as long as the entry stays live.
   if (isConversationDisposed(conversationId)) return;
+  const entryBefore = conversationRegistry.peek(conversationId);
+  const readGeneration = nextSessionMetadataRead(conversationId);
+  const isStale = () => !isCurrentSessionMetadataRead(conversationId, readGeneration, entryBefore);
+  if (options.modelOptionsResolved === true) pendingModelOptionsHydration.add(conversationId);
   const stateBeforeFetch = setterForState(conversationId);
   const launchBeforeFetch = mcpStartupBeforeSnapshot(conversationId, stateBeforeFetch);
   const permissionBeforeFetch = useChatStore.getState().codexPermissionReadbacks[conversationId];
@@ -12089,35 +12556,70 @@ async function refetchRunnerBackedSessionState(
       session = await getIndependentSessionMetadata(conversationId, {
         refreshState: options.refreshState,
       });
+      if (isStale()) return;
+      cacheSessionSnapshot(session, permissionBeforeFetch, modelDisplayBeforeFetch);
     } else if (queryClient !== null) {
-      session = await queryClient.fetchQuery({
-        queryKey: ["session", conversationId],
-        queryFn: () => getSessionSlim(conversationId, { refreshState: options.refreshState }),
-        staleTime: 0,
-        retry: false,
-      });
+      const client = queryClient;
+      const ownFetch = { ran: false };
+      let fetchedSession: Session | undefined;
+      try {
+        fetchedSession = await client.fetchQuery({
+          queryKey: ["session", conversationId],
+          queryFn: async () => {
+            ownFetch.ran = true;
+            const fetched = await getSessionSlim(conversationId, {
+              refreshState: options.refreshState,
+            });
+            if (isStale()) {
+              const current = client.getQueryData<Session>(["session", conversationId]);
+              if (current !== undefined) return current;
+              throw new Error("Session binding changed while fetching metadata");
+            }
+            return fetched;
+          },
+          staleTime: 0,
+          retry: false,
+        });
+      } catch (err) {
+        if (ownFetch.ran || isStale()) throw err;
+      }
+      if (isStale()) return;
+      if (!ownFetch.ran || fetchedSession === undefined) {
+        session = await getSessionSlim(conversationId, { refreshState: options.refreshState });
+        if (isStale()) return;
+        cacheSessionSnapshot(session, permissionBeforeFetch, modelDisplayBeforeFetch);
+      } else {
+        session = fetchedSession;
+        const reportBeforeMerge = useChatStore.getState().codexPermissionReadbacks[conversationId];
+        cacheSessionSnapshot(session, permissionBeforeFetch, modelDisplayBeforeFetch);
+        if (
+          options.modelOptionsResolved === true &&
+          (session.codexModelOptions ?? []).length === 0
+        ) {
+          // The event can race the bind snapshot's in-flight query. Once that
+          // request settles, issue a second read instead of accepting its stale [].
+          // Advance our own snapshot without undoing an intervening native report.
+          const permissionBeforeRetry =
+            reportBeforeMerge === permissionBeforeFetch
+              ? useChatStore.getState().codexPermissionReadbacks[conversationId]
+              : permissionBeforeFetch;
+          const modelDisplayBeforeRetry = streamModelDisplayRevisions(conversationId);
+          session = await getSessionSlim(conversationId);
+          if (isStale()) return;
+          cacheSessionSnapshot(session, permissionBeforeRetry, modelDisplayBeforeRetry);
+        }
+      }
     } else {
       session = await getSessionSlim(conversationId, { refreshState: options.refreshState });
-    }
-    const reportBeforeMerge = useChatStore.getState().codexPermissionReadbacks[conversationId];
-    cacheSessionSnapshot(session, permissionBeforeFetch, modelDisplayBeforeFetch);
-    if (options.modelOptionsResolved === true && (session.codexModelOptions ?? []).length === 0) {
-      // The event can race the bind snapshot's in-flight query. Once that
-      // request settles, issue a second read instead of accepting its stale [].
-      // Advance our own snapshot without undoing an intervening native report.
-      const permissionBeforeRetry =
-        reportBeforeMerge === permissionBeforeFetch
-          ? useChatStore.getState().codexPermissionReadbacks[conversationId]
-          : permissionBeforeFetch;
-      const modelDisplayBeforeRetry = streamModelDisplayRevisions(conversationId);
-      session = await getSessionSlim(conversationId);
-      cacheSessionSnapshot(session, permissionBeforeRetry, modelDisplayBeforeRetry);
+      if (isStale()) return;
+      cacheSessionSnapshot(session, permissionBeforeFetch, modelDisplayBeforeFetch);
     }
   } catch {
     // The runner may have dropped again before the fetch landed. Keep
     // the existing state rather than wiping it on a transient error.
     return;
   }
+  if (isStale()) return;
   // The conversation may have been backgrounded (or evicted) while the request
   // was in flight. Runner-backed state is conversation-scoped, so apply it to
   // the conversation it was fetched for rather than dropping it — a background
@@ -12125,8 +12627,11 @@ async function refetchRunnerBackedSessionState(
   // returns. `setterForState` / `setterFor` no-op once it has been evicted.
   const currentState = setterForState(conversationId);
   if (currentState === null) return;
-  if (options.modelOptionsResolved === true && (session.codexModelOptions ?? []).length > 0) {
-    racedNativeModelOptions.set(conversationId, session.codexModelOptions ?? []);
+  if (options.modelOptionsResolved === true) {
+    pendingModelOptionsHydration.delete(conversationId);
+    if ((session.codexModelOptions ?? []).length > 0) {
+      racedNativeModelOptions.set(conversationId, session.codexModelOptions ?? []);
+    }
   }
   // A delayed catalog only hydrates this session's runner-backed state.
   const statePatch: Partial<ConversationState> =
@@ -12653,15 +13158,79 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         });
         // The host binding is now durable. Learning it readdresses a stream
         // opened before provisioning, without depending on a browser send.
-        const permissionBeforeFetch =
-          useChatStore.getState().codexPermissionReadbacks[event.conversationId];
-        const modelDisplayBeforeFetch = streamModelDisplayRevisions(event.conversationId);
-        void getSessionSlim(event.conversationId)
+        const id = event.conversationId;
+        const entryBefore = conversationRegistry.peek(id);
+        const cachedBefore = queryClient?.getQueryData<Session>(["session", id]);
+        const readGeneration = nextSessionMetadataRead(id);
+        const permissionBeforeFetch = useChatStore.getState().codexPermissionReadbacks[id];
+        const modelDisplayBeforeFetch = streamModelDisplayRevisions(id);
+        const recoverPendingModelOptions = (
+          permissionBeforeRecovery: CodexPermissionCachedReport | undefined,
+          modelDisplayBeforeRecovery: StreamModelDisplayRevisions,
+        ): void => {
+          void getSessionSlim(id)
+            .then((recovered) => {
+              if (
+                isConversationDisposed(id) ||
+                !isCurrentSessionMetadataRead(id, readGeneration, entryBefore)
+              ) {
+                return;
+              }
+              cacheSessionSnapshot(recovered, permissionBeforeRecovery, modelDisplayBeforeRecovery);
+              const recoveredOptions = recovered.codexModelOptions ?? [];
+              if (recoveredOptions.length > 0) {
+                racedNativeModelOptions.set(id, recoveredOptions);
+              }
+              setterFor(id)({
+                sessionHostId: recovered.hostId ?? null,
+                codexModelOptions: recoveredOptions,
+              });
+            })
+            .catch(() => {});
+        };
+        void getSessionSlim(id)
           .then((session) => {
+            if (!isCurrentSessionMetadataRead(id, readGeneration, entryBefore)) {
+              return;
+            }
+            const reportBeforeMerge = useChatStore.getState().codexPermissionReadbacks[id];
             cacheSessionSnapshot(session, permissionBeforeFetch, modelDisplayBeforeFetch);
-            applyToConversation({ sessionHostId: session.hostId ?? null });
+            const nextModelOptions = session.codexModelOptions ?? [];
+            const hydrateModelOptions = pendingModelOptionsHydration.delete(id);
+            if (hydrateModelOptions && nextModelOptions.length > 0) {
+              racedNativeModelOptions.set(id, nextModelOptions);
+            }
+            if (
+              hydrateModelOptions &&
+              nextModelOptions.length === 0 &&
+              !isConversationDisposed(id) &&
+              isSameSessionBinding(cachedBefore, session)
+            ) {
+              setterFor(id)({ sessionHostId: session.hostId ?? null });
+              const permissionBeforeRecovery =
+                reportBeforeMerge === permissionBeforeFetch
+                  ? useChatStore.getState().codexPermissionReadbacks[id]
+                  : permissionBeforeFetch;
+              recoverPendingModelOptions(permissionBeforeRecovery, streamModelDisplayRevisions(id));
+              return;
+            }
+            setterFor(id)({
+              sessionHostId: session.hostId ?? null,
+              ...(nextModelOptions.length > 0 || hydrateModelOptions
+                ? { codexModelOptions: nextModelOptions }
+                : {}),
+            });
           })
-          .catch(() => {});
+          .catch(() => {
+            if (
+              isConversationDisposed(id) ||
+              !isCurrentSessionMetadataRead(id, readGeneration, entryBefore) ||
+              !pendingModelOptionsHydration.delete(id)
+            ) {
+              return;
+            }
+            recoverPendingModelOptions(permissionBeforeFetch, modelDisplayBeforeFetch);
+          });
       }
       // The runner is connected only once the launch is ready.
       if (event.stage === "ready") refetchWorkspaceAfterLaunch(event.conversationId);
@@ -12922,10 +13491,37 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           event.permissionObservation?.mode === event.approvalMode
             ? event.permissionObservation
             : null;
-        cacheCodexPermissionReport(
+        const nextEncoded = observation ? encodeCodexPermissionObservation(observation) : "";
+        const currentReport =
+          useChatStore.getState().codexPermissionReadbacks[event.conversationId];
+        const currentObs =
+          currentReport !== undefined
+            ? currentReport.observation
+            : decodeCodexPermissionObservation(
+                cached?.labels?.[CODEX_PERMISSION_OBSERVATION_LABEL_KEY],
+              );
+        const watermark = codexPermissionInvalidations.get(event.conversationId);
+        const boundRunnerId = cached?.runnerId;
+        if (
+          observation !== null &&
+          shouldIgnoreCodexPermissionObservation(
+            nextEncoded,
+            observation,
+            boundRunnerId,
+            currentReport,
+            currentObs,
+            watermark,
+          )
+        ) {
+          return;
+        }
+        advanceCodexPermissionWatermark(
           event.conversationId,
-          observation ? encodeCodexPermissionObservation(observation) : "",
+          nextEncoded,
+          observation,
+          boundRunnerId ?? null,
         );
+        cacheCodexPermissionReport(event.conversationId, nextEncoded);
         queryClient?.setQueryData<Session>(["session", event.conversationId], (session) =>
           session
             ? {
@@ -12933,9 +13529,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
                 labels: {
                   ...session.labels,
                   [CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY]: event.approvalMode,
-                  [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: observation
-                    ? encodeCodexPermissionObservation(observation)
-                    : "",
+                  [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: nextEncoded,
                 },
               }
             : session,
@@ -14308,6 +14902,39 @@ function applyChildSessionUpdated(
       void client.invalidateQueries({ queryKey: key });
     });
     return;
+  }
+  const lifecycleDelta = (
+    [
+      "busy",
+      "current_task_status",
+      "last_task_error",
+      "activity_unverified",
+      "native_activity_unverified",
+      "pending_elicitations_count",
+    ] as const
+  ).some((field) => {
+    if (child[field] === undefined) return false;
+    if (field === "last_task_error") {
+      return (
+        patch[field]?.code !== current[idx][field]?.code ||
+        patch[field]?.message !== current[idx][field]?.message
+      );
+    }
+    return patch[field] !== current[idx][field];
+  });
+  if (child.display_activity !== undefined) {
+    const activity = parseChildDisplayActivity(child.display_activity);
+    if (activity && isOlderActivity(current[idx], activity)) return;
+    patch.display_activity = activity;
+    if (!activity && current[idx].display_activity) {
+      patch.activityClearedAt = current[idx].display_activity.observed_at_ms;
+    }
+  } else if (lifecycleDelta && current[idx].display_activity) {
+    // A genuinely new lifecycle edge supersedes display evidence. Repeated
+    // partial lifecycle deltas omit this field and must preserve the latest
+    // evidence that arrived in the full summary.
+    patch.display_activity = null;
+    patch.activityClearedAt = current[idx].display_activity.observed_at_ms;
   }
   const next = [...current];
   next[idx] = { ...current[idx], ...patch };

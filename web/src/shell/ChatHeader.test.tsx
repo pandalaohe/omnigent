@@ -1923,3 +1923,122 @@ describe("ChatHeader — right panel toggle beside a sidebar that collapses itse
     expect(toggle("Collapse right panel")).not.toBeNull();
   });
 });
+
+describe("ChatHeader — web annotations moved into session actions menu", () => {
+  const annotationServerInfo = {
+    ...SERVER_INFO_OFFLINE_FALLBACK,
+    browser_annotations_available: true,
+  };
+  const ownerConversation: Conversation = {
+    id: "conv_ann",
+    object: "conversation",
+    title: "Annotation session",
+    created_at: 1,
+    updated_at: 1,
+    status: "idle",
+    labels: {},
+    permission_level: 3,
+    runner_id: null,
+    host_id: "h1",
+    workspace: "/opt/work/example",
+  };
+
+  it.each([false, true])(
+    "moves Receive web annotations out of the header into the owner menu (mobile=%s)",
+    (mobile) => {
+      isMobileMock.mockReturnValue(mobile);
+      renderHeader({
+        sidebarOpen: true,
+        serverInfo: annotationServerInfo,
+        conversationId: ownerConversation.id,
+        conversationTitle: ownerConversation.title,
+        actionConversation: ownerConversation,
+      });
+
+      const header = document.querySelector("header")!;
+      expect(header.querySelector('button[aria-label="Receive web annotations"]')).toBeNull();
+      expect(header.querySelector('button[aria-label="Receiving web annotations"]')).toBeNull();
+
+      fireEvent.pointerDown(screen.getByTestId("header-conversation-actions"), { button: 0 });
+      expect(screen.getByTestId("header-receive-annotations")).toBeInTheDocument();
+      expect(screen.getByTestId("receive-annotations-state")).toBeInTheDocument();
+    },
+  );
+
+  it.each([false, true])(
+    "exposes Receive web annotations in the non-owner fallback menu (mobile=%s)",
+    (mobile) => {
+      isMobileMock.mockReturnValue(mobile);
+      renderHeader({
+        sidebarOpen: true,
+        serverInfo: annotationServerInfo,
+        conversationId: ownerConversation.id,
+        conversationTitle: ownerConversation.title,
+        actionConversation: null,
+      });
+
+      fireEvent.pointerDown(
+        screen.getByTestId(mobile ? "session-actions-menu" : "desktop-fork-actions-menu"),
+        { button: 0 },
+      );
+      expect(screen.getByTestId("fallback-receive-annotations")).toBeInTheDocument();
+    },
+  );
+});
+
+describe("ChatHeader — single-row header container rules", () => {
+  it("keeps the header and breadcrumb strictly single-row with priority compression", () => {
+    renderHeader({
+      sidebarOpen: true,
+      conversationId: "conv_single",
+      conversationTitle: "Very long session title that must truncate instead of wrapping",
+      projectName: "Payments",
+      canShare: true,
+    });
+
+    const header = document.querySelector("header")!;
+    expect(header.className).toContain("@container/chat-header");
+    expect(header.className).toContain("flex-nowrap");
+
+    const nav = screen.getByRole("navigation", { name: "Conversation" });
+    expect(nav.className).toContain("flex-nowrap");
+    expect(nav.className).not.toContain("flex-wrap");
+
+    const leftSlot = nav.parentElement!;
+    expect(leftSlot.className).toContain("flex-1");
+    expect(leftSlot.className).toContain("@container/header-left");
+
+    const shareButton = screen.getByRole("button", { name: "Share session" });
+    expect(shareButton).toHaveAttribute("title", "Share session");
+    expect(shareButton.textContent).toBe("Share");
+    const shareLabel = screen.getByText("Share");
+    expect(shareLabel.className).toContain("@max-[560px]/chat-header:hidden!");
+  });
+
+  it("keeps child placement chips inline without forcing a second row on narrow layouts", () => {
+    renderHeader({
+      sidebarOpen: true,
+      conversationId: "child_single",
+      isChildSession: true,
+      conversationTitle: "Parent session title",
+      titleLinkTo: "/c/parent_single",
+      childSession: {
+        id: "child_single",
+        title: "worker:single",
+        agent_name: "researcher",
+        host_id: "h1",
+        labels: {},
+      },
+      childCwd: "/opt/work/example/project",
+    });
+
+    const nav = screen.getByRole("navigation", { name: "Conversation" });
+    expect(nav.className).toContain("flex-nowrap");
+    expect(nav.className).not.toContain("flex-wrap");
+
+    const chip = screen.getByTestId("breadcrumb-child-placement");
+    expect(chip.className).not.toContain("max-md:basis-full");
+    expect(chip.className).not.toContain("md:ml-auto");
+    expect(chip.className).toContain("@max-[380px]/header-left:hidden!");
+  });
+});

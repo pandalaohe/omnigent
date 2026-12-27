@@ -113,13 +113,23 @@ export function itemsToBlocks(items: ConversationItem[]): AnyBlock[] {
   const outputs = toolOutputsByCallId(items);
   const agents = agentNamesByResponseId(items);
   const handbacks = new Set<string>();
+  const posted = new Map<string, FunctionCallItem | null>();
   const indexedAnswers = items.flatMap((item, index) => {
+    if (
+      isFunctionCallItem(item) &&
+      (item.name === "ask_user_async" || item.name === "mcp__omnigent__ask_user_async")
+    ) {
+      // This tool returns immediately. Its output identifies the card, never the answer.
+      const ref = /Question card #q([a-f\d]{6}) posted;/.exec(outputs.get(item.call_id) ?? "")?.[1];
+      if (ref) posted.set(ref, posted.has(ref) ? null : item);
+    }
     if (!isMessageItem(item) || item.role !== "user") return [];
     const message = questionAnswerFromContent(item.content);
     return message ? [{ index, message }] : [];
   });
   const answerRecords = indexedAnswers.map(({ message }) => message);
   const receipts = answerRecords.filter((message) => message.elicitationId !== undefined);
+  const detached = detachedQuestionCards(posted, indexedAnswers, items);
   const answerOwners = questionAnswerOwners(items, outputs, indexedAnswers);
   const seenAnswers: typeof receipts = [];
   for (const [index, item] of items.entries()) {
@@ -150,6 +160,8 @@ export function itemsToBlocks(items: ConversationItem[]): AnyBlock[] {
       if (echo !== null) blocks.push(echo);
     }
     if (isFunctionCallItem(item)) {
+      const history = detached.get(item);
+      if (history) blocks.push(history);
       const card = answeredElicitationBlock(item, outputs.get(item.call_id));
       if (card !== null) {
         if (
@@ -173,6 +185,91 @@ export function itemsToBlocks(items: ConversationItem[]): AnyBlock[] {
     if (block !== null) blocks.push(block);
   }
   return blocks;
+}
+
+/** Only a unique posted reference and a matching, accepted receipt can
+ * recover the original form. A split page or ambiguous short ID leaves
+ * the standalone answer (including any attachments) intact. */
+function detachedQuestionCards(
+  posted: Map<string, FunctionCallItem | null>,
+  records: { index: number; message: ParsedSystemMessage }[],
+  items: ConversationItem[],
+): Map<FunctionCallItem, ElicitationBlock> {
+  const cards = new Map<FunctionCallItem, ElicitationBlock>();
+  if (!posted.size) return cards;
+  for (const { index, message } of records) {
+    const receipt = items[index]!;
+    const { elicitationId, answers } = message;
+    if (
+      !message.accepted ||
+      message.cardRef ||
+      !elicitationId ||
+      !answers ||
+      !isMessageItem(receipt) ||
+      receipt.is_meta ||
+      receipt.status !== "completed" ||
+      !receipt.response_id ||
+      !receipt.user_authored ||
+      receipt.created_by ||
+      receipt.origin ||
+      receipt.web_stable_id ||
+      receipt.workflow_receipt
+    )
+      continue;
+    const ref = /^elicit_([a-f\d]{6})[a-f\d]{26}$/.exec(elicitationId)?.[1];
+    if (!ref) continue;
+    const call = posted.get(ref);
+    if (!call || call.status !== "completed") continue;
+    if (cards.has(call)) {
+      cards.delete(call);
+      posted.set(ref, null);
+      continue;
+    }
+    const args = parsedArguments(call);
+    const questions = castAskUserQuestionPayload(args)?.questions;
+    if (
+      !questions ||
+      questions.length !== answers.length ||
+      questions.some(
+        (q, i) =>
+          !q.question ||
+          q.question !== answers[i]?.question ||
+          (q.id && answers[i]?.id && q.id !== answers[i]?.id),
+      )
+    )
+      continue;
+    // The detached endpoint can expand a single prompt-keyed value into
+    // multiple identical lines. Those copies cannot identify separate choices.
+    const positions = new Map<string, number[]>();
+    answers.forEach(({ id, question }, position) => {
+      const key = id || question;
+      const group = positions.get(key);
+      if (group) group.push(position);
+      else positions.set(key, [position]);
+    });
+    const content: Record<number, string> = {};
+    for (const group of positions.values()) {
+      const first = answers[group[0]!]!.answer;
+      if (group.length > 1 && group.every((i) => answers[i]!.answer === first)) continue;
+      for (const i of group) content[i] = answers[i]!.answer;
+    }
+    cards.set(call, {
+      ...elicitationShell(call),
+      // Keep the synthetic, unresolvable id from elicitationShell. A history
+      // marker is display data, never proof that a live prompt was settled.
+      asyncKind: "question",
+      phase: "async_question",
+      askUserQuestion: args,
+      response: {
+        action: "accept",
+        _meta: { detachedReceiptId: elicitationId },
+        // Only these synthetic cards have an ordered, fully matched receipt.
+        // A question's text is not unique within a card.
+        content,
+      },
+    });
+  }
+  return cards;
 }
 
 function questionAnswerOwners(
@@ -378,6 +475,7 @@ function answeredElicitationBlock(
     if (typeof question !== "string" || question === "") return null;
     return {
       ...elicitationShell(item),
+      asyncKind: "question",
       askUserQuestion: args,
       response: { action: "accept", content: { [question]: output } },
     };

@@ -5904,18 +5904,25 @@ async def _poll_peer_reply(
 
     budget = min(max(wait_for_reply_seconds, 0), _PEER_REPLY_WAIT_MAX_S)
     deadline = _time.monotonic() + budget
+    first_poll = True
     while True:
         remaining = deadline - _time.monotonic()
         if remaining <= 0:
             return {"reply": None, "reply_wait": "timed_out"}
+        headers = {"X-Omnigent-Reply-Wait-Seconds": str(remaining)}
+        if first_poll:
+            headers["X-Omnigent-Reply-Wait-Start"] = "1"
         try:
             resp = await server_client.get(
-                f"/v1/peer-messages/{peer_id}", timeout=min(30.0, remaining)
+                f"/v1/peer-messages/{peer_id}",
+                timeout=min(30.0, remaining),
+                headers=headers,
             )
         except Exception:  # noqa: BLE001
             pass
         else:
             if resp.status_code == 200:
+                first_poll = False
                 try:
                     body = resp.json()
                 except (ValueError, json.JSONDecodeError):

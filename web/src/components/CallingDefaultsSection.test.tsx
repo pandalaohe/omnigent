@@ -16,6 +16,7 @@ import type * as AgentLabels from "@/lib/agentLabels";
 import type * as AgentControlsApi from "@/lib/agentControlsApi";
 import type * as CallingDefaultsModule from "@/lib/callingDefaults";
 import type * as CustomAgentsApi from "@/lib/customAgentsApi";
+import type * as UserPreferencesSync from "@/lib/userPreferencesSync";
 import { Link, useLocation } from "@/lib/routing";
 import App from "@/App";
 import { writeAgentBadgePreferences } from "@/lib/agentBadgePreferences";
@@ -120,7 +121,8 @@ vi.mock("@/hooks/useInstructionLayers", () => ({
     refetch: vi.fn(),
   }),
 }));
-vi.mock("@/lib/userPreferencesSync", () => ({
+vi.mock("@/lib/userPreferencesSync", async (importOriginal) => ({
+  ...(await importOriginal<typeof UserPreferencesSync>()),
   readLegacyCallingDefaultsDrafts: () => [],
   queueUserPreferencePatch: (...args: unknown[]) => mocks.queuePatch(...args),
 }));

@@ -56,7 +56,7 @@ export function SessionMessageLabel({
     <div
       data-testid={testId}
       className={cn(
-        "flex min-w-0 max-w-full shrink items-center gap-1 text-xs text-muted-foreground",
+        "flex min-w-0 max-w-full items-center gap-1 text-xs text-muted-foreground",
         className,
       )}
     >
@@ -88,7 +88,7 @@ function SessionReference({
   pillClassName?: string;
 }) {
   const label = useSessionLabel(sessionId, currentSessionId);
-  if (!label) return <span>another session</span>;
+  if (!label) return <span className="min-w-0 truncate">another session</span>;
   return (
     <SessionMentionPill id={sessionId} isSubagent={label.isSubagent} className={pillClassName}>
       @{label.title}
@@ -129,7 +129,7 @@ const UNSENT_ROWS: Record<UnsentStatus, UnsentRow> = {
 };
 
 // Outline only: a fill marks what this chat received (user bubbles, From…).
-const SENT_SURFACE = "flex w-fit min-w-0 max-w-[min(100%,640px)] px-3 ring-1 ring-border";
+const SENT_SURFACE = "w-fit min-w-0 max-w-[min(100%,640px)] px-3 ring-1 ring-border";
 const TOGGLE_CLASS = cn(
   "rounded-sm text-muted-foreground outline-none transition-colors hover:text-foreground",
   "focus-visible:ring-3 focus-visible:ring-ring/50",
@@ -181,7 +181,7 @@ function SentMessage({ message, currentSessionId, expanded, onToggle }: MessageR
       currentSessionId={currentSessionId}
       verb="To"
       icon={CornerUpRightIcon}
-      className={expanded ? undefined : "max-w-64"}
+      className={expanded ? "min-w-0 shrink" : "max-w-44 sm:max-w-64"}
       testId="message-destination"
     />
   );
@@ -206,7 +206,10 @@ function CollapsedSentMessage({
     <div
       data-testid="outbound-session-message"
       data-status="sent"
-      className={cn(SENT_SURFACE, "items-center gap-2 rounded-lg py-1.5")}
+      className={cn(
+        SENT_SURFACE,
+        "grid grid-cols-[minmax(0,max-content)_minmax(1rem,1fr)] items-center gap-2 rounded-lg py-1.5",
+      )}
     >
       {label}
       <button
@@ -238,7 +241,7 @@ function ExpandedSentMessage({
     <div
       data-testid="outbound-session-message"
       data-status="sent"
-      className={cn(SENT_SURFACE, "flex-col gap-2 rounded-2xl py-2")}
+      className={cn(SENT_SURFACE, "flex flex-col gap-2 rounded-2xl py-2")}
     >
       <div className="mb-1 flex min-w-0 max-w-full items-center justify-between gap-2">
         {label}
@@ -277,7 +280,10 @@ function UnsentMessage({
     <div data-testid="outbound-session-message" data-status={status} className="w-full">
       <div className="flex w-full min-w-0 items-center gap-1.5 py-0.5 text-muted-foreground text-ui">
         <Icon className={cn("size-3.5 shrink-0", row.iconClassName)} />
-        <span data-testid="message-destination" className="flex min-w-0 items-center gap-1.5">
+        <span
+          data-testid="message-destination"
+          className="flex min-w-0 max-w-[65%] items-center gap-1.5"
+        >
           <span className="shrink-0 whitespace-nowrap font-medium text-foreground">{row.verb}</span>
           <SessionReference
             sessionId={message.recipientId}

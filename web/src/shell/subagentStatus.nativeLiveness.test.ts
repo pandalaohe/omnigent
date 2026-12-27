@@ -27,8 +27,16 @@ describe("native snapshot connectivity", () => {
   });
 
   it("does not cover an authoritative terminal outcome", () => {
+    expect(
+      childStatus({
+        ...child,
+        busy: false,
+        current_task_status: "completed",
+        display_activity: { state: "done", observed_at_ms: 1 },
+      }).activity,
+    ).toBe("done");
     expect(childStatus({ ...child, busy: false, current_task_status: "completed" }).activity).toBe(
-      "done",
+      "unverified",
     );
   });
 });

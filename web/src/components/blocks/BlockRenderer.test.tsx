@@ -1495,6 +1495,10 @@ describe("BlockRenderer dispatch", () => {
         { kind: "text", itemId: "m1", text: "Briefed.", final: true },
       ]);
       expect(screen.getByTestId("outbound-session-message")).toHaveAttribute("data-status", "sent");
+      expect(screen.getByTestId("outbound-session-message")).toHaveClass(
+        "grid",
+        "grid-cols-[minmax(0,max-content)_minmax(1rem,1fr)]",
+      );
       expect(screen.getByTestId("message-destination").textContent).toBe("To@Repro worker");
       expect(screen.getByRole("link", { name: "@Repro worker" })).toHaveAttribute(
         "href",

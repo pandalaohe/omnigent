@@ -17,6 +17,7 @@ import {
   GitBranchIcon,
   GlobeIcon,
   KeyboardIcon,
+  MessagesSquareIcon,
   MonitorIcon,
   PaletteIcon,
   PanelRightOpenIcon,
@@ -37,8 +38,10 @@ import {
   customAgentsSettingsEnabled,
   isFeatureEnabled,
   isSingleUserMode,
+  type ServerInfo,
 } from "@/lib/capabilities";
 import { useIsAdmin } from "@/hooks/useIsAdmin";
+import { useAdminViewSwitchShown } from "@/hooks/useAdminViewSwitchShown";
 import { isElectronShell, supportsBrowser } from "@/lib/nativeBridge";
 import { interfaceText } from "@/lib/interfaceText";
 import { cn } from "@/lib/utils";
@@ -49,6 +52,13 @@ export type SettingsSectionId =
   | "agents"
   | "skills"
   | "general"
+  | "sessions"
+  | "routing"
+  | "admin-view"
+  | "approvals"
+  | "access"
+  | "devices"
+  | "snippets"
   | "system"
   | "git"
   | "integrations"
@@ -74,6 +84,13 @@ const SECTION_IDS: readonly SettingsSectionId[] = [
   "agents",
   "skills",
   "general",
+  "sessions",
+  "routing",
+  "admin-view",
+  "approvals",
+  "access",
+  "devices",
+  "snippets",
   "system",
   "git",
   "integrations",
@@ -120,7 +137,7 @@ interface SettingsNavGroup {
  * absent only in header single-user mode. The Admin group (Members / Policies)
  * appears for admins in ANY multi-user mode since both accounts and OIDC share
  * the `users.is_admin` flag and the server enforces admin on every route; the
- * Desktop group (Local CLI) appears only in the Electron shell. Harnesses is
+ * Local CLI and Updates items appear only in the Electron shell. Harnesses is
  * left out when the deployment curated out every harness.
  */
 export function settingsNavGroups(
@@ -136,6 +153,7 @@ export function settingsNavGroups(
   browserSupported = false,
   harnessesOffered = true,
   adminGeneralEnabled = nestedAgentsEnabled,
+  showAdminView = false,
 ): SettingsNavGroup[] {
   const harnesses: SettingsNavItem = {
     id: "agents",
@@ -147,61 +165,68 @@ export function settingsNavGroups(
     label: "Startup prompts",
     icon: FileTextIcon,
   };
-  const general: SettingsNavItem[] = [
-    { id: "general", label: "General", icon: SettingsIcon },
-    { id: "system", label: interfaceText("settingsSystem"), icon: MonitorIcon },
-    { id: "appearance", label: "Appearance", icon: PaletteIcon },
-    { id: "git", label: "Git", icon: GitBranchIcon },
-    { id: "shortcuts", label: "Keyboard shortcuts", icon: KeyboardIcon },
-    { id: "import", label: "Import sessions", icon: DownloadIcon },
+  const connections: SettingsNavItem[] = [
+    { id: "access", label: "Links and browser", icon: GlobeIcon },
   ];
-  // Provider credentials and MCP accounts have separate settings pages.
   if (integrationsEnabled) {
-    general.splice(general.findIndex((item) => item.id === "git") + 1, 0, {
-      id: "integrations",
-      label: "Sandbox Integrations",
-      icon: BlocksIcon,
-    });
+    connections.push({ id: "integrations", label: "Sandbox Integrations", icon: BlocksIcon });
   }
-  if (mcpEnabled) {
-    general.splice(2, 0, { id: "mcp", label: "MCP", icon: PlugIcon });
-  }
-  if (hasAuthSession) {
-    // Account leads the group when present — it's the most-visited section
-    // on a deploy with sign-in.
-    general.unshift({ id: "account", label: "Account", icon: UserCogIcon });
-  }
-  if (apiKeysAvailable) {
-    general.splice(hasAuthSession ? 1 : 0, 0, {
-      id: "api-keys",
-      label: "API keys",
-      icon: ShieldCheckIcon,
-    });
-  }
-  const groups: SettingsNavGroup[] = [{ title: "General", items: general }];
-  groups.push({
-    title: "Customize",
-    items: [
-      ...(harnessesOffered ? [harnesses] : []),
-      { id: "skills", label: "Skills", icon: BookOpenIcon },
-      ...(!isAdmin ? [instructions] : []),
-    ],
-  });
-  // Keep shell-specific settings directly after the cross-platform preferences.
+  if (mcpEnabled) connections.push({ id: "mcp", label: "MCP", icon: PlugIcon });
+
+  const account: SettingsNavItem[] = [];
+  if (hasAuthSession) account.push({ id: "account", label: "Account", icon: UserCogIcon });
+  if (apiKeysAvailable) account.push({ id: "api-keys", label: "API keys", icon: ShieldCheckIcon });
+  account.push(
+    { id: "system", label: interfaceText("settingsSystem"), icon: MonitorIcon },
+    { id: "import", label: "Import sessions", icon: DownloadIcon },
+    { id: "archived", label: "Archived sessions", icon: ArchiveIcon },
+  );
+
+  const devices: SettingsNavItem[] = [
+    { id: "devices", label: "Device settings", icon: MonitorIcon },
+  ];
   if (isDesktop) {
-    groups.push({
-      title: "Desktop",
-      items: [
-        ...(browserSupported
-          ? [{ id: "browser" as const, label: "Browser", icon: GlobeIcon }]
-          : []),
-        { id: "cli", label: "Local CLI", icon: TerminalIcon },
-        { id: "updates", label: "Updates", icon: DownloadIcon },
-      ],
-    });
+    if (browserSupported) devices.push({ id: "browser", label: "Browser", icon: GlobeIcon });
+    devices.push(
+      { id: "cli", label: "Local CLI", icon: TerminalIcon },
+      { id: "updates", label: "Updates", icon: DownloadIcon },
+    );
   }
+
+  const groups: SettingsNavGroup[] = [
+    {
+      title: "Preferences",
+      items: [
+        { id: "general", label: "General", icon: SettingsIcon },
+        { id: "appearance", label: "Appearance", icon: PaletteIcon },
+        { id: "shortcuts", label: "Keyboard shortcuts", icon: KeyboardIcon },
+      ],
+    },
+    {
+      title: "Sessions",
+      items: [
+        { id: "sessions", label: "Session settings", icon: MessagesSquareIcon },
+        { id: "routing", label: "Session routing", icon: VectorSquareIcon },
+        { id: "approvals", label: "Approvals & questions", icon: ShieldCheckIcon },
+      ],
+    },
+    {
+      title: "Customize",
+      items: [
+        ...(harnessesOffered ? [harnesses] : []),
+        { id: "skills", label: "Skills", icon: BookOpenIcon },
+        { id: "snippets", label: "Saved prompts", icon: FileTextIcon },
+        instructions,
+      ],
+    },
+    { title: "Connections & access", items: connections },
+    { title: "Code & Git", items: [{ id: "git", label: "Git", icon: GitBranchIcon }] },
+    { title: "Account & data", items: account },
+    { title: "Desktop & devices", items: devices },
+  ];
   // Single-user servers permit these settings without an admin identity.
   const adminItems: SettingsNavItem[] = [];
+  if (showAdminView) adminItems.push({ id: "admin-view", label: "Admin view", icon: UserCogIcon });
   if ((isAdmin || isSingleUser) && adminGeneralEnabled) {
     adminItems.push({ id: "admin", label: "General", icon: SettingsIcon });
   }
@@ -213,15 +238,14 @@ export function settingsNavGroups(
     // to a solo user's own sessions too.
     if (!isSingleUser) adminItems.push({ id: "members", label: "Members", icon: UsersIcon });
     adminItems.push({ id: "policies", label: "Policies", icon: ShieldCheckIcon });
-    adminItems.push(instructions);
     if (!isSingleUser) adminItems.push({ id: "sharing", label: "Sharing", icon: Share2Icon });
   }
   if (adminItems.length > 0) groups.push({ title: "Admin", items: adminItems });
-  groups.push({
-    title: "Archived",
-    items: [{ id: "archived", label: "Archived sessions", icon: ArchiveIcon }],
-  });
   return groups;
+}
+
+export function sessionCollabAvailable(info: ServerInfo | "loading"): boolean {
+  return isFeatureEnabled(info, "session_peer_messaging");
 }
 
 /**
@@ -240,6 +264,7 @@ export function useSettingsRoute(): {
 } {
   const info = useServerInfo();
   const defaultSection: SettingsSectionId = "general";
+  const showAdminView = useAdminViewSwitchShown();
 
   const segments = useLocation().pathname.split("/").filter(Boolean);
   const idx = segments.lastIndexOf("settings");
@@ -264,10 +289,7 @@ export function useSettingsRoute(): {
     }
   }
   const legacySection = LEGACY_SETTINGS_SECTIONS[next];
-  if (
-    legacySection &&
-    (next !== "session-collab" || isFeatureEnabled(info, "session_peer_messaging"))
-  ) {
+  if (legacySection && (next !== "session-collab" || sessionCollabAvailable(info))) {
     return { inSettings: true, section: legacySection.section };
   }
   // Preserve old deep links after Navigation and Mobile controls moved into
@@ -284,6 +306,7 @@ export function useSettingsRoute(): {
   const isValidSection =
     (SECTION_IDS as readonly string[]).includes(next) &&
     !(singleUser && (next === "members" || next === "sharing")) &&
+    !(next === "admin-view" && !showAdminView) &&
     !(next === "admin" && !adminGeneralSettingsAvailable(info)) &&
     !(next === "cold-archive" && (info === "loading" || info.session_archive_available !== true));
   const section = isValidSection ? (next as SettingsSectionId) : defaultSection;
@@ -299,10 +322,10 @@ export function useSettingsRoute(): {
 
 const LEGACY_SETTINGS_SECTIONS: Record<string, { section: SettingsSectionId; anchor?: string }> = {
   "global-instructions": { section: "instructions" },
-  "keep-warm": { section: "general", anchor: "keep-warm" },
+  "keep-warm": { section: "sessions", anchor: "keep-warm" },
   "calling-defaults": { section: "agents", anchor: "calling-defaults" },
-  "session-collab": { section: "general", anchor: "session-collab" },
-  "context-usage": { section: "general", anchor: "context-usage" },
+  "session-collab": { section: "sessions", anchor: "session-collab" },
+  "context-usage": { section: "sessions", anchor: "context-usage" },
 };
 
 export function settingsLegacyDestination(
@@ -393,6 +416,7 @@ export function useSettingsNavGroups(harnessesOffered = true): SettingsNavGroup[
     supportsBrowser(),
     harnessesOffered || customAgentsSettingsEnabled(info),
     adminGeneralSettingsAvailable(info),
+    useAdminViewSwitchShown(),
   );
 }
 

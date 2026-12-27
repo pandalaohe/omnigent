@@ -259,12 +259,24 @@ export function isUserInputElicitation(elicitation: {
  * (Claude) keep the text key.
  */
 export function userInputElicitationKey(elicitation: {
+  asyncKind?: "question" | "approval" | null;
+  elicitationId?: string;
+  phase?: string;
   askUserQuestion?: Record<string, unknown> | null;
   exitPlanMode?: Record<string, unknown> | null;
   contentPreview: string;
 }): string | null {
   const questions = askUserQuestionPayloadOf(elicitation);
   if (questions !== null) {
+    // Keep historical disclosures distinct from actionable prompts, even
+    // when both have the same question text. The renderer pairs their IDs.
+    if (
+      elicitation.asyncKind === "question" &&
+      elicitation.phase === "async_question" &&
+      elicitation.elicitationId
+    ) {
+      return `detached:${elicitation.elicitationId}`;
+    }
     const ids = questions.questions.map((q) => q.id);
     if (ids.length > 0 && ids.every((id) => typeof id === "string" && id !== "")) {
       return `question-ids:${JSON.stringify(ids)}`;

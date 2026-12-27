@@ -54,8 +54,8 @@ function ChildPlacementChip({
           data-testid="breadcrumb-child-placement"
           onClick={copy}
           className={cn(
-            "min-w-0 shrink truncate rounded-[5px] border border-border px-1.5 py-px font-mono text-ui text-muted-foreground",
-            "hover:text-foreground max-md:basis-full max-md:text-left md:ml-auto",
+            "min-w-0 max-w-44 shrink-[4] truncate rounded-[5px] border border-border px-1.5 py-px font-mono text-ui text-muted-foreground",
+            "hover:text-foreground @[560px]/header-left:max-w-64 @max-[380px]/header-left:hidden!",
           )}
         >
           {label}
@@ -192,14 +192,14 @@ export function ConversationBreadcrumb({
     <nav
       aria-label="Conversation"
       className={cn(
-        "conversation-breadcrumb flex min-w-0 flex-wrap items-center gap-1.5 text-ui",
+        "conversation-breadcrumb flex min-w-0 max-w-full flex-nowrap items-center gap-1.5 text-ui",
         className,
       )}
     >
       {!compactChrome &&
         (projectTag ??
           (projectName && (
-            <div className="hidden md:flex min-w-0 items-center gap-1.5 text-ui shrink-0">
+            <div className="hidden min-w-0 shrink-0 items-center gap-1.5 text-ui md:flex @max-[200px]/header-left:hidden! @max-[320px]/header-left:gap-1">
               <Tooltip>
                 <TooltipTrigger asChild>
                   <span
@@ -224,22 +224,28 @@ export function ConversationBreadcrumb({
                   </div>
                 </TooltipContent>
               </Tooltip>
-              <span aria-hidden className="shrink-0 text-muted-foreground opacity-40">
+              <span
+                aria-hidden
+                className="shrink-0 text-muted-foreground opacity-40 @max-[280px]/header-left:hidden!"
+              >
                 /
               </span>
             </div>
           )))}
-      {!compactChrome && !isChildSession && <WorktreeStatusMark sessionId={sessionId} />}
+      {!compactChrome && !isChildSession && (
+        <WorktreeStatusMark sessionId={sessionId} className="@max-[250px]/header-left:hidden!" />
+      )}
       {titleLinkTo ? (
         <>
           <Link
             to={titleLinkTo}
             aria-label="Back to parent session"
+            title={compactBack ? undefined : conversationTitle}
             className={cn(
               "breadcrumb-parent-link min-w-0 text-muted-foreground hover:text-foreground",
               compactBack
                 ? "inline-flex shrink-0 items-center gap-0.5"
-                : "truncate hover:underline",
+                : "max-w-44 shrink-[2] truncate hover:underline @[520px]/header-left:max-w-64",
             )}
           >
             {compactBack ? (
@@ -262,7 +268,10 @@ export function ConversationBreadcrumb({
         </>
       ) : (
         (titleSlot ?? (
-          <span className="breadcrumb-session-title min-w-0 truncate text-foreground">
+          <span
+            title={conversationTitle}
+            className="breadcrumb-session-title min-w-0 shrink truncate text-foreground"
+          >
             {conversationTitle}
           </span>
         ))
@@ -275,10 +284,14 @@ export function ConversationBreadcrumb({
           </span>
           <span className="flex min-w-0 items-center gap-1.5">
             <RailAgentBadge child={childSession} />
-            <WorktreeStatusMark sessionId={sessionId} />
+            <WorktreeStatusMark
+              sessionId={sessionId}
+              className="@max-[320px]/header-left:hidden!"
+            />
             <span
               data-testid="breadcrumb-child-label"
-              className="truncate font-semibold text-foreground"
+              title={childPrimaryLabel(childSession)}
+              className="min-w-0 truncate font-semibold text-foreground"
             >
               {childPrimaryLabel(childSession)}
             </span>
@@ -301,8 +314,14 @@ export function ConversationBreadcrumb({
             </span>
             <span className="flex min-w-0 items-center gap-1.5">
               <BotIcon className="size-4 shrink-0 text-muted-foreground" />
-              <WorktreeStatusMark sessionId={sessionId} />
-              <span className="truncate font-semibold text-foreground">
+              <WorktreeStatusMark
+                sessionId={sessionId}
+                className="@max-[320px]/header-left:hidden!"
+              />
+              <span
+                title={subAgentSegment ?? "Sub-agent"}
+                className="min-w-0 truncate font-semibold text-foreground"
+              >
                 {subAgentSegment ?? "Sub-agent"}
               </span>
             </span>

@@ -2127,7 +2127,7 @@ def test_hold_and_ask_do_not_bind_unavailable_or_excluded():
     assert pick(settings, request=ChoiceRequest(OWNER, "host-b")).outcome == "ask"
 
 
-def test_availability_ability_pin_family_and_type_resolution():
+def test_legacy_ability_order_does_not_override_availability_pin_family_or_type():
     raw = table().model_dump(mode="json", by_alias=True)
     raw["abilityOrder"] = [["p0"], ["p1"]]
     raw["workTypes"][0]["aliases"] = ["old-work"]
@@ -2136,13 +2136,13 @@ def test_availability_ability_pin_family_and_type_resolution():
     assert pick(settings, name="missing").flags == ("unknown_work_type",)
     assert pick(settings, name=None).flags == ("work_type_omitted",)
     above = ChoiceRequest(OWNER, "host-a", caller_product="agent-1", caller_model="model-1")
-    assert pick(settings, request=above).skipped[0].why == "above_caller"
+    assert pick(settings, request=above).pool == "pool-0"
     unavailable = replace(above, caller_product=None, models={"agent-0": frozenset({"other"})})
     assert pick(settings, request=unavailable).pool == "pool-0"
     family = replace(above, caller_product=None, differ_family="model-0")
     assert pick(settings, request=family).skipped[0].why == "same_family"
     assert pick(settings, request=ChoiceRequest(OWNER, "host-a", pin="p1")).pool == "pool-1"
-    assert pick(settings, request=replace(above, pin="p0")).outcome == "ask"
+    assert pick(settings, request=replace(above, pin="p0")).pool == "pool-0"
 
 
 def test_no_meter_limit_and_two_windows_first_reset():
@@ -2234,7 +2234,7 @@ def test_exact_attribution_order_label_and_model_families():
         "route-secondary-alt/gpt-small",
     ],
 )
-def test_codex_ability_cap_compares_route_pins_by_plain_model(caller_model):
+def test_codex_route_pins_ignore_legacy_ability_order(caller_model):
     raw = table(
         codexRoutePools={
             "route-primary": "pool-primary",
@@ -2258,9 +2258,9 @@ def test_codex_ability_cap_compares_route_pins_by_plain_model(caller_model):
             caller_model=caller_model,
         ),
     )
-    assert choice.link.model == "gpt-small"
+    assert choice.link.model == "gpt-large"
     assert choice.pool == "pool-primary"
-    assert choice.skipped[0].why == "above_caller"
+    assert not choice.skipped
 
 
 def test_codex_route_pins_select_by_tile_with_plain_catalog_models():
@@ -3835,8 +3835,9 @@ def test_paused_codex_route_respects_eligibility_filters_before_pause():
         }
     )
     base = ChoiceRequest(OWNER, "host-a", products={"codex-native": "codex"})
+    caller = replace(base, caller_product="caller-high", caller_model="m-caller")
+    assert choose(doc, "work", caller, {}, {}, {}, {}, {}, now=NOW).reason == PAUSED_REASON
     for request, expected_why in (
-        (replace(base, caller_product="caller-high", caller_model="m-caller"), "above_caller"),
         (replace(base, differ_family="gpt"), "same_family"),
         (replace(base, exclude=("codex",)), "excluded"),
     ):

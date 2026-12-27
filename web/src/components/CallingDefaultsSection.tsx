@@ -326,7 +326,9 @@ export function CallingDefaultsSection() {
               {candidate.status !== "online" ? " (offline)" : ""}
             </span>
           ) : (
-            candidate.name || candidate.host_id
+            <span className="min-w-0 wrap-anywhere whitespace-normal">
+              {candidate.name || candidate.host_id}
+            </span>
           ),
           title: showStatus ? candidate.name || candidate.host_id : undefined,
           testId: showStatus ? `calling-defaults-host-${candidate.host_id}` : undefined,

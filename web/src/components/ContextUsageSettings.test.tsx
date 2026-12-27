@@ -241,6 +241,19 @@ describe("ContextUsageSettings", () => {
       expect(within(table).getByRole("columnheader", { name: new RegExp(column) })).toBeVisible();
   });
 
+  it("sizes context limit column headers against the container without truncating them", () => {
+    store([AGENT]);
+    renderSettings();
+    const container = screen.getByTestId("context-limits");
+    expect(container.className).toContain("@container");
+    const headerLabel = within(
+      within(container).getByRole("columnheader", { name: /Windows box/ }),
+    ).getByText("Windows box");
+    expect(headerLabel.className).toContain("wrap-anywhere");
+    expect(headerLabel.className).toContain("max-w-[max(5rem,calc(100cqi-200px-0.5rem))]");
+    expect(headerLabel.className).not.toContain("truncate");
+  });
+
   it("seeds once from agents in use and recorded combinations, then leaves the list alone", () => {
     writeUsageContextPreferences({
       ...DEFAULT_USAGE_CONTEXT_PREFERENCES,

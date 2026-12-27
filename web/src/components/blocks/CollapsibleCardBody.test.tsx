@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { copyText } from "@/lib/clipboard";
 import { interfaceText } from "@/lib/interfaceText";
@@ -10,6 +10,7 @@ vi.mock("@/lib/clipboard", () => ({
 
 afterEach(() => {
   cleanup();
+  localStorage.removeItem("omnigent:question-card-fold");
   vi.clearAllMocks();
 });
 
@@ -87,12 +88,14 @@ describe("CollapsibleCardBody", () => {
 
       fireEvent.click(screen.getByTestId("card-body-dialog-close"));
       expect(screen.queryByTestId("card-body-dialog")).toBeNull();
+      await waitFor(() => expect(expand).toHaveFocus());
 
       fireEvent.click(expand);
       const reopened = screen.getByTestId("card-body-dialog");
       expect(reopened).toBeVisible();
       fireEvent.keyDown(reopened, { key: "Escape" });
       expect(screen.queryByTestId("card-body-dialog")).toBeNull();
+      await waitFor(() => expect(expand).toHaveFocus());
 
       // Simulate pb-4 (16px) inflating scrollHeight just above clientHeight while applied.
       globalThis.getComputedStyle = vi.fn((el: Element) => {
@@ -122,10 +125,13 @@ describe("CollapsibleCardBody", () => {
     }
   });
 
-  it("uses text fallback thresholds for compact, default, and tall sizes in unmeasured DOMs", () => {
+  it("uses text fallback thresholds for compact, default, tall, and question sizes in unmeasured DOMs", () => {
+    localStorage.setItem("omnigent:question-card-fold", "true");
     const fiveLines = Array.from({ length: 5 }, (_, i) => `line-${i + 1}`).join("\n");
     const tenLines = Array.from({ length: 10 }, (_, i) => `line-${i + 1}`).join("\n");
     const elevenLines = Array.from({ length: 11 }, (_, i) => `line-${i + 1}`).join("\n");
+    const eighteenLines = Array.from({ length: 18 }, (_, i) => `line-${i + 1}`).join("\n");
+    const nineteenLines = Array.from({ length: 19 }, (_, i) => `line-${i + 1}`).join("\n");
 
     const { rerender } = render(
       <CollapsibleCardBody data-testid="wrapper" copyText={fiveLines} size="default">
@@ -158,5 +164,138 @@ describe("CollapsibleCardBody", () => {
     );
     expect(screen.getByTestId("wrapper")).toHaveAttribute("data-card-body-capped", "true");
     expect(screen.getByTestId("card-body-scroller")).toHaveClass("max-h-[10lh]");
+
+    rerender(
+      <CollapsibleCardBody data-testid="wrapper" copyText={eighteenLines} size="question">
+        <pre>{eighteenLines}</pre>
+      </CollapsibleCardBody>,
+    );
+    expect(screen.getByTestId("wrapper")).toHaveAttribute("data-card-body-capped", "false");
+    expect(screen.getByTestId("card-body-scroller")).toHaveClass("max-h-[18lh]");
+    expect(screen.queryByTestId("card-body-expand")).toBeNull();
+
+    rerender(
+      <CollapsibleCardBody data-testid="wrapper" copyText={nineteenLines} size="question">
+        <pre>{nineteenLines}</pre>
+      </CollapsibleCardBody>,
+    );
+    expect(screen.getByTestId("wrapper")).toHaveAttribute("data-card-body-capped", "true");
+    expect(screen.getByTestId("card-body-scroller")).toHaveClass("max-h-[18lh]");
+    expect(screen.getByTestId("card-body-expand")).toBeVisible();
+  });
+
+  it("keeps 16-line question headers uncapped at 18lh geometry while capping 26 lines and keeping tall capped at 10lh", () => {
+    localStorage.setItem("omnigent:question-card-fold", "true");
+    const callbacks = new Set<ResizeObserverCallback>();
+    const originalRO = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class MockResizeObserver {
+      private cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = cb;
+        callbacks.add(cb);
+      }
+      observe() {}
+      disconnect() {
+        callbacks.delete(this.cb);
+      }
+      unobserve() {}
+    };
+
+    try {
+      const sixteenLines = Array.from({ length: 16 }, (_, i) => `q-${i + 1}`).join("\n");
+      const twentySixLines = Array.from({ length: 26 }, (_, i) => `q-${i + 1}`).join("\n");
+      const { rerender } = render(
+        <CollapsibleCardBody
+          data-testid="wrapper"
+          copyText={sixteenLines}
+          size="question"
+          dialogTitle="Question context"
+        >
+          <pre>{sixteenLines}</pre>
+        </CollapsibleCardBody>,
+      );
+
+      const scroller = screen.getByTestId("card-body-scroller");
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 403 });
+      Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 358 });
+      act(() => {
+        for (const cb of callbacks) cb([], {} as ResizeObserver);
+      });
+      expect(screen.getByTestId("wrapper")).toHaveAttribute("data-card-body-capped", "false");
+      expect(scroller).toHaveClass("max-h-[18lh]");
+      expect(screen.queryByTestId("card-body-expand")).toBeNull();
+
+      rerender(
+        <CollapsibleCardBody
+          data-testid="wrapper"
+          copyText={twentySixLines}
+          size="question"
+          dialogTitle="Question context"
+        >
+          <pre>{twentySixLines}</pre>
+        </CollapsibleCardBody>,
+      );
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 403 });
+      Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 582 });
+      act(() => {
+        for (const cb of callbacks) cb([], {} as ResizeObserver);
+      });
+      expect(screen.getByTestId("wrapper")).toHaveAttribute("data-card-body-capped", "true");
+      fireEvent.click(screen.getByTestId("card-body-expand"));
+      expect(screen.getByTestId("card-body-dialog")).toBeVisible();
+      expect(screen.getByText("Question context")).toBeVisible();
+      fireEvent.click(screen.getByTestId("card-body-dialog-close"));
+
+      rerender(
+        <CollapsibleCardBody
+          data-testid="wrapper"
+          copyText={sixteenLines}
+          size="tall"
+          dialogTitle="Approval request"
+        >
+          <pre>{sixteenLines}</pre>
+        </CollapsibleCardBody>,
+      );
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 224 });
+      Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 358 });
+      act(() => {
+        for (const cb of callbacks) cb([], {} as ResizeObserver);
+      });
+      expect(screen.getByTestId("wrapper")).toHaveAttribute("data-card-body-capped", "true");
+      expect(scroller).toHaveClass("max-h-[10lh]");
+      expect(screen.getByTestId("card-body-expand")).toBeVisible();
+    } finally {
+      globalThis.ResizeObserver = originalRO;
+    }
+  });
+
+  it("restores focus to the view trigger when closing an unfolded long question body", async () => {
+    const longQuestion = Array.from({ length: 24 }, (_, i) => `question-line-${i + 1}`).join("\n");
+    render(
+      <CollapsibleCardBody
+        data-testid="wrapper"
+        copyText={longQuestion}
+        size="question"
+        dialogTitle="Question details"
+      >
+        <pre>{longQuestion}</pre>
+      </CollapsibleCardBody>,
+    );
+    expect(screen.getByTestId("wrapper")).toHaveAttribute("data-card-body-capped", "false");
+    const trigger = screen.getByTestId("card-body-expand");
+    expect(trigger).toHaveTextContent(interfaceText("cardBodyView"));
+
+    fireEvent.click(trigger);
+    expect(screen.getByTestId("card-body-dialog")).toBeVisible();
+    fireEvent.click(screen.getByTestId("card-body-dialog-close"));
+    expect(screen.queryByTestId("card-body-dialog")).toBeNull();
+    await waitFor(() => expect(trigger).toHaveFocus());
+
+    fireEvent.click(trigger);
+    const reopened = screen.getByTestId("card-body-dialog");
+    expect(reopened).toBeVisible();
+    fireEvent.keyDown(reopened, { key: "Escape" });
+    expect(screen.queryByTestId("card-body-dialog")).toBeNull();
+    await waitFor(() => expect(trigger).toHaveFocus());
   });
 });

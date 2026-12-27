@@ -120,6 +120,229 @@ def pool_admission_report(now, *observations):
     }
 
 
+def _pool_admission_report_app(env):
+    from omnigent.server.auth import UnifiedAuthProvider
+    from omnigent.server.routes.agent_quota import create_agent_quota_router
+
+    app = FastAPI()
+    app.state = env.app.state
+    app.include_router(
+        create_agent_quota_router(
+            env.app.state.agent_quota_service,
+            auth_provider=UnifiedAuthProvider(source="header"),
+            host_store=env.app.state.host_store,
+        ),
+        prefix="/v1",
+    )
+    return app
+
+
+def _pool_admission_context(admission, now, groups=None):
+    from unittest.mock import patch
+
+    from omnigent.server.session_choice import SessionChoice
+    from omnigent.server.session_choice_runtime import _context_request
+
+    app = SimpleNamespace(state=SimpleNamespace(agent_store={}))
+    with patch(
+        "omnigent.server.session_choice_runtime.read_provider_groups", return_value=groups or {}
+    ):
+        return _context_request(
+            app,
+            RESERVED_USER_LOCAL,
+            HOST,
+            SessionChoice(),
+            None,
+            pool_admission=admission.active(RESERVED_USER_LOCAL, now, host=HOST),
+            check_launcher_admission=False,
+        )
+
+
+@pytest.mark.parametrize(
+    ("local_reasons", "direct_reason", "expected"),
+    [
+        (("capability",), None, "CLI capability check failed"),
+        (("quota_exhausted",), None, "quota is used up"),
+        (("quota_stop",), None, "quota is used up"),
+        (("quota_recheck",), None, "quota is used up"),
+        (("quota_cooldown",), None, "quota is used up"),
+        ((None,), None, "no eligible candidate"),
+        (("unknown-reason",), None, "no eligible candidate"),
+        (("agrouter-exhausted",), None, "no eligible candidate"),
+        (("mixed",), None, "no eligible candidate"),
+        (("unavailable",), None, "no eligible candidate"),
+        (("capability", "quota_exhausted"), None, "no eligible candidate"),
+        (("quota_exhausted", "capability"), None, "no eligible candidate"),
+        (("capability", None), None, "no eligible candidate"),
+        (("capability", "capability"), None, "CLI capability check failed"),
+        ((None,), "quota_exhausted", "quota is used up"),
+        (("quota_exhausted",), "capability", "CLI capability check failed"),
+    ],
+)
+def test_pool_admission_skip_preserves_only_supported_reasons(
+    local_reasons, direct_reason, expected
+):
+    from dataclasses import replace
+
+    from omnigent.router_refusal import RouterRefusalInfo
+    from omnigent.server.session_choice import Link, pool_block_skip
+    from omnigent.server.session_choice_external import PoolAdmissionState
+    from omnigent.usage.contract import PoolAdmissionObservation
+
+    now = 1_800_000_000.0
+    retry_at = datetime.fromtimestamp(now + 600, UTC).isoformat()
+    raw_pools = ("ag:provider-a/model-a", "ag:provider-b/model-a")
+    provider_group = frozenset({"provider-a", "provider-b"})
+    groups = dict.fromkeys(provider_group, provider_group)
+
+    observations = [
+        PoolAdmissionObservation.model_validate(
+            {
+                **pool_observation(HOST, pool, "unavailable", now),
+                "retryAt": retry_at,
+                "reason": reason,
+            }
+        )
+        for pool, reason in zip(raw_pools, local_reasons, strict=False)
+    ]
+    observations.append(
+        PoolAdmissionObservation.model_validate(
+            {
+                **pool_observation("host-b", raw_pools[0], "unavailable", now),
+                "reason": "mixed",
+            }
+        )
+    )
+    admission = PoolAdmissionState()
+    admission.record(RESERVED_USER_LOCAL, tuple(observations), now)
+    request = _pool_admission_context(admission, now, groups)
+
+    pool = raw_pools[0]
+    if direct_reason:
+        request = replace(
+            request,
+            pool_refusals={pool: RouterRefusalInfo(reason=direct_reason, pool=pool)},
+        )
+    skipped = pool_block_skip(Link(agent="agent-a"), pool, request, {}, now)
+    assert skipped is not None
+    payload = skipped.payload()
+    assert payload["why"] == "pool_unavailable"
+    assert payload["until"] == now + 900
+    assert payload["clears_at"] == now + 600
+    assert payload["pool"] == pool
+    assert expected in payload["message"]
+    assert "unknown-reason" not in payload["message"]
+    assert ("quota is used up" in payload["message"]) == (expected == "quota is used up")
+
+
+def test_pool_admission_reason_expires_at_decision_time() -> None:
+    from omnigent.server.session_choice import Link, pool_block_skip
+    from omnigent.server.session_choice_external import PoolAdmissionState
+    from omnigent.usage.contract import PoolAdmissionObservation
+
+    now = 1_800_000_000.0
+    pool = "ag:provider-a/model-a"
+    group = frozenset({"provider-a", "provider-b"})
+    quota = PoolAdmissionObservation.model_validate(
+        {
+            **pool_observation(HOST, pool, "unavailable", now, valid_for=10),
+            "reason": "quota_exhausted",
+        }
+    )
+    capability = PoolAdmissionObservation.model_validate(
+        {
+            **pool_observation(HOST, "ag:provider-b/model-a", "unavailable", now, valid_for=60),
+            "reason": "capability",
+        }
+    )
+    admission = PoolAdmissionState()
+    admission.record(RESERVED_USER_LOCAL, (quota, capability), now)
+    request = _pool_admission_context(admission, now, dict.fromkeys(group, group))
+    link = Link(agent="agent-a")
+    before = pool_block_skip(link, pool, request, {}, now + 9)
+    after = pool_block_skip(link, pool, request, {}, now + 10)
+    assert before is not None and after is not None
+    assert before.until == after.until == now + 60
+    assert before.message == f"Pool {pool}: no eligible candidate."
+    assert after.message == f"Pool {pool}: CLI capability check failed."
+    assert pool_block_skip(link, pool, request, {}, now + 60) is None
+
+
+@pytest.mark.parametrize("first_reason", ["capability", "quota_exhausted"])
+@pytest.mark.parametrize("separate_reports", [False, True])
+def test_pool_admission_neutralizes_tied_reasons(first_reason, separate_reports) -> None:
+    from unittest.mock import Mock
+
+    from omnigent.server.session_choice import Link, pool_block_skip
+    from omnigent.server.session_choice_external import PoolAdmissionState
+    from omnigent.usage.contract import PoolAdmissionObservation
+
+    now = 1_800_000_000.0
+    pool = "pool-a"
+    second_reason = "quota_exhausted" if first_reason == "capability" else "capability"
+    first = PoolAdmissionObservation.model_validate(
+        {
+            **pool_observation(HOST, pool, "unavailable", now, valid_for=60),
+            "reason": first_reason,
+            "retryAt": datetime.fromtimestamp(now + 120, UTC).isoformat(),
+        }
+    )
+    second = PoolAdmissionObservation.model_validate(
+        {
+            **pool_observation(HOST, pool, "unavailable", now, valid_for=90),
+            "reason": second_reason,
+            "retryAt": datetime.fromtimestamp(now + 90, UTC).isoformat(),
+        }
+    )
+    on_record = Mock()
+    admission = PoolAdmissionState(on_record=on_record)
+    if separate_reports:
+        admission.record(RESERVED_USER_LOCAL, (first,), now)
+        admission.record(RESERVED_USER_LOCAL, (second,), now + 1)
+    else:
+        admission.record(RESERVED_USER_LOCAL, (first, second), now)
+    admission.record(RESERVED_USER_LOCAL, (first,), now + 2)
+    admission.record(RESERVED_USER_LOCAL, (second,), now + 3)
+    on_record.assert_called_once_with(RESERVED_USER_LOCAL, (first,), now)
+    assert admission.active(RESERVED_USER_LOCAL, now + 60, host=HOST) == []
+
+    request = _pool_admission_context(admission, now + 3)
+    link = Link(agent="agent-a")
+    skipped = pool_block_skip(link, pool, request, {}, now + 3)
+    assert skipped is not None
+    assert skipped.until == now + 60
+    assert skipped.clears_at == now + 120
+    assert skipped.message is not None and f"Pool {pool}: no eligible candidate" in skipped.message
+
+    fresh = PoolAdmissionObservation.model_validate(
+        {**pool_observation(HOST, pool, "unavailable", now + 4), "reason": "capability"}
+    )
+    admission.record(RESERVED_USER_LOCAL, (fresh,), now + 4)
+    assert admission.active(RESERVED_USER_LOCAL, now + 4, host=HOST) == [fresh]
+    assert on_record.call_count == 2
+
+
+@pytest.mark.parametrize("reason", [None, "capability", "quota_exhausted"])
+def test_pool_admission_skip_preserves_slash_pool_key(reason) -> None:
+    from omnigent.server.session_choice import Link, pool_block_skip
+    from omnigent.server.session_choice_external import PoolAdmissionState
+    from omnigent.usage.contract import PoolAdmissionObservation
+
+    now = 1_800_000_000.0
+    pool = "vendor/pool-a"
+    observation = PoolAdmissionObservation.model_validate(
+        {**pool_observation(HOST, pool, "unavailable", now), "reason": reason}
+    )
+    admission = PoolAdmissionState()
+    admission.record(RESERVED_USER_LOCAL, (observation,), now)
+    request = _pool_admission_context(admission, now)
+    skipped = pool_block_skip(Link(agent="agent-a"), "pool-b", request, {}, now, raw_pool=pool)
+    assert skipped is not None
+    payload = skipped.payload()
+    assert payload["pool"] == pool
+    assert payload["message"].startswith(f"Pool {pool}")
+
+
 @pytest.mark.asyncio
 async def test_usage_pool_admission_controls_create_until_recovery_or_expiry(
     choice_env, monkeypatch
@@ -6970,7 +7193,8 @@ async def test_pool_admission_ready_ignores_reason_and_unavailable_surfaces_reco
     assert skipped_row["clears_at"] == pytest.approx(retry_claude)
     assert skipped_row["pool"] == "claude-gpt"
     assert "claude-gpt" in skipped_row["message"]
-    assert "quota is used up" in skipped_row["message"].lower()
+    assert "no eligible candidate" in skipped_row["message"]
+    assert "quota is used up" not in skipped_row["message"]
     assert expected_claude_local in skipped_row["message"]
 
     # Settings candidate check surfaces pool recovery details + clearsAt.
@@ -7025,6 +7249,241 @@ async def test_pool_admission_ready_ignores_reason_and_unavailable_surfaces_reco
     assert "claude-gpt" in ask_detail["reason"]
     assert expected_claude_local in ask_detail["reason"]
     assert expected_gemini_local not in ask_detail["reason"]
+
+
+@pytest.mark.asyncio
+async def test_pool_admission_reason_classification_http_report_to_create(choice_env, monkeypatch):
+    env = choice_env
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    env.prefs.patch_namespace(RESERVED_USER_LOCAL, "session_collab", {"openRateCount": 25})
+    pool = "vendor/pool-a"
+    settings = {
+        "enabled": True,
+        "workTypes": [{"id": "work", "label": "Work"}],
+        "presets": [],
+        "hosts": {
+            HOST: {
+                "work": [
+                    [
+                        {
+                            "links": [
+                                {
+                                    "agent": env.agents[0]["id"],
+                                    "model": "test-model",
+                                    "meter": pool,
+                                    "effort": "high",
+                                }
+                            ]
+                        }
+                    ]
+                ]
+            }
+        },
+        "limits": {},
+    }
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+    env.settings = settings
+
+    def named_create():
+        return create(
+            env,
+            agent_id=env.agents[0]["id"],
+            model_override="test-model",
+            reasoning_effort="high",
+            choice_reason="Need the pool",
+        )
+
+    report_app = _pool_admission_report_app(env)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=report_app), base_url="http://test"
+    ) as report_client:
+
+        async def put_report(reasons):
+            clock[0] += 1
+            observed = clock[0]
+            observations = [
+                {
+                    **pool_observation(HOST, pool, "unavailable", observed),
+                    "reason": reason,
+                }
+                for reason in reasons
+            ]
+            response = await report_client.put(
+                "/v1/me/usage/accounts/relay-admission",
+                json=pool_admission_report(observed, *observations),
+            )
+            assert response.status_code == 204, response.text
+
+        async def expect_blocked(expected, forbidden=()):
+            response = await named_create()
+            assert response.status_code == 409, response.text
+            detail = response.json()["detail"]
+            assert detail["code"] == "pool_unavailable"
+            assert detail["legacyChecks"]["pool"] == pool
+            reason = detail["reason"]
+            assert reason.startswith(f"Pool {pool}"), reason
+            assert "Pool pool-a" not in reason
+            assert expected in reason, reason
+            for text in forbidden:
+                assert text.lower() not in reason.lower(), reason
+
+        await put_report(("capability",))
+        await expect_blocked("CLI capability check failed", ("quota is used up",))
+
+        for reason in ("quota_exhausted", "quota_cooldown", "quota_recheck", "quota_stop"):
+            await put_report((reason,))
+            await expect_blocked("quota is used up", ("CLI capability check failed",))
+
+        for reason in ("busy", "health", "cooldown", "agrouter-exhausted", "unknown-reason", None):
+            await put_report((reason,))
+            await expect_blocked(
+                "no eligible candidate", ("quota is used up", "CLI capability check failed")
+            )
+
+        for reasons in (
+            ("capability", "quota_exhausted"),
+            ("quota_exhausted", "capability"),
+            ("capability", "unknown-reason"),
+        ):
+            await put_report(reasons)
+            await expect_blocked(
+                "no eligible candidate", ("quota is used up", "CLI capability check failed")
+            )
+
+
+@pytest.mark.asyncio
+async def test_pool_admission_alias_expiry_and_ready_recovery_http_report_to_create(
+    choice_env, monkeypatch
+):
+    env = choice_env
+    clock = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    owner = RESERVED_USER_LOCAL
+    env.prefs.patch_namespace(owner, "session_collab", {"openRateCount": 25})
+    pool = "ag:provider-a/model-a"
+    other_pool = "ag:provider-b/model-a"
+    env.prefs.patch_namespace(
+        owner, "model_provider_aliases", {"pairs": [["provider-a", "provider-b"]]}
+    )
+    settings = {
+        "enabled": True,
+        "workTypes": [{"id": "work", "label": "Work"}],
+        "presets": [],
+        "hosts": {
+            HOST: {
+                "work": [
+                    [
+                        {
+                            "links": [
+                                {
+                                    "agent": env.agents[0]["id"],
+                                    "model": "test-model",
+                                    "meter": pool,
+                                    "effort": "high",
+                                }
+                            ]
+                        }
+                    ]
+                ]
+            }
+        },
+        "limits": {},
+    }
+    env.prefs.replace_session_choice(
+        owner,
+        settings,
+        env.prefs.session_choice(owner)["revision"],
+    )
+    env.settings = settings
+
+    def named_create():
+        return create(
+            env,
+            agent_id=env.agents[0]["id"],
+            model_override="test-model",
+            reasoning_effort="high",
+            choice_reason="Need the pool",
+        )
+
+    report_app = _pool_admission_report_app(env)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=report_app), base_url="http://test"
+    ) as report_client:
+
+        async def put_report(observations):
+            response = await report_client.put(
+                "/v1/me/usage/accounts/relay-admission",
+                json=pool_admission_report(clock[0], *observations),
+            )
+            assert response.status_code == 204, response.text
+
+        clock[0] += 1
+        observed = clock[0]
+        await put_report(
+            (
+                {
+                    **pool_observation(HOST, pool, "unavailable", observed, valid_for=10),
+                    "reason": "quota_exhausted",
+                },
+                {
+                    **pool_observation(HOST, other_pool, "unavailable", observed, valid_for=60),
+                    "reason": "capability",
+                },
+            )
+        )
+        for now, expected in (
+            (observed, "no eligible candidate"),
+            (observed + 11, "CLI capability check failed"),
+        ):
+            clock[0] = now
+            blocked = await named_create()
+            assert blocked.status_code == 409, blocked.text
+            detail = blocked.json()["detail"]
+            assert detail["code"] == "pool_unavailable"
+            assert detail["legacyChecks"]["pool"] == pool
+            assert detail["reason"].startswith(f"Pool {pool}"), detail["reason"]
+            assert expected in detail["reason"], detail["reason"]
+            if expected == "CLI capability check failed":
+                assert "quota is used up" not in detail["reason"].lower()
+
+        clock[0] = observed + 61
+        expired = await named_create()
+        assert expired.status_code == 201, expired.text
+        assert expired.json()["session_choice"]["pool"] == pool
+
+        clock[0] += 1
+        await put_report(
+            (
+                {
+                    **pool_observation(HOST, pool, "unavailable", clock[0], valid_for=900),
+                    "reason": "quota_exhausted",
+                },
+            )
+        )
+        quota_blocked = await named_create()
+        assert quota_blocked.status_code == 409, quota_blocked.text
+        quota_detail = quota_blocked.json()["detail"]
+        assert quota_detail["legacyChecks"]["pool"] == pool
+        assert quota_detail["reason"].startswith(f"Pool {pool}"), quota_detail["reason"]
+        assert "quota is used up" in quota_detail["reason"]
+
+        clock[0] += 1
+        await put_report(
+            (
+                {
+                    **pool_observation(HOST, pool, "ready", clock[0], valid_for=900),
+                    "reason": None,
+                },
+            )
+        )
+        recovered = await named_create()
+        assert recovered.status_code == 201, recovered.text
+        assert recovered.json()["session_choice"]["pool"] == pool
 
 
 @pytest.mark.asyncio
@@ -7705,6 +8164,7 @@ async def test_cxrouter_choice_reason_respects_per_pool_caps_cooldown_and_admiss
 
     from omnigent.host.cxrouter_live_route import LiveRoute
     from omnigent.server.session_choice import state_for
+    from omnigent.usage.contract import PoolAdmissionObservation
     from tests.server.test_agent_quota import usage_report
 
     env = choice_env
@@ -7804,17 +8264,20 @@ async def test_cxrouter_choice_reason_respects_per_pool_caps_cooldown_and_admiss
 
     # 3. Pool admission block on official blocks choice_reason.
     orig_active = state.pool_admission.active
+    observation = PoolAdmissionObservation.model_validate(
+        {
+            "host": HOST,
+            "pool": "codex-pro",
+            "admission": "unavailable",
+            "observedAt": datetime.fromtimestamp(now, UTC).isoformat(),
+            "validUntil": datetime.fromtimestamp(now + 300, UTC).isoformat(),
+            "retryAt": None,
+        }
+    )
     monkeypatch.setattr(
         state.pool_admission,
         "active",
-        lambda *_args, **_kwargs: [
-            SimpleNamespace(
-                pool="codex-pro",
-                admission="unavailable",
-                valid_until=datetime.fromtimestamp(now + 300, UTC),
-                retry_at=None,
-            )
-        ],
+        lambda *_args, **_kwargs: [observation],
     )
     blocked = await create(
         env,
@@ -7825,6 +8288,7 @@ async def test_cxrouter_choice_reason_respects_per_pool_caps_cooldown_and_admiss
     )
     assert blocked.status_code == 409
     assert blocked.json()["detail"]["code"] == "pool_unavailable"
+    assert "no eligible candidate" in blocked.json()["detail"]["reason"]
     assert blocked.json()["detail"]["legacyChecks"]["pool"] == "codex-pro"
     monkeypatch.setattr(state.pool_admission, "active", orig_active)
 

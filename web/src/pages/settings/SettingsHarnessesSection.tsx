@@ -544,7 +544,10 @@ function HarnessStatusText({
 function HarnessIcon({ entry }: { entry: HarnessEntry }) {
   return (
     <div className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border [&_img]:size-5 [&_svg]:size-5">
-      <ComposerAgentIcon agent={{ name: entry.agentName, harness: entry.harness }} />
+      <ComposerAgentIcon
+        agent={{ name: entry.agentName, harness: entry.harness }}
+        showSdkMark={false}
+      />
     </div>
   );
 }

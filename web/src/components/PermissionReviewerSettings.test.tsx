@@ -252,6 +252,16 @@ describe("PermissionReviewerSettings", () => {
       "approvalTimeoutEntryDescription",
       "approvalTimeoutStopLabel",
       "approvalTimeoutAsyncLabel",
+      "approvalTimeoutNoteAsyncOn",
+      "approvalTimeoutNoteAsyncOff",
+      "approvalTimeoutNoteRange",
+      "approvalTimeoutMinutesUnit",
+      "approvalAdviceOff",
+      "approvalAdviceUnavailable",
+      "approvalAdviceExplanationOnly",
+      "approvalWaitingParent",
+      "approvalParentCanRecommend",
+      "approvalParentIncomplete",
       "settingsHelpAbout",
     ];
     for (const key of localizedKeys) {

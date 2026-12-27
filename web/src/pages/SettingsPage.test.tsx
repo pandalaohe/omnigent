@@ -187,7 +187,10 @@ const identityUpdates = vi.hoisted(() => new Set<() => void>());
 
 vi.mock("@/lib/identity", async (importOriginal) => ({
   ...(await importOriginal<typeof IdentityApi>()),
-  authenticatedFetch: (...args: unknown[]) => mocks.authenticatedFetch(...args),
+  authenticatedFetch: (...args: unknown[]) =>
+    args[0] === "/v1/model-connections"
+      ? Promise.resolve(Response.json({ connections: [], can_manage: false }))
+      : mocks.authenticatedFetch(...args),
   resolveIdentity: () => Promise.resolve(mocks.me?.id ?? null),
   getCurrentIsAdmin: () => mocks.effectiveAdmin ?? mocks.me?.is_admin ?? false,
   getCurrentAdminEligibility: () => mocks.me?.is_admin ?? false,
@@ -334,6 +337,7 @@ vi.mock("@/components/ui/select", async () => {
       <select
         data-testid={stringProp("data-testid")}
         data-settings-control={stringProp("data-settings-control")}
+        className={stringProp("className")}
         aria-label={stringProp("aria-label")}
         aria-labelledby={stringProp("aria-labelledby")}
         value={value}
@@ -466,7 +470,7 @@ function LegacyChildNavigation() {
       <button type="button" onClick={() => navigate("/settings/general#child-idle")}>
         Open old child check-ins link
       </button>
-      <button type="button" onClick={() => navigate("/settings/general")}>
+      <button type="button" onClick={() => navigate("/settings/sessions")}>
         Clear hash
       </button>
       <button type="button" onClick={() => navigate(-1)}>
@@ -603,7 +607,7 @@ it.each(["#child-sessions", "#child-idle"])(
           selector: "summary",
         })
         .map((node) => node.textContent),
-    ).toEqual(["Session routing", "Session collaboration", "Child sessions", "Keep-warm"]);
+    ).toEqual(["Session collaboration", "Child sessions", "Keep-warm"]);
     const opening = within(group).getByRole("region", { name: "Opening" });
     const checkins = within(group).getByRole("region", { name: "Check-ins" });
     const offline = within(group).getByRole("region", { name: "Offline hosts" });
@@ -658,7 +662,7 @@ describe("Omni Advisor", () => {
         status: 200,
       });
     });
-    renderPage();
+    renderPage("/settings/sessions");
 
     const group = await screen.findByTestId("settings-group-proactive-agent");
     expect(await within(group).findByRole("alert")).toHaveTextContent(
@@ -750,6 +754,10 @@ describe("SettingsPage", () => {
     ],
     ["/settings/system-status?host=server", "/system?host=server&monitor=1"],
     ["/settings/quota?host=server", "/usage/board?host=server&settings=1"],
+    ["/settings/keep-warm?host=server", "/settings/sessions?host=server#keep-warm"],
+    ["/settings/calling-defaults?host=server", "/settings/agents?host=server#calling-defaults"],
+    ["/settings/context-usage?host=server", "/settings/sessions?host=server#context-usage"],
+    ["/settings/global-instructions?host=server", "/settings/instructions?host=server"],
   ])("redirects %s while preserving its selected context", async (path, destination) => {
     renderPage(path, <FullLocationProbe />);
     await waitFor(() => expect(screen.getByTestId("full-location").textContent).toBe(destination));
@@ -767,6 +775,110 @@ describe("SettingsPage", () => {
   });
 
   it.each([
+    "/settings/session-collab",
+    "/settings/session-collab?host=server",
+    "/settings/general#session-collab",
+  ])("keeps %s in General when session collaboration is unavailable", async (path) => {
+    renderPage(path, <FullLocationProbe />);
+    expect(await screen.findByRole("heading", { name: "General" })).toBeInTheDocument();
+    expect(screen.getByTestId("full-location").textContent).toBe(path);
+    expect(screen.queryByTestId("settings-group-sessions")).toBeNull();
+    expect(screen.queryByTestId("session-collab-settings")).toBeNull();
+  });
+
+  it.each([
+    [
+      "/settings/system-status?host=server#session-collab",
+      "/system?host=server&monitor=1#session-collab",
+    ],
+    [
+      "/settings/quota?host=server#session-collab",
+      "/usage/board?host=server&settings=1#session-collab",
+    ],
+  ])(
+    "keeps redirecting %s when session collaboration is unavailable",
+    async (path, destination) => {
+      renderPage(path, <FullLocationProbe />);
+      await waitFor(() =>
+        expect(screen.getByTestId("full-location").textContent).toBe(destination),
+      );
+    },
+  );
+
+  it("redirects /settings/session-collab to Sessions and opens the fold when available", async () => {
+    mocks.sessionCollabEnabled = true;
+    renderPage("/settings/session-collab?host=server", <FullLocationProbe />);
+    await waitFor(() =>
+      expect(screen.getByTestId("full-location").textContent).toBe(
+        "/settings/sessions?host=server#session-collab",
+      ),
+    );
+    expect(screen.getByTestId("settings-group-sessions")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Session collaboration" })).toHaveAttribute(
+      "href",
+      "/settings/sessions#session-collab",
+    );
+    expect(document.getElementById("session-collab")).toHaveAttribute("open");
+    expect(screen.getByTestId("session-collab-settings")).toBeVisible();
+  });
+
+  it("redirects /settings/general#session-collab to Sessions and opens the fold when available", async () => {
+    mocks.sessionCollabEnabled = true;
+    renderPage("/settings/general?source=search#session-collab", <FullLocationProbe />);
+    await waitFor(() =>
+      expect(screen.getByTestId("full-location").textContent).toBe(
+        "/settings/sessions?source=search#session-collab",
+      ),
+    );
+    expect(document.getElementById("session-collab")).toHaveAttribute("open");
+    expect(screen.getByTestId("session-collab-settings")).toBeVisible();
+  });
+
+  it("keeps /settings/general#admin-view in General when admin view is unavailable", async () => {
+    mocks.me = { id: "admin", is_admin: true };
+    mocks.adminViewSupported = false;
+    renderPage("/settings/general#admin-view", <FullLocationProbe />);
+    expect(await screen.findByRole("heading", { name: "General" })).toBeInTheDocument();
+    expect(screen.getByTestId("full-location").textContent).toBe("/settings/general#admin-view");
+    expect(screen.queryByRole("switch", { name: "Admin view" })).toBeNull();
+  });
+
+  it("redirects /settings/general#admin-view to Admin view when available", async () => {
+    mocks.me = { id: "admin", is_admin: true };
+    mocks.singleUser = false;
+    mocks.adminViewSupported = true;
+    renderPage("/settings/general#admin-view", <FullLocationProbe />);
+    await waitFor(() =>
+      expect(screen.getByTestId("full-location").textContent).toBe(
+        "/settings/admin-view#admin-view",
+      ),
+    );
+    expect(screen.getByRole("switch", { name: "Admin view" })).toBeVisible();
+  });
+
+  it("keeps redirecting /settings/system-status?host=server#admin-view when admin view is unavailable", async () => {
+    mocks.me = { id: "admin", is_admin: true };
+    mocks.adminViewSupported = false;
+    renderPage("/settings/system-status?host=server#admin-view", <FullLocationProbe />);
+    await waitFor(() =>
+      expect(screen.getByTestId("full-location").textContent).toBe(
+        "/system?host=server&monitor=1#admin-view",
+      ),
+    );
+  });
+
+  it.each([
+    ["/settings/general#question-cards", "/settings/approvals#question-cards"],
+    [
+      "/settings/general?source=search#question-cards:questionLines",
+      "/settings/approvals?source=search#question-cards:questionLines",
+    ],
+  ])("preserves legacy card fold redirect from %s to %s", async (path, destination) => {
+    renderPage(path, <FullLocationProbe />);
+    await waitFor(() => expect(screen.getByTestId("full-location").textContent).toBe(destination));
+  });
+
+  it.each([
     { supported: false, enabled: true, bootFallback: false },
     { supported: false, enabled: false, bootFallback: false },
     { supported: undefined, enabled: true, bootFallback: false },
@@ -779,7 +891,7 @@ describe("SettingsPage", () => {
       mocks.bootFallback = bootFallback;
       if (!enabled) document.cookie = "omnigent_admin_view=off; Path=/";
       try {
-        renderPage("/settings/general");
+        renderPage("/settings/admin-view");
         expect(screen.queryByRole("switch", { name: "Admin view" })).toBeNull();
         expectSearchToMatchAdminViewSwitch();
       } finally {
@@ -791,7 +903,7 @@ describe("SettingsPage", () => {
   it("hides admin view in a workspace while on", () => {
     mocks.me = { id: "admin", is_admin: true };
     vi.spyOn(host, "isDatabricksWorkspace").mockReturnValue(true);
-    renderPage("/settings/general");
+    renderPage("/settings/admin-view");
     expect(screen.queryByRole("switch", { name: "Admin view" })).toBeNull();
     expectSearchToMatchAdminViewSwitch();
   });
@@ -812,7 +924,7 @@ describe("SettingsPage", () => {
       if (!enabled) document.cookie = "omnigent_admin_view=off; Path=/";
       const update = vi.spyOn(adminView, "setAdminViewEnabled").mockImplementation(() => {});
       try {
-        renderPage("/settings/general");
+        renderPage("/settings/admin-view");
         const control = screen.getByRole("switch", { name: "Admin view" });
         expectSearchToMatchAdminViewSwitch();
         expect(control).toHaveAttribute("aria-checked", String(enabled));
@@ -830,17 +942,27 @@ describe("SettingsPage", () => {
     localStorage.removeItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY);
   });
 
+  it("redirects a legacy General bookmark, retaining query and part", async () => {
+    renderPage("/settings/general?source=search#quota-recovery:wait", <FullLocationProbe />);
+    expect(await screen.findByTestId("settings-group-sessions")).toBeInTheDocument();
+    expect(screen.getByTestId("full-location")).toHaveTextContent(
+      "/settings/sessions?source=search#quota-recovery:wait",
+    );
+  });
+
   it("groups General settings into titled outlined cards without a restating subtitle", () => {
     renderPage("/settings/general");
 
     expect(screen.queryByText("Configure general Omnigent behavior.")).toBeNull();
     expect(screen.queryByRole("switch", { name: "Admin view" })).toBeNull();
+    expect(screen.queryByTestId("settings-group-approvals")).toBeNull();
+    expect(screen.queryByTestId("settings-group-sessions")).toBeNull();
 
     for (const testId of [
       "settings-group-composer",
-      "settings-group-sessions",
+      "settings-group-sound-alerts",
       "settings-group-notifications",
-      "settings-group-terminal",
+      "settings-group-voice-input",
     ]) {
       const group = screen.getByTestId(testId);
       expect(group.lastElementChild).toHaveClass(
@@ -955,7 +1077,7 @@ describe("SettingsPage", () => {
       rightSidebarWindow,
     };
     // A shell without global shortcuts still gets the Desktop app group for this setting.
-    renderPage("/settings/general");
+    renderPage("/settings/devices");
     const group = screen.getByTestId("settings-group-desktop-app");
     await waitFor(() => expect(within(group).getByRole("switch", name)).toBeEnabled());
     expect(within(group).queryByRole("switch", newAgent)).toBeNull();
@@ -982,12 +1104,12 @@ describe("SettingsPage", () => {
   });
 
   it("renders session auto-rename enabled by default", async () => {
-    renderPage("/settings/general");
+    renderPage("/settings/sessions");
 
     expect(await screen.findByTestId("background-session-titles-toggle")).toBeChecked();
   });
 
-  it("keeps the real Sessions host matrix outside the ordinary group width cap", async () => {
+  it("keeps Settings cards on one shared page width", async () => {
     mocks.hosts = [
       { host_id: "h1", name: "Hawk" },
       { host_id: "h2", name: "Owl" },
@@ -1024,11 +1146,11 @@ describe("SettingsPage", () => {
       expect(
         within(table).getByRole("columnheader", { name: new RegExp(hostLabel) }),
       ).toBeInTheDocument();
-    expect(table.closest('[data-testid="settings-group-sessions"]')).toHaveClass("max-w-none");
-    expect(screen.getByTestId("settings-group-composer")).toHaveClass("max-w-2xl");
+    expect(table.closest('[data-testid="settings-group-sessions"]')).toHaveClass("w-full");
+    expect(screen.getByTestId("settings-group-display-usage")).toHaveClass("w-full");
   });
 
-  it("keeps the nested saved-context matrix outside the ordinary group width cap", async () => {
+  it("keeps the nested saved-context matrix inside the shared card width", async () => {
     mocks.realContextUsage = true;
     const previous = useChatStore.getState();
     useChatStore.setState({
@@ -1056,9 +1178,7 @@ describe("SettingsPage", () => {
             name: new RegExp(`^Edit ${agentName}, all computers:`),
           }),
         ).toBeInTheDocument();
-      expect(table.closest('[data-testid="settings-group-display-usage"]')).toHaveClass(
-        "max-w-none",
-      );
+      expect(table.closest('[data-testid="settings-group-display-usage"]')).toHaveClass("w-full");
     } finally {
       cleanup();
       useChatStore.setState({
@@ -1075,14 +1195,14 @@ describe("SettingsPage", () => {
     [false, false],
   ])("shows title instructions only when the server stores them (%s)", async (supported, shown) => {
     mocks.sessionTitleInstructions = supported;
-    renderPage("/settings/general");
+    renderPage("/settings/sessions");
     const sessions = await screen.findByTestId("settings-group-sessions");
 
     expect(within(sessions).queryByTestId("mock-session-title-instructions") !== null).toBe(shown);
   });
 
   it("persists session auto-rename changes", async () => {
-    renderPage("/settings/general");
+    renderPage("/settings/sessions");
     const toggle = await screen.findByTestId("background-session-titles-toggle");
 
     fireEvent.click(toggle);
@@ -1147,7 +1267,7 @@ describe("SettingsPage", () => {
   });
 
   it("asks before terminal copying by default and explains the scope", () => {
-    renderPage("/settings/general");
+    renderPage("/settings/devices");
     const select = screen.getByTestId("terminal-clipboard-preference-select");
     expect(select).toHaveValue("ask");
     expect(screen.getByText("Copying from terminals")).toBeInTheDocument();
@@ -1165,7 +1285,7 @@ describe("SettingsPage", () => {
   });
 
   it("persists terminal clipboard choices and can revoke copying", () => {
-    renderPage("/settings/general");
+    renderPage("/settings/devices");
     const select = screen.getByTestId("terminal-clipboard-preference-select");
     fireEvent.change(select, { target: { value: "allow" } });
     expect(select).toHaveValue("allow");
@@ -1182,7 +1302,7 @@ describe("SettingsPage", () => {
 
   it("loads a saved terminal clipboard decision and updates from same-tab changes", () => {
     writeTerminalClipboardPreference("allow");
-    renderPage("/settings/general");
+    renderPage("/settings/devices");
     const select = screen.getByTestId("terminal-clipboard-preference-select");
     expect(select).toHaveValue("allow");
 
@@ -1193,7 +1313,7 @@ describe("SettingsPage", () => {
   });
 
   it("updates the terminal clipboard control when another tab changes its decision", () => {
-    renderPage("/settings/general");
+    renderPage("/settings/devices");
     const key = `omnigent:terminal-clipboard:v1:${JSON.stringify(host.getOmnigentServerIdentity())}`;
     localStorage.setItem(key, "block");
     fireEvent(window, new StorageEvent("storage", { key, storageArea: localStorage }));
@@ -1202,7 +1322,7 @@ describe("SettingsPage", () => {
 
   it("disables remembered clipboard preferences when the server identity is unavailable", () => {
     vi.spyOn(host, "getOmnigentServerIdentity").mockReturnValue(null);
-    renderPage("/settings/general");
+    renderPage("/settings/devices");
 
     expect(screen.getByTestId("terminal-clipboard-preference-select")).toBeDisabled();
     expect(
@@ -1215,7 +1335,7 @@ describe("SettingsPage", () => {
   });
 
   it("does not claim terminal clipboard permission was saved when storage fails", () => {
-    renderPage("/settings/general");
+    renderPage("/settings/devices");
     const select = screen.getByTestId("terminal-clipboard-preference-select");
     const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new Error("denied");
@@ -1304,16 +1424,20 @@ describe("SettingsPage", () => {
 
   it("opens the moved context controls from the old deep link", async () => {
     renderPage("/settings/context-usage");
-    const toggle = await screen.findByTestId("compact-progress-indicator-toggle");
-
-    expect(screen.getByRole("heading", { name: "Display & usage" })).toBeInTheDocument();
-    expect(screen.getByTestId("location")).toHaveTextContent("/settings/general");
+    expect(await screen.findByRole("heading", { name: "Display & usage" })).toBeInTheDocument();
+    expect(screen.getByTestId("location")).toHaveTextContent("/settings/sessions");
     expect(screen.getByTestId("context-usage-settings")).toHaveTextContent(
       "Context source and overrides",
     );
     expect(screen.getByTestId("context-usage-settings")).toHaveTextContent(
       "Show provider usage limits",
     );
+    expect(screen.queryByTestId("compact-progress-indicator-toggle")).toBeNull();
+  });
+
+  it("keeps Compact progress in conversation display preferences", () => {
+    renderPage("/settings/general");
+    const toggle = screen.getByTestId("compact-progress-indicator-toggle");
     expect(toggle).toHaveAttribute("aria-checked", "false");
     expect(localStorage.getItem(CONTEXT_INDICATOR_STORAGE_KEY)).toBeNull();
 
@@ -2606,8 +2730,8 @@ describe("SettingsPage", () => {
     );
   });
 
-  it("keeps Open at latest in General Sessions and polling options beneath their shortcut", () => {
-    const general = renderPage("/settings/general");
+  it("keeps Open at latest in Session settings and polling options beneath their shortcut", () => {
+    const general = renderPage("/settings/sessions");
     expect(
       within(screen.getByTestId("settings-group-sessions")).getByRole("switch", {
         name: "Scroll to the bottom when opening a session",
@@ -2986,12 +3110,10 @@ describe("SettingsPage", () => {
   });
 
   it("renders the General composer, session and sub-agent rows from their Settings catalog entries", () => {
-    renderPage("/settings/general#open-subagents-in-panel");
+    const general = renderPage("/settings/general");
     for (const id of [
       "submit-with-mod-enter",
       "always-steer",
-      "background-session-titles",
-      "open-subagents-in-panel",
       "hold-notifications-for-background-work",
     ]) {
       expect(document.querySelector(`[data-settings-item="${id}"]`)).not.toBeNull();
@@ -3001,10 +3123,15 @@ describe("SettingsPage", () => {
         .querySelector('[data-settings-control="always-steer:"]')
         ?.getAttribute("aria-labelledby"),
     ).toBe("settings-always-steer-label");
+    general.unmount();
+    renderPage("/settings/general#open-subagents-in-panel");
+    for (const id of ["background-session-titles", "open-subagents-in-panel"]) {
+      expect(document.querySelector(`[data-settings-item="${id}"]`)).not.toBeNull();
+    }
   });
 
-  it("renders the General terminal clipboard row from its Settings catalog entry", () => {
-    renderPage("/settings/general");
+  it("renders the device terminal clipboard row from its Settings catalog entry", () => {
+    renderPage("/settings/devices");
     expect(document.querySelector('[data-settings-item="terminal-clipboard"]')).not.toBeNull();
   });
 
@@ -3799,7 +3926,10 @@ describe("Composer Viewing chip setting", () => {
   it("offers and persists all three starting modes", () => {
     renderPage("/settings/general");
     const composer = screen.getByTestId("settings-group-composer");
+    const row = composer.querySelector('[data-settings-item="send-viewing-marker"]');
+    expect(row).toHaveClass("flex-col", "@md/settings:flex-row");
     const select = within(composer).getByRole("combobox", { name: "Viewing chip" });
+    expect(select).toHaveClass("w-full", "@md/settings:w-48", "@md/settings:shrink-0");
     expect(select).toHaveValue("unchecked");
 
     for (const mode of ["checked", "hidden", "unchecked"]) {

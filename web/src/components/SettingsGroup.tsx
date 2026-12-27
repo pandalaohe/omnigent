@@ -10,7 +10,7 @@ interface SettingsGroupProps {
   testId?: string;
 }
 
-/** General-style Settings group: subsection title above one outlined card. */
+/** Settings group: subsection title above one full-width outlined card. */
 export function SettingsGroup({
   title,
   children,
@@ -19,7 +19,7 @@ export function SettingsGroup({
   testId,
 }: SettingsGroupProps) {
   return (
-    <section className={cn("flex max-w-2xl flex-col gap-3", className)} data-testid={testId}>
+    <section className={cn("flex w-full flex-col gap-3", className)} data-testid={testId}>
       <h2 className="text-ui font-semibold">{title}</h2>
       <div
         data-slot="settings-group-card"

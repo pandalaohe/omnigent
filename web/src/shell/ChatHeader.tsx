@@ -80,7 +80,11 @@ import { useChatPaneViewToggleHost } from "./chatPaneToolbarHost";
 import { SidebarOpenButton } from "./SidebarOpenButton";
 import { useTerminalFirst } from "./TerminalFirstContext";
 import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
-import { ReceiveAnnotationsButton } from "@/components/ReceiveAnnotationsButton";
+import {
+  ReceiveAnnotationsMenuItem,
+  useAnnotationReceiver,
+  useAnnotationReceiverPaletteCommand,
+} from "@/components/ReceiveAnnotationsButton";
 import { AutoRotationChip } from "@/components/AutoRotationChip";
 import { StandingApprovalChip } from "@/components/StandingApprovalChip";
 import { sessionApprovalCardModeFromLabels } from "@/lib/approvalTimeoutPreferences";
@@ -475,6 +479,22 @@ export function ChatHeader({
   const overrideLabel = `UI feature flags overridden: ${overrideNames.join(", ")}`;
   const canvas = useCanvasWorkspace();
   const serverInfo = useServerInfo();
+  const showReceiveAnnotations = Boolean(
+    !pending &&
+    conversationId &&
+    serverInfo !== "loading" &&
+    serverInfo.browser_annotations_available,
+  );
+  const annotationReceiver = useAnnotationReceiver({
+    sessionId: conversationId,
+    archived,
+    enabled: showReceiveAnnotations,
+  });
+  useAnnotationReceiverPaletteCommand({
+    sessionId: conversationId,
+    enabled: showReceiveAnnotations,
+    state: annotationReceiver,
+  });
   useCanvasHeaderPaletteCommands(canvas);
   const { trackClick } = useOmnigentAnalytics();
   const hasPageTitle = !conversationId && pageTitle !== undefined;
@@ -711,6 +731,7 @@ export function ChatHeader({
         onAgentInfo={onAgentInfo}
         showPeerMessages={showPeerMessages}
         onPeerMessages={onPeerMessages}
+        receiveAnnotations={showReceiveAnnotations ? annotationReceiver : null}
         viewItems={isMobile ? <ViewModeMenuItems /> : null}
         workspaceItems={isMobile ? workspaceRows : null}
       />
@@ -773,7 +794,7 @@ export function ChatHeader({
       className={cn(
         // Desktop sessions fade scrolling content behind the header.
         // Phone shell view flattens into one merged 48px bar; chat and other phone pages use compact 44px glass bubbles.
-        "chat-header absolute inset-x-0 top-0 z-30 flex items-center justify-between md:h-12 md:px-4 md:py-3 md:right-[var(--workspace-panel-offset,0px)]",
+        "chat-header @container/chat-header absolute inset-x-0 top-0 z-30 flex flex-nowrap items-center justify-between gap-1 md:right-[var(--workspace-panel-offset,0px)] md:h-12 md:gap-2 md:px-4 md:py-3",
         isPhoneShell
           ? "h-12 border-b border-border/80 bg-background px-1.5 py-0"
           : "h-11 px-2.5 py-1",
@@ -808,8 +829,8 @@ export function ChatHeader({
       ) : (
         <div
           className={cn(
-            "flex min-w-0 items-center gap-1 md:gap-6",
-            isMobile && "flex-1",
+            "flex min-w-0 flex-1 flex-nowrap items-center gap-1",
+            hasPageTitle ? "md:gap-6" : "@container/header-left md:gap-2.5",
             !sidebarOpen && !canvas && !hasPageTitle && "traffic-light-clearance",
           )}
         >
@@ -907,7 +928,7 @@ export function ChatHeader({
       <MobileHeaderButtonGroup
         surface={isPhoneShell ? "flat" : "glass"}
         className={cn(
-          "flex shrink-0 items-center gap-2 max-md:empty:hidden max-md:gap-0",
+          "flex shrink-0 flex-nowrap items-center gap-2 max-md:empty:hidden max-md:gap-0",
           isPhoneShell ? "max-md:ml-1" : "max-md:ml-2",
         )}
       >
@@ -961,12 +982,11 @@ export function ChatHeader({
             the three-dot "Session actions" menu below. Fork is also
             available from the session menus and assistant messages. */}
         {pending && <PendingHeaderActions isMobile={isMobile} />}
-        {!pending &&
-          conversationId &&
-          serverInfo !== "loading" &&
-          serverInfo.browser_annotations_available && (
-            <ReceiveAnnotationsButton sessionId={conversationId} archived={archived} />
-          )}
+        {showReceiveAnnotations && annotationReceiver.error && (
+          <span role="alert" className="sr-only">
+            {annotationReceiver.error}
+          </span>
+        )}
         {/* Agent info: tools & policies for the bound agent. Desktop-only
             popover; self-hides when the agent has neither configured. */}
         {!pending && conversationId && (
@@ -994,68 +1014,78 @@ export function ChatHeader({
           ) : (
             <ViewModeToggle />
           ))}
-        {!pending && !actionConversation && !isMobile && (canFork || canFindInChat) && (
-          <DropdownMenu
-            onOpenChange={(open) => {
-              if (open) desktopFallbackPendingFindRef.current = false;
-            }}
-          >
-            <DropdownMenuTrigger asChild>
-              <Button
-                ref={desktopFallbackTriggerRef}
-                type="button"
-                variant="ghost"
-                size="icon-xs"
-                aria-label="Conversation actions"
-                data-testid="desktop-fork-actions-menu"
-                className="hidden border-none text-muted-foreground hover:text-foreground md:inline-flex"
-              >
-                <EllipsisVerticalIcon className="size-3.5" />
-              </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent
-              align="end"
-              onCloseAutoFocus={(event) => {
-                if (!desktopFallbackPendingFindRef.current) return;
-                desktopFallbackPendingFindRef.current = false;
-                event.preventDefault();
-                const findInput = document.querySelector<HTMLInputElement>(
-                  '[data-testid="chat-find-bar"] input',
-                );
-                findInput?.focus();
-                findInput?.select();
+        {!pending &&
+          !actionConversation &&
+          !isMobile &&
+          (canFork || canFindInChat || showReceiveAnnotations) && (
+            <DropdownMenu
+              onOpenChange={(open) => {
+                if (open) desktopFallbackPendingFindRef.current = false;
               }}
-              className="min-w-44"
             >
-              {canFork && (
-                <SessionActionMenuItem
-                  className="mobile-touch-target"
-                  disabledReason={forkDisabledReason}
-                  onSelect={onFork}
+              <DropdownMenuTrigger asChild>
+                <Button
+                  ref={desktopFallbackTriggerRef}
+                  type="button"
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label="Conversation actions"
+                  data-testid="desktop-fork-actions-menu"
+                  className="hidden border-none text-muted-foreground hover:text-foreground md:inline-flex"
                 >
-                  <GitForkIcon className="size-3.5" />
-                  Fork
-                </SessionActionMenuItem>
-              )}
-              {handleFindInChat && (
-                <DropdownMenuItem
-                  onSelect={() => {
-                    desktopFallbackPendingFindRef.current = true;
-                    trackClick("chat.header.find", "button");
-                    handleFindInChat(desktopFallbackTriggerRef.current);
-                  }}
-                  data-testid="desktop-fallback-find-in-chat"
-                  aria-keyshortcuts={`${ARIA_MOD_KEY}+F`}
-                  className="mobile-touch-target"
-                >
-                  <SearchIcon className="size-3.5" />
-                  Find in chat
-                  <CompactShortcutKeys keys={[MOD_KEY, "F"]} className="ml-auto pl-4" />
-                </DropdownMenuItem>
-              )}
-            </DropdownMenuContent>
-          </DropdownMenu>
-        )}
+                  <EllipsisVerticalIcon className="size-3.5" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                align="end"
+                onCloseAutoFocus={(event) => {
+                  if (!desktopFallbackPendingFindRef.current) return;
+                  desktopFallbackPendingFindRef.current = false;
+                  event.preventDefault();
+                  const findInput = document.querySelector<HTMLInputElement>(
+                    '[data-testid="chat-find-bar"] input',
+                  );
+                  findInput?.focus();
+                  findInput?.select();
+                }}
+                className="min-w-44"
+              >
+                {canFork && (
+                  <SessionActionMenuItem
+                    className="mobile-touch-target"
+                    disabledReason={forkDisabledReason}
+                    onSelect={onFork}
+                  >
+                    <GitForkIcon className="size-3.5" />
+                    Fork
+                  </SessionActionMenuItem>
+                )}
+                {showReceiveAnnotations && (
+                  <ReceiveAnnotationsMenuItem
+                    state={annotationReceiver}
+                    className="mobile-touch-target"
+                    testId="fallback-receive-annotations"
+                  />
+                )}
+                {handleFindInChat && (
+                  <DropdownMenuItem
+                    onSelect={() => {
+                      desktopFallbackPendingFindRef.current = true;
+                      trackClick("chat.header.find", "button");
+                      handleFindInChat(desktopFallbackTriggerRef.current);
+                    }}
+                    data-testid="desktop-fallback-find-in-chat"
+                    aria-keyshortcuts={`${ARIA_MOD_KEY}+F`}
+                    className="mobile-touch-target"
+                  >
+                    <SearchIcon className="size-3.5" />
+                    Find in chat
+                    <CompactShortcutKeys keys={[MOD_KEY, "F"]} className="ml-auto pl-4" />
+                  </DropdownMenuItem>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
         {/* Fallback mobile kebab for sessions with no owner-managed menu.
             It carries Fork, Find in chat, Share, Agent info, and the
             workspace-rail entries so a phone still needs only one trigger. */}
@@ -1063,6 +1093,7 @@ export function ChatHeader({
           (hasHeaderMenu ||
             workspaceItems ||
             canFork ||
+            showReceiveAnnotations ||
             (isMobile && (mobileMenu.terminalFirst || canFindInChat))) &&
           (!actionConversation || !isMobile) && (
             // Non-modal on mobile: modal mode's body-wide pointer-events:none
@@ -1142,6 +1173,13 @@ export function ChatHeader({
                     Find in chat
                   </DropdownMenuItem>
                 )}
+                {showReceiveAnnotations && (
+                  <ReceiveAnnotationsMenuItem
+                    state={annotationReceiver}
+                    className="mobile-touch-target gap-2.5 px-2.5 py-2 text-ui"
+                    testId="fallback-receive-annotations"
+                  />
+                )}
                 {canShare && (
                   <DropdownMenuItem
                     onSelect={
@@ -1174,9 +1212,8 @@ export function ChatHeader({
                     Agent info
                   </DropdownMenuItem>
                 )}
-                {(hasHeaderMenu || canFork || canFindInChat) && workspaceItems && (
-                  <DropdownMenuSeparator />
-                )}
+                {(hasHeaderMenu || canFork || canFindInChat || showReceiveAnnotations) &&
+                  workspaceItems && <DropdownMenuSeparator />}
                 {workspaceItems}
               </DropdownMenuContent>
             </DropdownMenu>
@@ -1203,7 +1240,7 @@ export function ChatHeader({
                   <span className="flex size-4 shrink-0 items-center justify-center">
                     <UserPlusIcon />
                   </span>
-                  Share
+                  <span className="@max-[560px]/chat-header:hidden!">Share</span>
                 </Button>
               </span>
             </TooltipTrigger>
@@ -1213,6 +1250,7 @@ export function ChatHeader({
           <Button
             type="button"
             aria-label="Share session"
+            title="Share session"
             onClick={onShare}
             componentId="chat.header.share"
             // share-button-glassy (index.css) paints the pink gradient,
@@ -1222,7 +1260,7 @@ export function ChatHeader({
             <span className="flex size-4 shrink-0 items-center justify-center">
               <UserPlusIcon />
             </span>
-            Share
+            <span className="@max-[560px]/chat-header:hidden!">Share</span>
           </Button>
         ) : null}
         {/* Beside the right-panel toggle: both show or hide a panel on the right. */}

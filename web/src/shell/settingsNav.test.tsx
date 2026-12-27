@@ -52,8 +52,10 @@ vi.mock("@/hooks/useIsAdmin", () => ({
   useIsAdmin: () => mocks.isAdmin,
 }));
 
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import {
   SettingsSidebarBody,
+  sessionCollabAvailable,
   settingsNavGroups,
   settingsLegacyDestination,
   useSettingsRoute,
@@ -89,7 +91,7 @@ afterEach(cleanup);
 describe("settingsNavGroups", () => {
   it("starts general preferences with a General gear entry", () => {
     const general = settingsNavGroups(false, false, false, false, false, true).find(
-      (group) => group.title === "General",
+      (group) => group.title === "Preferences",
     );
     expect(general?.items[0]).toMatchObject({
       id: "general",
@@ -97,12 +99,12 @@ describe("settingsNavGroups", () => {
       icon: SettingsIcon,
     });
     const ids = general?.items.map((item) => item.id) ?? [];
-    expect(ids).toEqual(["general", "system", "appearance", "git", "shortcuts", "import"]);
+    expect(ids).toEqual(["general", "appearance", "shortcuts"]);
     expect(
       settingsNavGroups(false, false, false, false, false, true)
         .find((group) => group.title === "Customize")
         ?.items.map((item) => item.id),
-    ).toEqual(["agents", "skills", "instructions"]);
+    ).toEqual(["agents", "skills", "snippets", "instructions"]);
   });
 
   it("keeps Keyboard shortcuts reachable on mobile for floating-assistant setup", () => {
@@ -125,8 +127,8 @@ describe("settingsNavGroups", () => {
     ).not.toContain("account");
     // Any login session → Account appears and leads its group.
     const withAccount = settingsNavGroups(true, false)
-      .flatMap((g) => g.items)
-      .map((i) => i.id);
+      .find((g) => g.title === "Account & data")!
+      .items.map((i) => i.id);
     expect(withAccount).toContain("account");
     expect(withAccount[0]).toBe("account");
   });
@@ -142,10 +144,18 @@ describe("settingsNavGroups", () => {
     expect(ids(true)).toContain("updates");
   });
 
-  it("places Desktop immediately after General", () => {
+  it("groups Settings by object on desktop", () => {
     expect(
       settingsNavGroups(false, true, false, false, false, true).map((group) => group.title),
-    ).toEqual(["General", "Customize", "Desktop", "Archived"]);
+    ).toEqual([
+      "Preferences",
+      "Sessions",
+      "Customize",
+      "Connections & access",
+      "Code & Git",
+      "Account & data",
+      "Desktop & devices",
+    ]);
   });
 
   it("includes the Admin group (Members / Policies / Global instructions / Sharing) for any admin, in accounts OR OIDC mode", () => {
@@ -163,7 +173,6 @@ describe("settingsNavGroups", () => {
       "model-providers",
       "members",
       "policies",
-      "instructions",
       "sharing",
     ]);
     // Admin under OIDC (accountsEnabled false) → still appears. This is the
@@ -173,7 +182,6 @@ describe("settingsNavGroups", () => {
       "model-providers",
       "members",
       "policies",
-      "instructions",
       "sharing",
     ]);
   });
@@ -186,11 +194,7 @@ describe("settingsNavGroups", () => {
     const singleUserAdmin = settingsNavGroups(false, false, true, true).find(
       (g) => g.title === "Admin",
     );
-    expect(singleUserAdmin?.items.map((i) => i.id)).toEqual([
-      "model-providers",
-      "policies",
-      "instructions",
-    ]);
+    expect(singleUserAdmin?.items.map((i) => i.id)).toEqual(["model-providers", "policies"]);
   });
 
   it("includes the Sandbox Integrations item only when a connection is enabled", () => {
@@ -343,7 +347,7 @@ describe("SettingsSidebarBody", () => {
 
   it("renders group subtitles in sentence case at the text-sm tier", () => {
     renderBody();
-    const heading = screen.getByRole("heading", { name: "General" });
+    const heading = screen.getByRole("heading", { name: "Preferences" });
     expect(heading).toHaveClass("h-7", "text-sm", "font-normal");
     expect(heading).not.toHaveClass("font-medium", "uppercase");
     expect(heading.parentElement?.parentElement).toHaveClass("gap-4");
@@ -507,8 +511,7 @@ describe("useSettingsRoute", () => {
   });
 
   it("accepts the admin general route only when the server advertises editable attachment limits", async () => {
-    const { adminGeneralSettingsAvailable, FALLBACK_SERVER_INFO } =
-      await import("@/lib/capabilities");
+    const { adminGeneralSettingsAvailable } = await import("@/lib/capabilities");
     expect(
       adminGeneralSettingsAvailable({
         ...FALLBACK_SERVER_INFO,
@@ -600,7 +603,7 @@ describe("useSettingsRoute", () => {
     });
     expect(routeHook("/settings/context-usage")).toEqual({
       inSettings: true,
-      section: "general",
+      section: "sessions",
     });
     expect(routeHook("/settings/global-instructions")).toEqual({
       inSettings: true,
@@ -630,14 +633,14 @@ describe("useSettingsRoute", () => {
   });
 
   it("maps removed section links to their new section and anchor", () => {
-    expect(routeHook("/settings/keep-warm")).toEqual({ inSettings: true, section: "general" });
+    expect(routeHook("/settings/keep-warm")).toEqual({ inSettings: true, section: "sessions" });
     expect(routeHook("/settings/calling-defaults")).toEqual({
       inSettings: true,
       section: "agents",
     });
     expect(routeHook("/settings/agents")).toEqual({ inSettings: true, section: "agents" });
     expect(settingsLegacyDestination("/settings/keep-warm", false)).toBe(
-      "/settings/general#keep-warm",
+      "/settings/sessions#keep-warm",
     );
     expect(settingsLegacyDestination("/ml/omnigent-embed/settings/calling-defaults", false)).toBe(
       "/ml/omnigent-embed/settings/agents#calling-defaults",
@@ -653,7 +656,7 @@ describe("useSettingsRoute", () => {
     expect(settingsLegacyDestination("/settings/quota", false, false)).toBeNull();
     expect(settingsLegacyDestination("/settings/system-status", false)).toBe("/system?monitor=1");
     expect(settingsLegacyDestination("/settings/context-usage", false)).toBe(
-      "/settings/general#context-usage",
+      "/settings/sessions#context-usage",
     );
     expect(settingsLegacyDestination("/settings/global-instructions", false)).toBe(
       "/settings/instructions",
@@ -679,20 +682,59 @@ describe("useSettingsRoute", () => {
   });
 
   it("gates the session-collab deep link on the peer-messaging feature", () => {
+    expect(sessionCollabAvailable("loading")).toBe(false);
+    expect(sessionCollabAvailable(FALLBACK_SERVER_INFO)).toBe(false);
+    expect(
+      sessionCollabAvailable({
+        ...FALLBACK_SERVER_INFO,
+        features: { ...FALLBACK_SERVER_INFO.features, session_peer_messaging: true },
+      }),
+    ).toBe(true);
     expect(routeHook("/settings/session-collab")).toEqual({
       inSettings: true,
       section: "general",
     });
+    expect(routeHook("/ml/omnigent-embed/settings/session-collab")).toEqual({
+      inSettings: true,
+      section: "general",
+    });
+    expect(settingsLegacyDestination("/settings/session-collab", false)).toBeNull();
+    expect(
+      settingsLegacyDestination("/ml/omnigent-embed/settings/session-collab", false),
+    ).toBeNull();
+    render(
+      <TooltipProvider>
+        <MemoryRouter initialEntries={["/settings/session-collab"]}>
+          <SettingsSidebarBody onNavClick={vi.fn()} />
+        </MemoryRouter>
+      </TooltipProvider>,
+    );
+    expect(screen.getByTestId("settings-nav-general")).toHaveAttribute("aria-current", "page");
+    cleanup();
 
     mocks.sessionCollabEnabled = true;
     expect(routeHook("/settings/session-collab")).toEqual({
       inSettings: true,
-      section: "general",
+      section: "sessions",
+    });
+    expect(routeHook("/ml/omnigent-embed/settings/session-collab")).toEqual({
+      inSettings: true,
+      section: "sessions",
     });
     expect(settingsLegacyDestination("/settings/session-collab", true)).toBe(
-      "/settings/general#session-collab",
+      "/settings/sessions#session-collab",
     );
-    expect(settingsLegacyDestination("/settings/session-collab", false)).toBeNull();
+    expect(settingsLegacyDestination("/ml/omnigent-embed/settings/session-collab", true)).toBe(
+      "/ml/omnigent-embed/settings/sessions#session-collab",
+    );
+    render(
+      <TooltipProvider>
+        <MemoryRouter initialEntries={["/settings/session-collab"]}>
+          <SettingsSidebarBody onNavClick={vi.fn()} />
+        </MemoryRouter>
+      </TooltipProvider>,
+    );
+    expect(screen.getByTestId("settings-nav-sessions")).toHaveAttribute("aria-current", "page");
   });
 
   it("keeps General as the bare settings default when a login session exists", () => {
@@ -764,14 +806,17 @@ describe("custom agent settings availability", () => {
     mocks.agentInstall = true;
     const groups = settingsNavGroups(false, true, false, false, false, true);
     expect(groups.map((group) => group.title)).toEqual([
-      "General",
+      "Preferences",
+      "Sessions",
       "Customize",
-      "Desktop",
-      "Archived",
+      "Connections & access",
+      "Code & Git",
+      "Account & data",
+      "Desktop & devices",
     ]);
     expect(
       groups.find((group) => group.title === "Customize")?.items.map((item) => item.id),
-    ).toEqual(["agents", "skills", "instructions"]);
+    ).toEqual(["agents", "skills", "snippets", "instructions"]);
     expect(
       groups.flatMap((group) => group.items).filter((item) => item.id === "agents"),
     ).toHaveLength(1);
@@ -783,7 +828,7 @@ describe("custom agent settings availability", () => {
   });
 });
 
-it("shows Browser first in Desktop only with browser support", () => {
+it("shows Browser in Desktop & devices only with browser support", () => {
   const groups = settingsNavGroups(
     false,
     true,
@@ -796,7 +841,7 @@ it("shows Browser first in Desktop only with browser support", () => {
     false,
     true,
   );
-  expect(groups.find((g) => g.title === "Desktop")?.items[0].id).toBe("browser");
+  expect(groups.find((g) => g.title === "Desktop & devices")?.items[1].id).toBe("browser");
   expect(
     settingsNavGroups(false, true)
       .flatMap((g) => g.items)

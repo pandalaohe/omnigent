@@ -255,25 +255,12 @@ it("moves a row into an empty tier, keeps its data and restores focus", async ()
   );
 });
 
-it("copies presets and moves ability entries between levels without removing the preset", async () => {
+it("keeps old ability data out of the tier editor", () => {
   const initial = document();
-  initial.abilityOrder = [[], []];
+  initial.abilityOrder = [["code"]];
   mount(initial);
-  fireEvent.click(screen.getByText("Ability order · Delegation ceiling"));
-  const preset = screen.getByRole("button", { name: "Drag Code" });
-  fireEvent.keyDown(preset, { key: " " });
-  fireEvent.keyDown(preset, { key: "ArrowRight" });
-  fireEvent.keyDown(preset, { key: "Enter" });
-  expect(value().abilityOrder).toEqual([["code"], []]);
-  expect(value().presets).toEqual(initial.presets);
-  const ability = screen.getByRole("button", { name: "Drag code ability" });
-  fireEvent.keyDown(ability, { key: " " });
-  fireEvent.keyDown(ability, { key: "ArrowRight" });
-  fireEvent.keyDown(ability, { key: "Enter" });
-  expect(value().abilityOrder).toEqual([[], ["code"]]);
-  await waitFor(() =>
-    expect(screen.getByRole("button", { name: "Drag code ability" })).toHaveFocus(),
-  );
+  expect(screen.getByRole("button", { name: "Drag Code" })).toBeInTheDocument();
+  expect(screen.queryByText(/Delegation ceiling/)).toBeNull();
 });
 
 it("Escape cancels a proposed move and leaves all draft data unchanged", async () => {
@@ -288,14 +275,6 @@ it("Escape cancels a proposed move and leaves all draft data unchanged", async (
   expect(screen.queryAllByText("Move Work work type after Review work type")).toHaveLength(0);
   expect(screen.getByText("Move cancelled.")).toBeInTheDocument();
   await waitFor(() => expect(handle).toHaveFocus());
-});
-
-it("explains the ability ceiling through the existing focusable help control", () => {
-  mount();
-  fireEvent.click(screen.getByText("Ability order · Delegation ceiling"));
-  fireEvent.focus(screen.getByRole("button", { name: "About Ability order" }));
-  expect(screen.getByText(/Codex at Level 2 cannot delegate to Claude at Level 1/)).toBeVisible();
-  expect(screen.getByText(/If either side has no level mapping/)).toBeVisible();
 });
 
 it("copies a preset to the first tier position and focuses its new copy", async () => {
@@ -421,23 +400,6 @@ it("offers only ready host agents, disambiguates duplicate labels and shows mete
   expect(screen.getByRole("spinbutton", { name: "Link max running" })).toHaveValue(null);
 });
 
-it("opens the shared preset from an ability entry and explains its other uses", async () => {
-  const initial = document();
-  initial.abilityOrder = [["code"]];
-  mount(initial);
-  fireEvent.click(screen.getByText("Ability order · Delegation ceiling"));
-  fireEvent.click(screen.getByRole("button", { name: "Edit Code preset from ability order" }));
-  expect(screen.getByLabelText("Preset name")).toHaveValue("Code");
-  expect(screen.getByRole("note")).toHaveTextContent("used in 2 other places");
-  expect(screen.getByRole("note")).toHaveTextContent("adjusted rows keep their own links");
-  await waitFor(() => expect(screen.getByLabelText("Preset name")).toHaveFocus());
-  fireEvent.change(screen.getByLabelText("Preset name"), { target: { value: "Renamed code" } });
-  expect(value().presets[0].name).toBe("Renamed code");
-  expect(
-    screen.getByRole("button", { name: "Edit Renamed code preset from ability order" }),
-  ).toBeInTheDocument();
-});
-
 it("accepts 0 max running on links and shows Paused on link, metered pool, and tier row", () => {
   function App() {
     const [links, setLinks] = useState<ChoiceLink[]>([{ agent: "pi-cli", maxRunning: 2 }]);
@@ -469,4 +431,43 @@ it("accepts 0 max running on links and shows Paused on link, metered pool, and t
   doc.hosts[host.host_id].work[0][0].links[0].maxRunning = 0;
   mount(doc);
   expect(screen.getAllByText("Paused").length).toBeGreaterThanOrEqual(2);
+});
+
+it("reveals clipped default work type select text on touch tap without losing native click", async () => {
+  const longLabel = "Extended planning and architecture verification workflow";
+  const doc = document();
+  doc.workTypes = [
+    { id: "long", label: longLabel },
+    { id: "short", label: "Quick" },
+  ];
+  doc.defaultWorkType = "long";
+  mount(doc);
+
+  const select = screen.getByRole("combobox", { name: "Default work type" }) as HTMLSelectElement;
+  const wrapper = select.parentElement!;
+  select.style.paddingLeft = "8px";
+  select.style.paddingRight = "8px";
+  Object.defineProperty(wrapper, "scrollWidth", { configurable: true, value: 120 });
+  Object.defineProperty(wrapper, "clientWidth", { configurable: true, value: 120 });
+  Object.defineProperty(select, "scrollWidth", { configurable: true, value: 120 });
+  Object.defineProperty(select, "clientWidth", { configurable: true, value: 120 });
+  const originalOffsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth");
+  const offsetWidthSpy = vi
+    .spyOn(HTMLElement.prototype, "offsetWidth", "get")
+    .mockImplementation(function (this: HTMLElement) {
+      if (this.tagName === "SPAN" && this.style.whiteSpace === "pre") return 240;
+      return originalOffsetWidth?.get ? originalOffsetWidth.get.call(this) : 0;
+    });
+  try {
+    fireEvent.pointerDown(select, { pointerType: "touch" });
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(longLabel);
+    expect(fireEvent.click(select)).toBe(true);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(longLabel);
+    fireEvent.keyDown(window.document, { key: "Escape" });
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    fireEvent.change(select, { target: { value: "short" } });
+    expect(select).toHaveValue("short");
+  } finally {
+    offsetWidthSpy.mockRestore();
+  }
 });

@@ -173,9 +173,9 @@ def test_desktop_prompt_snippets_picker_shortcuts_and_settings(
     expect(page.get_by_role("option").first).to_contain_text("Saved from draft")
     assert len(patches) >= 1
 
-    # Manage navigates to Settings -> General -> Composer -> Saved prompts.
+    # Manage opens the Saved prompts section, including from the old bookmark.
     page.get_by_test_id("prompt-snippets-manage").click()
-    expect(page).to_have_url(f"{chat_session_contract.base_url}/settings/general#prompt-snippets")
+    expect(page).to_have_url(f"{chat_session_contract.base_url}/settings/snippets#prompt-snippets")
     settings_list = page.get_by_test_id("settings-prompt-snippets-list")
     expect(settings_list).to_be_visible()
     expect(settings_list).to_contain_text("Saved from draft")

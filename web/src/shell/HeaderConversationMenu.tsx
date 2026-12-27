@@ -101,7 +101,12 @@ import { useOmnigentAnalytics } from "@/lib/analytics";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { menuRow, type MobileMenuPinId, type PinnableMenuRow } from "@/lib/mobileMenuPins";
 import { toggleMobileMenuPin, useMobileMenuPins } from "@/lib/mobileMenuPinPreferences";
-import { MobileMenuPinToggle, withPinControl } from "./MobileMenuPinToggle";
+import {
+  ReceiveAnnotationsMenuItem,
+  type AnnotationReceiverState,
+} from "@/components/ReceiveAnnotationsButton";
+import { interfaceText } from "@/lib/interfaceText";
+import { MobileMenuPinToggle, PIN_TRAILING_PADDING, withPinControl } from "./MobileMenuPinToggle";
 import { useOpenSessionWindow } from "@/hooks/useOpenSessionWindow";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { useRevealSpaceInSession, useSessionSpaceChoices } from "@/spaces/ui/spaceQueries";
@@ -144,6 +149,8 @@ interface HeaderConversationMenuProps {
   showPeerMessages?: boolean;
   /** Open the peer-messages held panel (`PeerHeldPanel`) for this session. */
   onPeerMessages?: () => void;
+  /** Web-annotation receiving state owned by the header so toggles survive menu close. */
+  receiveAnnotations?: AnnotationReceiverState | null;
   /**
    * Mobile Chat/Terminal view switch (ViewModeMenuItems) — leads the menu on
    * terminal-first sessions and carries its own trailing separator. `null`
@@ -178,6 +185,7 @@ export function HeaderConversationMenu({
   onAgentInfo,
   showPeerMessages = false,
   onPeerMessages,
+  receiveAnnotations = null,
   viewItems = null,
   workspaceItems = null,
   trigger,
@@ -671,6 +679,16 @@ export function HeaderConversationMenu({
         View instructions
       </DropdownMenuItem>
     )),
+    ...(surface === "header" && receiveAnnotations
+      ? [
+          menuRow("receive-annotations", interfaceText("annotationReceiveLabel"), (withPin) => (
+            <ReceiveAnnotationsMenuItem
+              state={receiveAnnotations}
+              className={cn(itemClass, withPin && PIN_TRAILING_PADDING)}
+            />
+          )),
+        ]
+      : []),
     ...(showPeerMessages && onPeerMessages
       ? [
           menuRow("peer-messages", "Peer messages", () => (

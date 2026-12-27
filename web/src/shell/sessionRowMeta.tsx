@@ -4,6 +4,7 @@ import KiroColor from "@lobehub/icons/es/Kiro/components/Color";
 import type { ComponentType } from "react";
 
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
+import { AGENT_TEMPLATE_LABEL } from "@/lib/customAgentsApi";
 import type { Conversation } from "@/hooks/useConversations";
 import type { Host } from "@/hooks/useHosts";
 import { matchWorktree } from "@/hooks/useHostWorktrees";
@@ -172,12 +173,21 @@ export function SessionHarnessIcon({
 }) {
   const nativeAgent = nativeCodingAgentForWrapper(conversation.labels?.[WRAPPER_LABEL_KEY]);
   const ColorIcon = nativeAgent ? TOOLTIP_COLOR_ICONS[nativeAgent.iconKind] : undefined;
+  const agentId =
+    conversation.labels?.[AGENT_TEMPLATE_LABEL] ??
+    conversation.agent_template_id ??
+    conversation.agent_id ??
+    undefined;
   const harnessAgent = nativeAgent
-    ? { name: nativeAgent.agentName, harness: nativeAgent.harness }
+    ? { name: nativeAgent.agentName, harness: nativeAgent.harness, id: agentId }
     : conversation.agent_name === "nessie"
-      ? { name: "nessie", harness: null }
+      ? { name: "nessie", harness: null, id: agentId }
       : withFallback
-        ? { name: conversation.agent_name ?? "", harness: conversation.harness ?? null }
+        ? {
+            name: conversation.agent_name ?? "",
+            harness: conversation.harness ?? null,
+            id: agentId,
+          }
         : null;
   if (!harnessAgent) return null;
   return (
@@ -185,12 +195,12 @@ export function SessionHarnessIcon({
       role="img"
       aria-label={`${getConversationAgentType(conversation)} harness`}
       data-testid={testId}
-      className="flex shrink-0"
+      className="inline-flex shrink-0 items-center"
     >
       {ColorIcon ? (
         <ColorIcon size={16} className="shrink-0" />
       ) : (
-        <ComposerAgentIcon agent={harnessAgent} className="size-4" />
+        <ComposerAgentIcon agent={harnessAgent} sdkMarkClassName="size-4" className="size-4" />
       )}
     </span>
   );

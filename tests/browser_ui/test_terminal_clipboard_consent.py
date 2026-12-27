@@ -809,7 +809,7 @@ def test_terminal_clipboard_pending_selection_survives_a_cross_tab_grant(
 
     settings = ui.page.context.new_page()
     try:
-        settings.goto(f"{ui.base_url}/settings/general")
+        settings.goto(f"{ui.base_url}/settings/devices")
         preference = settings.get_by_test_id("terminal-clipboard-preference-select")
         expect(preference).to_contain_text("Ask before copying")
         preference.click()
@@ -851,7 +851,7 @@ def test_terminal_clipboard_settings_revokes_a_mounted_terminals_permission(
 
     settings = ui.page.context.new_page()
     try:
-        settings.goto(f"{ui.base_url}/settings/general")
+        settings.goto(f"{ui.base_url}/settings/devices")
         preference = settings.get_by_test_id("terminal-clipboard-preference-select")
         expect(preference).to_contain_text("Allow copying")
 

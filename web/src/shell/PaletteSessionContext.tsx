@@ -15,7 +15,7 @@ export function PaletteSessionContext({
       {project && (
         <>
           <FolderIcon aria-hidden="true" className="size-3 shrink-0" />
-          <span className="truncate" title={project}>
+          <span className="min-w-0 wrap-anywhere whitespace-normal" title={project}>
             <span className="sr-only">Project: </span>
             {project}
           </span>

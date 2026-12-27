@@ -39,7 +39,14 @@ _SETTINGS = {
     "archived": ("Archived sessions", "No archived sessions match."),
     "browser": ("Browser", "Your recently visited pages will appear here."),
     "cli": ("Local CLI", "CLI status is unavailable."),
-    "general": ("General", "Permissions & Approvals"),
+    "general": ("General", "Composer"),
+    "sessions": ("Session settings", "Child sessions"),
+    "routing": ("Session routing", "Save session routing"),
+    "admin-view": ("Admin view", "Administration"),
+    "approvals": ("Approvals & questions", "Permissions & Approvals"),
+    "access": ("Links and browser", "Links"),
+    "devices": ("Device settings", "Terminal"),
+    "snippets": ("Saved prompts", "New prompt"),
     "git": ("Git", "Worktrees"),
     "import": ("Import sessions", "Import from a machine"),
     "instructions": ("Startup prompts", "Route total"),
@@ -3422,6 +3429,7 @@ def test_settings_layout(
             "enabled_connections": ["mcp", "github"],
             "api_keys_available": True,
             "sibling_sessions": True,
+            "admin_view": True,
             "session_archive_available": True,
             "telemetry": {"enabled": False, "locked": False, "source": "default"},
             "features": {},
@@ -3430,6 +3438,12 @@ def test_settings_layout(
     browser_contract.json(
         "/v1/me", {"user_id": "example", "is_admin": True, "email": "user@example.test"}
     )
+    if section == "routing":
+        browser_contract.json("/v1/me/session-choice", {"settings": None, "revision": "sample"})
+        browser_contract.json(
+            "/v1/me/session-choice/meters", {"meters": [], "running": {}, "floors": {}}
+        )
+        browser_contract.json("/v1/me/usage/lines", {"tiles": {}})
     populated_members = section == "members" and width == 390
     browser_contract.json(
         "/auth/users",
@@ -3716,10 +3730,22 @@ def test_settings_layout(
     expect(heading).to_be_visible(timeout=5_000)
     main = page.get_by_role("main").filter(has=heading).last
     marker = _LONG_MEMBER if populated_members else ready_text
-    expect(main.get_by_text(marker, exact=True)).to_be_visible(timeout=5_000)
-    if section == "general":
-        child_settings = main.locator("summary").filter(has_text=re.compile(r"^Child sessions$"))
-        child_settings.click()
+    ready = (
+        main.locator("summary").filter(has_text=re.compile(r"^Child sessions$"))
+        if section == "sessions"
+        else main.get_by_text(marker, exact=True)
+    )
+    expect(ready).to_be_visible(timeout=5_000)
+    if section in {"general", "sessions", "approvals", "devices", "access"}:
+        cards = main.locator('[data-slot="settings-group-card"]:visible')
+        widths = cards.evaluate_all(
+            "cards => cards.map(card => card.getBoundingClientRect().width)"
+        )
+        assert widths and max(widths) - min(widths) < 1, (section, widths)
+    if section in {"general", "sessions", "approvals", "devices", "access", "routing", "snippets"}:
+        page.screenshot(path=str(Path(output_path) / f"settings-{section}-{width}.png"))
+    if section == "sessions":
+        ready.click()
         recovery = main.get_by_role("region", name="Quota recovery")
         expect(
             recovery.get_by_role("switch", name="Report quota stops to the parent")
@@ -3727,7 +3753,8 @@ def test_settings_layout(
         expect(recovery.get_by_role("textbox", name="Maximum automatic wait")).to_have_value("12")
         assert_layout(recovery, f"quota-recovery-settings-{width}", Path(output_path))
         recovery.screenshot(path=str(Path(output_path) / f"quota-recovery-settings-{width}.png"))
-        child_settings.click()
+        ready.click()
+    if section == "approvals":
         shot_dir = Path(output_path)
         shot_dir.mkdir(parents=True, exist_ok=True)
         browser_contract.json(
@@ -3737,14 +3764,14 @@ def test_settings_layout(
         )
         approvals_group = main.get_by_test_id("settings-group-approvals")
         approvals_group.scroll_into_view_if_needed()
-        assert_layout(main, f"settings-general-simple-{width}", shot_dir)
-        page.screenshot(path=str(shot_dir / f"settings-general-simple-{width}.png"))
+        assert_layout(main, f"settings-approvals-simple-{width}", shot_dir)
+        page.screenshot(path=str(shot_dir / f"settings-approvals-simple-{width}.png"))
         main.get_by_test_id("approval-policy-mode-advanced").click()
         matrix = main.get_by_test_id("approval-advanced-matrix")
         expect(matrix).to_be_visible(timeout=5_000)
         matrix.scroll_into_view_if_needed()
-        assert_layout(main, f"settings-general-advanced-{width}", shot_dir)
-        page.screenshot(path=str(shot_dir / f"settings-general-advanced-{width}.png"))
+        assert_layout(main, f"settings-approvals-advanced-{width}", shot_dir)
+        page.screenshot(path=str(shot_dir / f"settings-approvals-advanced-{width}.png"))
     if section == "skills":
         expect(main.get_by_text("Dangling link", exact=True)).to_be_visible()
         page.screenshot(path=str(Path(output_path) / f"skills-inventory-{width}.png"))
@@ -9378,13 +9405,89 @@ def test_session_long_approval_and_question_card_height_cap(
     expect(page.locator('[data-testid="approval-card"][data-state="pending"]')).to_have_count(0)
     expect(page.locator('[data-testid="approval-card"][data-state="responded"]')).to_have_count(4)
 
-    # 5. Long question card caps context and long option description while keeping options visible.
-    long_context = "\n".join(
-        f"Context line {i}: synthetic release rollout explanation." for i in range(1, 18)
-    )
+    # 5a. Readable ordinary question card header needs no full-text action.
+    readable_context = "\n".join(f"- Rollout item {i:02d}." for i in range(1, 13))
     long_option_desc = "\n".join(
         f"Option detail {i}: synthetic verification trade-off." for i in range(1, 10)
     )
+    chat.emit(
+        {
+            "event": "response.elicitation_request",
+            "data": {
+                "elicitation_id": f"question-readable-{layout_id}",
+                "params": {
+                    "mode": "form",
+                    "message": "Choose synthetic option",
+                    "phase": "async_question",
+                    "policy_name": "claude_async_question",
+                    "async_kind": "question",
+                    "ask_user_question": {
+                        "context": readable_context,
+                        "questions": [
+                            {
+                                "id": "q_read",
+                                "header": "Mode",
+                                "question": "Which synthetic path?",
+                                "options": [
+                                    {"label": "Fast path", "description": "Short note."},
+                                    {"label": "Full path", "description": long_option_desc},
+                                ],
+                            }
+                        ],
+                    },
+                },
+            },
+        }
+    )
+    q_readable_card = page.locator('[data-testid="approval-card"][data-state="pending"]')
+    q_readable_ctx = q_readable_card.get_by_test_id("ask-user-question-context")
+    expect(q_readable_ctx).to_be_visible()
+    expect(q_readable_ctx.locator("[data-card-body-capped]").first).to_have_attribute(
+        "data-card-body-capped", "false"
+    )
+    expect(q_readable_ctx.get_by_test_id("card-body-expand")).to_have_count(0)
+    expect(q_readable_card.get_by_role("radio", name="Fast path Short note.")).to_be_in_viewport(
+        ratio=1
+    )
+    expect(q_readable_card.get_by_role("radio", name="Full path")).to_be_in_viewport(ratio=1)
+    expect(q_readable_card.get_by_test_id("ask-user-question-submit")).to_be_in_viewport(ratio=1)
+    scroller_metrics_js = """el => {
+        const target = el.querySelector('span, pre, p, li') || el;
+        const parsed = parseFloat(getComputedStyle(target).lineHeight);
+        const fallback = parseFloat(getComputedStyle(el).lineHeight);
+        const lh = Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+        return {
+            ch: el.clientHeight,
+            sh: el.scrollHeight,
+            cw: el.clientWidth,
+            sw: el.scrollWidth,
+            lh: Number.isFinite(lh) ? lh : null,
+        };
+    }"""
+    q_readable_metrics = q_readable_ctx.get_by_test_id("card-body-scroller").evaluate(
+        scroller_metrics_js
+    )
+    assert q_readable_metrics["lh"] is not None and q_readable_metrics["lh"] > 0, (
+        q_readable_metrics
+    )
+    assert q_readable_metrics["ch"] <= 18 * q_readable_metrics["lh"] + 2, q_readable_metrics
+    assert q_readable_metrics["sh"] <= q_readable_metrics["ch"] + 2, q_readable_metrics
+    assert q_readable_metrics["sw"] <= q_readable_metrics["cw"] + 1, q_readable_metrics
+    assert_layout(q_readable_card, f"question-readable-{layout_id}", shot_dir)
+    q_readable_card.screenshot(
+        path=str(shot_dir / f"approval-scroll-question-readable-{layout_id}.png")
+    )
+    (shot_dir / f"approval-scroll-question-readable-{layout_id}.metrics.json").write_text(
+        json.dumps(q_readable_metrics, indent=2),
+        encoding="utf-8",
+    )
+    q_readable_card.get_by_role("button", name="Cancel", exact=True).click()
+    expect(page.locator('[data-testid="approval-card"][data-state="pending"]')).to_have_count(0)
+    expect(page.locator('[data-testid="approval-card"][data-state="responded"]')).to_have_count(5)
+
+    # 5b. Show long Markdown and fenced code in full. Only option details stay compact.
+    long_context = "\n".join(f"- Detail {i:02d}: synthetic rollout note." for i in range(1, 31))
+    long_context += "\n\n```text\n" + "Example line\n" * 45 + "```"
     chat.emit(
         {
             "event": "response.elicitation_request",
@@ -9420,26 +9523,75 @@ def test_session_long_approval_and_question_card_height_cap(
     expect(q_card.get_by_role("radio", name="Full path")).to_be_in_viewport(ratio=1)
     expect(q_card.get_by_test_id("ask-user-question-submit")).to_be_in_viewport(ratio=1)
     expect(q_card.get_by_test_id("card-body-expand")).to_have_count(2)
-    scroller_metrics_js = (
-        "el => ({ ch: el.clientHeight, sh: el.scrollHeight, "
-        "cw: el.clientWidth, sw: el.scrollWidth })"
-    )
     q_context_metrics = (
         q_card.get_by_test_id("ask-user-question-context")
         .get_by_test_id("card-body-scroller")
         .evaluate(scroller_metrics_js)
     )
-    assert q_context_metrics["ch"] <= 122, q_context_metrics
-    assert q_context_metrics["sh"] > q_context_metrics["ch"] + 2, q_context_metrics
-    assert q_context_metrics["sw"] <= q_context_metrics["cw"] + 1, q_context_metrics
-    q_opt_metrics = (
-        q_card.get_by_test_id("card-body-scroller").nth(1).evaluate(scroller_metrics_js)
+    assert q_context_metrics["lh"] is not None and q_context_metrics["lh"] > 0, q_context_metrics
+    assert q_context_metrics["ch"] > 18 * q_context_metrics["lh"], q_context_metrics
+    assert q_context_metrics["sh"] <= q_context_metrics["ch"] + 2, q_context_metrics
+    assert (
+        q_card.get_by_test_id("ask-user-question-context")
+        .locator("pre")
+        .evaluate("el => el.clientHeight >= el.scrollHeight - 2")
     )
+    assert q_context_metrics["sw"] <= q_context_metrics["cw"] + 1, q_context_metrics
+    q_opt_metrics = q_card.get_by_test_id("card-body-scroller").last.evaluate(scroller_metrics_js)
     assert q_opt_metrics["ch"] <= 58, q_opt_metrics
     assert q_opt_metrics["sh"] > q_opt_metrics["ch"] + 2, q_opt_metrics
     assert q_opt_metrics["sw"] <= q_opt_metrics["cw"] + 1, q_opt_metrics
     assert_layout(q_card, f"question-cap-{layout_id}", shot_dir)
     q_card.screenshot(path=str(shot_dir / f"approval-scroll-question-{layout_id}.png"))
+    (shot_dir / f"approval-scroll-question-{layout_id}.metrics.json").write_text(
+        json.dumps(q_context_metrics, indent=2),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_question_card_fold_settings(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    browser_contract.json(
+        "/v1/agents/with-sessions", {"agent_ids": [], "template_by_agent_id": {}}
+    )
+    browser_contract.json("/v1/system/settings", {"health_check": {}})
+    page.set_viewport_size({"width": width, "height": height})
+    section = next(
+        key for key, (_, label) in _SETTINGS.items() if label == "Permissions & Approvals"
+    )
+    page.goto(f"{appearance_url}/settings/{section}#question-cards")
+    settings = page.locator('[data-settings-item="question-cards"]')
+    question = settings.get_by_role("switch", name="Fold long questions and context")
+    approval = settings.get_by_role("switch", name="Fold long approval requests")
+    question_lines = settings.get_by_role("spinbutton", name="Question lines to show")
+    approval_lines = settings.get_by_role("spinbutton", name="Approval lines to show")
+    expect(question_lines).to_have_count(0)
+    expect(approval_lines).to_have_value("10")
+    question.press("Space")
+    expect(question_lines).to_have_value("18")
+    question_lines.fill("7")
+    approval_lines.fill("4")
+    approval.click()
+    expect(approval_lines).to_have_count(0)
+    page.reload()
+    expect(question_lines).to_have_value("7")
+    expect(approval_lines).to_have_count(0)
+    approval.click()
+    expect(approval_lines).to_have_value("4")
+    output = Path(output_path)
+    output.mkdir(parents=True, exist_ok=True)
+    # Switch hit areas extend into the group's padding.
+    assert_layout(
+        page.get_by_test_id("settings-group-approvals"), f"card-settings-{width}", output
+    )
+    settings.screenshot(path=str(output / f"card-settings-{width}.png"))
 
 
 @pytest.mark.parametrize(("width", "height"), [(1440, 900), (390, 844)])
@@ -9490,16 +9642,61 @@ def test_approval_surfaces_inbox_and_approve_page_scroll_cap(
     expect(inbox_body).to_be_visible(timeout=15_000)
     expect(inbox_body).to_have_attribute("data-card-body-capped", "true")
     expect(page.get_by_test_id("approval-card-blind-banner")).to_be_visible()
+    expect(page.get_by_text("Parent recommends: approve", exact=True)).to_have_count(0)
+    expect(page.get_by_text("Synthetic inbox note", exact=True)).to_have_count(0)
     expect(page.get_by_role("button", name="Approve", exact=True)).to_be_in_viewport(ratio=1)
     _assert_tall_scroll_body(
         inbox_body.get_by_test_id("card-body-scroller"),
-        page.get_by_text("Parent recommends: approve", exact=True),
+        page.get_by_test_id("approval-card-blind-banner"),
         "AG ACP wants to use",
         "DEPLOY_EOF",
         f"inbox-acp-{width}",
     )
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
     page.screenshot(path=str(shot_dir / f"approval-scroll-inbox-{width}.png"), full_page=True)
+
+    # Re-open Inbox with an async question, then opt into a smaller limit.
+    question = {
+        "elicitation_id": f"inbox-question-{width}",
+        "params": {
+            "mode": "form",
+            "message": "Choose a path",
+            "phase": "async_question",
+            "policy_name": "claude_async_question",
+            "async_kind": "question",
+            "ask_user_question": {
+                "context": "- More details\n" * 32,
+                "questions": [
+                    {"question": "Review this line\n" * 25, "options": [{"label": "Continue"}]}
+                ],
+            },
+        },
+    }
+    chat.update_session(pending_elicitations=[question], pending_elicitations_count=1)
+    page.reload()
+    form = page.get_by_test_id("ask-user-question-form")
+    bodies = form.get_by_test_id("card-body-scroller")
+    expect(bodies).to_have_count(2)
+    for body in bodies.all():
+        expect(body).to_have_css("max-height", "none")
+    page.evaluate("""() => {
+        localStorage.setItem("omnigent:question-card-fold", "true");
+        localStorage.setItem("omnigent:question-card-lines", "5");
+    }""")
+    page.reload()
+    expect(form.locator('[data-card-body-capped="true"]')).to_have_count(2)
+    choice = form.get_by_role("radio", name="Continue")
+    expect(choice).to_be_checked()
+    for body in bodies.all():
+        assert body.evaluate(
+            "el => Math.abs(el.clientHeight - 5*parseFloat(getComputedStyle(el).lineHeight)) <= 1"
+        )
+        body.press("ArrowDown")
+        expect(body).not_to_have_js_property("scrollTop", 0)
+        expect(choice).to_be_checked()
+    choice.click()
+    expect(form.get_by_test_id("ask-user-question-submit")).to_be_enabled()
+    form.screenshot(path=str(shot_dir / f"inbox-question-{width}.png"))
 
     # ApprovePage fallback (!usesApprovalCard) and ApprovalCard (AG ACP C4 blind) paths.
     for variant, payload in [
@@ -9546,3 +9743,2191 @@ def test_approval_surfaces_inbox_and_approve_page_scroll_cap(
             path=str(shot_dir / f"approval-scroll-approve-{variant}-{width}.png"),
             full_page=True,
         )
+
+
+def test_icon_bounds_and_header_annotation_menu_layout(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+) -> None:
+    """Verify peer/session strips, header annotation menu move, and SDK icon bounds."""
+    chat = chat_session_contract
+    contract = chat.contract
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    failures: list[str] = []
+    measurements: dict[str, Any] = {}
+
+    def record_failure(label: str, detail: Any) -> None:
+        failures.append(f"{label}: {detail}")
+
+    def box_dict(locator: Any) -> dict[str, float] | None:
+        box = locator.bounding_box()
+        if not box:
+            return None
+        return {k: round(float(v), 2) for k, v in box.items()}
+
+    def overlaps(
+        a: dict[str, float], b: dict[str, float], tol: float = 1.0
+    ) -> tuple[float, float]:
+        ox = min(a["x"] + a["width"], b["x"] + b["width"]) - max(a["x"], b["x"])
+        oy = min(a["y"] + a["height"], b["y"] + b["height"]) - max(a["y"], b["y"])
+        if ox > tol and oy > tol:
+            return (round(ox, 2), round(oy, 2))
+        return (0.0, 0.0)
+
+    # Mock accounts mode + browser annotations + codex-sdk agent + owner/editable receiver state.
+    contract.json(
+        "/v1/info",
+        {
+            "accounts_enabled": True,
+            "single_user": False,
+            "login_url": None,
+            "needs_setup": False,
+            "databricks_features": False,
+            "managed_sandboxes_enabled": False,
+            "sandbox_provider": None,
+            "sandbox_providers": [],
+            "sandbox_provider_capabilities": {},
+            "enabled_connections": [],
+            "sharing_mode": "off",
+            "public_sharing_enabled": False,
+            "server_version": "browser-chat-contract",
+            "smart_routing_enabled": False,
+            "smart_routing_sources": {"external": False, "oss": False},
+            "features": {"sidebar_grouping_ui": True},
+            "harness_install_enabled": False,
+            "installable_harnesses": [],
+            "dictation_available": False,
+            "browser_annotations_available": True,
+            "branding": {
+                "app_name": None,
+                "heading": None,
+                "logos": {"main": None, "loading": None, "favicon": None},
+                "powered_by": True,
+            },
+        },
+    )
+    contract.json("/v1/me", {"user_id": "alice", "is_admin": True})
+
+    receiver_state: dict[str, Any] = {
+        "session_id": None,
+        "revision": 1,
+        "target_editable": True,
+    }
+    receiver_puts: list[dict[str, Any]] = []
+
+    def handle_receiver(route: Route) -> None:
+        if route.request.method == "PUT":
+            body = route.request.post_data_json or {}
+            receiver_puts.append(body)
+            receiver_state["session_id"] = body.get("session_id")
+            receiver_state["revision"] += 1
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(receiver_state),
+        )
+
+    contract.route(
+        re.compile(rf"^{re.escape(contract.base_url)}/v1/me/annotation-receiver(?:\?.*)?$"),
+        handle_receiver,
+    )
+
+    codex_sdk_agent = {
+        "id": "ag_codex_sdk",
+        "object": "agent",
+        "name": "codex-sdk",
+        "display_name": "codex-sdk",
+        "description": "Synthetic Codex SDK agent",
+        "harness": "codex",
+        "builtin": True,
+        "product_of": "codex",
+        "integration_mode": "cli-subprocess",
+        "mcp_servers": [],
+        "policies": [],
+        "terminals": [],
+    }
+    claude_sdk_agent = {
+        "id": "ag_claude_sdk",
+        "object": "agent",
+        "name": "claude-sdk",
+        "display_name": "claude-sdk",
+        "description": "Synthetic Claude SDK agent",
+        "harness": "claude-sdk",
+        "builtin": True,
+        "product_of": "claude-sdk",
+        "integration_mode": "sdk-in-process",
+        "mcp_servers": [],
+        "policies": [],
+        "terminals": [],
+    }
+    chat.agent_id = codex_sdk_agent["id"]
+    chat.harness = "codex"
+    contract.json("/v1/agents", lambda _r: list_payload([codex_sdk_agent, claude_sdk_agent]))
+    contract.json(f"/v1/sessions/{chat.session_id}/agent", lambda _r: codex_sdk_agent)
+    contract.json(
+        "/v1/harnesses",
+        lambda _r: {
+            "data": [
+                {"id": "codex", "name": "Codex", "integration_mode": "cli-subprocess"},
+                {"id": "claude-sdk", "name": "Claude SDK", "integration_mode": "sdk-in-process"},
+            ],
+            "capabilities_by_harness": {
+                "codex": {
+                    "label": "Codex SDK",
+                    "effort": "openai",
+                    "integration_mode": "sdk-in-process",
+                    "keep_warm_family": "codex",
+                    "calling_defaults": {"model_options": True, "inherits_from": "codex-native"},
+                },
+                "claude-sdk": {
+                    "label": "Claude SDK",
+                    "effort": "anthropic",
+                    "integration_mode": "sdk-in-process",
+                    "keep_warm_family": "claude",
+                    "calling_defaults": {"model_options": True, "inherits_from": "claude-native"},
+                },
+            },
+            "setup_steps": {},
+        },
+    )
+    contract.json(
+        "/v1/hosts",
+        lambda _r: {
+            "hosts": [
+                {
+                    "host_id": chat.host_id,
+                    "name": "Example host",
+                    "owner": "alice",
+                    "status": "online",
+                    "configured_harnesses": {"codex": True, "claude-sdk": True},
+                }
+            ]
+        },
+    )
+
+    chat.update_session(
+        title="示例会话与长标题验证 Sample Session Title",
+        agent_id=codex_sdk_agent["id"],
+        agent_name="codex-sdk",
+        harness="codex",
+        permission_level=LEVEL_OWNER,
+        workspace="/opt/work/example",
+        git_branch="feature/example-bounds",
+    )
+
+    # Extra sidebar rows: unbadged codex-sdk and claude-sdk + long sender sessions.
+    long_sender_id = "a" * 32
+    cjk_sender_id = "c" * 32
+    worker_id = "d" * 32
+    chat.sidebar_sessions = [
+        {
+            "id": long_sender_id,
+            "object": "conversation",
+            "title": "Synthetic Review Thread With Long Sender Name",
+            "agent_id": codex_sdk_agent["id"],
+            "agent_name": "codex-sdk",
+            "harness": "codex",
+            "host_id": chat.host_id,
+            "workspace": "/opt/work/example",
+            "status": "idle",
+            "created_at": 1_704_067_100,
+            "updated_at": 1_704_067_100,
+            "labels": {},
+            "permission_level": LEVEL_OWNER,
+        },
+        {
+            "id": cjk_sender_id,
+            "object": "conversation",
+            "title": "来自测试子会话的长标题检查",
+            "agent_id": claude_sdk_agent["id"],
+            "agent_name": "claude-sdk",
+            "harness": "claude-sdk",
+            "host_id": chat.host_id,
+            "workspace": "/opt/work/example",
+            "status": "idle",
+            "created_at": 1_704_067_000,
+            "updated_at": 1_704_067_000,
+            "labels": {},
+            "permission_level": LEVEL_OWNER,
+        },
+        {
+            "id": worker_id,
+            "object": "conversation",
+            "title": "Worker Beta",
+            "agent_id": codex_sdk_agent["id"],
+            "agent_name": "codex-sdk",
+            "harness": "codex",
+            "host_id": chat.host_id,
+            "workspace": "/opt/work/example",
+            "status": "idle",
+            "created_at": 1_704_066_900,
+            "updated_at": 1_704_066_900,
+            "labels": {},
+            "permission_level": LEVEL_OWNER,
+        },
+    ]
+    for row in chat.sidebar_sessions:
+        contract.json(f"/v1/sessions/{row['id']}", row)
+        contract.json(f"/v1/sessions/{row['id']}/items", list_payload([]))
+
+    chat.set_items(
+        [
+            message_item(
+                "msg-peer-en",
+                "user",
+                f"[Peer message from session {long_sender_id} msg={'b' * 32} "
+                '"Synthetic Review Thread With Long Sender Name" (Codex) ref=ref-1]\n\n'
+                "What is the item ID and immediately newer history item ID "
+                "for the synthetic verification case?",
+                response_id="resp-1",
+            ),
+            message_item(
+                "msg-peer-short-long-preview",
+                "user",
+                f"[Peer message from session {worker_id} msg={'f' * 32} "
+                '"Worker Beta" (Codex) ref=ref-short]\n\n'
+                "What is the item ID and immediately newer history item ID "
+                "for the later synthetic correction about header controls and narrow "
+                "mobile layout spacing across every single supported viewport width "
+                "and locale variant including long unbroken tokens and repeated "
+                "status descriptions?",
+                response_id="resp-1b",
+            ),
+            message_item(
+                "msg-peer-zh",
+                "user",
+                f"[Peer message from session {cjk_sender_id} msg={'e' * 32} "
+                '"来自测试子会话的长标题检查" (Claude) ref=ref-2]\n\n'
+                "这是一个用于检查来自图标和预览文字是否重叠的合成长消息内容",
+                response_id="resp-2",
+            ),
+            {
+                "id": "call-out-sent",
+                "response_id": "resp-3",
+                "type": "function_call",
+                "status": "completed",
+                "name": "sys_session_message",
+                "arguments": json.dumps(
+                    {
+                        "session_id": worker_id,
+                        "message": (
+                            "Synthetic outbound message preview text "
+                            "that is long enough to squeeze narrow rows."
+                        ),
+                    }
+                ),
+                "call_id": "call-out-1",
+            },
+            {
+                "id": "out-out-sent",
+                "response_id": "resp-3",
+                "type": "function_call_output",
+                "status": "completed",
+                "call_id": "call-out-1",
+                "output": json.dumps({"queued": True, "item_id": "item-out-1"}),
+            },
+        ]
+    )
+
+    # Seed worktree status (dirty), sidebar showHarness=true, and XS badge on codex-sdk only.
+    contract.json(
+        re.compile(
+            rf"^{re.escape(contract.base_url)}/v1/sessions/[^/]+/worktree-status(?:\?.*)?$"
+        ),
+        lambda _r: {
+            "supported": True,
+            "own": {"state": "dirty", "reason": "uncommitted"},
+            "blockers": [],
+        },
+    )
+
+    # Child session for SubagentsPanel: unbadged codex-sdk + badged codex-sdk in Active/Past.
+    contract.json(
+        re.compile(rf"^{re.escape(contract.base_url)}/v1/calling-defaults(?:\?.*)?$"),
+        lambda _r: {"rows": []},
+    )
+    contract.json(
+        re.compile(rf"^{re.escape(contract.base_url)}/v1/calling-defaults/catalogs(?:\?.*)?$"),
+        lambda _r: {"rows": []},
+    )
+    contract.json(
+        re.compile(rf"^{re.escape(contract.base_url)}/v1/me/preferences(?:\?.*)?$"),
+        lambda _r: {"preferences": {}},
+    )
+    contract.json(
+        re.compile(rf"^{re.escape(contract.base_url)}/v1/custom-agents(?:\?.*)?$"),
+        lambda _r: list_payload([]),
+    )
+    contract.json(
+        re.compile(rf"^{re.escape(contract.base_url)}/v1/agent-registry(?:\?.*)?$"),
+        lambda _r: {"items": []},
+    )
+    contract.json(
+        re.compile(rf"^{re.escape(contract.base_url)}/v1/hosts/[^/]+/harness-startup(?:\?.*)?$"),
+        lambda _r: {"harnesses": {}},
+    )
+    contract.json(
+        re.compile(
+            rf"^{re.escape(contract.base_url)}/v1/hosts/[^/]+/harnesses/[^/]+/connections(?:\?.*)?$"
+        ),
+        lambda _r: {"connections": []},
+    )
+    contract.json(
+        re.compile(rf"^{re.escape(contract.base_url)}/v1/agents/with-sessions(?:\?.*)?$"),
+        lambda _r: {"agent_ids": []},
+    )
+    contract.json(
+        re.compile(
+            rf"^{re.escape(contract.base_url)}/v1/me/preferences/keep_warm/convert(?:\?.*)?$"
+        ),
+        lambda _r: {
+            "already": True,
+            "layers": {
+                "corner": {},
+                "hosts": {},
+                "agents": {},
+                "cells": {},
+                "hostWins": {},
+            },
+        },
+        method="POST",
+    )
+    contract.json(
+        re.compile(
+            rf"^{re.escape(contract.base_url)}/v1/hosts/[^/]+/agent-settings/[^/]+(?:\?.*)?$"
+        ),
+        lambda _r: {
+            "family": "codex",
+            "root": "/opt/work/agent-home",
+            "choosable": False,
+            "exists": False,
+            "read_only_reason": None,
+            "revision": None,
+            "fields": [],
+            "account": None,
+        },
+    )
+    contract.json(
+        re.compile(
+            rf"^{re.escape(contract.base_url)}/v1/hosts/[^/]+/harnesses/[^/]+/model-options(?:\?.*)?$"
+        ),
+        lambda _r: {"models": []},
+    )
+    contract.json(
+        re.compile(
+            rf"^{re.escape(contract.base_url)}/v1/hosts/[^/]+/harnesses/[^/]+/startup(?:\?.*)?$"
+        ),
+        lambda _r: {"environment": None},
+    )
+    contract.json(
+        re.compile(rf"^{re.escape(contract.base_url)}/v1/instruction-layers(?:\?.*)?$"),
+        lambda _r: {
+            "data": [],
+            "agents": [],
+            "order": [],
+            "route_sizes": [],
+            "size_reminder_chars": 10_000,
+        },
+    )
+    contract.json(
+        re.compile(rf"^{re.escape(contract.base_url)}/v1/agents/[^/]+/prompt(?:\?.*)?$"),
+        lambda _r: {
+            "text": "Synthetic built-in prompt.",
+            "builtin_text": "Synthetic built-in prompt.",
+            "base_sha256": "deadbeef",
+            "saved_base_sha256": None,
+            "customized": False,
+            "builtin_changed": False,
+        },
+    )
+    contract.json(
+        re.compile(rf"^{re.escape(contract.base_url)}/v1/hosts/[^/]+/filesystem(?:\?.*)?$"),
+        lambda _r: {"available": True, "data": [], "has_more": False},
+    )
+    contract.json(
+        re.compile(rf"^{re.escape(contract.base_url)}/v1/sessions/[^/]+/owner(?:\?.*)?$"),
+        lambda _r: {"owner": None},
+    )
+    active_child = {
+        "id": "child-active-1",
+        "title": "codex-sdk-worker",
+        "tool": "codex",
+        "agent_id": codex_sdk_agent["id"],
+        "agent_name": "codex-sdk",
+        "harness": "codex",
+        "host_id": chat.host_id,
+        "cwd": "/opt/work/example",
+        "status": "idle",
+        "busy": False,
+        "labels": {"omnigent.wrapper": "codex-native-ui"},
+    }
+    contract.json(
+        re.compile(rf"^{re.escape(contract.base_url)}/v1/sessions/[^/]+/child_sessions(?:\?.*)?$"),
+        lambda req: list_payload(
+            [active_child] if f"/v1/sessions/{chat.session_id}/child_sessions" in req.url else []
+        ),
+    )
+
+    page.add_init_script(
+        """(() => {
+            if (sessionStorage.getItem("lay019_seeded")) return;
+            sessionStorage.setItem("lay019_seeded", "1");
+            localStorage.setItem("omnigent:sidebar-view", JSON.stringify({
+                grouping: "default",
+                ordering: "updated",
+                show: ["harness"]
+            }));
+            localStorage.setItem("omnigent:agent-badge-preferences", JSON.stringify({
+                version: 1,
+                enabled: true,
+                entries: {
+                    ag_codex_sdk: { label: "XS", borderColor: "#f59e0b", textColor: "theme" }
+                }
+            }));
+        })();"""
+    )
+
+    def probe_peer_and_header(tag: str, width: int, height: int) -> None:
+        page.set_viewport_size({"width": width, "height": height})
+        page.goto(chat.url)
+        expect(page.get_by_test_id("collapsed-session-message").first).to_be_visible(
+            timeout=15_000
+        )
+        # Wait for the resolved recipient pill so its geometry is never skipped.
+        expect(
+            page.locator(
+                '[data-testid="outbound-session-message"][data-status="sent"]'
+                ' [data-testid="mention-pill"] svg'
+            ).first
+        ).to_be_visible(timeout=15_000)
+        page.wait_for_timeout(300)
+
+        # Close mobile sidebar drawer if open.
+        if width < 768:
+            scrim = page.get_by_test_id("sidebar-scrim")
+            if scrim.count() > 0 and scrim.is_visible():
+                scrim.click(position={"x": width - 12, "y": height // 2})
+                page.wait_for_timeout(200)
+
+        page.screenshot(path=str(shot_dir / f"{tag}_full.png"), animations="disabled")
+
+        # 1. Inspect collapsed peer & outbound strips (including text-node bounds & duplicate DOM).
+        strip_data = page.evaluate(
+            """() => {
+                const sel =
+                    '[data-testid="collapsed-session-message"], '
+                    + '[data-testid="outbound-session-message"][data-status="sent"]';
+                const box = (q) => q ? {
+                    x: Math.round(q.x * 100) / 100,
+                    y: Math.round(q.y * 100) / 100,
+                    width: Math.round(q.width * 100) / 100,
+                    height: Math.round(q.height * 100) / 100,
+                    right: Math.round(q.right * 100) / 100,
+                    bottom: Math.round(q.bottom * 100) / 100,
+                } : null;
+                const textBox = (el) => {
+                    if (!el) return null;
+                    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+                    while (walker.nextNode()) {
+                        const node = walker.currentNode;
+                        if (!node.textContent || !node.textContent.trim()) continue;
+                        const range = document.createRange();
+                        range.selectNodeContents(node);
+                        const r = range.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0) return box(r);
+                    }
+                    return null;
+                };
+                const rows = Array.from(document.querySelectorAll(sel));
+                return rows.map((row, idx) => {
+                    const labelEl = row.querySelector(
+                        '[data-testid="message-origin"], [data-testid="message-destination"]'
+                    );
+                    const verbEl = labelEl?.querySelector('span.whitespace-nowrap') ?? null;
+                    const pills = row.querySelectorAll('[data-testid="mention-pill"]');
+                    const pill = pills[0] ?? null;
+                    const icons = pill ? pill.querySelectorAll('svg') : [];
+                    const icon = icons[0] ?? null;
+                    const pillTextEl = pill ? pill.querySelector('span') : null;
+                    const previews = row.querySelectorAll('button');
+                    const preview = previews[0] ?? null;
+                    const pvNode = preview?.querySelector('.truncate') ?? null;
+                    const scroller = document.querySelector('.transcript-hide-native-scrollbar');
+                    return {
+                        idx,
+                        testId: row.getAttribute('data-testid'),
+                        pillCount: pills.length,
+                        iconCount: icons.length,
+                        previewCount: previews.length,
+                        row: box(row.getBoundingClientRect()),
+                        verb: box(verbEl ? verbEl.getBoundingClientRect() : null),
+                        pill: box(pill ? pill.getBoundingClientRect() : null),
+                        icon: box(icon ? icon.getBoundingClientRect() : null),
+                        pillText: textBox(pillTextEl),
+                        preview: box(preview ? preview.getBoundingClientRect() : null),
+                        previewText: textBox(pvNode)
+                            ?? box(preview ? preview.getBoundingClientRect() : null),
+                        transcriptOverflow: scroller
+                            ? scroller.scrollWidth - scroller.clientWidth : 0,
+                    };
+                });
+            }"""
+        )
+        measurements[f"{tag}_strips"] = strip_data
+        seen_test_ids = {entry["testId"] for entry in strip_data}
+        if "collapsed-session-message" not in seen_test_ids:
+            record_failure(f"{tag}.strip.missing_collapsed_session_message", seen_test_ids)
+        if "outbound-session-message" not in seen_test_ids:
+            record_failure(f"{tag}.strip.missing_outbound_session_message", seen_test_ids)
+        for entry in strip_data:
+            verb = entry["verb"]
+            pill = entry["pill"]
+            icon = entry["icon"]
+            pill_text = entry["pillText"]
+            preview_text = entry["previewText"]
+            row = entry["row"]
+            if entry["pillCount"] != 1 or entry["iconCount"] != 1 or entry["previewCount"] != 1:
+                record_failure(f"{tag}.strip[{entry['idx']}].duplicate_dom", entry)
+            if not (verb and pill and icon and pill_text and preview_text):
+                record_failure(f"{tag}.strip[{entry['idx']}].unmeasured", entry)
+            if verb and pill and verb["right"] > pill["x"] + 0.5:
+                record_failure(f"{tag}.strip[{entry['idx']}].verb_overlaps_pill", entry)
+            if icon and pill_text and icon["right"] > pill_text["x"] + 0.5:
+                record_failure(f"{tag}.strip[{entry['idx']}].icon_overlaps_pill_text", entry)
+            if icon and pill and icon["right"] > pill["right"] + 1:
+                record_failure(f"{tag}.strip[{entry['idx']}].icon_in_pill", entry)
+            if icon and preview_text and icon["right"] > preview_text["x"] + 0.5:
+                record_failure(f"{tag}.strip[{entry['idx']}].icon_overlaps_preview", entry)
+            if pill and preview_text and pill["right"] > preview_text["x"] + 0.5:
+                record_failure(f"{tag}.strip[{entry['idx']}].pill_overlaps_preview", entry)
+            if row and row["height"] > 40:
+                record_failure(f"{tag}.strip[{entry['idx']}].strip_wrapped", entry)
+            if entry["preview"] and entry["preview"]["right"] > row["right"] + 1.5:
+                record_failure(f"{tag}.strip[{entry['idx']}].control_in_row", entry)
+            if entry["transcriptOverflow"] > 1:
+                record_failure(
+                    f"{tag}.strip[{entry['idx']}].transcript_overflow", entry["transcriptOverflow"]
+                )
+
+        first_peer = page.get_by_test_id("collapsed-session-message").first
+        first_peer.screenshot(path=str(shot_dir / f"{tag}_peer_crop.png"), animations="disabled")
+        outbound_strip = page.locator(
+            '[data-testid="outbound-session-message"][data-status="sent"]'
+        ).first
+        if outbound_strip.count() > 0:
+            outbound_strip.screenshot(
+                path=str(shot_dir / f"{tag}_outbound_crop.png"), animations="disabled"
+            )
+
+        # 2. Inspect header & Receive web annotations location.
+        header = page.locator("header").first
+        header.screenshot(path=str(shot_dir / f"{tag}_header_crop.png"), animations="disabled")
+        standalone_receive = header.get_by_role(
+            "button", name=re.compile(r"^(Receive|Receiving)( web annotations)?$")
+        )
+        standalone_count = standalone_receive.count()
+        measurements[f"{tag}_header_standalone_receive_count"] = standalone_count
+        if standalone_count > 0:
+            record_failure(f"{tag}.header.standalone_receive_button", standalone_count)
+
+        if width < 768:
+            title_el = header.get_by_test_id("mobile-header-title")
+            tbox = box_dict(title_el) if title_el.count() > 0 else None
+            measurements[f"{tag}_mobile_title_box"] = tbox
+            if not tbox or tbox["width"] < 60:
+                record_failure(f"{tag}.header.mobile_title_width", tbox)
+
+        try:
+            assert_layout(header, f"{tag}_header", shot_dir)
+        except AssertionError as exc:
+            record_failure(f"{tag}.header.assert_layout", str(exc))
+
+    for tag, w, h in [
+        ("desktop_1280", 1280, 800),
+        ("phone_390", 390, 844),
+        ("phone_360", 360, 800),
+        ("phone_320", 320, 568),
+    ]:
+        probe_peer_and_header(tag, w, h)
+
+    # 2b. Verify Receive web annotations inside overflow menu on desktop 1280 & phone 390.
+    for tag, w, h in [("desktop_1280", 1280, 800), ("phone_390", 390, 844)]:
+        page.set_viewport_size({"width": w, "height": h})
+        page.goto(chat.url)
+        expect(page.locator("header").first).to_be_visible(timeout=15_000)
+        if w < 768:
+            scrim = page.get_by_test_id("sidebar-scrim")
+            if scrim.count() > 0 and scrim.is_visible():
+                scrim.click(position={"x": w - 12, "y": h // 2})
+                page.wait_for_timeout(200)
+        menu_trigger = page.locator("header").first.get_by_test_id("header-conversation-actions")
+        try:
+            expect(menu_trigger).to_be_visible(timeout=15_000)
+        except AssertionError:
+            record_failure(f"{tag}.menu.trigger", "header-conversation-actions missing")
+        else:
+            menu_trigger.click()
+            menu = page.get_by_role("menu")
+            expect(menu).to_be_visible(timeout=10_000)
+            menu.screenshot(path=str(shot_dir / f"{tag}_menu_crop.png"), animations="disabled")
+            item = menu.get_by_test_id("header-receive-annotations")
+            if item.count() == 0:
+                record_failure(
+                    f"{tag}.menu.receive_annotations_item", "missing from overflow menu"
+                )
+            elif tag == "desktop_1280":
+                try:
+                    assert_layout(menu, f"{tag}_menu", shot_dir)
+                except AssertionError as exc:
+                    record_failure(f"{tag}.menu.assert_layout", str(exc))
+                expect(item.get_by_test_id("receive-annotations-state")).to_have_text("Off")
+                item.click()
+                deadline = time.monotonic() + 10
+                while not receiver_puts and time.monotonic() < deadline:
+                    page.wait_for_timeout(50)
+                assert len(receiver_puts) > 0, "expected annotation receiver PUT on desktop"
+                expect(menu).to_be_hidden(timeout=5_000)
+                page.wait_for_timeout(200)
+                menu_trigger.click()
+                expect(page.get_by_role("menu")).to_be_visible(timeout=10_000)
+                reopened = page.get_by_role("menu").get_by_test_id("header-receive-annotations")
+                expect(reopened.get_by_test_id("receive-annotations-state")).to_have_text("On")
+                page.get_by_role("menu").screenshot(
+                    path=str(shot_dir / f"{tag}_menu_on_crop.png"), animations="disabled"
+                )
+                page.keyboard.press("Escape")
+            else:
+                menu_probe = menu.evaluate(
+                    """(menuEl) => {
+                        const box = (q) => q ? {
+                            x: q.x, y: q.y, width: q.width, height: q.height,
+                            right: q.right, bottom: q.bottom,
+                        } : null;
+                        const item = menuEl.querySelector(
+                            '[data-testid="header-receive-annotations"]'
+                        );
+                        const pin = menuEl.querySelector(
+                            '[data-testid="pin-menu-item-receive-annotations"]'
+                        );
+                        const icon = item ? item.querySelector('svg') : null;
+                        const label = item ? item.querySelector('span.truncate') : null;
+                        const state = item
+                            ? item.querySelector('[data-testid="receive-annotations-state"]')
+                            : null;
+                        return {
+                            menu: box(menuEl.getBoundingClientRect()),
+                            item: item ? box(item.getBoundingClientRect()) : null,
+                            icon: icon ? box(icon.getBoundingClientRect()) : null,
+                            label: label ? box(label.getBoundingClientRect()) : null,
+                            state: state ? box(state.getBoundingClientRect()) : null,
+                            pin: pin ? box(pin.getBoundingClientRect()) : null,
+                            stateText: state ? state.textContent.trim() : null,
+                        };
+                    }"""
+                )
+                measurements[f"{tag}_menu_receive_item"] = menu_probe
+                m = menu_probe["menu"]
+                it = menu_probe["item"]
+                ic = menu_probe["icon"]
+                lb = menu_probe["label"]
+                st = menu_probe["state"]
+                pn = menu_probe["pin"]
+                if not all([it, ic, lb, st, pn]):
+                    record_failure(f"{tag}.menu.receive_parts_missing", menu_probe)
+                else:
+                    for key, rect in (
+                        ("item", it),
+                        ("icon", ic),
+                        ("label", lb),
+                        ("state", st),
+                        ("pin", pn),
+                    ):
+                        if rect["width"] <= 0 or rect["height"] <= 0:
+                            record_failure(f"{tag}.menu.{key}_zero_size", menu_probe)
+                    if (
+                        it["x"] < m["x"] - 1
+                        or it["right"] > m["right"] + 1
+                        or it["y"] < m["y"] - 1
+                        or it["bottom"] > m["bottom"] + 1
+                    ):
+                        record_failure(f"{tag}.menu.item_outside_menu", menu_probe)
+                    if ic["right"] > lb["x"] + 0.5:
+                        record_failure(f"{tag}.menu.icon_overlaps_label", menu_probe)
+                    if lb["right"] > st["x"] + 0.5:
+                        record_failure(f"{tag}.menu.label_overlaps_state", menu_probe)
+                    if st["right"] > pn["x"] + 0.5:
+                        record_failure(f"{tag}.menu.state_overlaps_pin", menu_probe)
+                expect(item.get_by_test_id("receive-annotations-state")).to_have_text("On")
+                puts_before = len(receiver_puts)
+                item.click()
+                deadline = time.monotonic() + 10
+                while len(receiver_puts) <= puts_before and time.monotonic() < deadline:
+                    page.wait_for_timeout(50)
+                assert len(receiver_puts) > puts_before, (
+                    "expected annotation receiver PUT on phone"
+                )
+                expect(menu).to_be_hidden(timeout=5_000)
+                page.wait_for_timeout(200)
+                menu_trigger.click()
+                expect(page.get_by_role("menu")).to_be_visible(timeout=10_000)
+                reopened = page.get_by_role("menu").get_by_test_id("header-receive-annotations")
+                expect(reopened.get_by_test_id("receive-annotations-state")).to_have_text("Off")
+                page.get_by_role("menu").screenshot(
+                    path=str(shot_dir / f"{tag}_menu_off_crop.png"), animations="disabled"
+                )
+                page.keyboard.press("Escape")
+
+    # 3. Verify Agents rail (MainRow with codex-sdk + XS badge) and Sidebar (badged + unbadged).
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.goto(chat.url)
+    expect(page.locator("header").first).to_be_visible(timeout=15_000)
+    page.wait_for_timeout(300)
+
+    # Sidebar rows with showHarness=true.
+    sidebar_rows = page.evaluate(
+        """() => {
+            const sel = '[data-testid="session-row-harness"]';
+            return Array.from(document.querySelectorAll(sel))
+                .filter(el => el.getAttribute('data-testid') === 'session-row-harness')
+                .map((harnessEl, idx) => {
+                    const link = harnessEl.closest('a');
+                    const badge = link ? link.querySelector('[data-testid="agent-badge"]') : null;
+                    const titleEl = link ? link.querySelector('span.truncate') : null;
+                    const h = harnessEl.getBoundingClientRect();
+                    const b = badge ? badge.getBoundingClientRect() : null;
+                    const t = titleEl ? titleEl.getBoundingClientRect() : null;
+                    const box = (q) => q ? {
+                        x: q.x, y: q.y, width: q.width, height: q.height, right: q.right
+                    } : null;
+                    const marks = harnessEl.querySelectorAll('[data-testid="sdk-mark"]');
+                    return {
+                        idx,
+                        text: link ? link.textContent.slice(0, 40) : '',
+                        harness: box(h),
+                        badge: box(b),
+                        title: box(t),
+                        sdkMarkCount: marks.length,
+                    };
+                });
+        }"""
+    )
+    measurements["desktop_1280_sidebar_harness_rows"] = sidebar_rows
+    for row in sidebar_rows:
+        if row["badge"] and overlaps(row["harness"], row["badge"]) != (0.0, 0.0):
+            record_failure(f"sidebar.row[{row['idx']}].harness_overlaps_badge", row)
+        if row["title"] and overlaps(row["harness"], row["title"]) != (0.0, 0.0):
+            record_failure(f"sidebar.row[{row['idx']}].harness_overlaps_title", row)
+        if row["badge"] and row["sdkMarkCount"] > 0:
+            record_failure(f"sidebar.row[{row['idx']}].duplicate_sdk_mark_with_badge", row)
+
+    sidebar_el = page.locator("aside, nav").first
+    if sidebar_el.count() > 0:
+        sidebar_el.screenshot(
+            path=str(shot_dir / "desktop_1280_sidebar_crop.png"), animations="disabled"
+        )
+
+    # Open right panel Agents rail.
+    expand_btn = page.get_by_role("button", name="Expand right panel")
+    if expand_btn.count() > 0 and expand_btn.is_visible():
+        expand_btn.click()
+        page.wait_for_timeout(300)
+    agents_tab = page.get_by_role("tab", name=re.compile(r"^Agents"))
+    if agents_tab.count() > 0 and agents_tab.first.is_visible():
+        agents_tab.first.click()
+        page.wait_for_timeout(300)
+    main_row = page.get_by_test_id("subagent-main-row")
+    if main_row.count() > 0 and main_row.is_visible():
+        main_row.screenshot(
+            path=str(shot_dir / "desktop_1280_agents_main_row_crop.png"), animations="disabled"
+        )
+        rail_probe = main_row.evaluate(
+            """(el) => {
+                const box = el.querySelector('[data-testid="subagent-main-harness-icon"]');
+                const boxRect = box ? box.getBoundingClientRect() : null;
+                const glyphs = box ? Array.from(box.querySelectorAll('img, svg')).map(g => {
+                    const r = g.getBoundingClientRect();
+                    return {
+                        tag: g.tagName, x: r.x, y: r.y,
+                        width: r.width, height: r.height, right: r.right,
+                        testId: g.getAttribute('data-testid'),
+                    };
+                }) : [];
+                const badge = el.querySelector('[data-testid="rail-agent-badge"]');
+                const badgeRect = badge ? badge.getBoundingClientRect() : null;
+                const wt = el.querySelector('[data-worktree-state]');
+                const wtRect = wt ? wt.getBoundingClientRect() : null;
+                const title = el.querySelector('span.font-semibold');
+                const titleRect = title ? title.getBoundingClientRect() : null;
+                const boxOf = (q) => q ? {
+                    x: q.x, y: q.y, width: q.width, height: q.height, right: q.right
+                } : null;
+                return {
+                    box: boxOf(boxRect),
+                    glyphs,
+                    sdkMarkCount: el.querySelectorAll('[data-testid="sdk-mark"]').length,
+                    badge: boxOf(badgeRect),
+                    worktree: boxOf(wtRect),
+                    title: boxOf(titleRect),
+                };
+            }"""
+        )
+        measurements["desktop_1280_agents_main_row"] = rail_probe
+        b = rail_probe["box"]
+        if b:
+            for g in rail_probe["glyphs"]:
+                if g["x"] < b["x"] - 1 or g["right"] > b["right"] + 1:
+                    record_failure("agents_main_row.glyph_overflows_box", {"box": b, "glyph": g})
+                if rail_probe["badge"] and overlaps(g, rail_probe["badge"]) != (0.0, 0.0):
+                    record_failure(
+                        "agents_main_row.glyph_overlaps_badge",
+                        {"glyph": g, "badge": rail_probe["badge"]},
+                    )
+            if rail_probe["badge"] and overlaps(b, rail_probe["badge"]) != (0.0, 0.0):
+                record_failure("agents_main_row.box_overlaps_badge", rail_probe)
+            if (
+                rail_probe["worktree"]
+                and rail_probe["badge"]
+                and overlaps(rail_probe["badge"], rail_probe["worktree"]) != (0.0, 0.0)
+            ):
+                record_failure("agents_main_row.badge_overlaps_worktree", rail_probe)
+            if rail_probe["badge"] and rail_probe["sdkMarkCount"] > 0:
+                record_failure("agents_main_row.duplicate_sdk_mark_with_badge", rail_probe)
+    else:
+        record_failure("agents_main_row.visibility", "subagent-main-row not visible")
+
+    subagent_row = page.get_by_test_id("subagent-row").first
+    if subagent_row.count() > 0 and subagent_row.is_visible():
+        subagent_row.screenshot(
+            path=str(shot_dir / "desktop_1280_agents_subagent_row_crop.png"), animations="disabled"
+        )
+        sub_probe = subagent_row.evaluate(
+            """(el) => {
+                const boxOf = (q) => q ? {
+                    x: Math.round(q.x * 100) / 100,
+                    y: Math.round(q.y * 100) / 100,
+                    width: Math.round(q.width * 100) / 100,
+                    height: Math.round(q.height * 100) / 100,
+                    right: Math.round(q.right * 100) / 100,
+                    bottom: Math.round(q.bottom * 100) / 100,
+                } : null;
+                const avatar = el.querySelector('[data-testid="subagent-agent-avatar"]');
+                const glyphs = avatar ? Array.from(avatar.querySelectorAll('img, svg')).map(g => ({
+                    tag: g.tagName,
+                    ...boxOf(g.getBoundingClientRect()),
+                })) : [];
+                const badge = el.querySelector('[data-testid="rail-agent-badge"]');
+                const sdkMarks = Array.from(el.querySelectorAll('[data-testid="sdk-mark"]'))
+                    .map(g => boxOf(g.getBoundingClientRect()));
+                const wt = el.querySelector('[data-worktree-state]');
+                const status = el.querySelector('[data-testid="subagent-status-label"]');
+                return {
+                    avatar: boxOf(avatar ? avatar.getBoundingClientRect() : null),
+                    glyphs,
+                    badge: boxOf(badge ? badge.getBoundingClientRect() : null),
+                    sdkMarks,
+                    worktree: boxOf(wt ? wt.getBoundingClientRect() : null),
+                    status: boxOf(status ? status.getBoundingClientRect() : null),
+                };
+            }"""
+        )
+        measurements["desktop_1280_agents_subagent_row"] = sub_probe
+        av = sub_probe["avatar"]
+        if not av or not sub_probe["glyphs"]:
+            record_failure("agents_subagent_row.missing_avatar_or_glyph", sub_probe)
+        else:
+            for g in sub_probe["glyphs"]:
+                if g["x"] < av["x"] - 1 or g["right"] > av["right"] + 1:
+                    record_failure("agents_subagent_row.glyph_overflows_avatar", sub_probe)
+        if sub_probe["badge"] and sub_probe["sdkMarks"]:
+            record_failure("agents_subagent_row.duplicate_sdk_mark_with_badge", sub_probe)
+        parts = [
+            ("avatar", sub_probe["avatar"]),
+            ("badge", sub_probe["badge"]),
+            ("worktree", sub_probe["worktree"]),
+            ("status", sub_probe["status"]),
+            *[(f"sdkMark[{i}]", sm) for i, sm in enumerate(sub_probe["sdkMarks"])],
+        ]
+        visible_parts = [(name, rect) for name, rect in parts if rect]
+        for idx, (name_a, rect_a) in enumerate(visible_parts):
+            for name_b, rect_b in visible_parts[idx + 1 :]:
+                if overlaps(rect_a, rect_b, tol=0.5) != (0.0, 0.0):
+                    record_failure(f"agents_subagent_row.{name_a}_overlaps_{name_b}", sub_probe)
+    else:
+        record_failure("agents_subagent_row.visibility", "subagent-row not visible")
+
+    # 3b. Unbadged codex-sdk Agents rail check (ensure SdkMark sits OUTSIDE the size-8 box).
+    page.evaluate(
+        """() => {
+            localStorage.setItem("omnigent:agent-badge-preferences", JSON.stringify({
+                version: 1, enabled: true, entries: {}
+            }));
+        }"""
+    )
+    page.goto(chat.url)
+    expect(page.locator("header").first).to_be_visible(timeout=15_000)
+    page.wait_for_timeout(300)
+    if expand_btn.count() > 0 and expand_btn.is_visible():
+        expand_btn.click()
+        page.wait_for_timeout(300)
+    if agents_tab.count() > 0 and agents_tab.first.is_visible():
+        agents_tab.first.click()
+        page.wait_for_timeout(300)
+    main_row_unbadged = page.get_by_test_id("subagent-main-row")
+    if main_row_unbadged.count() > 0 and main_row_unbadged.is_visible():
+        main_row_unbadged.screenshot(
+            path=str(shot_dir / "desktop_1280_agents_main_row_unbadged_crop.png"),
+            animations="disabled",
+        )
+        unbadged_probe = main_row_unbadged.evaluate(
+            """(el) => {
+                const box = el.querySelector('[data-testid="subagent-main-harness-icon"]');
+                const boxRect = box ? box.getBoundingClientRect() : null;
+                const nodes = el.querySelectorAll('[data-testid="sdk-mark"]');
+                const sdkMarks = Array.from(nodes).map(g => {
+                    const r = g.getBoundingClientRect();
+                    return { x: r.x, y: r.y, width: r.width, height: r.height, right: r.right };
+                });
+                const wt = el.querySelector('[data-worktree-state]');
+                const wtRect = wt ? wt.getBoundingClientRect() : null;
+                const boxOf = (q) => q ? {
+                    x: q.x, y: q.y, width: q.width, height: q.height, right: q.right
+                } : null;
+                return {
+                    box: boxOf(boxRect),
+                    sdkMarks,
+                    worktree: boxOf(wtRect),
+                };
+            }"""
+        )
+        measurements["desktop_1280_agents_main_row_unbadged"] = unbadged_probe
+        b = unbadged_probe["box"]
+        if b and unbadged_probe["sdkMarks"]:
+            for sm in unbadged_probe["sdkMarks"]:
+                if overlaps(b, sm) != (0.0, 0.0):
+                    record_failure(
+                        "agents_main_row_unbadged.sdk_mark_inside_or_overlaps_box", unbadged_probe
+                    )
+                if unbadged_probe["worktree"] and overlaps(sm, unbadged_probe["worktree"]) != (
+                    0.0,
+                    0.0,
+                ):
+                    record_failure(
+                        "agents_main_row_unbadged.sdk_mark_overlaps_worktree", unbadged_probe
+                    )
+    subagent_row_unbadged = page.get_by_test_id("subagent-row").first
+    if subagent_row_unbadged.count() > 0 and subagent_row_unbadged.is_visible():
+        sub_unbadged_probe = subagent_row_unbadged.evaluate(
+            """(el) => {
+                const boxOf = (q) => q ? {
+                    x: Math.round(q.x * 100) / 100,
+                    y: Math.round(q.y * 100) / 100,
+                    width: Math.round(q.width * 100) / 100,
+                    height: Math.round(q.height * 100) / 100,
+                    right: Math.round(q.right * 100) / 100,
+                    bottom: Math.round(q.bottom * 100) / 100,
+                } : null;
+                const avatar = el.querySelector('[data-testid="subagent-agent-avatar"]');
+                const glyphs = avatar ? Array.from(avatar.querySelectorAll('img, svg')).map(g => ({
+                    tag: g.tagName,
+                    ...boxOf(g.getBoundingClientRect()),
+                })) : [];
+                const badge = el.querySelector('[data-testid="rail-agent-badge"]');
+                const sdkMarks = Array.from(el.querySelectorAll('[data-testid="sdk-mark"]'))
+                    .map(g => boxOf(g.getBoundingClientRect()));
+                const wt = el.querySelector('[data-worktree-state]');
+                const status = el.querySelector('[data-testid="subagent-status-label"]');
+                return {
+                    avatar: boxOf(avatar ? avatar.getBoundingClientRect() : null),
+                    glyphs,
+                    badge: boxOf(badge ? badge.getBoundingClientRect() : null),
+                    sdkMarks,
+                    worktree: boxOf(wt ? wt.getBoundingClientRect() : null),
+                    status: boxOf(status ? status.getBoundingClientRect() : null),
+                };
+            }"""
+        )
+        measurements["desktop_1280_agents_subagent_row_unbadged"] = sub_unbadged_probe
+        av = sub_unbadged_probe["avatar"]
+        if not av or not sub_unbadged_probe["glyphs"]:
+            record_failure(
+                "agents_subagent_row_unbadged.missing_avatar_or_glyph", sub_unbadged_probe
+            )
+        else:
+            for g in sub_unbadged_probe["glyphs"]:
+                if g["x"] < av["x"] - 1 or g["right"] > av["right"] + 1:
+                    record_failure(
+                        "agents_subagent_row_unbadged.glyph_overflows_avatar", sub_unbadged_probe
+                    )
+        parts = [
+            ("avatar", sub_unbadged_probe["avatar"]),
+            ("badge", sub_unbadged_probe["badge"]),
+            ("worktree", sub_unbadged_probe["worktree"]),
+            ("status", sub_unbadged_probe["status"]),
+            *[(f"sdkMark[{i}]", sm) for i, sm in enumerate(sub_unbadged_probe["sdkMarks"])],
+        ]
+        visible_parts = [(name, rect) for name, rect in parts if rect]
+        for idx, (name_a, rect_a) in enumerate(visible_parts):
+            for name_b, rect_b in visible_parts[idx + 1 :]:
+                if overlaps(rect_a, rect_b, tol=0.5) != (0.0, 0.0):
+                    record_failure(
+                        f"agents_subagent_row_unbadged.{name_a}_overlaps_{name_b}",
+                        sub_unbadged_probe,
+                    )
+    else:
+        record_failure("agents_subagent_row_unbadged.visibility", "subagent-row not visible")
+
+    # 3c. Settings -> Agents detail header for codex-sdk (ensure box contains glyph).
+    page.goto(f"{contract.base_url}/settings/agents/codex")
+    settings_box = page.locator("header div.rounded-lg.border").first
+    expect(settings_box).to_be_visible(timeout=15_000)
+    settings_box.locator("xpath=ancestor::header[1]").screenshot(
+        path=str(shot_dir / "desktop_1280_settings_codex_crop.png"), animations="disabled"
+    )
+    settings_probe = settings_box.evaluate(
+        """(box) => {
+            const b = box.getBoundingClientRect();
+            const glyphs = Array.from(box.querySelectorAll('img, svg')).map(g => {
+                const r = g.getBoundingClientRect();
+                return {
+                    tag: g.tagName, x: r.x, y: r.y,
+                    width: r.width, height: r.height, right: r.right,
+                    testId: g.getAttribute('data-testid'),
+                };
+            });
+            return {
+                box: { x: b.x, y: b.y, width: b.width, height: b.height, right: b.right },
+                glyphs,
+                sdkMarkCount: box.querySelectorAll('[data-testid="sdk-mark"]').length,
+            };
+        }"""
+    )
+    measurements["desktop_1280_settings_codex"] = settings_probe
+    if not settings_probe["glyphs"]:
+        record_failure("settings_codex.missing_glyph", settings_probe)
+    if settings_probe["sdkMarkCount"] > 0:
+        record_failure("settings_codex.unexpected_sdk_mark_in_box", settings_probe)
+    b = settings_probe["box"]
+    for g in settings_probe["glyphs"]:
+        if g["x"] < b["x"] - 1 or g["right"] > b["right"] + 1:
+            record_failure("settings_codex.glyph_overflows_box", settings_probe)
+
+    # 3d. NewChatLandingScreen SDK trigger icon slot bounds (unbadged vs badged, desktop + phone).
+    for vp_tag, vp_width, vp_height in (
+        ("desktop_1280", 1280, 800),
+        ("phone_390", 390, 844),
+    ):
+        page.set_viewport_size({"width": vp_width, "height": vp_height})
+        for badge_state, badge_prefs in (
+            (
+                "unbadged",
+                {"version": 1, "enabled": False, "entries": {}},
+            ),
+            (
+                "badged",
+                {
+                    "version": 1,
+                    "enabled": True,
+                    "entries": {
+                        "ag_codex_sdk": {
+                            "label": "XS",
+                            "borderColor": "#f59e0b",
+                            "textColor": "theme",
+                        }
+                    },
+                },
+            ),
+        ):
+            page.evaluate(
+                """([agentId, prefs]) => {
+                    localStorage.setItem("omnigent:last-agent-id", agentId);
+                    localStorage.setItem(
+                        "omnigent:agent-badge-preferences",
+                        JSON.stringify(prefs),
+                    );
+                }""",
+                [codex_sdk_agent["id"], badge_prefs],
+            )
+            page.goto(f"{contract.base_url}/")
+            if vp_width < 768:
+                scrim = page.get_by_test_id("sidebar-scrim")
+                if scrim.count() > 0 and scrim.is_visible():
+                    scrim.click(position={"x": vp_width - 12, "y": vp_height // 2})
+                    page.wait_for_timeout(200)
+            trigger = page.get_by_test_id("new-chat-landing-agent-select")
+            expect(trigger).to_be_visible(timeout=15_000)
+            slot = trigger.get_by_test_id("new-chat-landing-agent-icon")
+            expect(slot).to_be_visible(timeout=15_000)
+            expect(slot.locator('img[data-harness-icon="codex"]')).to_be_visible(timeout=15_000)
+            if badge_state == "unbadged":
+                expect(slot.get_by_test_id("sdk-mark")).to_be_visible(timeout=15_000)
+            else:
+                expect(trigger.get_by_test_id("agent-badge")).to_be_visible(timeout=15_000)
+            trigger.screenshot(
+                path=str(shot_dir / f"{vp_tag}_newchat_sdk_{badge_state}_crop.png"),
+                animations="disabled",
+            )
+            slot_probe = trigger.evaluate(
+                """(btn) => {
+                    const boxOf = (q) => q ? {
+                        x: Math.round(q.x * 100) / 100,
+                        y: Math.round(q.y * 100) / 100,
+                        width: Math.round(q.width * 100) / 100,
+                        height: Math.round(q.height * 100) / 100,
+                        right: Math.round(q.right * 100) / 100,
+                        bottom: Math.round(q.bottom * 100) / 100,
+                    } : null;
+                    const slot = btn.querySelector('[data-testid="new-chat-landing-agent-icon"]');
+                    const img = slot ? slot.querySelector('img[data-harness-icon="codex"]') : null;
+                    const marks = slot ? slot.querySelectorAll('[data-testid="sdk-mark"]') : [];
+                    const badge = btn.querySelector('[data-testid="agent-badge"]');
+                    let labelRect = null;
+                    const walker = document.createTreeWalker(btn, NodeFilter.SHOW_TEXT);
+                    while (walker.nextNode()) {
+                        const node = walker.currentNode;
+                        if (!node.textContent || !node.textContent.trim()) continue;
+                        if (slot && slot.contains(node)) continue;
+                        if (badge && badge.contains(node)) continue;
+                        const range = document.createRange();
+                        range.selectNodeContents(node);
+                        const r = range.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0) {
+                            labelRect = r;
+                            break;
+                        }
+                    }
+                    return {
+                        trigger: boxOf(btn.getBoundingClientRect()),
+                        slot: boxOf(slot ? slot.getBoundingClientRect() : null),
+                        img: boxOf(img ? img.getBoundingClientRect() : null),
+                        sdkMark: boxOf(marks.length ? marks[0].getBoundingClientRect() : null),
+                        sdkMarkCount: marks.length,
+                        badge: boxOf(badge ? badge.getBoundingClientRect() : null),
+                        badgeText: badge ? badge.textContent.trim() : null,
+                        label: boxOf(labelRect),
+                    };
+                }"""
+            )
+            key = f"{vp_tag}_newchat_sdk_{badge_state}"
+            measurements[key] = slot_probe
+            t_box = slot_probe["trigger"]
+            s_box = slot_probe["slot"]
+            i_box = slot_probe["img"]
+            m_box = slot_probe["sdkMark"]
+            b_box = slot_probe["badge"]
+            l_box = slot_probe["label"]
+            if not s_box or not i_box:
+                record_failure(f"{key}.missing_slot_or_img", slot_probe)
+                continue
+            if i_box["x"] < s_box["x"] - 1 or i_box["right"] > s_box["right"] + 1:
+                record_failure(f"{key}.img_overflows_slot", slot_probe)
+            if s_box["x"] < t_box["x"] - 1 or s_box["right"] > t_box["right"] + 1:
+                record_failure(f"{key}.slot_overflows_trigger", slot_probe)
+            if l_box and overlaps(s_box, l_box, tol=0.5) != (0.0, 0.0):
+                record_failure(f"{key}.slot_overlaps_label", slot_probe)
+            if badge_state == "unbadged":
+                if slot_probe["sdkMarkCount"] != 1 or not m_box:
+                    record_failure(f"{key}.expected_one_sdk_mark", slot_probe)
+                else:
+                    if m_box["x"] < s_box["x"] - 1 or m_box["right"] > s_box["right"] + 1:
+                        record_failure(f"{key}.sdk_mark_overflows_slot", slot_probe)
+                    if m_box["x"] < t_box["x"] - 1 or m_box["right"] > t_box["right"] + 1:
+                        record_failure(f"{key}.sdk_mark_overflows_trigger", slot_probe)
+                    if overlaps(m_box, i_box, tol=0.5) != (0.0, 0.0):
+                        record_failure(f"{key}.sdk_mark_overlaps_img", slot_probe)
+            else:
+                if slot_probe["sdkMarkCount"] != 0:
+                    record_failure(f"{key}.unexpected_sdk_mark_with_badge", slot_probe)
+                if abs(s_box["width"] - s_box["height"]) > 1.5:
+                    record_failure(f"{key}.badged_slot_not_square", slot_probe)
+                if not b_box or slot_probe["badgeText"] != "XS":
+                    record_failure(f"{key}.missing_xs_badge", slot_probe)
+                else:
+                    if b_box["x"] < t_box["x"] - 1 or b_box["right"] > t_box["right"] + 1:
+                        record_failure(f"{key}.badge_overflows_trigger", slot_probe)
+                    if overlaps(b_box, s_box, tol=0.5) != (0.0, 0.0):
+                        record_failure(f"{key}.badge_overlaps_slot", slot_probe)
+
+    (shot_dir / "measurements.json").write_text(
+        json.dumps(
+            {"measurements": measurements, "failures": failures}, indent=2, ensure_ascii=False
+        ),
+        encoding="utf-8",
+    )
+    assert not failures, "\n".join(failures)
+
+
+@pytest.mark.browser_context_args(has_touch=True)
+@pytest.mark.parametrize("locale", ["en", "zh-CN"])
+def test_single_row_session_header_and_annotation_menu_layout(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+    locale: str,
+) -> None:
+    """Keep the session header strictly single-row and verify annotation menu states."""
+    chat = chat_session_contract
+    contract = chat.contract
+    shot_dir = Path(output_path) / f"single-row-{locale}"
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    zh = locale == "zh-CN"
+
+    receive_label = "接收网页标注" if zh else "Receive web annotations"
+    receiving_label = "正在接收网页标注" if zh else "Receiving web annotations"
+    on_label = "开" if zh else "On"
+    off_label = "关" if zh else "Off"
+    stopped_toast = "已停止接收网页标注" if zh else "Stopped receiving web annotations"
+    archived_reason = (
+        "已归档会话无法接收网页标注。"
+        if zh
+        else "Archived sessions cannot receive web annotations."
+    )
+    edit_grant_reason = (
+        "需要该会话的明确编辑权限才能接收网页标注。"
+        if zh
+        else "You need an explicit edit grant for this session."
+    )
+    conflict_toast = (
+        "接收会话已在别处变更，已刷新状态。"
+        if zh
+        else "Receiving session changed elsewhere. Status refreshed."
+    )
+    error_toast = (
+        "无法更改网页标注接收状态。" if zh else "Could not change annotation receiving status."
+    )
+
+    info_payload: dict[str, Any] = {
+        "accounts_enabled": True,
+        "single_user": False,
+        "login_url": None,
+        "needs_setup": False,
+        "databricks_features": False,
+        "managed_sandboxes_enabled": False,
+        "sandbox_provider": None,
+        "sandbox_providers": [],
+        "sandbox_provider_capabilities": {},
+        "enabled_connections": [],
+        "sharing_mode": "on",
+        "public_sharing_enabled": False,
+        "server_version": "browser-chat-contract",
+        "smart_routing_enabled": False,
+        "smart_routing_sources": {"external": False, "oss": False},
+        "features": {"sidebar_grouping_ui": True},
+        "harness_install_enabled": False,
+        "installable_harnesses": [],
+        "dictation_available": False,
+        "browser_annotations_available": True,
+        "worktree_status": True,
+        "branding": {
+            "app_name": None,
+            "heading": None,
+            "logos": {"main": None, "loading": None, "favicon": None},
+            "powered_by": True,
+        },
+    }
+    contract.json("/v1/info", lambda _r: info_payload)
+    contract.json("/v1/me", {"user_id": "alice", "is_admin": True})
+    contract.json(
+        "/v1/sessions/projects",
+        [{"id": "proj-pay", "name": "Payments", "config": {}}],
+    )
+    contract.json(
+        f"/v1/sessions/{chat.session_id}/standing-approval",
+        {
+            "root_id": chat.session_id,
+            "record": {
+                "kinds": ["install", "merge", "release", "answer-child-approvals"],
+                "exceptions": [],
+                "since": 0,
+                "events": [],
+            },
+        },
+    )
+    contract.json(
+        f"/v1/sessions/{chat.session_id}/auto-rotation",
+        {
+            "eligible": True,
+            "ineligible_reason": None,
+            "harness": "claude-native",
+            "enabled": True,
+            "compactions_setting": 20,
+            "remaining_pct_setting": 25,
+            "sources": {
+                "enabled": "session",
+                "compactions": "default",
+                "remaining_pct": "default",
+            },
+            "compactions": 0,
+            "remaining_pct": 80,
+            "approximate": [],
+            "due": False,
+            "rotation_pending": False,
+        },
+    )
+    contract.json(
+        re.compile(
+            rf"^{re.escape(contract.base_url)}/v1/sessions/[^/]+/worktree-status(?:\?.*)?$"
+        ),
+        lambda _r: {
+            "own": {
+                "state": "dirty",
+                "reason": "uncommitted",
+                "path": "/opt/work/example",
+                "branch": "feature/example",
+                "merged": False,
+                "merge_target": "main",
+                "files": [
+                    {"path": "web/src/shell/ChatHeader.tsx", "status": "M", "kind": "source"}
+                ],
+            },
+            "aggregate": {"state": "dirty", "reason": "uncommitted"},
+            "blockers": [],
+            "session_count": 1,
+        },
+    )
+    contract.json(
+        f"/v1/sessions/{chat.session_id}/resources/terminals",
+        list_payload(
+            [
+                {
+                    "id": "term_1",
+                    "object": "terminal",
+                    "name": "claude",
+                    "metadata": {
+                        "running": True,
+                        "terminal_name": "claude",
+                        "session_key": "main",
+                    },
+                }
+            ]
+        ),
+    )
+    contract.json(f"/v1/sessions/{chat.session_id}/owner", {"owner": None})
+
+    child_id = "c" * 32
+    other_id = "e" * 32
+    sender_zh_id = "b" * 32
+    worker_id = "d" * 32
+    long_title = (
+        "Verify Single Row Header Priority Compression With Very Long Chinese Title 长标题挤压测试"
+    )
+    contract.json(
+        f"/v1/sessions/{chat.session_id}/child_sessions",
+        list_payload(
+            [
+                {
+                    "id": child_id,
+                    "title": "worker:single-row-check",
+                    "tool": "codex",
+                    "agent_name": "codex-sdk",
+                    "harness": "codex",
+                    "host_id": chat.host_id,
+                    "cwd": "/opt/work/example/very/long/nested/directory",
+                    "status": "idle",
+                    "busy": False,
+                    "labels": {},
+                }
+            ]
+        ),
+    )
+    chat.sidebar_sessions = [
+        {
+            "id": sender_zh_id,
+            "object": "conversation",
+            "title": "来自测试子会话的长标题检查",
+            "agent_name": "claude-sdk",
+            "harness": "claude-sdk",
+            "host_id": chat.host_id,
+            "workspace": "/opt/work/example",
+            "status": "idle",
+            "created_at": 1_704_067_000,
+            "updated_at": 1_704_067_000,
+            "labels": {},
+            "permission_level": LEVEL_OWNER,
+        },
+        {
+            "id": worker_id,
+            "object": "conversation",
+            "title": "Worker Beta",
+            "agent_name": "codex-sdk",
+            "harness": "codex",
+            "host_id": chat.host_id,
+            "workspace": "/opt/work/example",
+            "status": "idle",
+            "created_at": 1_704_066_900,
+            "updated_at": 1_704_066_900,
+            "labels": {},
+            "permission_level": LEVEL_OWNER,
+        },
+        {
+            "id": other_id,
+            "object": "conversation",
+            "title": "Second session for switching check 切换测试会话",
+            "agent_name": "codex-sdk",
+            "harness": "codex",
+            "host_id": chat.host_id,
+            "workspace": "/opt/work/example",
+            "status": "idle",
+            "created_at": 1_704_066_800,
+            "updated_at": 1_704_066_800,
+            "labels": {},
+            "permission_level": LEVEL_OWNER,
+        },
+    ]
+    for row in chat.sidebar_sessions:
+        contract.json(f"/v1/sessions/{row['id']}", row)
+        contract.json(f"/v1/sessions/{row['id']}/items", list_payload([]))
+    contract.json(
+        f"/v1/sessions/{other_id}/standing-approval",
+        {"root_id": other_id, "record": {"kinds": [], "exceptions": [], "since": 0, "events": []}},
+    )
+    contract.json(
+        f"/v1/sessions/{other_id}/auto-rotation",
+        {
+            "eligible": False,
+            "ineligible_reason": "harness",
+            "harness": None,
+            "enabled": False,
+            "compactions_setting": 20,
+            "remaining_pct_setting": 25,
+            "sources": {
+                "enabled": "default",
+                "compactions": "default",
+                "remaining_pct": "default",
+            },
+            "compactions": 0,
+            "remaining_pct": None,
+            "approximate": [],
+            "due": False,
+            "rotation_pending": False,
+        },
+    )
+    contract.json(f"/v1/sessions/{other_id}/owner", {"owner": None})
+    contract.json(f"/v1/sessions/{other_id}/child_sessions", list_payload([]))
+    contract.json(f"/v1/sessions/{other_id}/resources/terminals", list_payload([]))
+    contract.json(
+        f"/v1/sessions/{child_id}",
+        {
+            "id": child_id,
+            "object": "conversation",
+            "title": "worker:single-row-check",
+            "parent_session_id": chat.session_id,
+            "agent_name": "codex-sdk",
+            "harness": "codex",
+            "host_id": chat.host_id,
+            "workspace": "/opt/work/example/very/long/nested/directory",
+            "status": "idle",
+            "created_at": 1_704_066_700,
+            "updated_at": 1_704_066_700,
+            "labels": {},
+            "permission_level": LEVEL_OWNER,
+        },
+    )
+    contract.json(f"/v1/sessions/{child_id}/items", list_payload([]))
+    contract.json(f"/v1/sessions/{child_id}/owner", {"owner": None})
+    contract.json(f"/v1/sessions/{child_id}/child_sessions", list_payload([]))
+    contract.json(f"/v1/sessions/{child_id}/resources/terminals", list_payload([]))
+    contract.json(
+        f"/v1/sessions/{child_id}/standing-approval",
+        {
+            "root_id": chat.session_id,
+            "record": {"kinds": [], "exceptions": [], "since": 0, "events": []},
+        },
+    )
+    contract.json(
+        f"/v1/sessions/{child_id}/auto-rotation",
+        {
+            "eligible": False,
+            "ineligible_reason": "not_top_level",
+            "harness": None,
+            "enabled": False,
+            "compactions_setting": 20,
+            "remaining_pct_setting": 25,
+            "sources": {
+                "enabled": "default",
+                "compactions": "default",
+                "remaining_pct": "default",
+            },
+            "compactions": 0,
+            "remaining_pct": None,
+            "approximate": [],
+            "due": False,
+            "rotation_pending": False,
+        },
+    )
+
+    contract.json(
+        re.compile(rf"^{re.escape(contract.base_url)}/v1/sessions/[^/]+/policies(?:\?.*)?$"),
+        list_payload([]),
+    )
+    contract.json("/v1/policy-registry", list_payload([]))
+    contract.json(
+        re.compile(rf"^{re.escape(contract.base_url)}/v1/sessions/[^/]+/comments(?:\?.*)?$"),
+        {"data": []},
+    )
+
+    for extra_id in (child_id, other_id):
+        contract.json(f"/v1/sessions/{extra_id}/agent", lambda _r: chat._agent())
+        contract.json(f"/v1/sessions/{extra_id}/side_chats", list_payload([]))
+        contract.response(f"/v1/sessions/{extra_id}/read-state", method="PUT")
+        for resource in ("environments/default", "github"):
+            contract.json(
+                f"/v1/sessions/{extra_id}/resources/{resource}",
+                {"error": {"message": "No browser-contract environment"}},
+                status=404,
+            )
+        contract.route(
+            re.compile(
+                rf"^{re.escape(contract.base_url)}/v1/sessions/{extra_id}/stream(?:\?.*)?$"
+            ),
+            chat.route_stream,
+        )
+
+    def handle_extra_skills(route: Route) -> None:
+        query = parse_qs(urlparse(route.request.url).query)
+        if route.request.method == "GET" and query.get("session_id", [None])[0] in {
+            child_id,
+            other_id,
+        }:
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({"skills": []}),
+            )
+            return
+        route.fallback()
+
+    contract.route(
+        re.compile(rf"^{re.escape(contract.base_url)}/v1/skills(?:\?.*)?$"),
+        handle_extra_skills,
+    )
+
+    receiver_cfg: dict[str, Any] = {
+        "session_id": None,
+        "revision": 1,
+        "target_editable": True,
+        "put_status": 200,
+        "requests": [],
+    }
+
+    def handle_receiver(route: Route) -> None:
+        receiver_cfg["requests"].append(f"{route.request.method} {route.request.url}")
+        if route.request.method == "PUT":
+            status = int(receiver_cfg["put_status"])
+            if status != 200:
+                receiver_cfg["put_status"] = 200
+                route.fulfill(
+                    status=status,
+                    content_type="application/json",
+                    body=json.dumps({"detail": f"synthetic {status}"}),
+                )
+                return
+            body = route.request.post_data_json or {}
+            receiver_cfg["session_id"] = body.get("session_id")
+            receiver_cfg["revision"] += 1
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(
+                {
+                    "session_id": receiver_cfg["session_id"],
+                    "revision": receiver_cfg["revision"],
+                    "target_editable": receiver_cfg["target_editable"],
+                }
+            ),
+        )
+
+    contract.route(
+        re.compile(rf"^{re.escape(contract.base_url)}/v1/me/annotation-receiver(?:\?.*)?$"),
+        handle_receiver,
+    )
+
+    chat.update_session(
+        title=long_title,
+        project_id="proj-pay",
+        permission_level=LEVEL_OWNER,
+        workspace="/opt/work/example",
+        git_branch="feature/single-row-header",
+        labels={"omnigent.ui": "terminal", "omnigent.wrapper": "claude-code-native-ui"},
+    )
+    chat.set_items(
+        [
+            message_item(
+                "msg-peer-zh-en-preview",
+                "user",
+                f"[Peer message from session {sender_zh_id} msg={'b' * 32} "
+                '"来自测试子会话的长标题检查" (Claude) ref=ref-zh]\n\n'
+                "Checking collapsed incoming peer strip where a long English sentence "
+                "must never collide with the pink mention icon or Chinese sender label.",
+                response_id="resp-zh",
+            ),
+            {
+                "id": "call-out-sent",
+                "response_id": "resp-out",
+                "type": "function_call",
+                "status": "completed",
+                "name": "sys_session_message",
+                "arguments": json.dumps(
+                    {
+                        "session_id": worker_id,
+                        "message": (
+                            "Outbound collapsed session message with long English preview text "
+                            "to verify zero overlap against the pink recipient icon."
+                        ),
+                    }
+                ),
+                "call_id": "call-out-1",
+            },
+            {
+                "id": "out-out-sent",
+                "response_id": "resp-out",
+                "type": "function_call_output",
+                "status": "completed",
+                "call_id": "call-out-1",
+                "output": json.dumps({"queued": True, "item_id": "item-out-1"}),
+            },
+        ]
+    )
+
+    measurements: dict[str, Any] = {}
+
+    def wait_for_layout(target: Page) -> None:
+        target.evaluate(
+            "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+        )
+
+    def assert_single_row_header(
+        target: Page, label: str, *, phone: bool = False
+    ) -> dict[str, Any]:
+        header = target.locator("header").first
+        expect(header).to_be_visible(timeout=15_000)
+        expect(
+            header.get_by_role(
+                "button",
+                name=re.compile(r"^(Receive|Receiving|接收|正在接收)"),
+            )
+        ).to_have_count(0)
+        max_h = 48.0 if phone else 52.0
+        metrics = header.evaluate(
+            """(hdr) => {
+                const box = (el) => {
+                    if (!el) return null;
+                    const r = el.getBoundingClientRect();
+                    if (r.width === 0 || r.height === 0) return null;
+                    return {
+                        x: +r.x.toFixed(2), y: +r.y.toFixed(2),
+                        w: +r.width.toFixed(2), h: +r.height.toFixed(2),
+                        right: +r.right.toFixed(2), bottom: +r.bottom.toFixed(2),
+                    };
+                };
+                const nav = hdr.querySelector('nav.conversation-breadcrumb');
+                const items = nav ? Array.from(nav.children).map(el => ({
+                    tag: el.localName,
+                    cls: el.className?.toString?.() ?? '',
+                    box: box(el),
+                })).filter(entry => entry.box !== null) : [];
+                const folder = hdr.querySelector('[data-testid="header-project-tag"]');
+                const worktree = hdr.querySelector('[data-worktree-state]');
+                const titleSel =
+                    '[data-testid="header-title"], [data-testid="mobile-header-title"], '
+                    + '.breadcrumb-parent-link';
+                const title = hdr.querySelector(titleSel);
+                const menu = hdr.querySelector('[data-testid="header-conversation-actions"]');
+                const leftSlot = nav?.parentElement ?? null;
+                const rightSlot = hdr.querySelector('[data-mobile-header-group]');
+                return {
+                    header: box(hdr),
+                    headerOverflow: +(hdr.scrollWidth - hdr.clientWidth).toFixed(2),
+                    leftSlot: box(leftSlot),
+                    rightSlot: box(rightSlot),
+                    nav: box(nav),
+                    navFlexWrap: nav ? getComputedStyle(nav).flexWrap : null,
+                    navItems: items,
+                    folder: box(folder),
+                    worktree: box(worktree),
+                    title: box(title),
+                    menu: box(menu),
+                };
+            }"""
+        )
+        measurements[label] = metrics
+        assert metrics["header"]["h"] <= max_h, f"{label}: header height {metrics['header']['h']}"
+        assert metrics["headerOverflow"] <= 1.0, f"{label}: overflow {metrics['headerOverflow']}"
+        if metrics["nav"] is not None:
+            assert metrics["navFlexWrap"] == "nowrap", (
+                f"{label}: nav wrapped {metrics['navFlexWrap']}"
+            )
+            assert metrics["nav"]["h"] <= 34.0, f"{label}: nav height {metrics['nav']['h']}"
+            visible_boxes = [item["box"] for item in metrics["navItems"]]
+            for idx, first in enumerate(visible_boxes):
+                for second in visible_boxes[idx + 1 :]:
+                    assert (
+                        first["y"] < second["bottom"] - 2 and second["y"] < first["bottom"] - 2
+                    ), f"{label}: vertical stacking inside breadcrumb {metrics['navItems']}"
+        if metrics["menu"] is not None:
+            assert metrics["menu"]["right"] <= metrics["header"]["right"] + 1.0, (
+                f"{label}: menu pushed outside header {metrics}"
+            )
+            assert metrics["menu"]["y"] >= metrics["header"]["y"] - 1.0, (
+                f"{label}: menu clipped above header {metrics}"
+            )
+            assert metrics["menu"]["bottom"] <= metrics["header"]["bottom"] + 1.0, (
+                f"{label}: menu clipped below header {metrics}"
+            )
+        assert_layout(header, label, shot_dir)
+        return metrics
+
+    def assert_strips(target: Page, label: str) -> None:
+        expect(target.get_by_test_id("collapsed-session-message").first).to_be_visible(
+            timeout=15_000
+        )
+        expect(
+            target.locator(
+                '[data-testid="outbound-session-message"][data-status="sent"]'
+                ' [data-testid="mention-pill"] svg'
+            ).first
+        ).to_be_visible(timeout=15_000)
+        wait_for_layout(target)
+        strips = target.evaluate(
+            """() => {
+                const sel =
+                    '[data-testid="collapsed-session-message"], '
+                    + '[data-testid="outbound-session-message"][data-status="sent"]';
+                const box = (q) => q ? {
+                    x: +q.x.toFixed(2), y: +q.y.toFixed(2),
+                    w: +q.width.toFixed(2), h: +q.height.toFixed(2),
+                    right: +q.right.toFixed(2), bottom: +q.bottom.toFixed(2),
+                } : null;
+                const textBox = (el) => {
+                    if (!el) return null;
+                    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+                    while (walker.nextNode()) {
+                        const node = walker.currentNode;
+                        if (!node.textContent || !node.textContent.trim()) continue;
+                        const range = document.createRange();
+                        range.selectNodeContents(node);
+                        const r = range.getBoundingClientRect();
+                        if (r.width > 0 && r.height > 0) return box(r);
+                    }
+                    return null;
+                };
+                return Array.from(document.querySelectorAll(sel)).map((row) => {
+                    const labelEl = row.querySelector(
+                        '[data-testid="message-origin"], [data-testid="message-destination"]'
+                    );
+                    const verbEl = labelEl?.querySelector('span.whitespace-nowrap') ?? null;
+                    const pills = row.querySelectorAll('[data-testid="mention-pill"]');
+                    const pill = pills[0] ?? null;
+                    const icons = pill ? pill.querySelectorAll('svg') : [];
+                    const icon = icons[0] ?? null;
+                    const pillTextEl = pill ? pill.querySelector('span') : null;
+                    const previews = row.querySelectorAll('button');
+                    const preview = previews[0] ?? null;
+                    const pvNode = preview?.querySelector('.truncate') ?? null;
+                    return {
+                        testId: row.getAttribute('data-testid'),
+                        pillCount: pills.length,
+                        iconCount: icons.length,
+                        previewCount: previews.length,
+                        row: box(row.getBoundingClientRect()),
+                        verb: box(verbEl ? verbEl.getBoundingClientRect() : null),
+                        pill: box(pill ? pill.getBoundingClientRect() : null),
+                        icon: box(icon ? icon.getBoundingClientRect() : null),
+                        pillText: textBox(pillTextEl),
+                        previewText: textBox(pvNode)
+                            ?? box(preview ? preview.getBoundingClientRect() : null),
+                    };
+                });
+            }"""
+        )
+        measurements[f"{label}_strips"] = strips
+        assert {s["testId"] for s in strips} >= {
+            "collapsed-session-message",
+            "outbound-session-message",
+        }
+        for s in strips:
+            assert s["pillCount"] == 1 and s["iconCount"] == 1 and s["previewCount"] == 1, s
+            assert s["verb"] and s["pill"] and s["icon"] and s["pillText"] and s["previewText"], s
+            assert s["verb"]["right"] <= s["pill"]["x"] + 0.5, s
+            assert s["icon"]["right"] <= s["pillText"]["x"] + 0.5, s
+            assert s["icon"]["right"] <= s["pill"]["right"] + 1.0, s
+            assert s["pill"]["right"] <= s["previewText"]["x"] + 0.5, s
+            assert s["row"]["h"] <= 40.0, s
+        target.get_by_test_id("collapsed-session-message").first.screenshot(
+            path=str(shot_dir / f"{label}_incoming_strip.png"), animations="disabled"
+        )
+        target.locator(
+            '[data-testid="outbound-session-message"][data-status="sent"]'
+        ).first.screenshot(
+            path=str(shot_dir / f"{label}_outgoing_strip.png"), animations="disabled"
+        )
+
+    page.add_init_script(
+        f"localStorage.setItem('omnigent:ui-language', {json.dumps(locale)});"
+        "window.omnigentDesktop = { kind: 'electron', browserOpenOrNavigate() {} };"
+    )
+
+    # 1. Comparable 964px viewport with sidebar open (header 644px, matches pre-fix repro).
+    page.set_viewport_size({"width": 964, "height": 800})
+    page.goto(chat.url)
+    expect(page.get_by_test_id("header-title")).to_be_visible(timeout=15_000)
+    expect(page.get_by_test_id("auto-rotation-chip-trigger")).to_be_visible(timeout=15_000)
+    expect(
+        page.get_by_role("button", name=re.compile(r"^Standing approval: 4 active"))
+    ).to_be_visible(timeout=15_000)
+    expect(page.locator("header").first.get_by_test_id("worktree-tree-glyph")).to_be_attached(
+        timeout=15_000
+    )
+    wait_for_layout(page)
+    assert_single_row_header(page, "after_964_sidebar_open")
+    page.screenshot(
+        path=str(shot_dir / "after_964_sidebar_open.png"),
+        clip={"x": 0, "y": 0, "width": 964, "height": 120},
+        animations="disabled",
+    )
+    assert_strips(page, "desktop_964")
+
+    # Full title accessible on hover tooltip.
+    title_btn = page.get_by_test_id("header-title")
+    title_btn.hover()
+    expect(page.get_by_role("tooltip")).to_contain_text(long_title, timeout=10_000)
+    page.mouse.move(0, 0)
+
+    # Collapse sidebar → 964px header content width: folder + worktree mark visible.
+    close_sb = page.get_by_role("button", name="Close sidebar", exact=True)
+    if close_sb.count() > 0 and close_sb.first.is_visible():
+        close_sb.first.click()
+        expect(page.get_by_role("button", name="Open sidebar", exact=True).first).to_be_visible(
+            timeout=5_000
+        )
+        page.wait_for_function(
+            "() => (document.querySelector('header')?.getBoundingClientRect().width ?? 0) >= 960"
+        )
+        expect(page.locator("header").first.get_by_test_id("header-project-tag")).to_be_visible(
+            timeout=5_000
+        )
+        expect(page.locator("header").first.get_by_test_id("worktree-tree-glyph")).to_be_visible(
+            timeout=5_000
+        )
+        wait_for_layout(page)
+    m_964_closed = assert_single_row_header(page, "after_964_sidebar_closed")
+    assert m_964_closed["folder"] is not None
+    assert m_964_closed["worktree"] is not None
+    page.screenshot(
+        path=str(shot_dir / "after_964_sidebar_closed.png"),
+        clip={"x": 0, "y": 0, "width": 964, "height": 90},
+        animations="disabled",
+    )
+    open_sb = page.get_by_role("button", name="Open sidebar", exact=True)
+    if open_sb.count() > 0 and open_sb.first.is_visible():
+        open_sb.first.click()
+        expect(close_sb.first).to_be_visible(timeout=5_000)
+
+    # 2. Desktop 1280px with sidebar open + right panel open/closed.
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.goto(chat.url)
+    expect(page.locator("header").first.get_by_test_id("worktree-tree-glyph")).to_be_attached(
+        timeout=15_000
+    )
+    expect(page.get_by_test_id("header-title")).to_be_visible(timeout=15_000)
+    wait_for_layout(page)
+    collapse_rp = page.get_by_role("button", name="Collapse right panel", exact=True)
+    expand_rp = page.get_by_role("button", name="Expand right panel", exact=True)
+    if collapse_rp.count() > 0 and collapse_rp.first.is_visible():
+        assert_single_row_header(page, "desktop_1280_right_open")
+        page.screenshot(
+            path=str(shot_dir / "desktop_1280_right_open.png"),
+            clip={"x": 0, "y": 0, "width": 1280, "height": 90},
+            animations="disabled",
+        )
+        collapse_rp.first.click()
+        expect(expand_rp.first).to_be_visible(timeout=5_000)
+        page.wait_for_function(
+            "() => (document.querySelector('header')?.getBoundingClientRect().width ?? 0) >= 950"
+        )
+        wait_for_layout(page)
+        m_1280 = assert_single_row_header(page, "desktop_1280_right_closed")
+        assert m_1280["folder"] is not None and m_1280["worktree"] is not None
+        page.screenshot(
+            path=str(shot_dir / "desktop_1280.png"),
+            clip={"x": 0, "y": 0, "width": 1280, "height": 90},
+            animations="disabled",
+        )
+    else:
+        m_1280 = assert_single_row_header(page, "desktop_1280_right_closed")
+        assert m_1280["folder"] is not None and m_1280["worktree"] is not None
+        page.screenshot(
+            path=str(shot_dir / "desktop_1280.png"),
+            clip={"x": 0, "y": 0, "width": 1280, "height": 90},
+            animations="disabled",
+        )
+        expand_rp.first.click()
+        expect(collapse_rp.first).to_be_visible(timeout=5_000)
+        page.wait_for_function(
+            "() => { const w = document.querySelector('header')?.getBoundingClientRect().width"
+            " ?? 0; return w > 0 && w < 900; }"
+        )
+        wait_for_layout(page)
+        assert_single_row_header(page, "desktop_1280_right_open")
+        page.screenshot(
+            path=str(shot_dir / "desktop_1280_right_open.png"),
+            clip={"x": 0, "y": 0, "width": 1280, "height": 90},
+            animations="disabled",
+        )
+        collapse_rp.first.click()
+        expect(expand_rp.first).to_be_visible(timeout=5_000)
+        page.wait_for_function(
+            "() => (document.querySelector('header')?.getBoundingClientRect().width ?? 0) >= 950"
+        )
+
+    # 3. Narrow desktop 800px with sidebar open (compressed left slot: folder/branch yield first).
+    page.set_viewport_size({"width": 800, "height": 800})
+    page.wait_for_function(
+        "() => window.innerWidth === 800"
+        " && (document.querySelector('header')?.getBoundingClientRect().width ?? 999) <= 485"
+    )
+    wait_for_layout(page)
+    m_800 = assert_single_row_header(page, "desktop_800_compressed")
+    assert m_800["folder"] is None or m_800["worktree"] is None
+    page.screenshot(
+        path=str(shot_dir / "desktop_800_compressed.png"),
+        clip={"x": 0, "y": 0, "width": 800, "height": 90},
+        animations="disabled",
+    )
+
+    # 4. Child session single-row at 964px and 800px.
+    child_url = chat.url.replace(chat.session_id, child_id)
+    page.set_viewport_size({"width": 964, "height": 800})
+    page.goto(child_url)
+    expect(page.get_by_test_id("breadcrumb-child-label")).to_be_visible(timeout=15_000)
+    wait_for_layout(page)
+    assert_single_row_header(page, "child_964")
+    page.set_viewport_size({"width": 800, "height": 800})
+    page.wait_for_function(
+        "() => window.innerWidth === 800"
+        " && (document.querySelector('header')?.getBoundingClientRect().width ?? 999) <= 485"
+    )
+    wait_for_layout(page)
+    assert_single_row_header(page, "child_800")
+
+    # 5. Annotation menu lifecycle: keyboard ON/OFF, 409, 500, archived, readonly,
+    # unavailable, and session switch.
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.goto(chat.url)
+    menu_btn = page.locator("header").first.get_by_test_id("header-conversation-actions")
+    expect(menu_btn).to_be_visible(timeout=15_000)
+
+    # Keyboard open + toggle ON.
+    menu_btn.focus()
+    page.keyboard.press("Enter")
+    menu = page.get_by_role("menu")
+    expect(menu).to_be_visible()
+    ann_item = menu.get_by_test_id("header-receive-annotations")
+    expect(ann_item).to_contain_text(receive_label)
+    expect(ann_item.get_by_test_id("receive-annotations-state")).to_have_text(off_label)
+    menu.screenshot(path=str(shot_dir / "menu_off.png"), animations="disabled")
+    for _ in range(25):
+        if ann_item.evaluate(
+            'el => el === document.activeElement || el.hasAttribute("data-highlighted")'
+        ):
+            break
+        page.keyboard.press("ArrowDown")
+    assert ann_item.evaluate(
+        'el => el === document.activeElement || el.hasAttribute("data-highlighted")'
+    )
+    page.keyboard.press("Enter")
+    expect(page.get_by_text(receiving_label, exact=True).first).to_be_visible(timeout=10_000)
+    expect(menu).to_be_hidden(timeout=5_000)
+    page.wait_for_timeout(150)
+
+    # Reopen and cancel receiving (ON -> OFF).
+    menu_btn.click()
+    expect(menu).to_be_visible(timeout=10_000)
+    ann_item = menu.get_by_test_id("header-receive-annotations")
+    expect(ann_item).to_contain_text(receiving_label)
+    expect(ann_item.get_by_test_id("receive-annotations-state")).to_have_text(on_label)
+    menu.screenshot(path=str(shot_dir / "menu_on.png"), animations="disabled")
+    ann_item.click()
+    expect(page.get_by_text(stopped_toast, exact=True).first).to_be_visible(timeout=10_000)
+    expect(menu).to_be_hidden(timeout=5_000)
+    page.wait_for_timeout(150)
+
+    # 409 conflict toast + refresh.
+    receiver_cfg["put_status"] = 409
+    menu_btn.click()
+    expect(menu).to_be_visible(timeout=10_000)
+    ann_item = menu.get_by_test_id("header-receive-annotations")
+    expect(ann_item.get_by_test_id("receive-annotations-state")).to_have_text(
+        off_label, timeout=10_000
+    )
+    ann_item.click()
+    expect(page.get_by_text(conflict_toast, exact=True).first).to_be_visible(timeout=10_000)
+    expect(menu).to_be_hidden(timeout=5_000)
+    page.wait_for_timeout(150)
+
+    # 500 error toast + sr-only role=alert live region.
+    receiver_cfg["put_status"] = 500
+    menu_btn.click()
+    expect(menu).to_be_visible(timeout=10_000)
+    ann_item = menu.get_by_test_id("header-receive-annotations")
+    expect(ann_item.get_by_test_id("receive-annotations-state")).to_have_text(
+        off_label, timeout=10_000
+    )
+    ann_item.click()
+    expect(page.get_by_text(error_toast, exact=True).first).to_be_visible(timeout=10_000)
+    expect(page.locator("header [role='alert']")).to_contain_text(error_toast, timeout=10_000)
+
+    # Non-editable session disabled reason.
+    receiver_cfg["target_editable"] = False
+    page.goto(chat.url)
+    menu_btn.click()
+    expect(page.get_by_role("menu")).to_be_visible(timeout=10_000)
+    ann_item = page.get_by_test_id("header-receive-annotations")
+    expect(ann_item).to_have_attribute("aria-disabled", "true")
+    expect(ann_item).to_have_accessible_description(edit_grant_reason, timeout=10_000)
+    page.keyboard.press("Escape")
+
+    # Archived session disabled reason.
+    receiver_cfg["target_editable"] = True
+    chat.update_session(archived=True)
+    page.goto(chat.url)
+    menu_btn.click()
+    expect(page.get_by_role("menu")).to_be_visible(timeout=10_000)
+    ann_item = page.get_by_test_id("header-receive-annotations")
+    expect(ann_item).to_have_attribute("aria-disabled", "true")
+    expect(ann_item).to_have_accessible_description(archived_reason, timeout=10_000)
+    page.keyboard.press("Escape")
+    chat.update_session(archived=False)
+
+    # Session switch resets state and fetches new session's status.
+    other_url = chat.url.replace(chat.session_id, other_id)
+    page.goto(other_url)
+    expect(page.get_by_test_id("header-title")).to_be_visible(timeout=15_000)
+    deadline = time.monotonic() + 10
+    while not any(f"session_id={other_id}" in req for req in receiver_cfg["requests"]):
+        if time.monotonic() >= deadline:
+            break
+        page.wait_for_timeout(50)
+    assert any(f"session_id={other_id}" in req for req in receiver_cfg["requests"]), receiver_cfg[
+        "requests"
+    ]
+
+    # Unavailable server hides entry and makes no receiver request.
+    info_payload["browser_annotations_available"] = False
+    before_count = len(receiver_cfg["requests"])
+    page.goto(chat.url)
+    menu_btn.click()
+    expect(page.get_by_role("menu")).to_be_visible(timeout=10_000)
+    expect(page.get_by_test_id("header-receive-annotations")).to_have_count(0)
+    assert len(receiver_cfg["requests"]) == before_count
+    info_payload["browser_annotations_available"] = True
+
+    # 6. Real browser desktop 1224x800 (no desktop_app override; sidebar open → ~904px header).
+    desktop_page = page.context.new_page()
+    try:
+        desktop_page.set_viewport_size({"width": 1224, "height": 800})
+        desktop_page.add_init_script(
+            f"localStorage.setItem('omnigent:ui-language', {json.dumps(locale)});"
+        )
+        desktop_page.goto(chat.url)
+        expect(
+            desktop_page.locator("header").first.get_by_test_id("worktree-tree-glyph")
+        ).to_be_attached(timeout=15_000)
+        expect(desktop_page.get_by_test_id("header-title")).to_be_visible(timeout=15_000)
+        wait_for_layout(desktop_page)
+        assert_single_row_header(desktop_page, "browser_1224_sidebar_open")
+    finally:
+        desktop_page.close()
+
+    # 7. Phone 390x844 with touch enabled: single-row header, touch menu, incoming/outgoing strips.
+    phone = page.context.new_page()
+    try:
+        phone.set_viewport_size({"width": 390, "height": 844})
+        phone.add_init_script(
+            f"localStorage.setItem('omnigent:ui-language', {json.dumps(locale)});"
+        )
+        phone.goto(chat.url)
+        phone_menu_btn = phone.locator("header").first.get_by_test_id(
+            "header-conversation-actions"
+        )
+        expect(phone_menu_btn).to_be_visible(timeout=15_000)
+        scrim = phone.get_by_test_id("sidebar-scrim")
+        if scrim.count() > 0 and scrim.is_visible():
+            scrim.tap(position={"x": 378, "y": 420})
+            phone.wait_for_timeout(200)
+        assert_single_row_header(phone, "phone_390", phone=True)
+        phone.screenshot(
+            path=str(shot_dir / "phone_390_header.png"),
+            clip={"x": 0, "y": 0, "width": 390, "height": 90},
+            animations="disabled",
+        )
+        assert_strips(phone, "phone_390")
+        phone_menu_btn.tap()
+        phone_menu = phone.get_by_role("menu")
+        expect(phone_menu).to_be_visible(timeout=10_000)
+        phone_ann = phone_menu.get_by_test_id("header-receive-annotations")
+        expect(phone_ann).to_be_visible()
+        expect(phone_ann).to_contain_text(receive_label)
+        phone_menu.screenshot(path=str(shot_dir / "phone_390_menu.png"), animations="disabled")
+        phone_menu_probe = phone_menu.evaluate(
+            """(menuEl) => {
+                const box = (q) => q ? {
+                    x: Math.round(q.x * 100) / 100,
+                    y: Math.round(q.y * 100) / 100,
+                    w: Math.round(q.width * 100) / 100,
+                    h: Math.round(q.height * 100) / 100,
+                    right: Math.round(q.right * 100) / 100,
+                    bottom: Math.round(q.bottom * 100) / 100,
+                } : null;
+                const item = menuEl.querySelector('[data-testid="header-receive-annotations"]');
+                const pin = menuEl.querySelector(
+                    '[data-testid="pin-menu-item-receive-annotations"]'
+                );
+                const icon = item ? item.querySelector('svg') : null;
+                const label = item ? item.querySelector('span.truncate') : null;
+                const state = item
+                    ? item.querySelector('[data-testid="receive-annotations-state"]')
+                    : null;
+                return {
+                    menu: box(menuEl.getBoundingClientRect()),
+                    item: item ? box(item.getBoundingClientRect()) : null,
+                    icon: icon ? box(icon.getBoundingClientRect()) : null,
+                    label: label ? box(label.getBoundingClientRect()) : null,
+                    state: state ? box(state.getBoundingClientRect()) : null,
+                    pin: pin ? box(pin.getBoundingClientRect()) : null,
+                    stateText: state ? state.textContent.trim() : null,
+                };
+            }"""
+        )
+        measurements["phone_390_menu_receive_item"] = phone_menu_probe
+        pm = phone_menu_probe["menu"]
+        pit = phone_menu_probe["item"]
+        pic = phone_menu_probe["icon"]
+        plb = phone_menu_probe["label"]
+        pst = phone_menu_probe["state"]
+        ppn = phone_menu_probe["pin"]
+        assert all([pm, pit, pic, plb, pst, ppn]), phone_menu_probe
+        for key, rect in (
+            ("item", pit),
+            ("icon", pic),
+            ("label", plb),
+            ("state", pst),
+            ("pin", ppn),
+        ):
+            assert rect["w"] > 0 and rect["h"] > 0, (key, phone_menu_probe)
+        assert (
+            pit["x"] >= pm["x"] - 1
+            and pit["right"] <= pm["right"] + 1
+            and pit["y"] >= pm["y"] - 1
+            and pit["bottom"] <= pm["bottom"] + 1
+        ), phone_menu_probe
+        assert pic["right"] <= plb["x"] + 0.5, phone_menu_probe
+        assert plb["right"] <= pst["x"] + 0.5, phone_menu_probe
+        assert pst["right"] <= ppn["x"] + 0.5, phone_menu_probe
+    finally:
+        phone.close()
+
+    (shot_dir / "measurements.json").write_text(
+        json.dumps(measurements, indent=2, ensure_ascii=False), encoding="utf-8"
+    )

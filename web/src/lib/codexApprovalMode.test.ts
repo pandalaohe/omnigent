@@ -134,6 +134,71 @@ describe("native permission observation", () => {
     ).toBeNull();
     expect(decodeCodexPermissionObservation(encoded + "é")).toBeNull();
   });
+  it.each([
+    ["1,1,2,2,2,2", "Approve for me · Custom scope"],
+    ["1,1,2,2,4,0", "Approve for me · Custom scope"],
+    ["1,1,1,2,2,2", "Ask for approval · Custom scope"],
+    ["1,2,2,2,2,2", "Custom"],
+    ["1,5,2,2,2,0", "Custom"],
+    ["1,1,0,2,4,0", "Custom"],
+    ["0,1,2,2,2,3", "Unconfirmed"],
+    ["3,1,2,2,2,0", "Approve for me · Reported"],
+  ])("separates reviewer and exact preset for %s", (axes, value) => {
+    const report = decodeCodexPermissionObservation(`c1:0,0,${axes},0,1792749199,cnVubmVy`);
+    expect(report).not.toBeNull();
+    const session = { runnerId: "runner" };
+    expect(codexPermissionReadback(session, report, {})).toMatchObject({
+      value,
+      selectedValue: value === "Approve for me · Reported" ? "approve-for-me" : null,
+    });
+    expect(codexPermissionReadback(session, report, { stale: true }).value).toBe("Unconfirmed");
+    expect(codexPermissionReadback(session, report, { offline: true }).value).toBe("Unavailable");
+    expect(codexPermissionReadback({ runnerId: "other" }, report, {}).value).toBe("Unconfirmed");
+  });
+  it.each([
+    ["3,2", "on-failure", "auto_review"],
+    ["3,1", "on-failure", "user"],
+    ["4,2", "untrusted", "auto_review"],
+    ["4,1", "untrusted", "user"],
+  ])(
+    "maps %s (%s / %s) to Custom while preserving the Reviewer row",
+    (codes, approval, reviewer) => {
+      const report = decodeCodexPermissionObservation(
+        `c1:0,0,1,${codes},2,2,0,0,1792749199,cnVubmVy`,
+      );
+      expect(report).not.toBeNull();
+      const result = codexPermissionReadback({ runnerId: "runner" }, report, {});
+      expect(result).toMatchObject({ value: "Custom", selectedValue: null });
+      expect(result.rows).toContainEqual({ label: "Approvals", value: approval });
+      expect(result.rows).toContainEqual({ label: "Reviewer", value: reviewer });
+    },
+  );
+  it.each([
+    ["0,0,1,1,3,2,2,2,0", "Custom", "Last received settings"],
+    ["0,0,1,1,2,1,1,0,0", "Approve for me · Custom", "Last received settings"],
+    ["0,0,1,1,2,3,3,0,0", "Approve for me · Custom", "Last received settings"],
+    ["0,0,1,1,1,3,3,0,0", "Ask for approval · Custom", "Last received settings"],
+    ["1,2,0,0,0,0,0,5,2", "Unconfirmed", "Application response received"],
+    ["0,0,0,0,0,0,0,3,0", "Unconfirmed", "Last received settings"],
+    ["0,0,0,0,0,0,0,1,0", "Unconfirmed", "Last received settings"],
+    ["0,0,0,0,0,0,0,4,0", "Unconfirmed", "Last received settings"],
+  ])(
+    "never misrepresents non-preset, receipt, or unknown observation %s",
+    (axes, value, heading) => {
+      const report = decodeCodexPermissionObservation(`c1:${axes},1792749199,cnVubmVy`);
+      expect(report).not.toBeNull();
+      const session = { runnerId: "runner" };
+      const result = codexPermissionReadback(session, report, {});
+      expect(result).toMatchObject({
+        value,
+        selectedValue: null,
+        heading,
+      });
+      if (axes.startsWith("1,2,")) {
+        expect(result.rows).toContainEqual({ label: "Requested", value: "Approve for me" });
+      }
+    },
+  );
   it("projects receipts, offline and mismatched bindings conservatively", () => {
     const observation = decodeCodexPermissionObservation(encoded);
     const session = { runnerId: "runner", labels: {} };

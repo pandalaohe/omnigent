@@ -31,11 +31,21 @@ import { useComposerAddPaletteCommands } from "./useComposerAddPaletteCommands";
 const EMPTY_PROJECTS: readonly { name: string }[] = [];
 const EMPTY_WORKFLOWS: readonly SavedWorkflow[] = [];
 
-function ActionText({ label, description }: { label: string; description: string }) {
-  // A description that doesn't fit beside the label wraps onto the clipped
-  // second line, so narrow menus hide it instead of cutting it off.
+function ActionText({
+  label,
+  description,
+  allowDescriptionWrap = false,
+}: {
+  label: string;
+  description: string;
+  allowDescriptionWrap?: boolean;
+}) {
+  // Descriptions normally keep the action row to one line; selected actions
+  // can opt into showing a wrapped second line on narrow menus.
   return (
-    <span className="flex h-lh min-w-0 flex-wrap items-center gap-x-2 overflow-hidden">
+    <span
+      className={`flex min-w-0 flex-wrap items-center gap-x-2 ${allowDescriptionWrap ? "min-h-lh" : "h-lh overflow-hidden"}`}
+    >
       <span className="min-w-0 truncate">{label}</span>
       <span className="text-xs leading-4 text-muted-foreground">{description}</span>
     </span>
@@ -265,6 +275,7 @@ export const ComposerAddMenu = memo(function ComposerAddMenu({
                         <ActionText
                           label="Start a new side chat"
                           description="Ask without affecting this conversation"
+                          allowDescriptionWrap
                         />
                       </DropdownMenuItem>
                     )}

@@ -102,6 +102,15 @@ describe("HeaderTitle", () => {
     expect(screen.getByTestId("header-title")).toHaveTextContent("Planning");
   });
 
+  it("shows the full title and Rename hint in its tooltip on focus", async () => {
+    const longTitle = "Very long session title that truncates in narrow headers";
+    renderTitle(<HeaderTitle conversationId="conv-1" title={longTitle} />);
+    fireEvent.focus(screen.getByTestId("header-title"));
+    const tooltip = await screen.findByRole("tooltip");
+    expect(tooltip).toHaveTextContent(longTitle);
+    expect(tooltip).toHaveTextContent("Rename");
+  });
+
   it("does not rename when the title is unchanged or blank", () => {
     renderTitle(<HeaderTitle conversationId="conv-1" title="Planning" />);
     enterEdit();

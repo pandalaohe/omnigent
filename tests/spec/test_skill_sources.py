@@ -1601,6 +1601,229 @@ def test_ag_acp_session_menu_uses_antigravity_sources(
     assert names == ["shared-skill", "superpowers:brainstorming", "ws-skill"]
 
 
+def _write_skill_entry(
+    skills_dir: Path,
+    dir_name: str,
+    body: str,
+    *,
+    frontmatter_name: str | None = None,
+    user_invocable: bool | None = None,
+    resources: dict[str, str] | None = None,
+) -> Path:
+    """Write a skill directory with distinct body, optional alias, and resources."""
+    skill_dir = skills_dir / dir_name
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    name = frontmatter_name or dir_name
+    ui = "" if user_invocable is None else f"user-invocable: {str(user_invocable).lower()}\n"
+    (skill_dir / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: {name} desc\n{ui}---\n{body}\n"
+    )
+    for rel_path, content in (resources or {}).items():
+        target = skill_dir / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content)
+    return skill_dir
+
+
+@pytest.mark.parametrize("harness", ["antigravity-native", "ag-acp"])
+@pytest.mark.parametrize("layout", ["outside-home", "inside-home", "at-home"])
+def test_antigravity_session_registry_prefers_gemini_over_home_agents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str, layout: str
+) -> None:
+    """HOME portable ``~/.agents/skills`` never shadows native ``~/.gemini`` entries."""
+    home = tmp_path / "home"
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    if layout == "outside-home":
+        workspace = tmp_path / "workspace"
+    elif layout == "inside-home":
+        workspace = home / "projects" / "app"
+    else:
+        workspace = home
+    workspace.mkdir(parents=True, exist_ok=True)
+
+    # AG Global beats AG Shared and HOME portable.
+    _write_skill_entry(home / ".gemini" / "antigravity-cli" / "skills", "cli-skill", "gemini cli")
+    _write_skill_entry(home / ".gemini" / "skills", "cli-skill", "gemini shared cli")
+    _write_skill_entry(home / ".agents" / "skills", "cli-skill", "agents cli")
+
+    # Symlinked generation-style layout for AG Shared vs HOME portable vs Claude.
+    gemini_gen = _write_skill_entry(
+        home / ".gemini" / ".gen" / "1",
+        "shared-skill",
+        "gemini shared",
+        resources={"NOTES.md": "gemini notes"},
+    )
+    gemini_shared_link = home / ".gemini" / "skills" / "shared-skill"
+    gemini_shared_link.parent.mkdir(parents=True, exist_ok=True)
+    gemini_shared_link.symlink_to(gemini_gen, target_is_directory=True)
+
+    agents_gen = _write_skill_entry(
+        home / ".agents" / ".gen" / "2",
+        "shared-skill",
+        "agents shared",
+        resources={"NOTES.md": "agents notes"},
+    )
+    agents_shared_link = home / ".agents" / "skills" / "shared-skill"
+    agents_shared_link.parent.mkdir(parents=True, exist_ok=True)
+    agents_shared_link.symlink_to(agents_gen, target_is_directory=True)
+    _write_skill_entry(home / ".claude" / "skills", "shared-skill", "claude shared")
+
+    # Shipped builtin and model-only ~/.gemini skill both beat HOME portable.
+    _write_skill_entry(
+        home / ".gemini" / "antigravity-cli" / "builtin" / "skills",
+        "builtin-skill",
+        "gemini builtin",
+    )
+    _write_skill_entry(home / ".agents" / "skills", "builtin-skill", "agents builtin")
+    _write_skill_entry(
+        home / ".gemini" / "skills", "hidden-skill", "gemini hidden", user_invocable=False
+    )
+    _write_skill_entry(
+        home / ".agents" / "skills", "hidden-skill", "agents hidden", user_invocable=True
+    )
+
+    # Enabled AG plugin beats HOME portable (even a colliding frontmatter label),
+    # while the bare portable-only name stays loadable from ~/.agents/skills.
+    plugin_root = home / ".gemini" / "config" / "plugins" / "toolkit"
+    plugin_root.mkdir(parents=True)
+    (plugin_root / "plugin.json").write_text('{"name":"toolkit"}')
+    _write_skill_entry(plugin_root / "skills", "plugin-skill", "gemini plugin")
+    _write_skill_entry(
+        home / ".agents" / "skills",
+        "plugin-ns-fallback",
+        "agents ns plugin",
+        frontmatter_name="toolkit:plugin-skill",
+    )
+    _write_skill_entry(home / ".agents" / "skills", "plugin-skill", "agents plugin fallback")
+
+    # Ancestor above HOME still outranks ~/.gemini and ~/.agents.
+    _write_skill_entry(tmp_path / ".agents" / "skills", "above-home-skill", "above home")
+    _write_skill_entry(home / ".gemini" / "skills", "above-home-skill", "gemini above")
+    _write_skill_entry(home / ".agents" / "skills", "above-home-skill", "agents above")
+
+    # Portable-only and Claude-only fallbacks remain loadable.
+    _write_skill_entry(home / ".agents" / "skills", "portable-only", "agents portable")
+    _write_skill_entry(home / ".claude" / "skills", "portable-only", "claude portable")
+    _write_skill_entry(home / ".claude" / "skills", "claude-only", "claude only")
+
+    spec = _agent_spec(harness)
+    registry = {s.name: s for s in resolve_session_skill_registry(spec, (workspace,), None)}
+    menu = {s.name: s for s in resolve_session_skills(spec, (workspace,), None)}
+
+    assert registry["cli-skill"].content == "gemini cli"
+    assert registry["shared-skill"].content == "gemini shared"
+    assert registry["builtin-skill"].content == "gemini builtin"
+    assert registry["hidden-skill"].content == "gemini hidden"
+    assert registry["hidden-skill"].user_invocable is False
+    assert registry["toolkit:plugin-skill"].content == "gemini plugin"
+    assert registry["plugin-skill"].content == "agents plugin fallback"
+    assert registry["above-home-skill"].content == "above home"
+    assert registry["portable-only"].content == "agents portable"
+    assert registry["claude-only"].content == "claude only"
+    assert menu["shared-skill"].content == "gemini shared"
+    assert "hidden-skill" not in menu
+    assert "portable-only" not in menu
+
+
+@pytest.mark.parametrize("harness", ["antigravity-native", "ag-acp"])
+def test_antigravity_session_registry_preserves_project_ancestor_bundle_and_alias_priority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, harness: str
+) -> None:
+    """Bundled, workspace, ancestor, namespace, alias, and filter rules stay intact."""
+    home = tmp_path / "home"
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+    ancestor = tmp_path / "org"
+    workspace = ancestor / "app"
+    bundle_dir = tmp_path / "bundle"
+    workspace.mkdir(parents=True)
+    bundle_dir.mkdir()
+
+    bundled = SkillSpec(name="bundled-skill", description="bundled desc", content="bundled body")
+    _write_skill_entry(workspace / ".agents" / "skills", "bundled-skill", "ws bundled")
+    _write_skill_entry(ancestor / ".agents" / "skills", "bundled-skill", "ancestor bundled")
+    _write_skill_entry(home / ".gemini" / "skills", "bundled-skill", "gemini bundled")
+    _write_skill_entry(home / ".agents" / "skills", "bundled-skill", "agents bundled")
+
+    # Workspace .agents (including symlink and depth-1 namespace folder) wins over lower tiers.
+    ws_real = _write_skill_entry(tmp_path / "external-ws-skill", "ws-skill", "ws agents")
+    ws_link = workspace / ".agents" / "skills" / "ws-skill"
+    ws_link.parent.mkdir(parents=True, exist_ok=True)
+    ws_link.symlink_to(ws_real, target_is_directory=True)
+    _write_skill_entry(workspace / ".claude" / "skills", "ws-skill", "ws claude")
+    _write_skill_entry(ancestor / ".agents" / "skills", "ws-skill", "ancestor agents")
+    _write_skill_entry(home / ".gemini" / "skills", "ws-skill", "gemini ws")
+    _write_skill_entry(home / ".agents" / "skills", "ws-skill", "agents ws")
+    _write_skill_entry(workspace / ".agents" / "skills" / "group", "nested-skill", "ws nested")
+    _write_skill_entry(home / ".gemini" / "skills", "nested-skill", "gemini nested")
+
+    # Ancestor .agents beats workspace .claude, ~/.gemini, and ~/.agents.
+    _write_skill_entry(workspace / ".claude" / "skills", "ancestor-skill", "ws claude ancestor")
+    _write_skill_entry(ancestor / ".agents" / "skills", "ancestor-skill", "ancestor agents")
+    _write_skill_entry(home / ".gemini" / "skills", "ancestor-skill", "gemini ancestor")
+    _write_skill_entry(home / ".agents" / "skills", "ancestor-skill", "agents ancestor")
+
+    # Workspace dir-name alias matching a ~/.gemini skill name must not let ~/.agents win.
+    _write_skill_entry(
+        workspace / ".agents" / "skills",
+        "alias-dir",
+        "ws alias body",
+        frontmatter_name="shared-skill",
+    )
+    _write_skill_entry(home / ".gemini" / "skills", "shared-skill", "gemini shared")
+    _write_skill_entry(home / ".agents" / "skills", "shared-skill", "agents shared")
+
+    # Secondary bundle root keeps directory key and frontmatter alias.
+    _write_skill_entry(
+        bundle_dir / ".agents" / "skills",
+        "bundle-agents",
+        "bundle agents body",
+        frontmatter_name="bundle-label",
+    )
+
+    spec = AgentSpec(
+        spec_version=1,
+        executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
+        skills=[bundled],
+        tool_groups=ToolGroupsConfig(memory=False, spaces=False),
+    )
+    registry = {
+        s.name: s
+        for s in resolve_session_skill_registry(spec, (workspace, bundle_dir), bundle_dir)
+    }
+
+    assert registry["bundled-skill"].content == "bundled body"
+    assert registry["ws-skill"].content == "ws agents"
+    assert registry["nested-skill"].content == "ws nested"
+    assert registry["ancestor-skill"].content == "ancestor agents"
+    assert registry["alias-dir"].content == "ws alias body"
+    assert registry["alias-dir"].display_name == "shared-skill"
+    assert registry["shared-skill"].content == "gemini shared"
+    assert registry["bundle-agents"].content == "bundle agents body"
+    assert registry["bundle-agents"].display_name == "bundle-label"
+
+    none_spec = replace(spec, skills_filter="none")
+    assert [
+        s.name for s in resolve_session_skill_registry(none_spec, (workspace, bundle_dir), None)
+    ] == ["bundled-skill"]
+
+    filtered_spec = replace(spec, skills_filter=["shared-skill", "bundle-label"])
+    filtered = {
+        s.name
+        for s in resolve_session_skill_registry(filtered_spec, (workspace, bundle_dir), bundle_dir)
+    }
+    assert filtered == {"bundled-skill", "alias-dir", "shared-skill", "bundle-agents"}
+
+
 def test_claude_sdk_switch_off_drops_agents_tier(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

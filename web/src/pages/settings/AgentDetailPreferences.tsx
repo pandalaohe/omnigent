@@ -273,7 +273,12 @@ export function HarnessAgentPreferences({
       )}
       <AgentCallingDefaults harness={harness} owner={owner} />
       <KeepWarmTable detail={{ row: key }} />
-      <AgentContextLimits agentName={product?.name ?? name} harness={harness} owner={owner} />
+      <AgentContextLimits
+        agentName={product?.name ?? name}
+        harness={harness}
+        owner={owner}
+        readOnly
+      />
     </>
   );
 }
@@ -330,7 +335,7 @@ export function InstalledAgentPreferences({
             product && <KeepWarmTable detail={{ row: product.key, readOnly: true }} />
           )}
           {ownName ? (
-            <AgentContextLimits agentName={ownName} harness={harness} owner={owner} />
+            <AgentContextLimits agentName={ownName} harness={harness} owner={owner} readOnly />
           ) : product?.name ? (
             <AgentContextLimits agentName={product.name} harness={harness} readOnly owner={owner} />
           ) : null}

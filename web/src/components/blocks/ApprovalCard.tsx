@@ -49,6 +49,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled, isSingleUserWithoutBrowserApproval } from "@/lib/capabilities";
 import { DiscussionAsk, schemaOptions } from "@/discussion/DiscussionAsk";
 import { useNowSelector } from "@/hooks/useNow";
+import { useTrueForAtMost } from "@/hooks/useTrueForAtMost";
 import { interfaceText } from "@/lib/interfaceText";
 import { uiLanguage } from "@/lib/uiLanguage";
 import {
@@ -124,6 +125,7 @@ import {
   useScopedConversationId,
 } from "@/components/chat/conversationScope";
 import { AskUserQuestionForm, type AskUserQuestionAnswers } from "./AskUserQuestionForm";
+import { AnsweredQuestionCard } from "./AnsweredQuestionCard";
 import { CollapsibleCardBody } from "./CollapsibleCardBody";
 import { ElicitationMessage } from "./ElicitationMessage";
 import { MOBILE_CHOICE_CLASS, MOBILE_CHOICE_LIST_CLASS } from "./mobileChoiceClasses";
@@ -619,7 +621,11 @@ function joinCardCopyParts(...parts: (string | null | undefined)[]): string {
 
 function ParentApprovalName({ sessionId }: { sessionId: string }) {
   const { session } = useSession(sessionId);
-  return <span className="[overflow-wrap:anywhere]">{session?.title || "The parent session"}</span>;
+  return (
+    <span className="[overflow-wrap:anywhere]">
+      {session?.title || interfaceText("approvalParentSession")}
+    </span>
+  );
 }
 
 function TerminalAccessActions({
@@ -738,6 +744,32 @@ export function ApprovalCard({
   keyboardActive,
   className,
 }: ApprovalCardProps) {
+  const blind =
+    Boolean(approvalBlind) ||
+    approvalAdvice?.source === "blind" ||
+    approvalAdvice?.status === "blind";
+  const liveTriage = triage && triage.state !== "user_only" ? triage : null;
+  const waitingCandidate =
+    status === "pending" &&
+    !blind &&
+    Boolean(liveTriage?.offerId.trim() && liveTriage.rootSessionId.trim()) &&
+    ((liveTriage?.mode === "note_only" && liveTriage.state === "unanswered") ||
+      (liveTriage?.mode === "answer" && liveTriage.state === "offered")) &&
+    approvalAdvice?.source === "mother" &&
+    approvalAdvice.status === "loading" &&
+    !liveTriage.note?.trim() &&
+    !liveTriage.recommend &&
+    !approvalAdvice.recommendation &&
+    !approvalAdvice.explanation?.trim() &&
+    !approvalAdvice.reason?.trim() &&
+    !reviewerReason;
+  const expiresAt = approvalExpiry?.expiresAt;
+  const timedCandidate = Boolean(
+    waitingCandidate && typeof expiresAt === "number" && Number.isFinite(expiresAt),
+  );
+  const remainingMs = timedCandidate ? expiresAt! * 1000 - Date.now() : 0;
+  const withinExpiry = useTrueForAtMost(timedCandidate && remainingMs > 0, remainingMs, expiresAt);
+  const waitingForParent = Boolean(waitingCandidate && (!timedCandidate || withinExpiry));
   const serverInfo = useServerInfo();
   const discussionAsk = phase === "discussion_ask" && isFeatureEnabled(serverInfo, "discussions");
   const isTerminalAccess = Boolean(terminalAccess) || isTerminalAccessPolicyName(policyName);
@@ -1210,6 +1242,34 @@ export function ApprovalCard({
     Boolean(formattedPreview) ||
     Boolean(fileEditDiff && fileEdit) ||
     Boolean(directoryScope);
+  const hasPermissionApprovalSignal =
+    browserApprovalBlocked ||
+    isTerminalAccess ||
+    isHostRestart ||
+    isExternalUrl ||
+    Boolean(
+      approvalClass ||
+      approvalAdvice ||
+      approvalExpiry ||
+      approvalBlind ||
+      triage ||
+      reviewerReason ||
+      nativeDelivery ||
+      fileEdit ||
+      codexCommand ||
+      hasPermissionDirectories ||
+      agyPermission ||
+      allowAllEdits ||
+      allowAutoMode ||
+      rememberScope ||
+      codexPersistModes.length > 0,
+    ) ||
+    /permission|approval/i.test(phase) ||
+    /permission|approval/i.test(policyName) ||
+    phase === "pre_tool_use" ||
+    phase === "tool_call";
+  const isOrdinaryQuestionBody =
+    !hasPermissionApprovalSignal && (discussionAsk || isSchemaForm || isMultiChoice);
 
   if (status === "pending" && nativeDelivery && nativeDelivery.state !== "ready") {
     const unconfirmed = nativeDelivery.state === "unconfirmed";
@@ -1277,6 +1337,27 @@ export function ApprovalCard({
     const autoResolved = response.action === "auto_resolved";
     const promptExpired = autoResolved && response.reason === "unanswered";
     const accepted = response.action === "accept";
+    if (
+      inChat &&
+      asyncKind === "question" &&
+      accepted &&
+      askPayload?.questions.length &&
+      !approvalBlind &&
+      approvalClass?.code !== "C4" &&
+      !response.answeredBy &&
+      !requester &&
+      !showSource
+    ) {
+      return (
+        <AnsweredQuestionCard
+          key={elicitationId}
+          payload={askPayload}
+          fromReceipt={typeof response["_meta"]?.detachedReceiptId === "string"}
+          context={context ?? askPayload.context}
+          answers={response.content}
+        />
+      );
+    }
 
     // Distinguish three responded sub-states:
     //   1. AskUserQuestion submitted → "Submitted" + summary
@@ -1382,7 +1463,14 @@ export function ApprovalCard({
     }
     const answerer = response?.answeredBy;
     if (answerer) {
-      label = `${accepted ? "Approved" : response?.action === "decline" ? "Rejected" : "Resolved"} by ${answerer.title || "parent session"}`;
+      label = interfaceText(
+        accepted
+          ? "approvalAnsweredApprove"
+          : response?.action === "decline"
+            ? "approvalAnsweredReject"
+            : "approvalAnsweredResolve",
+        { name: answerer.title || interfaceText("approvalParentSessionLower") },
+      );
     }
 
     // The gating message ("Claude wants to call **AskUserQuestion**") is
@@ -1557,11 +1645,11 @@ export function ApprovalCard({
 
   const userOnlyReason =
     triage?.state === "user_only"
-      ? "This action requires your approval."
-      : triage?.state === "unanswered"
+      ? interfaceText("approvalUserOnlyReason")
+      : !blind && triage?.state === "unanswered"
         ? triage.mode === "note_only"
-          ? "The parent session can recommend a decision."
-          : "The parent session did not complete this approval."
+          ? interfaceText(waitingForParent ? "approvalWaitingParent" : "approvalParentCanRecommend")
+          : interfaceText("approvalParentIncomplete")
         : null;
 
   const classLabelMap = {
@@ -1588,23 +1676,42 @@ export function ApprovalCard({
     (typeof approvalExpiry?.timeoutS === "number"
       ? `${Math.max(1, Math.round(approvalExpiry.timeoutS / 60))}m`
       : null);
-  const motherAlreadyShownInTriage =
-    triage?.state === "passed" &&
+  const adviceOff = approvalAdvice?.source === "off" || approvalAdvice?.status === "off";
+  const passed = triage?.state === "passed" && !blind ? triage : null;
+  const adviceText = approvalAdvice?.explanation?.trim()
+    ? approvalAdvice.explanation
+    : approvalAdvice?.reason?.trim()
+      ? approvalAdvice.reason
+      : null;
+  const hasResult = approvalAdvice?.status === "ready" || approvalAdvice?.status === "fallback";
+  // A handoff and its structured advice can each contain only part of the result.
+  const parentResult =
+    passed && approvalAdvice?.source === "mother" && hasResult ? approvalAdvice : null;
+  const parentNote = passed?.note?.trim() ? passed.note : parentResult ? adviceText : null;
+  const parentRecommendation = passed?.recommend ?? parentResult?.recommendation;
+  const emptyAdviceResult = Boolean(hasResult && !adviceText && !approvalAdvice?.recommendation);
+  const suppressMotherLoading =
     approvalAdvice?.source === "mother" &&
-    (approvalAdvice.status === "ready" || approvalAdvice.status === "fallback");
+    approvalAdvice.status === "loading" &&
+    (!waitingForParent || triage?.state === "unanswered");
   const showStructuredAdvice =
-    !approvalBlind &&
+    !blind &&
+    !adviceOff &&
     Boolean(approvalAdvice) &&
-    approvalAdvice!.source !== "off" &&
-    approvalAdvice!.source !== "blind" &&
-    !motherAlreadyShownInTriage;
-  const modelAdviceText = approvalAdvice?.explanation ?? approvalAdvice?.reason ?? null;
+    !parentResult &&
+    !emptyAdviceResult &&
+    !suppressMotherLoading;
+  const missingAdvice =
+    !parentNote &&
+    !parentRecommendation &&
+    ((!approvalAdvice && (Boolean(approvalClass) || asyncKind === "approval") && !reviewerReason) ||
+      emptyAdviceResult);
   const hideLegacyReviewerReason =
     showStructuredAdvice &&
     approvalAdvice?.source === "model" &&
-    Boolean(modelAdviceText) &&
+    Boolean(adviceText) &&
     Boolean(reviewerReason) &&
-    modelAdviceText === reviewerReason;
+    adviceText === reviewerReason;
   const adviceSourceLabel =
     approvalAdvice?.source === "mother"
       ? interfaceText("approvalAdviceSourceMother")
@@ -1666,7 +1773,7 @@ export function ApprovalCard({
           {showAge && <CardAge created={created} />}
         </div>
       )}
-      {approvalBlind && (
+      {blind && (
         <div
           data-testid="approval-card-blind-banner"
           role="note"
@@ -1676,31 +1783,55 @@ export function ApprovalCard({
           <span>{interfaceText("approvalBlindNotice")}</span>
         </div>
       )}
-      {triage?.state === "passed" && (
+      {!blind && (adviceOff || missingAdvice) && (
+        <p role="note" className="text-xs text-muted-foreground">
+          {interfaceText(adviceOff ? "approvalAdviceOff" : "approvalAdviceUnavailable")}
+        </p>
+      )}
+      {passed && (
         <div className="space-y-1 text-sm" role="note">
-          <p className="font-medium">Parent session passed this to you</p>
-          {triage.note && (
+          <p className="font-medium">{interfaceText("approvalParentPassed")}</p>
+          {parentNote && (
             <CollapsibleCardBody
               size="compact"
               dialogTitle={interfaceText("cardBodyParentNoteTitle")}
-              copyText={triage.note}
+              copyText={parentNote}
             >
-              <p className="break-words whitespace-pre-wrap">{triage.note}</p>
+              <p className="break-words whitespace-pre-wrap">{parentNote}</p>
             </CollapsibleCardBody>
           )}
           <div className="flex flex-wrap items-center gap-1.5">
-            {triage.recommend && (
+            {parentRecommendation && (
               <span className="inline-flex rounded bg-muted px-2 py-1 text-xs font-medium">
-                Parent recommends: {triage.recommend === "approve" ? "approve" : "reject"}
+                {interfaceText(
+                  parentRecommendation === "approve"
+                    ? "approvalParentRecommendsApprove"
+                    : "approvalParentRecommendsReject",
+                )}
               </span>
             )}
-            {approvalAdvice?.c4Redacted && (
+            {parentResult?.status === "fallback" && (
+              <span className="text-xs text-muted-foreground">
+                {interfaceText("approvalAdviceFallbackNote")}
+              </span>
+            )}
+            {parentNote && !parentRecommendation && (
+              <span className="text-xs text-muted-foreground">
+                {interfaceText("approvalAdviceExplanationOnly")}
+              </span>
+            )}
+            {approvalAdvice?.c4Redacted && !showStructuredAdvice && (
               <span className="inline-flex rounded bg-amber-500/10 px-2 py-0.5 text-xs text-amber-800 dark:text-amber-300">
                 {interfaceText("approvalAdviceC4Redacted")}
               </span>
             )}
           </div>
         </div>
+      )}
+      {!blind && !showStructuredAdvice && !passed && approvalAdvice?.c4Redacted && (
+        <span className="text-xs text-amber-800 dark:text-amber-300">
+          {interfaceText("approvalAdviceC4Redacted")}
+        </span>
       )}
       {showStructuredAdvice && approvalAdvice && (
         <div
@@ -1727,6 +1858,11 @@ export function ApprovalCard({
                   : interfaceText("approvalAdviceRecommendDecline")}
               </span>
             )}
+            {hasResult && adviceText && !approvalAdvice.recommendation && (
+              <span className="text-muted-foreground">
+                {interfaceText("approvalAdviceExplanationOnly")}
+              </span>
+            )}
             {approvalAdvice.status === "fallback" && (
               <span className="text-muted-foreground">
                 · {interfaceText("approvalAdviceFallbackNote")}
@@ -1745,15 +1881,16 @@ export function ApprovalCard({
           )}
           {approvalAdvice.status === "loading" && (
             <p className="text-xs text-muted-foreground">
-              {interfaceText("approvalAdviceLoading")}
+              {interfaceText(
+                approvalAdvice.source === "mother"
+                  ? "approvalWaitingParent"
+                  : "approvalAdviceLoading",
+              )}
             </p>
           )}
-          {(approvalAdvice.status === "ready" || approvalAdvice.status === "fallback") &&
-            (approvalAdvice.explanation || approvalAdvice.reason) && (
-              <p className="break-words whitespace-pre-wrap text-foreground">
-                {approvalAdvice.explanation ?? approvalAdvice.reason}
-              </p>
-            )}
+          {hasResult && adviceText && (
+            <p className="break-words whitespace-pre-wrap text-foreground">{adviceText}</p>
+          )}
           {approvalAdvice.status === "unavailable" && (
             <p className="text-xs text-muted-foreground">
               {approvalAdvice.reason
@@ -1765,11 +1902,11 @@ export function ApprovalCard({
       )}
       {userOnlyReason && (
         <div className="space-y-1 text-sm" role="note">
-          <p className="font-medium">Only you can answer this</p>
+          <p className="font-medium">{interfaceText("approvalOnlyYou")}</p>
           <p className="text-muted-foreground">{userOnlyReason}</p>
         </div>
       )}
-      {reviewerReason && !hideLegacyReviewerReason && (
+      {!blind && reviewerReason && !hideLegacyReviewerReason && (
         <div
           data-testid="approval-card-reviewer-reason"
           role="note"
@@ -1905,8 +2042,12 @@ export function ApprovalCard({
             {hasPendingRequestBody && (
               <CollapsibleCardBody
                 data-testid="approval-card-body"
-                size="tall"
-                dialogTitle={approvalDialogTitle}
+                size={isOrdinaryQuestionBody ? "question" : "tall"}
+                dialogTitle={
+                  isOrdinaryQuestionBody
+                    ? interfaceText("cardBodyQuestionContextTitle")
+                    : approvalDialogTitle
+                }
                 copyText={pendingRequestCopy}
               >
                 <div className="flex flex-col gap-2">
@@ -2021,13 +2162,16 @@ export function ApprovalCard({
       </AlertDescription>
     </Alert>
   );
-  if (triage?.state === "offered") {
+  if (!blind && triage?.state === "offered") {
     return (
       <details data-testid="approval-offer" className="min-w-0">
         <summary className="cursor-pointer rounded-md border border-border p-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
           <ClockIcon className="mr-2 inline size-4 text-muted-foreground" />
-          <ParentApprovalName sessionId={triage.rootSessionId} /> is handling this
-          <span className="mt-0.5 block pl-6 text-muted-foreground">No action needed from you</span>
+          <ParentApprovalName sessionId={triage.rootSessionId} />
+          {interfaceText("approvalParentHandlingSuffix")}
+          <span className="mt-0.5 block pl-6 text-muted-foreground">
+            {interfaceText("approvalNoActionNeeded")}
+          </span>
         </summary>
         <div className="mt-2">{card}</div>
       </details>

@@ -47,7 +47,7 @@ it.each([
   },
 );
 
-it("rejects incompatible targets and duplicate ability copies without changing the draft", () => {
+it("rejects incompatible targets without changing the draft", () => {
   const initial = fixture();
   const target: ChoiceDragItem = {
     id: "work",
@@ -57,14 +57,6 @@ it("rejects incompatible targets and duplicate ability copies without changing t
   const invalid = resolveDropIntent(row(0), target, "before");
   expect(invalid.valid).toBe(false);
   expect(applyPolicyDrop(initial, "host", "work", invalid)).toBe(initial);
-  const duplicate = resolveDropIntent(
-    { id: "preset", label: "Code", data: { kind: "preset", preset: "code" } },
-    { id: "level", label: "Level 2", data: { kind: "ability-level", level: 1 } },
-    "empty",
-    [["code"]],
-  );
-  expect(duplicate.valid).toBe(false);
-  expect(duplicate.message).toMatch(/Already in ability order/);
 });
 
 it.each(["before", "after"] as const)("moves to the %s end of a nonempty container", (edge) => {

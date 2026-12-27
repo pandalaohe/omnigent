@@ -153,4 +153,87 @@ describe("ApprovalTimeoutSettings", () => {
     expect(section).not.toHaveTextContent("Async approvals");
     expect(section).not.toHaveTextContent("About ");
   });
+
+  it("explains the timeout condition for the current async approvals mode", async () => {
+    render(<ApprovalTimeoutSettings />);
+
+    expect(
+      screen.getByText("Pending approval cards and async grants expire after this window."),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("Blocking approval requests time out after this window."),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("Default 60 min · Allowed 30–1440 min.")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("switch", { name: /async approvals|异步审批/i }));
+
+    await waitFor(() => expect(readApprovalTimeoutPreferences().asyncApprovals).toBe(false));
+    expect(
+      screen.getByText("Blocking approval requests time out after this window."),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("Pending approval cards and async grants expire after this window."),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Used when Async approvals is off.")).not.toBeInTheDocument();
+    expect(readApprovalTimeoutPreferences().policy.simple_timeout_action).toBe("deny");
+
+    fireEvent.click(screen.getByRole("switch", { name: /async approvals|异步审批/i }));
+
+    await waitFor(() => expect(readApprovalTimeoutPreferences().asyncApprovals).toBe(true));
+    expect(
+      screen.getByText("Pending approval cards and async grants expire after this window."),
+    ).toBeVisible();
+  });
+
+  it("translates the timeout condition notes in Chinese for both modes", async () => {
+    ui.language = "zh-CN";
+    vi.resetModules();
+    const { ApprovalTimeoutSettings: ZhApprovalTimeoutSettings } =
+      await import("./ApprovalTimeoutSettings");
+    render(<ZhApprovalTimeoutSettings />);
+
+    expect(screen.getByText("待处理的审批卡和异步授权按此时限过期。")).toBeVisible();
+    expect(screen.getByText("默认 60 分钟 · 允许 30–1440 分钟。")).toBeVisible();
+    expect(screen.queryByText("阻塞的审批请求超过此时限超时。")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("switch", { name: /async approvals|异步审批/i }));
+
+    await waitFor(() => expect(readApprovalTimeoutPreferences().asyncApprovals).toBe(false));
+    expect(screen.getByText("阻塞的审批请求超过此时限超时。")).toBeVisible();
+    expect(screen.queryByText("待处理的审批卡和异步授权按此时限过期。")).not.toBeInTheDocument();
+  });
+
+  it("localizes minutes unit, C4 warning, Advanced class headers, hard locks, and timeout-approve warning in zh-CN", async () => {
+    ui.language = "zh-CN";
+    vi.resetModules();
+    const { ApprovalTimeoutSettings: ZhApprovalTimeoutSettings } =
+      await import("./ApprovalTimeoutSettings");
+    render(<ZhApprovalTimeoutSettings />);
+
+    expect(screen.getByText("分钟")).toBeVisible();
+    expect(screen.getByText("C4 也给建议（先脱敏）")).toBeVisible();
+    fireEvent.click(screen.getByRole("switch", { name: "Also advise on C4 (redacted first)" }));
+    expect(screen.getByTestId("c4-redacted-warning")).toHaveTextContent(
+      "正则脱敏可能漏掉非常规格式的密钥；开启后 C4 仍仅限本人审批。",
+    );
+
+    fireEvent.click(screen.getByRole("radio", { name: "Advanced" }));
+    await waitFor(() => expect(readApprovalTimeoutPreferences().policy.mode).toBe("advanced"));
+    expect(screen.getByTestId("approval-class-row-C1")).toHaveTextContent("C1 · 常规本地");
+    expect(screen.getByTestId("approval-class-row-C2")).toHaveTextContent("C2 · 破坏性操作");
+    expect(screen.getByTestId("approval-class-row-C3")).toHaveTextContent("C3 · 外部调用");
+    expect(screen.getByTestId("approval-class-row-C4")).toHaveTextContent("C4 · 密钥与敏感信息");
+    expect(screen.getByTestId("approval-class-row-C5")).toHaveTextContent("C5 · 系统治理");
+    expect(screen.getAllByLabelText("已锁定：不可自动审批，也不可超时通过。")).toHaveLength(2);
+
+    const c2Timeout = screen.getByRole("combobox", { name: "C2 on expiry" });
+    c2Timeout.focus();
+    fireEvent.keyDown(c2Timeout, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: "Approve on expiry" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("c2-c3-timeout-approve-warning")).toHaveTextContent(
+        "超时后将自动放行破坏性或外部操作，请谨慎使用。",
+      ),
+    );
+  });
 });

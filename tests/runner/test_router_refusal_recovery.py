@@ -574,6 +574,37 @@ def test_router_refusal_families_split_quota_busy_and_kit_labels() -> None:
     assert "refused" in describe_failure_code(ROUTER_REFUSED_CODE).lower()
 
 
+@pytest.mark.parametrize(
+    ("title", "expected_title"),
+    [
+        (
+            "Pool pool-a refused: CLI capability check failed",
+            "Pool pool-b refused: CLI capability check failed",
+        ),
+        ("Session transport failed", "Session transport failed"),
+    ],
+)
+def test_orchestration_refreshes_generated_router_title(title: str, expected_title: str) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.server.routes._sessions.orchestration import _enrich_router_error_with_pool
+    from omnigent.server.schemas import ErrorDetail
+    from omnigent.server.session_choice_runtime import CHOICE_LABEL
+
+    conv = SimpleNamespace(labels={CHOICE_LABEL: json.dumps({"pool": "pool-a"})})
+    previous = "Pool pool-a: CLI capability check failed."
+    error = ErrorDetail(code="router_refused", message=previous, title=title, cause=previous)
+    enriched, changed = _enrich_router_error_with_pool(
+        error,
+        conv,
+        raw_detail="agrouter: ag/pool-b: CLI capability check failed (account-a).",
+    )
+    assert changed
+    assert enriched.code == "router_refused"
+    assert enriched.title == expected_title
+    assert enriched.message == enriched.cause == "Pool pool-b: CLI capability check failed."
+
+
 async def test_session_choice_runtime_and_orchestration_enrichment(db_uri: str) -> None:
     import time
     from contextlib import asynccontextmanager

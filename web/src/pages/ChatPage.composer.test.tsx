@@ -112,6 +112,7 @@ import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPr
 import { composerContextToLabels } from "@/lib/composerContextAdapters";
 import { CHAT_COLUMN_WIDTH } from "./chatLayout";
 import {
+  CODEX_NATIVE_DISABLED_RUNTIME_OPTIONS,
   CODEX_PERMISSION_OBSERVATION_LABEL_KEY,
   decodeCodexPermissionObservation,
 } from "@/lib/codexApprovalMode";
@@ -4976,6 +4977,7 @@ describe("Composer shared visible controls", () => {
         current_task_status: "in_progress",
         last_task_error: null,
         busy: true,
+        display_activity: { state: "working", observed_at_ms: 1 },
         last_message_preview: null,
         pending_elicitations_count: 0,
         routed_model: null,
@@ -5535,6 +5537,188 @@ describe("Composer native permission readback", () => {
       </TooltipProvider>,
     );
     expect(screen.queryByTestId("terminal-permission-chip")).toBeNull();
+  });
+  it.each([
+    {
+      name: "Approve for me · Custom scope",
+      encoded: "c1:0,0,1,1,2,2,4,0,0,1792749199,cnVubmVy",
+      stale: false,
+      chipName: "Permission mode: Approve for me · Custom scope",
+    },
+    {
+      name: "Unconfirmed (stale)",
+      encoded,
+      stale: true,
+      chipName: "Permission mode: Unconfirmed",
+    },
+  ])(
+    "withholds selected radio, Shift+Tab hint, and switch on $name despite stale full-access scalar",
+    ({ encoded: label, stale, chipName }) => {
+      composerSessionSnapshot.labels = { [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: label };
+      useChatStore.setState({
+        conversationId: "native-details",
+        sessionHarness: "codex-native",
+        codexApprovalMode: "full-access",
+        codexPermissionReadbacks: stale
+          ? {
+              "native-details": {
+                encoded: label,
+                observation: decodeCodexPermissionObservation(label),
+                stale: true,
+              },
+            }
+          : {},
+      });
+      const originalCodexSetter = useChatStore.getState().setCodexApprovalMode;
+      const setApproval = vi.fn<ChatState["setCodexApprovalMode"]>().mockResolvedValue(undefined);
+      useChatStore.setState({ setCodexApprovalMode: setApproval });
+      onTestFinished(() => useChatStore.setState({ setCodexApprovalMode: originalCodexSetter }));
+      renderWithTooltips(
+        <Composer {...composerProps({ permissionLevel: 4, showCodexApprovalMode: true })} />,
+      );
+      const chip = screen.getByTestId("composer-permission-chip");
+      expect(chip).toHaveAccessibleName(chipName);
+      const input = screen.getByRole("textbox", { name: "Message the agent" });
+      expect(input).not.toHaveAttribute("aria-keyshortcuts");
+      expect(fireEvent.keyDown(input, { key: "Tab", shiftKey: true })).toBe(true);
+      expect(setApproval).not.toHaveBeenCalled();
+      fireEvent.keyDown(chip, { key: "Enter" });
+      for (const row of screen.getAllByRole("menuitemradio")) {
+        expect(row).toHaveAttribute("aria-checked", "false");
+      }
+    },
+  );
+
+  it.each([
+    {
+      name: "ask-for-approval",
+      encoded: "c1:0,1,2,1,1,2,2,0,0,1792749199,cnVubmVy",
+      stale: false,
+      chipName: "Permission mode: Ask for approval · Reported",
+    },
+    {
+      name: "approve-for-me",
+      encoded: "c1:0,1,3,1,2,2,2,0,0,1792749199,cnVubmVy",
+      stale: false,
+      chipName: "Permission mode: Approve for me · Reported",
+    },
+    {
+      name: "full-access",
+      encoded: "c1:0,1,4,2,0,3,3,0,0,1792749199,cnVubmVy",
+      stale: false,
+      chipName: "Permission mode: Full Access · Reported",
+    },
+    {
+      name: "read-only",
+      encoded: "c1:0,1,5,1,1,1,1,0,0,1792749199,cnVubmVy",
+      stale: false,
+      chipName: "Permission mode: Read Only · Reported",
+    },
+    {
+      name: "Approve for me · Custom scope",
+      encoded: "c1:0,0,1,1,2,2,4,0,0,1792749199,cnVubmVy",
+      stale: false,
+      chipName: "Permission mode: Approve for me · Custom scope",
+    },
+    {
+      name: "Unconfirmed (stale)",
+      encoded,
+      stale: true,
+      chipName: "Permission mode: Unconfirmed",
+    },
+  ])(
+    "disables launch-only Codex options consistently in composer and terminal pickers ($name)",
+    ({ encoded: label, stale, chipName }) => {
+      composerSessionSnapshot.labels = { [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: label };
+      useChatStore.setState({
+        conversationId: "native-details",
+        sessionHarness: "codex-native",
+        codexApprovalMode: "ask-for-approval",
+        codexPermissionReadbacks: stale
+          ? {
+              "native-details": {
+                encoded: label,
+                observation: decodeCodexPermissionObservation(label),
+                stale: true,
+              },
+            }
+          : {},
+      });
+      const originalCodexSetter = useChatStore.getState().setCodexApprovalMode;
+      const setApproval = vi.fn<ChatState["setCodexApprovalMode"]>().mockResolvedValue(undefined);
+      useChatStore.setState({ setCodexApprovalMode: setApproval });
+      onTestFinished(() => useChatStore.setState({ setCodexApprovalMode: originalCodexSetter }));
+
+      const composerView = renderWithTooltips(
+        <Composer {...composerProps({ permissionLevel: 4, showCodexApprovalMode: true })} />,
+      );
+      const composerChip = screen.getByTestId("composer-permission-chip");
+      expect(composerChip).toHaveAccessibleName(chipName);
+      fireEvent.keyDown(composerChip, { key: "Enter" });
+      for (const option of CODEX_NATIVE_DISABLED_RUNTIME_OPTIONS) {
+        const row = screen.getByTestId(`composer-permission-option-${option}`);
+        expect(row).toHaveAttribute("aria-disabled", "true");
+        fireEvent.click(row);
+      }
+      expect(setApproval).not.toHaveBeenCalled();
+      composerView.unmount();
+
+      renderWithTooltips(
+        <CodexPermissionReadbackChip
+          session={{
+            id: "native-details",
+            runnerId: "runner",
+            harness: "codex-native",
+            labels: { [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: label },
+          }}
+          permissionLevel={4}
+          offline={false}
+        />,
+      );
+      const terminalChip = screen.getByTestId("terminal-permission-chip");
+      fireEvent.keyDown(terminalChip, { key: "Enter" });
+      for (const option of CODEX_NATIVE_DISABLED_RUNTIME_OPTIONS) {
+        const row = screen.getByTestId(`terminal-permission-option-${option}`);
+        expect(row).toHaveAttribute("aria-disabled", "true");
+        fireEvent.click(row);
+      }
+      expect(setApproval).not.toHaveBeenCalled();
+    },
+  );
+
+  it("surfaces HTTP 403 child permission ceiling refusal while keeping confirmed readback", async () => {
+    const ceilingMsg =
+      "Permission 'full-access' exceeds the configured parent delegation ceiling ('plan').";
+    composerSessionSnapshot.labels = { [CODEX_PERMISSION_OBSERVATION_LABEL_KEY]: encoded };
+    Object.assign(composerSessionSnapshot, { parentSessionId: "parent-session-1" });
+    onTestFinished(() => {
+      Object.assign(composerSessionSnapshot, { parentSessionId: null });
+    });
+    useChatStore.setState({
+      conversationId: "native-details",
+      sessionHarness: "codex-native",
+      codexApprovalMode: "ask-for-approval",
+      codexPermissionReadbacks: {},
+    });
+    const originalCodexSetter = useChatStore.getState().setCodexApprovalMode;
+    const setApproval = vi
+      .fn<ChatState["setCodexApprovalMode"]>()
+      .mockRejectedValueOnce(new ApiError(ceilingMsg, 403, "forbidden"));
+    useChatStore.setState({ setCodexApprovalMode: setApproval });
+    onTestFinished(() => useChatStore.setState({ setCodexApprovalMode: originalCodexSetter }));
+
+    renderWithTooltips(
+      <Composer {...composerProps({ permissionLevel: 4, showCodexApprovalMode: true })} />,
+    );
+    const chip = screen.getByTestId("composer-permission-chip");
+    expect(chip).toHaveAccessibleName("Permission mode: Ask for approval · Reported");
+    fireEvent.keyDown(chip, { key: "Enter" });
+    fireEvent.click(screen.getByTestId("composer-permission-option-full-access"));
+    await waitFor(() => expect(setApproval).toHaveBeenCalledWith("full-access"));
+    expect(await screen.findByText(ceilingMsg)).toBeInTheDocument();
+    expect(screen.getByTestId("composer-permission-chip")).toHaveAccessibleName(
+      "Permission mode: Ask for approval · Reported",
+    );
   });
 });
 
@@ -11556,7 +11740,9 @@ describe("Composer trays dock onto the workspace bar", () => {
 
   it("renders the sub-agent tray inside the workspace bar's column wrapper", () => {
     setComposerState({ conversationId: "conv_test", skills: [] });
-    render(<Composer {...composerProps({ subAgentLabel: "check-account-eligibility" })} />);
+    renderWithTooltips(
+      <Composer {...composerProps({ subAgentLabel: "check-account-eligibility" })} />,
+    );
     const tray = document.querySelector('[data-testid="composer-subagent-tray"]');
     expect(tray).not.toBeNull();
     expect(workspaceBarParent()).not.toBeNull();

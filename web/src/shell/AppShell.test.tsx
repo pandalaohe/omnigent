@@ -2951,6 +2951,9 @@ describe("Workspace rail maximize", () => {
     ["desktop", "/settings", true],
     ["desktop", "/settings/import", true],
     ["mobile", "/settings", true],
+    ["mobile", "/settings#session-choice", false],
+    ["mobile", "/settings#session-collab", false],
+    ["mobile", "/settings#question-cards", false],
     ["mobile", "/settings/import", false],
     ["mobile", "/settings/harnesses/codex", false],
   ] as const)("opens the appropriate settings surface on %s at %s", (viewport, path, open) => {

@@ -39,7 +39,7 @@ export function HeaderProjectTag({
   };
 
   return (
-    <div className="hidden md:flex min-w-0 items-center gap-1.5 text-ui shrink-0">
+    <div className="hidden min-w-0 shrink-0 items-center gap-1.5 text-ui md:flex @max-[200px]/header-left:hidden! @max-[320px]/header-left:gap-1">
       <DropdownMenu open={open} onOpenChange={setOpen}>
         <Tooltip>
           {/* Wrap the dropdown trigger in a real span for the tooltip: two
@@ -82,7 +82,10 @@ export function HeaderProjectTag({
           <ProjectPicker currentProject={projectName} onSelect={handleSelect} />
         </DropdownMenuContent>
       </DropdownMenu>
-      <span aria-hidden className="shrink-0 text-muted-foreground opacity-40">
+      <span
+        aria-hidden
+        className="shrink-0 text-muted-foreground opacity-40 @max-[280px]/header-left:hidden!"
+      >
         /
       </span>
     </div>

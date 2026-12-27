@@ -16,14 +16,11 @@
 
 import { Fragment, lazy, Suspense, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { ComponentType, ReactNode, SVGProps } from "react";
+import type { ComponentType, CSSProperties, ReactNode, SVGProps } from "react";
 import {
   BookOpenIcon,
   BotIcon,
-  CheckIcon,
-  CircleAlertIcon,
   CircleDotIcon,
-  CircleHelpIcon,
   ChevronDownIcon,
   ChevronRightIcon,
   CircleStopIcon,
@@ -35,10 +32,8 @@ import {
   FlaskConicalIcon,
   ListIcon,
   NetworkIcon,
-  PauseIcon,
   ScanSearchIcon,
   SearchIcon,
-  UnplugIcon,
 } from "lucide-react";
 import { Link, useLocation } from "@/lib/routing";
 import { Button } from "@/components/ui/button";
@@ -52,7 +47,9 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
+import { SdkMark } from "@/components/composer/SdkMark";
 import { RailAgentBadge, childAgentDisplay, useChildAgentBadge } from "@/components/RailAgentBadge";
+import { sdkProductVendor } from "@/lib/agentGrouping";
 import { WorktreeStatusMark } from "@/components/WorktreeStatusMark";
 import { RunningDot } from "@/components/RunningDot";
 import { shortModelName } from "@/components/CostRoutingControl";
@@ -88,7 +85,8 @@ import {
   type ChildHostGroup,
   type ChildSessionLike,
 } from "./subagentRailGroups";
-import { childStatus, type AgentActivity, type AgentStatus } from "./subagentStatus";
+import { childStatus, type AgentActivity } from "./subagentStatus";
+import { StatusAvatar, childStatusTone } from "./ChildStatus";
 import { AgentCostTag } from "./AgentCostTag";
 import { ReconcileSubagentsButton } from "./ReconcileSubagentsButton";
 import { HeaderConversationMenu } from "./HeaderConversationMenu";
@@ -327,9 +325,9 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
   const warmCount = sessionChildren.filter((child) => child.warm_state === "warm").length;
   const coldCount = sessionChildren.filter((child) => child.warm_state === "cold").length;
   const showsWarmCounts = sessionChildren.some((child) => child.warm_state != null);
-  const subagentStatuses = rootSubagents.map(childStatus);
+  const subagentStatuses = rootSubagents.map((child) => childStatus(child));
   const runningSubagentCount = subagentStatuses.filter(
-    (status) => status.activity === "working" || status.activity === "launching",
+    (status) => status.activity === "working",
   ).length;
   const awaitingSubagentCount = subagentStatuses.filter(
     (status) => status.activity === "awaiting",
@@ -779,18 +777,25 @@ function ViewModeToggle({
 }
 
 // Settled states are de-emphasized (dimmed) so live agents dominate the list.
-// Kept separate from QUIET_STATE: ``working`` is quiet (no label word) but must
-// NOT be dimmed — an actively-working agent should stay full-strength.
+// An actively-working agent stays full-strength. Live starts (launching,
+// testing, waiting on another session) also stay full-strength.
 const SETTLED_STATE: Record<AgentActivity, boolean> = {
   launching: false,
   working: false,
+  "test-queued": false,
+  testing: false,
+  parent: false,
+  peer: false,
   awaiting: false,
   failed: false,
   // Not dimmed — a disconnected runner is something the user may want to
   // notice and act on (retry/reconnect), so it stays full-strength.
   disconnected: false,
   unverified: false,
-  other: false,
+  cancelled: false,
+  waiting: false,
+  pending: false,
+  queued: false,
   done: true,
   idle: true,
 };
@@ -813,54 +818,6 @@ function iconRoleForChild(child: ChildSessionInfo): string | null {
   return child.tool;
 }
 
-const STATUS_AVATAR_CLASS: Record<AgentActivity, string> = {
-  launching: "bg-muted text-muted-foreground",
-  working: "bg-muted text-muted-foreground",
-  awaiting: "bg-warning/15 text-warning",
-  failed: "bg-destructive/10 text-destructive",
-  disconnected: "bg-muted text-muted-foreground",
-  unverified: "bg-muted text-muted-foreground",
-  other: "bg-muted text-muted-foreground",
-  done: "bg-success/10 text-success",
-  idle: "bg-muted text-muted-foreground",
-};
-
-const STATUS_AVATAR_ICON: Record<AgentActivity, AgentRowIcon | null> = {
-  launching: null,
-  working: null,
-  awaiting: CircleHelpIcon,
-  failed: CircleAlertIcon,
-  disconnected: UnplugIcon,
-  unverified: CircleHelpIcon,
-  other: EllipsisIcon,
-  done: CheckIcon,
-  idle: PauseIcon,
-};
-
-/** Compact state tile shown before each agent avatar. */
-function StatusAvatar({ activity, label, details }: AgentStatus) {
-  const title = details ? `${label}: ${details}` : label;
-  const Icon = STATUS_AVATAR_ICON[activity];
-  return (
-    <span
-      aria-label={title}
-      title={title}
-      data-testid="subagent-status-avatar"
-      data-activity={activity}
-      className={cn(
-        "flex size-6 shrink-0 items-center justify-center rounded-md",
-        STATUS_AVATAR_CLASS[activity],
-      )}
-    >
-      {Icon ? (
-        <Icon aria-hidden="true" className="size-3.5" />
-      ) : (
-        <RunningDot className="size-3.5 text-current" />
-      )}
-    </span>
-  );
-}
-
 function WarmStatePill({ state }: { state: ChildSessionInfo["warm_state"] }) {
   if (state !== "warm" && state !== "cold") return null;
   const warm = state === "warm";
@@ -880,7 +837,8 @@ function WarmStatePill({ state }: { state: ChildSessionInfo["warm_state"] }) {
 
 /**
  * Tooltip body shared by active and past rows: agent · host, the full cwd,
- * the branch when the session recorded one, and the task summary.
+ * the branch when the session recorded one, the latest preview, and the task
+ * summary.
  */
 function ChildTooltipContent({
   child,
@@ -899,6 +857,7 @@ function ChildTooltipContent({
       <span>{[display, host].filter(Boolean).join(" · ")}</span>
       {child.cwd && <span className="break-all font-mono text-[11px]">{child.cwd}</span>}
       {child.git_branch && <span>branch {child.git_branch}</span>}
+      {child.last_message_preview && <span>{child.last_message_preview}</span>}
       {child.task_summary && <span>{child.task_summary}</span>}
     </div>
   );
@@ -969,10 +928,16 @@ function MainRow({
   const { session } = useSession(rootSessionId);
   const search = sessionNavigationSearch(useLocation().search);
   const child = sessionLike(session, rootSessionId);
+  const mainHasBadge = useChildAgentBadge(child) != null;
   // Same wrapper-label probe used by the sidebar (Sidebar.tsx) and
   // TerminalFirstContext to decide a session is claude/codex-native.
   const wrapper = session?.labels?.[WRAPPER_LABEL_KEY];
   const nativeAgent = nativeCodingAgentForWrapper(wrapper);
+  const mainAgent = {
+    name: session?.agentName ?? nativeAgent?.agentName ?? "",
+    harness: session?.harness ?? nativeAgent?.harness ?? null,
+  };
+  const showMainSdkMark = !mainHasBadge && sdkProductVendor(mainAgent) != null;
   const isNessie = session?.agentName === "nessie";
   // Native wrappers show the product name (mirroring the sidebar) instead
   // of the spec's YAML name (e.g. "claude-native-ui"); other agents show
@@ -1006,20 +971,18 @@ function MainRow({
       >
         <div className="flex w-full items-start gap-3">
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-[2px]">
+            <div className="flex items-center gap-1.5">
               <span
                 data-testid="subagent-main-harness-icon"
                 className="flex size-8 shrink-0 items-center justify-center rounded-xl border border-border bg-background"
               >
-                <ComposerAgentIcon
-                  agent={{
-                    name: session?.agentName ?? nativeAgent?.agentName ?? "",
-                    harness: session?.harness ?? nativeAgent?.harness ?? null,
-                  }}
-                  className="size-5"
-                />
+                <ComposerAgentIcon agent={mainAgent} showSdkMark={false} className="size-5" />
               </span>
-              <RailAgentBadge child={child} />
+              {mainHasBadge ? (
+                <RailAgentBadge child={child} />
+              ) : showMainSdkMark ? (
+                <SdkMark />
+              ) : null}
               <WorktreeStatusMark sessionId={rootSessionId} />
               <span className="min-w-0 truncate text-base font-semibold">{label}</span>
               <AgentCostTag cost={cost} className="ml-auto" />
@@ -1050,10 +1013,13 @@ const SUBAGENT_ROW_OFFSET_PX = 26;
 const ROW_VERTICAL_PADDING_PX = 4;
 const ROW_CONNECTOR_SIZE_PX = 24;
 
-function rowPaddingLeft(depth: number): number {
-  return (
-    ROW_BASE_PADDING_PX + (depth - 1) * ROW_DEPTH_STEP_PX - (depth > 1 ? SUBAGENT_ROW_OFFSET_PX : 0)
-  );
+function rowPaddingLeft(depth: number): string {
+  const inset =
+    ROW_BASE_PADDING_PX +
+    (depth - 1) * ROW_DEPTH_STEP_PX -
+    (depth > 1 ? SUBAGENT_ROW_OFFSET_PX : 0);
+  // Reserve space for the status, identity and touch controls in narrow rails.
+  return `clamp(${ROW_BASE_PADDING_PX}px, 100% - 280px, ${inset}px)`;
 }
 
 function SubagentRow({
@@ -1108,17 +1074,17 @@ function SubagentRow({
   const { children: grandchildren } = useChildSessions(depth < MAX_TREE_DEPTH ? child.id : null);
   const hasGrandchildren = grandchildren.length > 0;
   const ToggleIcon = collapsed ? ChevronRightIcon : ChevronDownIcon;
+  // Display-only signals (e.g. a durable test wait) do not make the session stoppable.
   const canStop =
     canStopChildren &&
-    (status.activity === "launching" ||
-      status.activity === "working" ||
-      status.activity === "awaiting" ||
-      (status.activity === "unverified" && child.busy));
-  const secondary = child.last_message_preview ?? child.task_summary;
+    (child.busy || status.activity === "launching" || status.activity === "awaiting");
   const hostBar = showHostBar && !mirror;
   return (
     <>
-      <li className="group/agent relative">
+      <li
+        className="group/agent relative"
+        style={{ "--child-inset": rowPaddingLeft(depth) } as CSSProperties}
+      >
         {depth === 1 ? (
           <>
             <span
@@ -1153,7 +1119,7 @@ function SubagentRow({
             data-testid="subagent-collapse-toggle"
             aria-expanded={!collapsed}
             aria-label={collapsed ? "Expand subagents" : "Collapse subagents"}
-            style={{ left: rowPaddingLeft(depth) }}
+            style={{ left: "var(--child-inset)" }}
             className="absolute top-1 z-10 flex size-6 items-center justify-center rounded-md bg-transparent text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             onClick={(event) => {
               event.stopPropagation();
@@ -1177,20 +1143,21 @@ function SubagentRow({
               }}
               data-depth={depth}
               style={{
-                paddingLeft: rowPaddingLeft(depth),
+                paddingLeft: "var(--child-inset)",
                 ...(hostBar
                   ? { ...hostColorStyle(hostEntry), boxShadow: "inset 3px 0 0 var(--host-color)" }
                   : {}),
               }}
               className={cn(
-                "flex w-full flex-col gap-0.5 rounded-md py-1 text-left",
+                "flex min-h-[54px] w-full flex-col justify-center gap-0.5 rounded-md border-b border-border/70 py-1.5 text-left dark:border-[#2a3546]",
                 hostBar && "host-color",
-                "pr-16",
-                isActive ? "bg-accent" : "group-hover/agent:bg-muted",
-                dim && "opacity-60 group-hover/agent:opacity-100",
+                canStop ? "pr-[76px]" : "pr-8",
+                isActive
+                  ? "bg-accent"
+                  : "group-hover/agent:bg-muted dark:bg-[#192230] dark:group-hover/agent:bg-[#1f2a3d]",
               )}
             >
-              <div className="flex w-full items-start gap-2">
+              <div className="flex w-full items-center gap-2">
                 {hasGrandchildren ? (
                   <span aria-hidden="true" className="size-6 shrink-0" />
                 ) : (
@@ -1213,22 +1180,41 @@ function SubagentRow({
                     )}
                   </span>
                 )}
-                <StatusAvatar {...status} />
+                <StatusAvatar
+                  activity={status.activity}
+                  label={status.label}
+                  details={status.details}
+                />
                 <div className="min-w-0 flex-1">
-                  <div className="flex min-w-0 items-center gap-[2px]">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-1 gap-y-0.5">
                     <span
                       data-testid="subagent-agent-avatar"
                       className="flex size-6 shrink-0 items-center justify-center"
                     >
                       {harnessAgent ? (
-                        <ComposerAgentIcon agent={harnessAgent} className="size-4" />
+                        <ComposerAgentIcon
+                          agent={harnessAgent}
+                          showSdkMark={false}
+                          className="size-4"
+                        />
                       ) : (
                         <RoleIcon className="size-4 text-muted-foreground" />
                       )}
                     </span>
-                    {showBadge && <RailAgentBadge child={child} />}
+                    {showBadge ? (
+                      <RailAgentBadge child={child} />
+                    ) : harnessAgent && sdkProductVendor(harnessAgent) ? (
+                      <SdkMark />
+                    ) : null}
                     <WorktreeStatusMark sessionId={child.id} />
-                    <span className="min-w-0 flex-1 truncate text-sm font-medium">{primary}</span>
+                    <span
+                      className={cn(
+                        "min-w-[3em] flex-1 truncate text-sm font-medium",
+                        dim && "opacity-60 group-hover/agent:opacity-100",
+                      )}
+                    >
+                      {primary}
+                    </span>
                     {child.routed_model ? (
                       // Model the intelligent router picked for this sub-agent — the
                       // per-subagent half of routing visibility.
@@ -1242,9 +1228,23 @@ function SubagentRow({
                     ) : null}
                     <AgentCostTag cost={costs?.get(child.id)} />
                     {!mirror && <WarmStatePill state={child.warm_state} />}
+                    <span
+                      data-testid="subagent-status-label"
+                      className={cn(
+                        "ml-auto shrink-0 text-[13px] font-medium leading-tight",
+                        childStatusTone(status.activity),
+                      )}
+                    >
+                      {status.label}
+                    </span>
                   </div>
-                  {secondary && (
-                    <p className="mt-0.5 truncate text-sm text-muted-foreground">{secondary}</p>
+                  {status.details && (
+                    <p
+                      data-testid="subagent-status-reason"
+                      className="mt-0.5 text-[12px] leading-tight wrap-anywhere text-muted-foreground dark:text-[#bdcadd]"
+                    >
+                      {status.details}
+                    </p>
                   )}
                 </div>
               </div>
@@ -1329,6 +1329,7 @@ function PastChildRow({
   const RoleIcon = iconForAgentType(iconRoleForChild(child));
   const primary = childPrimaryLabel(child);
   const showBadge = useChildAgentBadge(child) != null;
+  const showSdkMark = !showBadge && harnessAgent != null && sdkProductVendor(harnessAgent) != null;
   const { name: hostName, fullName } = useHostLabel(child.host_id, hostsById);
   const archivedLabel = formatArchivedTime(child.archived_at);
   const isActive = conversationId === child.id;
@@ -1348,14 +1349,17 @@ function PastChildRow({
           >
             <div className="flex w-full items-center gap-1">
               {harnessAgent ? (
-                <ComposerAgentIcon agent={harnessAgent} className="size-3.5" />
+                <ComposerAgentIcon agent={harnessAgent} showSdkMark={false} className="size-3.5" />
               ) : (
                 <RoleIcon className="size-3.5 shrink-0 text-muted-foreground" />
               )}
-              <RailAgentBadge child={child} />
+              {showBadge ? (
+                <RailAgentBadge child={child} />
+              ) : showSdkMark ? (
+                <SdkMark className="size-[15px]" />
+              ) : null}
               <WorktreeStatusMark sessionId={child.id} />
-              <span className="shrink-0 truncate text-sm font-medium">{primary}</span>
-              <span className="flex-1" />
+              <span className="min-w-0 flex-1 truncate text-sm font-medium">{primary}</span>
               {archivedLabel && (
                 <span className="shrink-0 text-[11px] text-muted-foreground">{archivedLabel}</span>
               )}
@@ -1364,7 +1368,7 @@ function PastChildRow({
             <p
               className={cn(
                 "truncate text-xs text-muted-foreground",
-                showBadge ? "pl-[42px]" : "pl-[18px]",
+                showBadge || showSdkMark ? "pl-[42px]" : "pl-[18px]",
               )}
             >
               {hostName} · {cwdLabel}

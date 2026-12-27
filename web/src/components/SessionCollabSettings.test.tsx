@@ -178,4 +178,15 @@ describe("SessionCollabSettings", () => {
     resetHostBadgeAndColor("host-2");
     expect(readHostBadgePreferences()["host-2"]).toEqual({ pattern: "auto", label: "" });
   });
+
+  it("wraps long host names instead of truncating them inside HostColorsSettings", () => {
+    render(
+      <MemoryRouter>
+        <HostColorsSettings />
+      </MemoryRouter>,
+    );
+    const firstName = within(screen.getAllByTestId("host-color-row")[0]).getByText("laptop");
+    expect(firstName.className).toContain("wrap-anywhere");
+    expect(firstName.className).not.toContain("truncate");
+  });
 });

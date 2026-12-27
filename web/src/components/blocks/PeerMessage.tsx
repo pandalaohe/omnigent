@@ -43,7 +43,7 @@ export function PeerMessageView({ message, onCollapse }: PeerMessageViewProps) {
               aria-expanded
               aria-label="Collapse message"
               data-testid="collapse-session-message"
-              className="transition-colors hover:text-foreground"
+              className="shrink-0 transition-colors hover:text-foreground"
               onClick={onCollapse}
             >
               <ChevronUpIcon className="size-3" />

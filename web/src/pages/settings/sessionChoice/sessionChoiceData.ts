@@ -73,17 +73,6 @@ export interface ChoiceDrainLock {
   since: number;
 }
 
-export interface ChoiceConversionPlan {
-  sourceRevision: string;
-  mappingFingerprint: string;
-  replacedPaths: string[][];
-  newRuleIds: string[];
-  newRules: ChoiceLimitRule[];
-  unmapped: { path: (string | number)[]; reason: string }[];
-  convertible: boolean;
-  settings: SessionChoiceDocument | null;
-}
-
 export interface ChoiceLimitScope {
   agent: string;
   host?: string | null;

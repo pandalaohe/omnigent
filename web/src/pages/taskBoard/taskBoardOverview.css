@@ -753,6 +753,17 @@
   text-overflow: ellipsis;
 }
 
+.tb-tl-plan a.tb-tl-node-inner .tb-tl-lb {
+  overflow-x: auto;
+  overflow-y: hidden;
+  text-overflow: clip;
+  scrollbar-width: none;
+}
+
+.tb-tl-plan a.tb-tl-node-inner .tb-tl-lb::-webkit-scrollbar {
+  display: none;
+}
+
 .tb-tl-lb-run {
   color: var(--tb-line-0, #2563eb);
   font-weight: 600;
@@ -952,9 +963,8 @@
 .tb-tl-list-txt {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .tb-tl-list-pad {

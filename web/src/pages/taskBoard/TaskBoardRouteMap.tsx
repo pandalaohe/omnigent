@@ -1228,7 +1228,22 @@ export function RouteMap({
         : date.getMonth() === 0
           ? t("routes.year", { year: date.getFullYear() })
           : `${String(date.getFullYear()).slice(2)}-${String(date.getMonth() + 1).padStart(2, "0")}`;
-  const nowX = Math.max(40, Math.min(x(now), width - 46));
+  const nowLabel = `${t("routes.now")} ${formatDate(now, { hour: "2-digit", minute: "2-digit", hour12: false })}`;
+  const nowHalf = Math.ceil(measureLabel(nowLabel, 12, 700) / 2) + 9;
+  const nowX = Math.max(nowHalf + 4, Math.min(x(now), width - nowHalf - 4));
+  const backNowReserve = Math.ceil(measureLabel(t("routes.backNow"), 13, 600)) + 34;
+  const axisTicks = ticks.flatMap((date) => {
+    const pos = x(+date);
+    const major = axis.step < DAY ? date.getHours() === 0 : date.getDate() === 1;
+    const label = tickText(date, axis.step);
+    const half = Math.ceil(measureLabel(label, 12, major ? 700 : 400) / 2) + 6;
+    const leftEdge = Math.max(gutter + 4, half);
+    const rightEdge = Math.min(right - 6, nowOn ? width - half : width - backNowReserve - half);
+    if (pos < leftEdge || pos > rightEdge) return [];
+    if (nowOn && Math.abs(pos - nowX) < nowHalf + half + 4) return [];
+    return [{ date, pos, major, label }];
+  });
+  const overviewAxis = mapAxisTicks({ from: oldest, to: now }, width, width < 500 ? 84 : 70);
   const shading: { from: number; to: number }[] = [];
   if (mode === "time" && axis.step < 2 * DAY) {
     const day = new Date(view.from);
@@ -2006,20 +2021,17 @@ export function RouteMap({
                 rx="1"
               />
             ))}
-            {mapAxisTicks({ from: oldest, to: now }, width, width < 500 ? 84 : 70)
-              .ticks.filter(
-                (date) =>
-                  ((+date - oldest) / (now - oldest)) * width > 22 &&
-                  ((+date - oldest) / (now - oldest)) * width < width - 22,
-              )
-              .map((date) => (
-                <text key={+date} x={((+date - oldest) / (now - oldest)) * width} y="43">
-                  {tickText(
-                    date,
-                    mapAxisTicks({ from: oldest, to: now }, width, width < 500 ? 84 : 70).step,
-                  )}
-                </text>
-              ))}
+            {overviewAxis.ticks.flatMap((date) => {
+              const tx = ((+date - oldest) / (now - oldest)) * width;
+              const label = tickText(date, overviewAxis.step);
+              const edge = Math.max(22, Math.ceil(measureLabel(label, 11, 400) / 2) + 4);
+              if (tx <= edge || tx >= width - edge) return [];
+              return [
+                <text key={+date} x={tx} y="43">
+                  {label}
+                </text>,
+              ];
+            })}
           </svg>
           <div
             className="rt-overview-window"
@@ -2114,26 +2126,18 @@ export function RouteMap({
       >
         {mode === "time" && (
           <div ref={axisRef} className="rt-axis">
-            {ticks
-              .filter(
-                (date) =>
-                  x(+date) >= gutter + 4 &&
-                  x(+date) <= right - 6 &&
-                  (!nowOn || Math.abs(x(+date) - nowX) >= 66),
-              )
-              .map((date) => (
-                <span
-                  className={`${axis.step < DAY ? (date.getHours() === 0 ? "major" : "") : date.getDate() === 1 ? "major" : ""} ${+date > now ? "future" : ""}`}
-                  key={+date}
-                  style={{ left: x(+date) }}
-                >
-                  {tickText(date, axis.step)}
-                </span>
-              ))}
+            {axisTicks.map(({ date, pos, major, label }) => (
+              <span
+                className={`${major ? "major" : ""} ${+date > now ? "future" : ""}`}
+                key={+date}
+                style={{ left: pos }}
+              >
+                {label}
+              </span>
+            ))}
             {nowOn ? (
               <span className="rt-now-chip" style={{ left: nowX }}>
-                {t("routes.now")}{" "}
-                {formatDate(now, { hour: "2-digit", minute: "2-digit", hour12: false })}
+                {nowLabel}
               </span>
             ) : (
               <button

@@ -134,7 +134,7 @@ function HostColorRow({
       <div className="flex items-center justify-between gap-3">
         <div className="flex min-w-0 items-center gap-2">
           <HostBadgeMark badge={resolved} data-testid="host-badge-preview" />
-          <span className="min-w-0 truncate text-sm font-medium text-foreground">{name}</span>
+          <span className="min-w-0 wrap-anywhere text-sm font-medium text-foreground">{name}</span>
         </div>
         {!customized ? (
           <span className="shrink-0 text-right text-xs text-muted-foreground">Automatic</span>

@@ -13,7 +13,7 @@ export function SessionMenuHeader({
   return (
     <>
       <DropdownMenuLabel className="flex items-center gap-2 px-2.5 pb-1.5 text-foreground">
-        <span className="min-w-0 flex-1 truncate">{title}</span>
+        <span className="min-w-0 flex-1 wrap-anywhere whitespace-normal">{title}</span>
         <PresenceAvatars />
       </DropdownMenuLabel>
       {workingDirectory && (

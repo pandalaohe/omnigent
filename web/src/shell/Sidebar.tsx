@@ -10030,7 +10030,7 @@ function ConversationRowImpl({
       >
         {showHarness ? (
           <>
-            <span className="flex size-4 shrink-0 items-center justify-center">
+            <span className="flex h-4 min-w-4 shrink-0 items-center justify-center">
               <SessionHarnessIcon
                 conversation={conversation}
                 testId="session-row-harness"

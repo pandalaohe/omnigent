@@ -13,6 +13,7 @@ import {
   useChildSessions,
   usePastChildSessions,
   useDescendantSession,
+  type ChildSessionInfo,
   type ChildSessionWire,
 } from "./useChildSessions";
 
@@ -79,6 +80,37 @@ describe("childSessionInfoFromWire", () => {
     });
   });
 
+  it("maps valid display_activity evidence and clears malformed evidence", () => {
+    const valid = {
+      state: "test-queued",
+      observed_at_ms: 1_700_000_000_000,
+      test: "queued",
+      ahead: 2,
+      needs_response: false,
+    } as const;
+    expect(
+      childSessionInfoFromWire({ ...SPARSE, display_activity: valid }).display_activity,
+    ).toEqual(valid);
+    expect(
+      childSessionInfoFromWire({ ...SPARSE, display_activity: null }).display_activity,
+    ).toBeNull();
+    for (const malformed of [
+      { state: "unknown", observed_at_ms: 1 },
+      { state: "working", observed_at_ms: Number.NaN },
+      { state: "working", observed_at_ms: 1, test: "soon" },
+      { state: "working", observed_at_ms: 1, ahead: -1 },
+      { state: "working", observed_at_ms: 1, needs_response: "yes" },
+      null,
+    ]) {
+      expect(
+        childSessionInfoFromWire({
+          ...SPARSE,
+          display_activity: malformed as unknown as ChildSessionWire["display_activity"],
+        }).display_activity,
+      ).toBeNull();
+    }
+  });
+
   it("keeps a whole error, drops a partial one, and leaves a descendant's position out", () => {
     const failed = { code: "runner_lost", message: "The runner stopped." };
     const row = { ...SPARSE, last_task_error: failed, parent_session_id: "conv_root", depth: 2 };
@@ -121,6 +153,110 @@ describe("useChildSessions", () => {
       "/v1/sessions/conv_parent/child_sessions?zone=active&limit=100",
       "/v1/sessions/conv_parent/child_sessions?zone=active&limit=100&after=conv_new",
     ]);
+  });
+
+  it("keeps newer SSE evidence when a stale GET response lands later", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const Wrapper = ({ children }: PropsWithChildren) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const older = { state: "working", observed_at_ms: 100 } as const;
+    const newer = { state: "done", observed_at_ms: 200 } as const;
+    fetchMock.mockResolvedValue(
+      jsonResponse({
+        object: "list",
+        data: [wireChild("conv_child", { display_activity: older })],
+        has_more: false,
+      }),
+    );
+    const { result } = renderHook(() => useChildSessions("conv_parent"), { wrapper: Wrapper });
+    await waitFor(() => expect(result.current.children).toHaveLength(1));
+    expect(result.current.children[0].display_activity).toEqual(older);
+
+    client.setQueryData<ChildSessionInfo[]>(childSessionsQueryKey("conv_parent"), [
+      { ...result.current.children[0], display_activity: newer },
+    ]);
+    await client.refetchQueries({ queryKey: childSessionsQueryKey("conv_parent") });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    expect(result.current.children[0].display_activity).toEqual(newer);
+  });
+
+  it("refreshes only waiters in one read-only request without re-listing children", async () => {
+    const display_activity = { state: "test-queued", test: "queued", observed_at_ms: 10 };
+    const next = { state: "testing", test: "running", observed_at_ms: 20 };
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse({
+          data: [
+            wireChild("a", { display_activity }),
+            wireChild("b", { display_activity }),
+            wireChild("c"),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ a: next, b: next }));
+    const client = new QueryClient();
+    const Wrapper = ({ children }: PropsWithChildren) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => useChildSessions("parent"), { wrapper: Wrapper });
+    await waitFor(() =>
+      expect(result.current.children[0]?.display_activity?.state).toBe("testing"),
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][0]).toBe(
+      "/v1/sessions/parent/child_activity?child_id=a&child_id=b",
+    );
+  });
+
+  it("exposes unverified activity for stale live rows on a query error", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const Wrapper = ({ children }: PropsWithChildren) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse({
+          object: "list",
+          data: [
+            wireChild("conv_live", {
+              busy: true,
+              display_activity: {
+                state: "working",
+                observed_at_ms: 100,
+              },
+            }),
+            wireChild("conv_done", {
+              busy: false,
+              display_activity: { state: "done", observed_at_ms: 100 },
+            }),
+            wireChild("conv_idle", { busy: false }),
+          ],
+          has_more: false,
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response("{}", { status: 500, statusText: "Internal Server Error" }),
+      );
+    const { result, rerender } = renderHook(() => useChildSessions("conv_parent"), {
+      wrapper: Wrapper,
+    });
+    await waitFor(() => expect(result.current.children).toHaveLength(3));
+
+    await client.refetchQueries({ queryKey: childSessionsQueryKey("conv_parent") });
+    await waitFor(() => expect(result.current.error).not.toBeNull());
+    const rows = result.current.children;
+    rerender();
+    expect(result.current.children).toBe(rows);
+    expect(result.current.children[0].display_activity).toEqual({
+      state: "unverified",
+      observed_at_ms: expect.any(Number),
+    });
+    expect(result.current.children[1].display_activity).toEqual({
+      state: "unverified",
+      observed_at_ms: expect.any(Number),
+    });
+    expect(result.current.children[2]).not.toHaveProperty("display_activity");
   });
 
   it("lists the children again once when a later page's cursor goes stale", async () => {

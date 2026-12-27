@@ -32,8 +32,15 @@ import { readSoundAlertPreferences } from "@/lib/soundAlertPreferences";
 import * as clipboard from "@/lib/clipboard";
 import { resetArchiveNavigationForTests } from "./sessionCommands/archiveNavigation";
 
+vi.mock("@/lib/uiLanguage", () => ({
+  get uiLanguage() {
+    return mocks.language;
+  },
+}));
+
 const mocks = vi.hoisted(() => ({
   isMobile: false,
+  language: "en" as "en" | "zh-CN",
   projects: [{ id: "project-1", name: "Sprint 42" }] as {
     id: string | null;
     name: string;
@@ -1784,5 +1791,66 @@ describe("automations started from this session", () => {
     expect(vi.mocked(deleteScheduledTask).mock.invocationCallOrder[0]).toBeLessThan(
       mocks.deleteConversation.mock.invocationCallOrder[0],
     );
+  });
+
+  it("renders Receive web annotations with pin clearance when mobile pinning is enabled", () => {
+    mocks.isMobile = true;
+    storePins(["receive-annotations"]);
+    renderMenu({
+      surface: "header",
+      receiveAnnotations: {
+        receiver: { session_id: null, revision: 1, set_at: null, target_editable: true },
+        scopedReceiver: { session_id: null, revision: 1, set_at: null, target_editable: true },
+        pressed: false,
+        busy: false,
+        loading: false,
+        error: null,
+        disabledReason: null,
+        toggle: vi.fn().mockResolvedValue(undefined),
+      },
+    });
+    openMenu();
+
+    const item = screen.getByTestId("header-receive-annotations");
+    expect(item).toHaveClass("pr-12");
+    expect(screen.getByTestId("receive-annotations-state")).toHaveTextContent("Off");
+    expect(screen.getByTestId("pin-menu-item-receive-annotations")).toHaveAttribute(
+      "aria-label",
+      "Unpin Receive web annotations",
+    );
+    expect(menuItemLabels()[0]).toContain("Receive web annotations");
+  });
+
+  it("localizes Receive web annotations label and pin aria-label in zh-CN", () => {
+    mocks.isMobile = true;
+    mocks.language = "zh-CN";
+    storePins(["receive-annotations"]);
+    try {
+      renderMenu({
+        surface: "header",
+        receiveAnnotations: {
+          receiver: { session_id: null, revision: 1, set_at: null, target_editable: true },
+          scopedReceiver: { session_id: null, revision: 1, set_at: null, target_editable: true },
+          pressed: false,
+          busy: false,
+          loading: false,
+          error: null,
+          disabledReason: null,
+          toggle: vi.fn().mockResolvedValue(undefined),
+        },
+      });
+      openMenu();
+
+      const item = screen.getByTestId("header-receive-annotations");
+      expect(item).toHaveClass("pr-12");
+      expect(item).toHaveTextContent("接收网页标注");
+      expect(screen.getByTestId("receive-annotations-state")).toHaveTextContent("关");
+      expect(screen.getByTestId("pin-menu-item-receive-annotations")).toHaveAttribute(
+        "aria-label",
+        "Unpin 接收网页标注",
+      );
+    } finally {
+      mocks.language = "en";
+    }
   });
 });

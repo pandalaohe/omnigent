@@ -662,16 +662,20 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
       path?: unknown;
       reason?: unknown;
       params?: unknown;
-      error?: { code?: string; message?: string; successor_id?: unknown; redirected_to?: unknown };
+      error?:
+        | string
+        | { code?: string; message?: string; successor_id?: unknown; redirected_to?: unknown };
       successor_id?: unknown;
       redirected_to?: unknown;
       detail?: unknown;
       message?: unknown;
       error_code?: unknown;
     };
+    const errorObj = body.error && typeof body.error === "object" ? body.error : undefined;
+    const errorStr = typeof body.error === "string" && body.error ? body.error : undefined;
     // FastAPI's validation errors put a list in `detail`; only a plain
     // string is a message meant for the user.
-    if (body.error?.message) message = body.error.message;
+    if (errorObj?.message) message = errorObj.message;
     else if (typeof body.reason === "string" && body.reason) {
       message = body.reason;
       reason = body.reason;
@@ -692,7 +696,8 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
       message = body.detail.reason;
       reason = body.detail.reason;
     } else if (typeof body.message === "string" && body.message) message = body.message;
-    if (body.error?.code) code = body.error.code;
+    else if (errorStr) message = errorStr;
+    if (errorObj?.code) code = errorObj.code;
     else if (typeof body.code === "string" && body.code) code = body.code;
     else if (
       body.detail &&
@@ -702,6 +707,7 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
     )
       code = body.detail.code;
     else if (typeof body.error_code === "string" && body.error_code) code = body.error_code;
+    else if (errorStr) code = errorStr;
     const detail =
       body.detail && typeof body.detail === "object"
         ? (body.detail as Record<string, unknown>)
@@ -712,8 +718,8 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
     if (rawParams && typeof rawParams === "object" && !Array.isArray(rawParams)) {
       params = rawParams as Record<string, unknown>;
     }
-    const successor = body.error?.successor_id ?? detail?.successor_id ?? body.successor_id;
-    const redirected = body.error?.redirected_to ?? detail?.redirected_to ?? body.redirected_to;
+    const successor = errorObj?.successor_id ?? detail?.successor_id ?? body.successor_id;
+    const redirected = errorObj?.redirected_to ?? detail?.redirected_to ?? body.redirected_to;
     if (typeof successor === "string" && successor) successorId = successor;
     if (typeof redirected === "string" && redirected) redirectedTo = redirected;
   } catch {

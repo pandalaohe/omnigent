@@ -20,23 +20,6 @@ export function applyPolicyDrop(
     };
   }
   if (
-    (from.kind === "preset" || from.kind === "ability") &&
-    (to.kind === "ability" || to.kind === "ability-level")
-  ) {
-    const levels = document.abilityOrder.map((level) => [...level]);
-    const anchor = to.kind === "ability" ? to.preset : undefined;
-    if (from.kind === "preset" && levels.some((level) => level.includes(from.preset)))
-      return document;
-    if (from.kind === "ability")
-      levels[from.level] = levels[from.level].filter((id) => id !== from.preset);
-    while (levels.length <= to.level) levels.push([]);
-    levels[to.level] =
-      to.kind === "ability-level" && intent.edge === "before"
-        ? [from.preset, ...levels[to.level]]
-        : insertAtAnchor(levels[to.level], from.preset, anchor, intent.edge);
-    return { ...document, abilityOrder: levels };
-  }
-  if (
     !work ||
     (from.kind !== "preset" && from.kind !== "row") ||
     (to.kind !== "row" && to.kind !== "tier")

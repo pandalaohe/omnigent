@@ -114,7 +114,7 @@ export function ImportSessionsPanel() {
           <Select value={hostId ?? ""} onValueChange={(v) => setHostId(v)} disabled={importing}>
             <SelectTrigger
               {...settingsControlProps(IMPORT_MACHINE_ENTRY, "machine")}
-              className="w-full sm:w-72 sm:shrink-0"
+              className="min-h-8 w-full py-1 text-left whitespace-normal data-[size=default]:h-auto *:data-[slot=select-value]:min-w-0 *:data-[slot=select-value]:line-clamp-none sm:w-72 sm:shrink-0 [&_.text-ui]:wrap-anywhere"
               data-testid="import-host-select"
             >
               <SelectValue placeholder="Select a machine" />
@@ -125,6 +125,7 @@ export function ImportSessionsPanel() {
                   {...settingsRuntimeChoiceProps(IMPORT_MACHINE_ENTRY, "machine")}
                   key={host.host_id}
                   value={host.host_id}
+                  className="whitespace-normal [&_.text-ui]:wrap-anywhere"
                   data-testid={`import-host-${host.host_id}`}
                 >
                   <HostLabel host={host} />

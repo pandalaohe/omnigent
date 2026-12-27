@@ -75,6 +75,7 @@ export interface ParsedSystemMessage {
   /** Everything after the header line. Empty for headers without a body. */
   body: string;
   answers?: QuestionAnswer[];
+  accepted?: boolean;
   elicitationId?: string;
   cardRef?: string;
 }
@@ -160,8 +161,7 @@ export function parseSystemMessage(text: string): ParsedSystemMessage | null {
         kind: "question_answer",
         label: "Question answered",
         body: "",
-        answers: parsed.answers,
-        ...(parsed.elicitationId ? { elicitationId: parsed.elicitationId } : {}),
+        ...parsed,
         ...(inner.startsWith("answers to your question card #")
           ? { cardRef: inner.slice("answers to your question card #".length) }
           : {}),
@@ -313,7 +313,7 @@ export function runtimeNoticeMessage(text: string): ParsedSystemMessage {
 
 function parseQuestionAnswers(
   body: string,
-): { answers: QuestionAnswer[]; elicitationId?: string } | null {
+): { answers: QuestionAnswer[]; elicitationId?: string; accepted?: boolean } | null {
   try {
     const value: unknown = JSON.parse(body);
     if (value && typeof value === "object" && !Array.isArray(value)) {
@@ -332,6 +332,7 @@ function parseQuestionAnswers(
       ) {
         return {
           answers: record.answers as QuestionAnswer[],
+          ...(record.action === "accept" ? { accepted: true } : {}),
           ...(typeof record.elicitation_id === "string"
             ? { elicitationId: record.elicitation_id }
             : {}),

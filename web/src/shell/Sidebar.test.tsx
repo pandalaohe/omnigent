@@ -6367,6 +6367,7 @@ describe("Sidebar view options", () => {
     const link = claude.getByTestId("session-row-harness").closest("a");
     expect(link).toHaveClass("items-center");
     expect(link).not.toHaveClass("flex-col");
+    expect(claude.getByTestId("session-row-harness").parentElement).toHaveClass("h-4", "min-w-4");
     expect(JSON.parse(localStorage.getItem("omnigent:sidebar-view")!).show).toEqual(["harness"]);
   });
 

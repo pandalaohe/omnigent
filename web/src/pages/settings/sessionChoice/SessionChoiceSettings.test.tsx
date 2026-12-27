@@ -120,53 +120,33 @@ function mount() {
   );
 }
 
-it("previews conversion, saves its proof, then restores legacy constraints inside v2", async () => {
+it("saves old pool limits intact without offering a conversion", async () => {
   const data = (mocks.document.current as { data: ChoiceEnvelope }).data;
   data.capabilities = { documentVersions: [1, 2], limitRules: true, effectiveLimits: true };
-  data.settings!.limits = { pool: { maxRunning: 2 }, retained: { maxRunning: 1 } };
-  const source = structuredClone(data.settings!);
-  const rule = { id: "converted", agent: "agent-a", model: "model-x", maxRunning: 2 };
-  const target = {
-    ...source,
-    schemaVersion: 2,
-    limits: { retained: { maxRunning: 1 } },
-    limitRules: [rule],
+  const preserved = {
+    abilityOrder: [["code"]],
+    limitRules: [{ id: "base", agent: "agent-a", maxRunning: 3 }],
+    limits: {
+      pool: { maxRunning: 2 },
+      retained: {
+        maxRunning: 1,
+        reserve: { mode: "daily" as const, window: "7d", pct: 4, stopPct: 1 },
+      },
+    },
   };
-  const plan = {
-    sourceRevision: "revision-a",
-    mappingFingerprint: "mapping",
-    replacedPaths: [["limits", "pool"]],
-    newRuleIds: ["converted"],
-    newRules: [rule],
-    unmapped: [{ path: ["limits", "retained"], reason: "shared_pool" }],
-    convertible: true,
-    settings: target,
-  };
-  mocks.request.mockImplementation(async (path, init) =>
-    path === "/preview"
-      ? { legacyConversion: plan }
-      : { settings: JSON.parse(init.body).settings, revision: "revision-b" },
-  );
+  data.settings = { ...data.settings!, schemaVersion: 2, ...preserved };
+  mocks.request.mockImplementation(async (_, init) => ({
+    settings: JSON.parse(init.body).settings,
+    revision: "revision-b",
+  }));
   mount();
-  fireEvent.click(await screen.findByRole("button", { name: "Preview legacy conversion" }));
-  fireEvent.click(await screen.findByRole("button", { name: "Apply conversion to draft" }));
-  fireEvent.click(screen.getByRole("button", { name: "Save session routing" }));
-  await screen.findByRole("button", { name: "Undo last conversion" });
-  const savedCall = mocks.request.mock.calls.find(([, init]) => init.method === "PUT");
-  expect(JSON.parse(savedCall![1].body).conversion_proof).toEqual({
-    source_revision: "revision-a",
-    mapping_fingerprint: "mapping",
-    replaced_paths: [["limits", "pool"]],
-    new_rule_ids: ["converted"],
-  });
-  fireEvent.click(screen.getByRole("button", { name: "Undo last conversion" }));
-  fireEvent.click(screen.getByRole("button", { name: "Save session routing" }));
-  await waitFor(() =>
-    expect(mocks.request.mock.calls.filter(([, init]) => init.method === "PUT")).toHaveLength(2),
-  );
-  const undo = JSON.parse(mocks.request.mock.calls.at(-1)![1].body);
-  expect(undo.settings).toMatchObject({ schemaVersion: 2, limits: source.limits, limitRules: [] });
-  expect(undo.conversion_proof).toBeUndefined();
+  const save = await screen.findByRole("button", { name: "Save session routing" });
+  expect(screen.queryByText("Preview legacy conversion")).toBeNull();
+  fireEvent.click(screen.getByRole("switch", { name: "Session routing" }));
+  fireEvent.click(save);
+  await screen.findByText("Saved session routing.");
+  const saved = mocks.request.mock.calls.find(([, init]) => init.method === "PUT");
+  expect(JSON.parse(saved![1].body).settings).toMatchObject(preserved);
 });
 
 it("saves the switch and spending while retaining the table and revision", async () => {
@@ -1003,4 +983,72 @@ it("accepts 0 max running on pool limits and limit rules, renders Paused, and sa
   const savedBody = JSON.parse(mocks.request.mock.calls[0][1].body);
   expect(savedBody.settings.limitRules[0].maxRunning).toBe(0);
   expect(savedBody.settings.limits["account-a"].maxRunning).toBe(0);
+});
+
+it("shows unavailable suffix on stale rule host title and caption alongside known and all hosts", async () => {
+  const settings = scopedFixture() as SessionChoiceDocument;
+  settings.limitRules = [
+    { id: "stale", agent: "agent-a", host: "host-removed" },
+    { id: "known", agent: "agent-a", host: "host-a" },
+    { id: "all", agent: "agent-a" },
+  ];
+  mocks.request.mockResolvedValue({ settings, revision: "rev-hosts" });
+  mount();
+
+  const cases = [
+    { ruleName: "Rule 1", expectedLabel: "host-removed (unavailable)" },
+    { ruleName: "Rule 2", expectedLabel: "Desktop" },
+    { ruleName: "Rule 3", expectedLabel: "All hosts" },
+  ] as const;
+
+  await screen.findByRole("article", { name: "Rule 1" });
+  for (const { ruleName, expectedLabel } of cases) {
+    const rule = screen.getByRole("article", { name: ruleName });
+    fireEvent.click(within(rule).getByRole("button", { name: new RegExp(ruleName) }));
+    const hostSelect = within(rule).getByLabelText("Rule host") as HTMLSelectElement;
+    expect(hostSelect).not.toHaveAttribute("title");
+    expect(hostSelect.closest("label")).toHaveAttribute("title", expectedLabel);
+    expect(hostSelect.selectedOptions[0]).toHaveTextContent(expectedLabel);
+    expect(
+      within(hostSelect.closest("label")!).getByText(expectedLabel, { selector: "span" }),
+    ).toBeInTheDocument();
+  }
+});
+
+it("reveals a clipped host select on touch tap without a duplicate title or lost native click", async () => {
+  const current = mocks.document.current as {
+    data: { settings: { hosts: Record<string, unknown> } };
+  };
+  current.data.settings.hosts["host-b"] = {
+    work: [[{ preset: "code", links: [{ agent: "agent-a" }], weight: 1 }]],
+  };
+  mount();
+  const select = (await screen.findByRole("combobox", { name: "Host" })) as HTMLSelectElement;
+  expect(select).not.toHaveAttribute("title");
+  const wrapper = select.parentElement!;
+  select.style.paddingLeft = "8px";
+  select.style.paddingRight = "8px";
+  Object.defineProperty(wrapper, "scrollWidth", { configurable: true, value: 120 });
+  Object.defineProperty(wrapper, "clientWidth", { configurable: true, value: 120 });
+  Object.defineProperty(select, "scrollWidth", { configurable: true, value: 120 });
+  Object.defineProperty(select, "clientWidth", { configurable: true, value: 120 });
+  const originalOffsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth");
+  const offsetWidthSpy = vi
+    .spyOn(HTMLElement.prototype, "offsetWidth", "get")
+    .mockImplementation(function (this: HTMLElement) {
+      if (this.tagName === "SPAN" && this.style.whiteSpace === "pre") return 240;
+      return originalOffsetWidth?.get ? originalOffsetWidth.get.call(this) : 0;
+    });
+  try {
+    fireEvent.pointerDown(select, { pointerType: "touch" });
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Desktop");
+    expect(fireEvent.click(select)).toBe(true);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Desktop");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    fireEvent.change(select, { target: { value: "host-b" } });
+    expect(select).toHaveValue("host-b");
+  } finally {
+    offsetWidthSpy.mockRestore();
+  }
 });

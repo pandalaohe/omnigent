@@ -358,6 +358,7 @@ import {
   isSdkAgent,
   partitionAgentsByKind,
   partitionPickerEntries,
+  sdkProductVendor,
   selectableSessionAgents,
 } from "@/lib/agentGrouping";
 import { resolvePinnedAgentIds, useAgentPins } from "@/lib/agentPins";
@@ -1911,7 +1912,7 @@ export function AgentHarnessPicker({
           setFocusConfigAgentId((current) => (current === agent.id ? null : current));
         }}
         testId={`new-chat-landing-agent-${agent.id}`}
-        icon={<ComposerAgentIcon agent={agent} sdkMarkClassName="hidden" />}
+        icon={<ComposerAgentIcon agent={agent} showSdkMark={false} />}
         label={displayLabel}
         labelContent={
           <AgentNameTag agentId={agent.id} name={displayLabel} harness={agent.harness} />
@@ -4978,6 +4979,11 @@ function NewChatLandingContent({
   // picks native Claude Code or Codex per task. It rides a placeholder wrapper
   // agent for the create call, so the pick lives in pickedHarness alone.
   const smartRoutingHarnessSelected = pickedHarness === AUTO_NATIVE_HARNESS_ID;
+  const agentBadgePreferences = useAgentBadgePreferences();
+  const triggerIconShowsSdkMark =
+    !smartRoutingHarnessSelected &&
+    Boolean(selectedAgent && sdkProductVendor(selectedAgent)) &&
+    !agentBadgeFor(agentBadgePreferences, effectiveAgentId ?? selectedAgent?.id);
   const brainRoutable = SMART_ROUTING_ARMS.every(
     (harness) =>
       smartRoutingSourceFor({
@@ -10525,7 +10531,7 @@ function NewChatLandingContent({
                         {smartRoutingHarnessSelected ? (
                           <WandSparklesIcon aria-hidden="true" />
                         ) : (
-                          <ComposerAgentIcon agent={selectedAgent} />
+                          <ComposerAgentIcon agent={selectedAgent} showSdkMark={false} />
                         )}
                       </SessionControlPortal>
                     )}
@@ -10616,7 +10622,13 @@ function NewChatLandingContent({
                               <span
                                 className={cn(
                                   "flex shrink-0 items-center justify-center",
-                                  isMobileViewport ? "size-5" : "size-4",
+                                  triggerIconShowsSdkMark
+                                    ? isMobileViewport
+                                      ? "h-5 min-w-5"
+                                      : "h-4 min-w-4"
+                                    : isMobileViewport
+                                      ? "size-5"
+                                      : "size-4",
                                 )}
                                 data-testid="new-chat-landing-agent-icon"
                               >
@@ -10624,7 +10636,10 @@ function NewChatLandingContent({
                                   <WandSparklesIcon className="size-4" aria-hidden="true" />
                                 ) : (
                                   <ComposerAgentIcon
-                                    agent={selectedAgent}
+                                    agent={{
+                                      ...selectedAgent,
+                                      id: effectiveAgentId ?? selectedAgent.id,
+                                    }}
                                     className={isMobileViewport ? "size-5" : undefined}
                                   />
                                 )}

@@ -219,7 +219,7 @@ export function CommandPalette({
       className="items-start pl-6"
     >
       <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-        <span className="truncate text-left">
+        <span className="min-w-0 text-left wrap-anywhere whitespace-normal">
           <HighlightedText text={s.label} query={sessionsOnly ? query : debouncedQuery} />
         </span>
         <PaletteSessionContext project={s.project} parent={s.parent} />
@@ -413,7 +413,9 @@ export function CommandPalette({
                   return (
                     <CommandItem key={a.id} value={`action:${a.id}`} onSelect={() => runAction(a)}>
                       <Icon />
-                      <span className="flex-1 truncate text-left">{a.label}</span>
+                      <span className="min-w-0 flex-1 text-left wrap-anywhere whitespace-normal">
+                        {a.label}
+                      </span>
                       {a.shortcut && <CompactShortcutKeys keys={a.shortcut} />}
                     </CommandItem>
                   );

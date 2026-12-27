@@ -500,3 +500,87 @@ it("does not let a delayed connector hover land after a refresh replaced its rel
   expect(view.container.querySelector(".rt-edge-hover")).toBeNull();
   vi.useRealTimers();
 });
+
+function withPhoneMapWidth<T>(run: () => T): T {
+  const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  const spy = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    if (this.classList.contains("rt-map")) return 336;
+    return original?.get ? original.get.call(this) : 0;
+  });
+  try {
+    return run();
+  } finally {
+    spy.mockRestore();
+  }
+}
+
+const jsdomLabelHalf = (text: string, size: number, pad: number) =>
+  Math.ceil([...text].reduce((n, ch) => n + size * (ch.charCodeAt(0) > 127 ? 1 : 0.56), 0) / 2) +
+  pad;
+
+it("omits right-edge clipped Tomorrow tick at midday on a 390px phone axis", () => {
+  const midday = new Date(2026, 11, 27, 12, 56, 0).getTime();
+  vi.spyOn(Date, "now").mockReturnValue(midday);
+  withPhoneMapWidth(() => {
+    const view = render(board(tasks, "/", { mode: "time", now: midday }));
+    const axis = view.container.querySelector(".rt-axis")!;
+    const labels = Array.from(axis.querySelectorAll("span:not(.rt-now-chip)")).map((el) =>
+      el.textContent?.trim(),
+    );
+    expect(labels).toContain("Today");
+    expect(labels).not.toContain("Tomorrow");
+    const nowChip = axis.querySelector<HTMLElement>(".rt-now-chip")!;
+    const nowText = nowChip.textContent?.trim() ?? "";
+    const nowLeft = Number.parseFloat(nowChip.style.left);
+    const nowHalf = jsdomLabelHalf(nowText, 12, 9);
+    expect(nowLeft - nowHalf).toBeGreaterThanOrEqual(0);
+    expect(nowLeft + nowHalf).toBeLessThanOrEqual(336);
+  });
+});
+
+it("keeps early-morning phone axis ticks inside bounds and clear of the now chip", () => {
+  const early = new Date(2026, 11, 27, 0, 30, 0).getTime();
+  vi.spyOn(Date, "now").mockReturnValue(early);
+  withPhoneMapWidth(() => {
+    const view = render(board(tasks, "/", { mode: "time", now: early }));
+    const axis = view.container.querySelector(".rt-axis")!;
+    const nowChip = axis.querySelector<HTMLElement>(".rt-now-chip")!;
+    const nowLeft = Number.parseFloat(nowChip.style.left);
+    const nowHalf = jsdomLabelHalf(nowChip.textContent?.trim() ?? "", 12, 9);
+    for (const tick of axis.querySelectorAll<HTMLElement>("span:not(.rt-now-chip)")) {
+      const pos = Number.parseFloat(tick.style.left);
+      const half = jsdomLabelHalf(tick.textContent?.trim() ?? "", 12, 6);
+      expect(pos - half).toBeGreaterThanOrEqual(0);
+      expect(pos + half).toBeLessThanOrEqual(336);
+      expect(Math.abs(pos - nowLeft)).toBeGreaterThanOrEqual(nowHalf + half + 4);
+    }
+  });
+});
+
+it("keeps phone axis ticks clear of the back-to-now button when panned past now", () => {
+  const midday = new Date(2026, 11, 27, 12, 56, 0).getTime();
+  vi.spyOn(Date, "now").mockReturnValue(midday);
+  const olderTask = card("old", "busy", {
+    updated: new Date(midday - 5 * DAY).toISOString(),
+  });
+  withPhoneMapWidth(() => {
+    const view = render(board([...tasks, olderTask], "/", { mode: "time", now: midday }));
+    const map = view.container.querySelector<HTMLElement>(".rt-map")!;
+    for (let step = 0; step < 12; step++) {
+      if (view.container.querySelector(".rt-back-now")) break;
+      fireEvent.keyDown(map, { key: "ArrowLeft" });
+    }
+    const backNow = view.container.querySelector<HTMLElement>(".rt-back-now");
+    expect(backNow).toBeTruthy();
+    const reserve = Math.ceil(jsdomLabelHalf(backNow!.textContent?.trim() ?? "", 13, 0) * 2) + 34;
+    const axis = view.container.querySelector(".rt-axis")!;
+    for (const tick of axis.querySelectorAll<HTMLElement>("span")) {
+      const pos = Number.parseFloat(tick.style.left);
+      const half = jsdomLabelHalf(tick.textContent?.trim() ?? "", 12, 6);
+      expect(pos - half).toBeGreaterThanOrEqual(0);
+      expect(pos + half).toBeLessThanOrEqual(336 - reserve);
+    }
+  });
+});

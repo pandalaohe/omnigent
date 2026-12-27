@@ -174,7 +174,16 @@ export function ApprovalTimeoutSettings() {
         <SettingRow
           label="Expiry window"
           hint="How long pending approval cards and async grants remain valid (30 min – 24 h)."
-          note="Default 60 min · Allowed 30–1440 min."
+          note={
+            <>
+              <span className="block">
+                {preferences.asyncApprovals
+                  ? interfaceText("approvalTimeoutNoteAsyncOn")
+                  : interfaceText("approvalTimeoutNoteAsyncOff")}
+              </span>
+              <span className="block">{interfaceText("approvalTimeoutNoteRange")}</span>
+            </>
+          }
         >
           <Input
             id="approval-timeout-minutes"

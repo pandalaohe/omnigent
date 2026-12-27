@@ -1,7 +1,7 @@
 // One row in the Tasks list, rendered as a CARD (border + subtle background +
 // rounded corners + internal padding; the list stacks these with a gap). Layout:
 // bold task title on line 1 (+ a small "Paused" pill when paused), a single
-// muted subline on line 2 with the human-readable schedule summary ("Weekdays
+// muted subline below it with the human-readable schedule summary ("Weekdays
 // at 8:00 AM") followed by the next-run time ("· Next run in 3 hours") when
 // armed.
 //
@@ -127,7 +127,9 @@ export function ScheduledTaskRow({
   const body = (
     <>
       <span className="flex min-w-0 items-center gap-2">
-        <span className="truncate text-ui font-semibold">{task.name}</span>
+        <span className="min-w-0 text-ui font-semibold wrap-anywhere whitespace-normal">
+          {task.name}
+        </span>
         {failed && (
           <span
             id={failureLabelId}

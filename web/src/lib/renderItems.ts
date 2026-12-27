@@ -504,7 +504,7 @@ export function buildBubbles(
   // chip and the turn chip that repeats it verbatim are one verdict however far
   // apart they landed, and whether the pair is still visible decides whether the
   // cached prefix may be reused at all.
-  const superseded = supersededRoutingChips(blocks);
+  const superseded = supersededBlocks(blocks);
   if (cache === undefined) {
     return markContinuedTurns(
       walkBubbles(
@@ -1046,6 +1046,11 @@ function walkBubbles(
   while (i < blocks.length) {
     const b = blocks[i]!;
 
+    if (superseded.has(i)) {
+      i += 1;
+      continue;
+    }
+
     // Lifecycle markers don't render — they exist for the streaming
     // reducer and the eager URL update, not the renderer.
     if (isNonRenderingBlock(b)) {
@@ -1190,12 +1195,6 @@ function walkBubbles(
     }
 
     if (b.type === "routing_decision") {
-      // The create-time pick the first turn immediately repeats — the turn
-      // chip stands for both, so this one renders nothing.
-      if (superseded.has(i)) {
-        i += 1;
-        continue;
-      }
       // Emitted below the user message that follows it, once that bubble exists.
       if (deferred.indexes.has(i)) {
         bubbleCountAtChip.set(i, bubbles.length);
@@ -1527,16 +1526,42 @@ function pairableMessageAfter(
 }
 
 /**
- * Every routing chip that renders nothing because a later one stands for it.
+ * Rows that render nothing because another block represents them.
  *
- * Two independent repeats, both resolved over the whole transcript: a
- * create-time pick the first turn repeats, and an in-harness spawn gate whose
- * resulting child session repeats it.
- *
- * :returns: block indexes of the chips that render nothing.
+ * Resolve detached questions alongside the existing routing chip pass so
+ * a change to either copy also invalidates a cached bubble in the prefix.
  */
-function supersededRoutingChips(blocks: AnyBlock[]): Set<number> {
-  const superseded = supersededCreateRoutingChips(blocks);
+function supersededBlocks(blocks: AnyBlock[]): Set<number> {
+  const superseded = new Set<number>();
+  const history = new Map<string, number>();
+  const live = new Map<string, number>();
+  for (let j = 0; j < blocks.length; j += 1) {
+    const block = blocks[j]!;
+    if (block.type === "elicitation" && block.phase === "async_question") {
+      const receipt = block.response?.["_meta"]?.detachedReceiptId;
+      if (block.ctx.itemId && typeof receipt === "string") history.set(receipt, j);
+      else live.set(block.elicitationId, j);
+    }
+    if (
+      block.type === "routing_decision" &&
+      block.routing?.scope === "session" &&
+      repeatsCreateRoutingChip(blocks, j, block)
+    )
+      superseded.add(j);
+  }
+  // A live card always wins, especially when the server still lists it
+  // as pending. Only a neutral reconnect placeholder can yield to history.
+  for (const [id, historicalIndex] of history) {
+    const liveIndex = live.get(id);
+    if (liveIndex === undefined) continue;
+    const current = blocks[liveIndex]!;
+    const placeholder =
+      current.type === "elicitation" &&
+      current.status === "responded" &&
+      current.response?.action === "auto_resolved" &&
+      !current.response.reason;
+    superseded.add(placeholder ? liveIndex : historicalIndex);
+  }
   for (const index of supersededSpawnGateRoutingChips(blocks)) superseded.add(index);
   return superseded;
 }
@@ -1621,16 +1646,13 @@ function bareModelId(model: string): string {
  *
  * :returns: block indexes of the chips that render nothing.
  */
-function supersededCreateRoutingChips(blocks: AnyBlock[]): Set<number> {
-  const superseded = new Set<number>();
-  for (let j = 0; j < blocks.length; j += 1) {
-    const chip = blocks[j]!;
-    if (chip.type !== "routing_decision" || chip.routing?.scope !== "session") continue;
-    const later = nextRoutingDecision(blocks, j);
-    if (later === null || later.routing?.scope !== "turn") continue;
-    if (sameRoutingVerdict(chip, later)) superseded.add(j);
-  }
-  return superseded;
+function repeatsCreateRoutingChip(
+  blocks: AnyBlock[],
+  index: number,
+  chip: RoutingDecisionBlock,
+): boolean {
+  const later = nextRoutingDecision(blocks, index);
+  return later?.routing?.scope === "turn" && sameRoutingVerdict(chip, later);
 }
 
 /**

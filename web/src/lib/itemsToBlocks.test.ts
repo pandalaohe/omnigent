@@ -3,7 +3,11 @@
 // resulting `AnyBlock[]`.
 
 import { describe, expect, it } from "vitest";
-import { castAskUserQuestionPayload, exitPlanModePlan } from "./askUserQuestion";
+import {
+  castAskUserQuestionPayload,
+  exitPlanModePlan,
+  userInputElicitationKey,
+} from "./askUserQuestion";
 import type {
   CompactionBlock,
   ElicitationBlock,
@@ -786,6 +790,101 @@ describe("itemsToBlocks — tool calls", () => {
     const blocks = itemsToBlocks(items);
     const group = blocks.find((b): b is ToolGroup => b.type === "tool_group");
     expect(group?.executions[0]!.arguments).toEqual({});
+  });
+});
+
+describe("detached question history", () => {
+  const question = "When?";
+  const post = (id: string, ref: string) => [
+    functionCall("ask", id, "ask_user_async", {
+      context: id,
+      questions: [{ question, options: [{ label: "Now" }, { label: "Later" }] }],
+    }),
+    functionCallOutput(
+      "ask",
+      id,
+      `Question card #q${ref} posted; the answer will arrive later as a new user message. Continue your work.`,
+    ),
+  ];
+  const receipt = (id: string, answer: string, action = "accept") => ({
+    ...userMessage(
+      "reply",
+      `[System: Question answered]\n${JSON.stringify({
+        elicitation_id: `elicit_${id.padEnd(32, "0")}`,
+        action,
+        answers: [{ question, answer }],
+      })}`,
+      id,
+    ),
+    user_authored: true,
+  });
+  const cards = (items: ConversationItem[]) =>
+    itemsToBlocks(items).filter((block): block is ElicitationBlock => block.type === "elicitation");
+
+  it("pairs identical prompts answered out of order and keeps distinct reconnect identities", () => {
+    const result = cards([
+      ...post("first", "aaaaaa"),
+      ...post("second", "bbbbbb"),
+      receipt("bbbbbb22", "Now"),
+      receipt("aaaaaa11", "Tomorrow\nAfter lunch"),
+    ]);
+    expect(result).toMatchObject([
+      {
+        ctx: { itemId: "fc_first:answer" },
+        askUserQuestion: { context: "first" },
+        response: { content: { 0: "Tomorrow\nAfter lunch" } },
+      },
+      {
+        ctx: { itemId: "fc_second:answer" },
+        askUserQuestion: { context: "second" },
+        response: { content: { 0: "Now" } },
+      },
+    ]);
+    expect(userInputElicitationKey(result[0]!)).not.toBe(userInputElicitationKey(result[1]!));
+  });
+
+  it("keeps ordered repeated answers unless one shared key could have supplied them all", () => {
+    const [, output] = post("ask", "abcdef");
+    const replay = (...values: string[]) => {
+      const call = functionCall("ask", "ask", "ask_user_async", {
+        questions: values.map(() => ({ question })),
+      });
+      const ordered = userMessage(
+        "reply",
+        `[System: Question answered]\n${JSON.stringify({
+          elicitation_id: "elicit_abcdef11000000000000000000000000",
+          action: "accept",
+          answers: values.map((answer) => ({ question, answer })),
+        })}`,
+      );
+      return cards([call, output!, { ...ordered, user_authored: true }])[0]?.response?.content;
+    };
+    expect(replay("One", "Two")).toEqual({ 0: "One", 1: "Two" });
+    expect(replay("One", "Two", "One")).toEqual({ 0: "One", 1: "Two", 2: "One" });
+    expect(replay("One", "One")).toEqual({});
+    const call = functionCall("ask", "ask", "ask_user_async", {
+      questions: [{ question }, { question }],
+    });
+    expect(cards([call, output!, receipt("abcdef11", "One")])).toEqual([]);
+  });
+
+  it("never promotes a default, failed or hidden answer, ambiguous ID, or unrelated receipt", () => {
+    const items = post("ask", "abcdef");
+    const answer = receipt("abcdef11", "Later");
+    for (const extra of [
+      [],
+      [receipt("12345678", "Now")],
+      [receipt("abcdef11", "Later", "decline")],
+      [{ ...answer, status: "failed" }],
+      [{ ...answer, is_meta: true }],
+      [{ ...answer, created_by: "user" }],
+      [{ ...answer, web_stable_id: "web-send" }],
+      [{ ...answer, user_authored: false }],
+      [answer, receipt("abcdef22", "Now")],
+      [...post("another", "abcdef"), answer],
+    ])
+      expect(cards([...items, ...extra])).toEqual([]);
+    expect(itemsToBlocks([answer])).toMatchObject([{ type: "user_message" }]);
   });
 });
 

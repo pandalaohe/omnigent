@@ -316,6 +316,7 @@ export function VoiceInputSettings() {
           name="Speech source"
           value={draft.speech_source}
           disabled={disabled}
+          rowClassName={`${rowClass} max-sm:grid-cols-1`}
           options={[
             { value: "server", label: "Built-in · server first" },
             { value: "browser", label: "Built-in · browser first" },
@@ -513,6 +514,7 @@ export function VoiceInputSettings() {
               label="Cleanup provider"
               value={draft.cleanup_connection}
               disabled={disabled || oneStep}
+              rowClassName={`${rowClass} max-sm:grid-cols-1`}
               options={[
                 { value: "server-llm", label: "Server LLM (configuration file)" },
                 ...connections

@@ -26,6 +26,7 @@ function child(overrides: Partial<ChildSessionInfo>): ChildSessionInfo {
     last_message_preview: overrides.last_message_preview ?? null,
     pending_elicitations_count: overrides.pending_elicitations_count ?? 0,
     routed_model: overrides.routed_model ?? null,
+    display_activity: overrides.display_activity,
   };
 }
 
@@ -67,7 +68,11 @@ describe("SubagentTaskIndicator", () => {
 
   it("counts direct children needing attention while excluding settled rows", () => {
     setChildren([
-      child({ id: "working", busy: true }),
+      child({
+        id: "working",
+        busy: true,
+        display_activity: { state: "working", observed_at_ms: 1 },
+      }),
       child({ id: "parked", busy: true, pending_elicitations_count: 1 }),
       child({
         id: "disconnected",
@@ -102,7 +107,13 @@ describe("SubagentTaskIndicator", () => {
 
   it("shows state labels and honest navigation targets in the popover", () => {
     setChildren([
-      child({ id: "working", busy: true, task_summary: "Investigate auth", tool: "researcher" }),
+      child({
+        id: "working",
+        busy: true,
+        display_activity: { state: "working", observed_at_ms: 1 },
+        task_summary: "Investigate auth",
+        tool: "researcher",
+      }),
       child({ id: "parked", pending_elicitations_count: 1, session_name: "docs" }),
       child({
         id: "failed",
@@ -174,7 +185,14 @@ describe("SubagentTaskIndicator", () => {
     }
 
     function renderWithOpener(opener: (id: string) => boolean) {
-      setChildren([child({ id: "working", busy: true, task_summary: "Investigate auth" })]);
+      setChildren([
+        child({
+          id: "working",
+          busy: true,
+          display_activity: { state: "working", observed_at_ms: 1 },
+          task_summary: "Investigate auth",
+        }),
+      ]);
       render(
         <MemoryRouter initialEntries={["/c/conv-1"]}>
           <SubagentPanelOpenerContext.Provider value={opener}>

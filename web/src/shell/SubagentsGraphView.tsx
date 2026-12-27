@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { NodeTypes, NodeProps, Node } from "@xyflow/react";
 import { ReactFlow, Background, Position, Handle, useReactFlow } from "@xyflow/react";
 import { useLocation, useNavigate } from "@/lib/routing";
-import { RunningDot } from "@/components/RunningDot";
 import { Badge } from "@/components/ui/badge";
 import { ZoomInIcon, ZoomOutIcon, RotateCcwIcon } from "lucide-react";
 import { MAX_TREE_DEPTH, useChildSessions, type ChildSessionInfo } from "@/hooks/useChildSessions";
@@ -19,6 +18,7 @@ import {
 } from "./subagentGraphLayout";
 import { AgentCostTag } from "./AgentCostTag";
 import { activityDotClassName, sessionStatus } from "./subagentStatus";
+import { ChildStatusIcon, childStatusTone } from "./ChildStatus";
 import { useOpenSubagentInPanel } from "./subagentPanelOpener";
 
 import "@xyflow/react/dist/style.css";
@@ -28,18 +28,27 @@ import "@xyflow/react/dist/style.css";
 // graph dot always matches the list dot (the source of truth).
 const ACTIVITY_TINT: Record<AgentActivity, { border: string; bg: string }> = {
   working: { border: "border-brand-accent", bg: "bg-brand-accent/5" },
+  "test-queued": { border: "border-muted-foreground/40", bg: "bg-muted/20" },
+  testing: { border: "border-brand-accent", bg: "bg-brand-accent/5" },
+  parent: { border: "border-muted-foreground/30", bg: "bg-card" },
+  peer: { border: "border-muted-foreground/30", bg: "bg-card" },
   awaiting: { border: "border-warning", bg: "bg-warning/5" },
+  idle: { border: "border-muted-foreground/30", bg: "bg-card" },
   failed: { border: "border-destructive", bg: "bg-destructive/5" },
+  done: { border: "border-muted-foreground/30", bg: "bg-card" },
   launching: { border: "border-muted-foreground/40", bg: "bg-muted/30" },
   disconnected: { border: "border-muted-foreground/30", bg: "bg-card" },
   unverified: { border: "border-muted-foreground/30", bg: "bg-muted/20" },
-  done: { border: "border-muted-foreground/30", bg: "bg-card" },
-  idle: { border: "border-muted-foreground/30", bg: "bg-card" },
-  other: { border: "border-muted-foreground/30", bg: "bg-card" },
+  cancelled: { border: "border-muted-foreground/30", bg: "bg-card" },
+  waiting: { border: "border-muted-foreground/30", bg: "bg-card" },
+  pending: { border: "border-muted-foreground/30", bg: "bg-card" },
+  queued: { border: "border-muted-foreground/40", bg: "bg-muted/20" },
 };
 
 function NodeStatusDot({ activity }: { activity: AgentActivity }) {
-  if (activity === "working") return <RunningDot />;
+  if (activity === "working") {
+    return <ChildStatusIcon activity="working" className={childStatusTone("working")} />;
+  }
   if (activity === "awaiting") {
     return (
       <Badge className="border-transparent bg-warning/15 text-warning text-[9px] px-1 py-0">

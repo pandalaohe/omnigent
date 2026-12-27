@@ -16803,3 +16803,131 @@ describe("New Chat composer engine", () => {
     expect(codeMirrorComposerLoad().status).toBe("idle");
   });
 });
+
+describe("NewChatLandingScreen — trigger icon slot bounds", () => {
+  let restoreViewport: (() => void) | null = null;
+
+  function mockTriggerSlotFixtures(): void {
+    mockHosts([
+      {
+        ...host("online"),
+        configured_harnesses: {
+          "claude-native": true,
+          "codex-native": true,
+          "claude-sdk": true,
+          codex: true,
+        },
+      } as Host,
+    ]);
+    mockAgents([
+      testAgent("a_native_claude", "claude-native-ui", {
+        display_name: "Claude Code",
+        harness: "claude-native",
+      }),
+      testAgent("a_native_codex", "codex-native-ui", {
+        display_name: "Codex",
+        harness: "codex-native",
+      }),
+      testAgent("a_codex_sdk", "codex-sdk", {
+        display_name: "Codex SDK",
+        harness: "codex",
+      }),
+      testAgent("a_claude_sdk", "claude-sdk", {
+        display_name: "Claude SDK",
+        harness: "claude-sdk",
+      }),
+    ]);
+  }
+
+  beforeEach(() => {
+    setupLandingMocks();
+    mockTriggerSlotFixtures();
+  });
+
+  afterEach(() => {
+    restoreViewport?.();
+    restoreViewport = null;
+    cleanup();
+    localStorage.clear();
+  });
+
+  it.each([false, true])(
+    "sizes trigger icon slot for native, SDK, badge, and Smart Routing (mobile=%s)",
+    (mobile) => {
+      if (mobile) restoreViewport = forceMobileViewport();
+      const square = mobile ? "size-5" : "size-4";
+      const flexH = mobile ? "h-5" : "h-4";
+      const flexMinW = mobile ? "min-w-5" : "min-w-4";
+
+      // Native non-SDK trigger stays square.
+      localStorage.setItem(LAST_AGENT_KEY, "a_native_claude");
+      const nativeView = renderLanding({ smart_routing_enabled: true });
+      const nativeSlot = screen.getByTestId("new-chat-landing-agent-icon");
+      expect(nativeSlot).toHaveClass(square);
+      expect(nativeSlot).not.toHaveClass(flexH, flexMinW);
+      expect(within(nativeSlot).queryByTestId("sdk-mark")).toBeNull();
+      nativeView.unmount();
+      resetLandingDraft();
+
+      // Unbadged SDK trigger expands to hold SdkMark + vendor glyph; badge restores square.
+      localStorage.setItem(LAST_AGENT_KEY, "a_codex_sdk");
+      const sdkView = renderLanding({ smart_routing_enabled: true });
+      const sdkSlot = screen.getByTestId("new-chat-landing-agent-icon");
+      expect(sdkSlot).toHaveClass(flexH, flexMinW);
+      expect(sdkSlot).not.toHaveClass(square);
+      expect(within(sdkSlot).getByTestId("sdk-mark")).toBeInTheDocument();
+      expect(sdkSlot.querySelector('img[data-harness-icon="codex"]')).not.toBeNull();
+
+      act(() =>
+        writeAgentBadgePreferences({
+          version: 1,
+          enabled: true,
+          entries: {
+            a_codex_sdk: { label: "XS", borderColor: "#f59e0b", textColor: "theme" },
+          },
+        }),
+      );
+      // AgentHarnessPicker wraps the icon slot in a badge flex container, so re-query the slot.
+      const badgedSlot = screen.getByTestId("new-chat-landing-agent-icon");
+      expect(within(badgedSlot).queryByTestId("sdk-mark")).toBeNull();
+      expect(badgedSlot).toHaveClass(square);
+      expect(badgedSlot).not.toHaveClass(flexH, flexMinW);
+      expect(badgedSlot.querySelector('img[data-harness-icon="codex"]')).not.toBeNull();
+      expect(badgedSlot.parentElement).toHaveClass("flex", "items-center", "gap-1");
+      expect(within(badgedSlot.parentElement!).getByText("XS")).toBeInTheDocument();
+
+      act(() =>
+        writeAgentBadgePreferences({
+          version: 1,
+          enabled: false,
+          entries: {},
+        }),
+      );
+      const unbadgedSlot = screen.getByTestId("new-chat-landing-agent-icon");
+      expect(within(unbadgedSlot).getByTestId("sdk-mark")).toBeInTheDocument();
+      expect(unbadgedSlot).toHaveClass(flexH, flexMinW);
+      expect(unbadgedSlot).not.toHaveClass(square);
+
+      // Selecting Smart Routing renders a single SVG icon and keeps the slot square.
+      fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+      fireEvent.click(screen.getByTestId("new-chat-landing-harness-smart-routing"));
+      const routedSlot = screen.getByTestId("new-chat-landing-agent-icon");
+      expect(within(routedSlot).queryByTestId("sdk-mark")).toBeNull();
+      expect(routedSlot.querySelector("svg")).not.toBeNull();
+      expect(routedSlot).toHaveClass(square);
+      expect(routedSlot).not.toHaveClass(flexH, flexMinW);
+      sdkView.unmount();
+      resetLandingDraft();
+
+      // Persisted auto-native on an SDK agent id exercises the !smartRoutingHarnessSelected guard.
+      localStorage.setItem(LAST_AGENT_KEY, "a_codex_sdk");
+      localStorage.setItem(LAST_HARNESS_KEY, JSON.stringify({ a_codex_sdk: "auto-native" }));
+      renderLanding({ smart_routing_enabled: true });
+      const persistedSlot = screen.getByTestId("new-chat-landing-agent-icon");
+      expect(within(persistedSlot).queryByTestId("sdk-mark")).toBeNull();
+      expect(persistedSlot.querySelector("svg")).not.toBeNull();
+      expect(persistedSlot).toHaveClass(square);
+      expect(persistedSlot).not.toHaveClass(flexH, flexMinW);
+    },
+  );
+});

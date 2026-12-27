@@ -1301,6 +1301,105 @@ async def test_events_codex_native_approval_mode_change_types_only_when_idle(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_codex_input_during_full_access_confirmation_waits_for_the_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, disconnect: bool
+) -> None:
+    """A turn starting inside the popup can combine the old sandbox with never."""
+    import threading
+
+    from omnigent.runner import app as runner_app
+    from tests.runner.helpers import make_test_terminal_instance
+
+    sid = "codex-permission-order"
+    terminals = TerminalRegistry()
+    terminals._by_conversation[sid] = {
+        ("codex", "main"): make_test_terminal_instance("codex", "main", tmp_path)
+    }
+    app, pm = await _build_app_for_spec(_harness_spec("codex-native"), terminal_registry=terminals)
+    loop = asyncio.get_running_loop()
+    confirming = asyncio.Event()
+    release = threading.Event()
+    keys: list[str] = []
+    order: list[str] = []
+
+    def send(_socket: str, *args: str) -> None:
+        keys.append(args[-1])
+
+    def capture(*args: object, **kwargs: object) -> str:
+        if "1" in keys:
+            loop.call_soon_threadsafe(confirming.set)
+            assert release.wait(5)
+            order.append("confirmed")
+            return "• Permissions updated to Full Access"
+        if "/permissions" in keys:
+            return "1. Ask for approval\n2. Full Access"
+        return "› \x1b[2mAsk Codex to do anything\x1b[0m\n\n  ? for shortcuts"
+
+    resolve = runner_app._resolve_forwarded_message_content
+
+    async def record_input(*args: Any, **kwargs: Any) -> Any:
+        order.append("input")
+        return await resolve(*args, **kwargs)
+
+    monkeypatch.setattr(runner_app, "_resolve_forwarded_message_content", record_input)
+    monkeypatch.setattr(claude_native_bridge, "_run_tmux", send)
+    monkeypatch.setattr(claude_native_bridge, "_capture_pane", capture)
+    monkeypatch.setattr(native_controls, "_CODEX_POPUP_RENDER_S", 0)
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "bridge")
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={"session_id": sid, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert created.status_code == 201, created.text
+        registry = app.state.session_resource_registry
+        note_started = registry.note_session_turn_started
+
+        def arriving(session_id: str) -> None:
+            note_started(session_id)
+            loop.call_soon(release.set)
+
+        monkeypatch.setattr(registry, "note_session_turn_started", arriving)
+        url = f"/v1/sessions/{sid}/events"
+        switch = asyncio.create_task(
+            client.post(
+                url, json={"type": "codex_approval_mode_change", "approval_mode": "full-access"}
+            )
+        )
+        try:
+            await asyncio.wait_for(confirming.wait(), timeout=5)
+            if disconnect:
+                # Request cancellation, then tunnel teardown during confirmation.
+                switch.cancel()
+                await asyncio.sleep(0)
+                switch.cancel()
+                await asyncio.sleep(0)
+            message = await client.post(
+                url,
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "check inbox"}],
+                },
+            )
+        finally:
+            release.set()
+            if disconnect:
+                with pytest.raises(asyncio.CancelledError):
+                    await switch
+            else:
+                changed = await switch
+                assert changed.status_code == 200, changed.text
+        assert message.status_code == 202, message.text
+        turn = app.state.active_turns.get(sid)
+        if turn is not None:
+            await asyncio.wait_for(asyncio.shield(turn), timeout=5)
+    assert order == ["confirmed", "input"]
+    assert sum("check inbox" in json.dumps(body) for body in pm._client.posted_bodies) == 1
+
+
+@pytest.mark.asyncio
 async def test_events_compact_on_cursor_native_pastes_summarize_and_raises_spinner(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

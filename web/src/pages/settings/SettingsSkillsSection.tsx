@@ -2,6 +2,7 @@ import { skipToken, useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
+import { OverflowTooltip } from "@/components/ui/overflow-tooltip";
 import { useHosts } from "@/hooks/useHosts";
 import { authenticatedFetch } from "@/lib/identity";
 import { NATIVE_CODING_AGENTS } from "@/lib/nativeCodingAgents";
@@ -32,7 +33,7 @@ interface SkillInventory {
 }
 
 const SELECT_CLASS =
-  "h-11 w-full min-w-0 rounded-md border border-input bg-background px-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+  "h-11 w-full min-w-0 rounded-md border border-input bg-background ps-2 pe-7 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
 const STATUS_LABELS: Record<SkillInventoryItem["status"], string> = {
   ready: "Ready",
@@ -118,65 +119,89 @@ export function SettingsSkillsSection() {
     status = "No skills match the selected filters.";
   }
 
+  const hostLabel = host
+    ? `${host.name || host.host_id}${host.status === "offline" ? " (offline)" : ""}`
+    : "";
+  const projectLabel = projects.find((project) => project.id === projectId)?.name ?? "All projects";
+  const agentLabel = reader ? readerLabel(reader) : "All agents";
+
   return (
     <SettingsItem entry={SKILL_INVENTORY_ENTRY} className="min-w-0 space-y-4">
       <p className="text-sm text-muted-foreground">{SKILL_INVENTORY_ENTRY.description}</p>
       {host && (
-        <div className="grid grid-cols-2 gap-3 @lg/settings:grid-cols-3">
-          <label className="col-span-2 flex min-w-0 flex-col gap-1.5 text-sm font-medium @lg/settings:col-span-1">
+        <div className="grid grid-cols-1 gap-3 @sm/settings:grid-cols-2 @lg/settings:grid-cols-3">
+          <label className="flex min-w-0 flex-col gap-1.5 text-sm font-medium @sm/settings:col-span-2 @lg/settings:col-span-1">
             {SKILL_INVENTORY_ENTRY.parts.host}
-            <select
-              {...settingsControlProps(SKILL_INVENTORY_ENTRY, "host")}
-              className={SELECT_CLASS}
-              value={host.host_id}
-              onChange={(event) => {
-                setSelectedHostId(event.target.value);
-                setSelectedProjectId("");
-                setSelectedReader("");
-              }}
-            >
-              {ownedHosts.map((candidate) => (
-                <option key={candidate.host_id} value={candidate.host_id}>
-                  {candidate.name || candidate.host_id}
-                  {candidate.status === "offline" ? " (offline)" : ""}
-                </option>
-              ))}
-            </select>
+            <OverflowTooltip text={hostLabel}>
+              <span className="flex min-w-0">
+                {/* Keep the native picker click from closing the touch tooltip. */}
+                <select
+                  {...settingsControlProps(SKILL_INVENTORY_ENTRY, "host")}
+                  className={SELECT_CLASS}
+                  value={host.host_id}
+                  onClick={(event) => event.stopPropagation()}
+                  onChange={(event) => {
+                    setSelectedHostId(event.target.value);
+                    setSelectedProjectId("");
+                    setSelectedReader("");
+                  }}
+                >
+                  {ownedHosts.map((candidate) => (
+                    <option key={candidate.host_id} value={candidate.host_id}>
+                      {candidate.name || candidate.host_id}
+                      {candidate.status === "offline" ? " (offline)" : ""}
+                    </option>
+                  ))}
+                </select>
+              </span>
+            </OverflowTooltip>
           </label>
           {projects.length > 0 && (
             <label className="flex min-w-0 flex-col gap-1.5 text-sm font-medium">
               {SKILL_INVENTORY_ENTRY.parts.project}
-              <select
-                {...settingsControlProps(SKILL_INVENTORY_ENTRY, "project")}
-                className={SELECT_CLASS}
-                value={projectId}
-                onChange={(event) => setSelectedProjectId(event.target.value)}
-              >
-                <option value="">All projects</option>
-                {projects.map((project) => (
-                  <option key={project.id} value={project.id}>
-                    {project.name}
-                  </option>
-                ))}
-              </select>
+              <OverflowTooltip text={projectLabel}>
+                <span className="flex min-w-0">
+                  {/* Keep the native picker click from closing the touch tooltip. */}
+                  <select
+                    {...settingsControlProps(SKILL_INVENTORY_ENTRY, "project")}
+                    className={SELECT_CLASS}
+                    value={projectId}
+                    onClick={(event) => event.stopPropagation()}
+                    onChange={(event) => setSelectedProjectId(event.target.value)}
+                  >
+                    <option value="">All projects</option>
+                    {projects.map((project) => (
+                      <option key={project.id} value={project.id}>
+                        {project.name}
+                      </option>
+                    ))}
+                  </select>
+                </span>
+              </OverflowTooltip>
             </label>
           )}
           {readers.length > 0 && (
             <label className="flex min-w-0 flex-col gap-1.5 text-sm font-medium">
               {SKILL_INVENTORY_ENTRY.parts.agent}
-              <select
-                {...settingsControlProps(SKILL_INVENTORY_ENTRY, "agent")}
-                className={SELECT_CLASS}
-                value={reader}
-                onChange={(event) => setSelectedReader(event.target.value)}
-              >
-                <option value="">All agents</option>
-                {readers.map((candidate) => (
-                  <option key={candidate} value={candidate}>
-                    {readerLabel(candidate)}
-                  </option>
-                ))}
-              </select>
+              <OverflowTooltip text={agentLabel}>
+                <span className="flex min-w-0">
+                  {/* Keep the native picker click from closing the touch tooltip. */}
+                  <select
+                    {...settingsControlProps(SKILL_INVENTORY_ENTRY, "agent")}
+                    className={SELECT_CLASS}
+                    value={reader}
+                    onClick={(event) => event.stopPropagation()}
+                    onChange={(event) => setSelectedReader(event.target.value)}
+                  >
+                    <option value="">All agents</option>
+                    {readers.map((candidate) => (
+                      <option key={candidate} value={candidate}>
+                        {readerLabel(candidate)}
+                      </option>
+                    ))}
+                  </select>
+                </span>
+              </OverflowTooltip>
             </label>
           )}
         </div>

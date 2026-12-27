@@ -4,7 +4,8 @@ import {
   useQueryClient,
   type QueryClient,
 } from "@tanstack/react-query";
-import { useCallback, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useSyncExternalStore } from "react";
+import { z } from "zod";
 import { authenticatedFetch } from "@/lib/identity";
 import { NATIVE_SUBAGENT_WRAPPER_LABELS, WRAPPER_LABEL_KEY } from "@/lib/nativeCodingAgents";
 import { setSessionParent } from "@/lib/sessionHost";
@@ -21,6 +22,39 @@ export const MAX_TREE_DEPTH = 3;
 export interface ChildSessionError {
   code: string;
   message: string;
+}
+
+/** Server-derived activity evidence rendered by the child-status badge. */
+const activitySchema = z.object({
+  state: z.enum([
+    "working",
+    "test-queued",
+    "testing",
+    "parent",
+    "peer",
+    "awaiting",
+    "idle",
+    "failed",
+    "done",
+    "launching",
+    "disconnected",
+    "unverified",
+    "cancelled",
+    "waiting",
+    "pending",
+    "queued",
+  ]),
+  observed_at_ms: z.number().int().nonnegative(),
+  test: z.enum(["queued", "running", "waiting"]).nullish(),
+  ahead: z.number().int().nonnegative().nullish(),
+  needs_response: z.boolean().optional(),
+  reply_wait: z.boolean().optional(),
+  target: z.string().nullish(),
+});
+export type ChildSessionDisplayActivity = z.infer<typeof activitySchema>;
+
+export function parseChildDisplayActivity(value: unknown): ChildSessionDisplayActivity | null {
+  return activitySchema.safeParse(value).data ?? null;
 }
 
 /**
@@ -112,6 +146,9 @@ export interface ChildSessionInfo {
    * row pill, ``null``/absent renders nothing.
    */
   warm_state?: "warm" | "cold" | null;
+  display_activity?: ChildSessionDisplayActivity | null;
+  /** Cache-local timestamp retained when a partial update invalidates evidence. */
+  activityClearedAt?: number;
 }
 
 /**
@@ -151,6 +188,7 @@ export interface ChildSessionWire {
   archived_at?: number | null;
   created_at?: number | null;
   warm_state?: string | null;
+  display_activity?: unknown;
   /** Set on rows of a ``descendants`` listing: the row's own parent. */
   parent_session_id?: string | null;
   /** Set on rows of a ``descendants`` listing: levels below the requested session. */
@@ -175,6 +213,34 @@ export async function isStaleCursorResponse(res: Response): Promise<boolean> {
 }
 
 class StaleChildSessionsCursor extends Error {}
+
+function displayActivityFromWire(row: ChildSessionWire) {
+  return row.display_activity === undefined
+    ? {}
+    : { display_activity: parseChildDisplayActivity(row.display_activity) };
+}
+
+// Store the observation bound with the row so it expires with the query cache.
+export function isOlderActivity(
+  row: ChildSessionInfo,
+  incoming: ChildSessionDisplayActivity,
+): boolean {
+  return (
+    incoming.observed_at_ms < (row.display_activity?.observed_at_ms ?? 0) ||
+    incoming.observed_at_ms <= (row.activityClearedAt ?? -1)
+  );
+}
+
+function markChildDisplayActivityUnverified(row: ChildSessionInfo): ChildSessionInfo {
+  if (!row.busy && !row.display_activity) return row;
+  return {
+    ...row,
+    display_activity: {
+      state: "unverified",
+      observed_at_ms: row.display_activity?.observed_at_ms ?? 0,
+    },
+  };
+}
 
 interface ChildSessionsPage {
   data: ChildSessionInfo[];
@@ -214,6 +280,7 @@ function mapChildSession(row: ChildSessionWire): ChildSessionInfo {
     archived_at: row.archived_at ?? null,
     created_at: row.created_at ?? null,
     warm_state: row.warm_state === "warm" || row.warm_state === "cold" ? row.warm_state : null,
+    ...displayActivityFromWire(row),
   };
 }
 
@@ -304,6 +371,7 @@ export function findCachedDescendant(
  * conversation id at runtime so the same code path serves both main
  * and child sessions.
  */
+
 export const MAIN_EXECUTION_LOG_KEY = "main";
 
 /**
@@ -342,6 +410,7 @@ export function childSessionInfoFromWire(row: ChildSessionWire): ChildSessionInf
     last_message_preview: row.last_message_preview ?? null,
     pending_elicitations_count: row.pending_elicitations_count ?? 0,
     routed_model: row.routed_model ?? null,
+    ...displayActivityFromWire(row),
   };
 }
 
@@ -452,25 +521,110 @@ export async function fetchChildSessions(sessionId: string): Promise<ChildSessio
  *     here so the dropdown updates when new sub-agents spawn;
  *     callers that just need a snapshot (the rail card) can omit it.
  */
+
 export function useChildSessions(
   conversationId: string | null,
   pollMs?: number | null,
 ): UseChildSessionsResult {
   const sessionId = isTempConvId(conversationId) ? null : conversationId;
+  const queryClient = useQueryClient();
+  const queryKey =
+    sessionId === null
+      ? (["conversation", null, "child_sessions"] as const)
+      : childSessionsQueryKey(sessionId);
   const { data, isLoading, error } = useQuery({
-    queryKey:
-      sessionId === null
-        ? ["conversation", null, "child_sessions"]
-        : childSessionsQueryKey(sessionId),
-    queryFn: () => fetchChildSessions(sessionId as string),
+    queryKey,
+    queryFn: async () => {
+      const before = queryClient.getQueryData<ChildSessionInfo[]>(queryKey);
+      const fetched = await fetchChildSessions(sessionId as string);
+      const cached = queryClient.getQueryData<ChildSessionInfo[]>(queryKey);
+      if (!cached) return fetched;
+      const byId = new Map(cached.map((row) => [row.id, row]));
+      const initial = before === cached ? byId : new Map(before?.map((row) => [row.id, row]));
+      return fetched.map((row) => {
+        const current = byId.get(row.id);
+        if (!current) return row;
+        // A partial lifecycle delta has no server timestamp. An in-flight list
+        // must not overwrite it, even if built later from an older snapshot.
+        if (
+          current !== initial.get(row.id) ||
+          (row.display_activity && isOlderActivity(current, row.display_activity))
+        )
+          return current;
+        return row;
+      });
+    },
     enabled: sessionId !== null,
     staleTime: 60_000,
     retry: false,
     refetchOnMount: false,
     refetchInterval: pollMs ?? false,
   });
+  // One shared query per parent with observed waits. A regular list refresh
+  // can reconcile runners and is deliberately not used as a display timer.
+  const waits = useMemo(
+    () =>
+      (data ?? [])
+        .filter((row) => row.display_activity?.test || row.display_activity?.reply_wait)
+        .map((row) => row.id),
+    [data],
+  );
+  const refresh = useQuery({
+    queryKey: ["child_activity", sessionId, waits],
+    enabled: !!sessionId && waits.length > 0 && !error,
+    retry: false,
+    staleTime: 15_000,
+    refetchInterval: 15_000,
+    queryFn: async ({ signal }) => {
+      if (!sessionId) return null;
+      const before = queryClient.getQueryData<ChildSessionInfo[]>(queryKey);
+      const observations = new Map<string, ChildSessionDisplayActivity>();
+      for (let start = 0; start < waits.length; start += 100) {
+        const params = new URLSearchParams();
+        for (const id of waits.slice(start, start + 100)) params.append("child_id", id);
+        // oxlint-disable-next-line no-await-in-loop
+        const response = await authenticatedFetch(
+          `/v1/sessions/${encodeURIComponent(sessionId)}/child_activity?${params}`,
+          { signal },
+        );
+        if (!response.ok) throw new Error(response.statusText);
+        // oxlint-disable-next-line no-await-in-loop
+        const body: unknown = await response.json();
+        if (!body || typeof body !== "object") throw new Error("Invalid child activity");
+        for (const [id, value] of Object.entries(body)) {
+          const observation = parseChildDisplayActivity(value);
+          if (observation) observations.set(id, observation);
+        }
+      }
+      if (signal.aborted) return null;
+      const initial = new Map(before?.map((row) => [row.id, row]));
+      queryClient.setQueryData<ChildSessionInfo[]>(queryKey, (rows) =>
+        rows?.map((row) => {
+          if (
+            row !== initial.get(row.id) ||
+            !(row.display_activity?.test || row.display_activity?.reply_wait)
+          )
+            return row;
+          const next = observations.get(row.id);
+          if (!next) return markChildDisplayActivityUnverified(row);
+          return isOlderActivity(row, next) ? row : { ...row, display_activity: next };
+        }),
+      );
+      return null;
+    },
+  });
+  const rows = useMemo(() => {
+    if (!data) return [];
+    if (error) return data.map(markChildDisplayActivityUnverified);
+    if (!refresh.error) return data;
+    return data.map((row) =>
+      row.display_activity?.test || row.display_activity?.reply_wait
+        ? markChildDisplayActivityUnverified(row)
+        : row,
+    );
+  }, [data, error, refresh.error]);
   return {
-    children: data ?? [],
+    children: rows,
     isLoading,
     error: (error as Error | null) ?? null,
   };
@@ -521,8 +675,9 @@ export function usePastChildSessions(
     retry: false,
     refetchOnMount: false,
   });
+  const rows = query.data?.pages.flatMap((page) => page.data) ?? [];
   return {
-    children: query.data?.pages.flatMap((page) => page.data) ?? [],
+    children: query.error ? rows.map(markChildDisplayActivityUnverified) : rows,
     isLoading: query.isLoading,
     error: (query.error as Error | null) ?? null,
     hasNextPage: query.hasNextPage,
@@ -550,7 +705,7 @@ export function useDescendantSession(
   targetId: string,
 ): ChildSessionInfo | null {
   const queryClient = useQueryClient();
-  useChildSessions(ancestorId);
+  const { error } = useChildSessions(ancestorId);
   const subscribe = useCallback(
     (onChange: () => void) =>
       queryClient.getQueryCache().subscribe((event) => {
@@ -560,9 +715,13 @@ export function useDescendantSession(
   );
   // Cached rows keep their identity until their list changes, so the
   // snapshot is stable between unrelated cache events.
-  return useSyncExternalStore(subscribe, () =>
+  const row = useSyncExternalStore(subscribe, () =>
     ancestorId === null
       ? null
       : findCachedDescendant(queryClient, ancestorId, targetId, MAX_TREE_DEPTH),
+  );
+  return useMemo(
+    () => (error && row ? markChildDisplayActivityUnverified(row) : row),
+    [error, row],
   );
 }

@@ -376,6 +376,51 @@ async def test_reply_poll_replied() -> None:
 
 
 @pytest.mark.asyncio
+async def test_reply_poll_marks_only_record_get_with_bounded_wait_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the blocking record GET carries the remaining budget as a bounded header."""
+    from omnigent.runner.tool_dispatch import _poll_peer_reply
+    from omnigent.server.child_reply_wait import REPLY_WAIT_SECONDS_HEADER
+
+    monkeypatch.setattr(tool_dispatch, "_PEER_REPLY_POLL_S", 0.01)
+    seen: list[tuple[str, str | None]] = []
+    markers: list[str | None] = []
+    polls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal polls
+        seen.append((request.url.path, request.headers.get(REPLY_WAIT_SECONDS_HEADER)))
+        markers.append(request.headers.get("X-Omnigent-Reply-Wait-Start"))
+        if request.method == "GET" and request.url.path == "/v1/peer-messages/peer_abc123":
+            polls += 1
+            if polls == 1:
+                raise httpx.ReadTimeout("lost initial request")
+            if polls == 2:
+                return httpx.Response(200, json=_record("queued"))
+            return httpx.Response(
+                200,
+                json=_record("delivered", reply_peer_id="peer_reply1", replied_at=2),
+            )
+        if request.method == "GET" and request.url.path == "/v1/peer-messages/peer_reply1":
+            return httpx.Response(200, json=_record("delivered", text="got it"))
+        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+
+    async with _client(handler) as client:
+        out = await _poll_peer_reply(client, "peer_abc123", 30)
+    assert out == {"peer_id": "peer_reply1", "text": "got it"}
+    raw_poll_headers = [header for path, header in seen if path == "/v1/peer-messages/peer_abc123"]
+    assert markers == ["1", "1", None, None]
+    assert len(raw_poll_headers) == 3
+    assert all(header is not None for header in raw_poll_headers)
+    poll_headers = [float(header) for header in raw_poll_headers if header is not None]
+    assert all(0 < seconds <= 30 for seconds in poll_headers)
+    assert poll_headers[1] < poll_headers[0]
+    reply_headers = [header for path, header in seen if path == "/v1/peer-messages/peer_reply1"]
+    assert reply_headers and all(header is None for header in reply_headers)
+
+
+@pytest.mark.asyncio
 async def test_reply_poll_terminal_state() -> None:
     """A ``failed`` record ends the wait with that state (no timeout)."""
 

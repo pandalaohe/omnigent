@@ -211,7 +211,7 @@ export function CustomAgentConfigForm({
         <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
           <div className="flex min-w-0 items-center gap-3">
             <div className="flex size-10 shrink-0 items-center justify-center rounded-lg border border-border [&_img]:size-5 [&_svg]:size-5">
-              <ComposerAgentIcon agent={{ name, harness }} />
+              <ComposerAgentIcon agent={{ name, harness }} showSdkMark={false} />
             </div>
             <h1 className="settings-page-title min-w-0 break-words text-xl font-medium leading-tight">
               <AgentNameTag agentId={id} name={name} harness={harness} />

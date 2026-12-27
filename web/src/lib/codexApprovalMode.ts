@@ -61,6 +61,13 @@ export const CODEX_NATIVE_RUNTIME_PERMISSION_OPTIONS = [
   ...CODEX_APPROVAL_PRESETS,
 ];
 
+/** Runtime modes disabled in the live switcher (launch-only). */
+export const CODEX_NATIVE_DISABLED_RUNTIME_OPTIONS = ["read-only", "configured"] as const;
+
+export function isCodexNativeRuntimeOptionDisabled(mode: string): boolean {
+  return (CODEX_NATIVE_DISABLED_RUNTIME_OPTIONS as readonly string[]).includes(mode);
+}
+
 // A session launched read-only still reports it as its live mode, so it keeps
 // a label even though the picker can't switch into it.
 
@@ -376,6 +383,18 @@ export interface CodexPermissionReadback {
   note: string;
 }
 
+function customPermissionLabel(observation: CodexPermissionObservation): string {
+  // The native classifier preserves the reviewer even for unmodelled sandbox access.
+  if (observation.approval !== "on-request") return "Custom";
+  const scope =
+    observation.profile === "custom" || observation.uncertainty === "unsupported-value"
+      ? "Custom scope"
+      : "Custom";
+  if (observation.reviewer === "auto_review") return `Approve for me · ${scope}`;
+  if (observation.reviewer === "user") return `Ask for approval · ${scope}`;
+  return "Custom";
+}
+
 export function codexPermissionReadback(
   session: { runnerId?: string | null; labels?: Record<string, string | null> | null },
   observation: CodexPermissionObservation | null,
@@ -444,7 +463,7 @@ export function codexPermissionReadback(
       : selectedValue
         ? `${codexApprovalModeLabel(selectedValue)} · Reported`
         : reported && observation.mode === "custom"
-          ? "Custom"
+          ? customPermissionLabel(observation)
           : "Unconfirmed",
     selectedValue,
     heading:

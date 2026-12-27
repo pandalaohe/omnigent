@@ -176,12 +176,6 @@ KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
     ): ("session-choice tier/link control truncates without title or tooltip"),
     (
         "session-choice-editor",
-        "desktop-1440",
-        "blind-truncation",
-        "select:example-workstation-alpha-with-exten",
-    ): ("session-choice tier/link control truncates without title or tooltip"),
-    (
-        "session-choice-editor",
         "phone-390",
         "blind-truncation",
         "Copy from host:example-workstation-alpha-with-exten",
@@ -200,12 +194,6 @@ KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
     ): ("session-choice tier/link control truncates without title or tooltip"),
     (
         "session-choice-editor",
-        "phone-390",
-        "blind-truncation",
-        "select:example-workstation-alpha-with-exten",
-    ): ("session-choice tier/link control truncates without title or tooltip"),
-    (
-        "session-choice-editor",
         "side-panel",
         "blind-truncation",
         "Copy from host:example-workstation-alpha-with-exten",
@@ -221,12 +209,6 @@ KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
         "side-panel",
         "blind-truncation",
         "select:Complex Feature Implementation & Mul",
-    ): ("session-choice tier/link control truncates without title or tooltip"),
-    (
-        "session-choice-editor",
-        "side-panel",
-        "blind-truncation",
-        "select:example-workstation-alpha-with-exten",
     ): ("session-choice tier/link control truncates without title or tooltip"),
     (
         "settings-appearance",
@@ -260,12 +242,6 @@ KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
     ): ("SelectTrigger fixed w-44 truncates viewing marker option without title"),
     (
         "settings-general",
-        "desktop-1440",
-        "blind-truncation",
-        "select:example-workstation-alpha-with-exten",
-    ): ("native host select clips long hostname without title or tooltip"),
-    (
-        "settings-general",
         "phone-390",
         "blind-truncation",
         "Cleanup provider:Server LLM (configuration file)",
@@ -273,33 +249,15 @@ KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
     ("settings-general", "phone-390", "blind-truncation", "select-value:Unchecked by default"): (
         "SelectTrigger fixed w-44 truncates viewing marker option without title"
     ),
-    (
-        "settings-general",
-        "phone-390",
-        "blind-truncation",
-        "select:example-workstation-alpha-with-exten",
-    ): ("native host select clips long hostname without title or tooltip"),
     ("settings-general", "side-panel", "blind-truncation", "select-value:Unchecked by default"): (
         "SelectTrigger fixed w-44 truncates viewing marker option without title"
     ),
-    (
-        "settings-general",
-        "side-panel",
-        "blind-truncation",
-        "select:example-workstation-alpha-with-exten",
-    ): ("native host select clips long hostname without title or tooltip"),
     (
         "settings-general-helptip",
         "desktop-1440",
         "blind-truncation",
         "select-value:Unchecked by default",
     ): ("SelectTrigger fixed w-44 truncates viewing marker option without title"),
-    (
-        "settings-general-helptip",
-        "desktop-1440",
-        "blind-truncation",
-        "select:example-workstation-alpha-with-exten",
-    ): ("native host select clips long hostname without title or tooltip"),
     (
         "settings-general-helptip",
         "phone-390",
@@ -314,22 +272,10 @@ KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
     ): ("SelectTrigger fixed w-44 truncates viewing marker option without title"),
     (
         "settings-general-helptip",
-        "phone-390",
-        "blind-truncation",
-        "select:example-workstation-alpha-with-exten",
-    ): ("native host select clips long hostname without title or tooltip"),
-    (
-        "settings-general-helptip",
         "side-panel",
         "blind-truncation",
         "select-value:Unchecked by default",
     ): ("SelectTrigger fixed w-44 truncates viewing marker option without title"),
-    (
-        "settings-general-helptip",
-        "side-panel",
-        "blind-truncation",
-        "select:example-workstation-alpha-with-exten",
-    ): ("native host select clips long hostname without title or tooltip"),
     (
         "settings-import",
         "desktop-1440",
@@ -413,19 +359,6 @@ KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
     ): ("TaskBoardTimeline schedule pill truncates title without title or tooltip"),
 }
 
-# Context limits host column headers truncate the full hostname while their title
-# falls back to the short host id; repeated in the general page and its helptip snapshot.
-for _surface in ("settings-general", "settings-general-helptip"):
-    for _viewport in ("desktop-1440", "phone-390", "side-panel"):
-        for _host in (
-            "compute-node-charlie.local",
-            "example-workstation-alpha-with-exten",
-            "workstation-bravo-linux-runner.local",
-        ):
-            KNOWN_UI_FIT_DEBT[(_surface, _viewport, "blind-truncation", f"span:{_host}")] = (
-                "ContextUsageSettings host column header title shows host id instead of full name"
-            )
-
 _VIEWPORTS: list[tuple[str, int, int, bool]] = [
     ("phone-390", 390, 844, False),
     ("side-panel", 800, 900, True),
@@ -446,8 +379,11 @@ _PNG_1X1 = (
 )
 
 _SETTINGS_SECTIONS: tuple[str, ...] = (
+    "access",
     "account",
     "admin",
+    "admin-view",
+    "approvals",
     "cold-archive",
     "agents",
     "api-keys",
@@ -455,6 +391,7 @@ _SETTINGS_SECTIONS: tuple[str, ...] = (
     "archived",
     "browser",
     "cli",
+    "devices",
     "general",
     "git",
     "import",
@@ -464,8 +401,11 @@ _SETTINGS_SECTIONS: tuple[str, ...] = (
     "members",
     "model-providers",
     "policies",
+    "routing",
+    "sessions",
     "sharing",
     "shortcuts",
+    "snippets",
     "system",
     "updates",
 )
@@ -727,6 +667,7 @@ def _seed_full_shell_contracts(
             "enabled_connections": ["mcp", "github"],
             "api_keys_available": True,
             "sibling_sessions": True,
+            "admin_view": True,
             "session_archive_available": True,
             "telemetry": {"enabled": False, "locked": False, "source": "default"},
             "sharing_mode": "off",
@@ -2078,7 +2019,7 @@ def test_ui_fit_sidebar(
 
 
 # ---------------------------------------------------------------------------
-# Group 3: All 22 Settings Sections + /system + Dialogs/Folds/HelpTip
+# Group 3: All 29 Settings Sections + /system + Dialogs/Folds/HelpTip
 # ---------------------------------------------------------------------------
 
 
@@ -2101,27 +2042,31 @@ def test_ui_fit_settings_all_pages(
         page.wait_for_load_state("domcontentloaded")
         main = page.locator("main").last
         expect(main).to_be_visible(timeout=8_000)
+        if section == "admin-view":
+            expect(main.locator("h1").first).not_to_have_text(
+                re.compile(r"^(General|常规)$", re.I)
+            )
         page.wait_for_timeout(150)
 
-        # Expand details folds (Session routing, KeepWarm etc.) before probing. Re-query each
-        # iteration so opening a fold cannot shift the next summary out of order.
-        if section == "general":
-            expect(main.locator("#session-choice > summary")).to_be_visible(timeout=8_000)
+        # Expand visible details folds (e.g. Task board, KeepWarm, Context limits) before
+        # probing. Re-query each iteration so opening a fold cannot shift the next summary.
+        if section in ("general", "sessions"):
             for _ in range(12):
                 closed_summaries = main.locator("details:not([open]) > summary:visible")
                 if closed_summaries.count() == 0:
                     break
                 closed_summaries.first.click()
                 page.wait_for_timeout(20)
-            try:
-                expect(main.locator("#session-choice select").first).to_be_visible(timeout=5_000)
-                expect(
-                    main.locator("button:visible, span:visible, td:visible")
-                    .filter(has_text="compute-node-charlie.local")
-                    .first
-                ).to_be_visible(timeout=5_000)
-            except AssertionError as exc:
-                _record_audit_error("settings-general", vp_label, exc)
+            if section == "sessions":
+                try:
+                    expect(main.locator("#context-usage")).to_be_visible(timeout=5_000)
+                    expect(
+                        main.locator("button:visible, span:visible, td:visible")
+                        .filter(has_text="compute-node-charlie.local")
+                        .first
+                    ).to_be_visible(timeout=5_000)
+                except AssertionError as exc:
+                    _record_audit_error("settings-sessions", vp_label, exc)
             page.wait_for_timeout(100)
 
         _probe_and_record(

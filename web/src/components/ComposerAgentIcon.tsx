@@ -49,35 +49,43 @@ type ComposerAgentIconAgent = Pick<AvailableAgent, "name" | "harness"> & {
 export function ComposerAgentIcon({
   agent,
   sdkMarkClassName,
+  showSdkMark = true,
   className,
 }: {
   agent: ComposerAgentIconAgent;
   /** Size override for the SDK mark (the 15px member trigger). */
   sdkMarkClassName?: string;
+  /** Set false when the container holds a single square glyph or a sibling owns the badge slot. */
+  showSdkMark?: boolean;
   className?: string;
 }) {
   const badgePreferences = useAgentBadgePreferences();
   const sdkVendor = sdkProductVendor(agent);
   if (sdkVendor) {
     const product = COMPOSER_HARNESS_ICONS[sdkVendor];
-    return (
-      <span className="flex shrink-0 items-center gap-1">
-        {agentBadgeFor(badgePreferences, agent.id) ? null : (
-          <SdkMark className={sdkMarkClassName} />
+    const renderSdkMark =
+      showSdkMark && sdkMarkClassName !== "hidden" && !agentBadgeFor(badgePreferences, agent.id);
+    const glyph = (
+      <img
+        src={product.src}
+        alt=""
+        aria-hidden="true"
+        data-harness-icon={sdkVendor}
+        className={cn(
+          "size-4 shrink-0 object-contain",
+          product.className,
+          product.invertInDark && "dark:invert",
+          className,
         )}
-        <img
-          src={product.src}
-          alt=""
-          aria-hidden="true"
-          data-harness-icon={sdkVendor}
-          className={cn(
-            "size-4 shrink-0 object-contain",
-            product.className,
-            product.invertInDark && "dark:invert",
-            className,
-          )}
-        />
+      />
+    );
+    return renderSdkMark ? (
+      <span className="inline-flex shrink-0 items-center gap-1">
+        <SdkMark className={sdkMarkClassName} />
+        {glyph}
       </span>
+    ) : (
+      glyph
     );
   }
   if (agent.name === "polly" || agent.name === "debby") {

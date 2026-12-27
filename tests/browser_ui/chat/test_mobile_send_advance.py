@@ -214,7 +214,7 @@ def test_mobile_settings_general_sessions_select_persists_without_overflow(
         method="PATCH",
     )
     page.set_viewport_size({"width": 390, "height": 844})
-    page.goto(f"{appearance_url}/settings/general")
+    page.goto(f"{appearance_url}/settings/sessions")
 
     sessions_group = page.get_by_test_id("settings-group-sessions")
     expect(sessions_group).to_be_visible()

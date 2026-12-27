@@ -16,7 +16,12 @@ import {
   layoutTree,
   type TreeNode,
 } from "./subagentGraphLayout";
-import { activityDotClassName, childStatus, sessionStatus } from "./subagentStatus";
+import {
+  activityDotClassName,
+  childStatus,
+  sessionStatus,
+  type ChildDisplayActivity,
+} from "./subagentStatus";
 import { SubagentsPanel } from "./SubagentsPanel";
 
 // ---------------------------------------------------------------------------
@@ -87,7 +92,9 @@ const useSessionMock = vi.mocked(useSession);
 // Helpers
 // ---------------------------------------------------------------------------
 
-function childInfo(overrides: Partial<ChildSessionInfo> & { id: string }): ChildSessionInfo {
+type ChildFixture = ChildSessionInfo & { display_activity?: ChildDisplayActivity | null };
+
+function childInfo(overrides: Partial<ChildFixture> & { id: string }): ChildFixture {
   return {
     title: null,
     task_summary: null,
@@ -101,7 +108,7 @@ function childInfo(overrides: Partial<ChildSessionInfo> & { id: string }): Child
   };
 }
 
-function mockChildTree(tree: Record<string, ChildSessionInfo[]>) {
+function mockChildTree(tree: Record<string, ChildFixture[]>) {
   useChildSessionsMock.mockImplementation((id) => ({
     children: id !== null ? (tree[id] ?? []) : [],
     isLoading: false,
@@ -188,14 +195,25 @@ describe("childActivity", () => {
     expect(result).toEqual({ activity: "launching", label: "Launching" });
   });
 
-  it("returns working when busy", () => {
-    const result = childActivity(childInfo({ id: "x", busy: true }));
-    expect(result).toEqual({ activity: "working", label: "Working" });
+  it("returns working only from confirmed display evidence, not legacy busy", () => {
+    const confirmed = childActivity(
+      childInfo({
+        id: "x",
+        busy: true,
+        display_activity: { state: "working", observed_at_ms: 1 },
+      }),
+    );
+    expect(confirmed).toEqual({ activity: "working", label: "Working" });
+
+    const legacy = childActivity(
+      childInfo({ id: "x", busy: true, current_task_status: "in_progress" }),
+    );
+    expect(legacy).toEqual({ activity: "unverified", label: "Unverified" });
   });
 
-  it("returns activity unverified without a working spinner", () => {
+  it("returns unverified without a working spinner", () => {
     const result = childActivity(childInfo({ id: "x", busy: false, activity_unverified: true }));
-    expect(result).toEqual({ activity: "unverified", label: "Activity unverified" });
+    expect(result).toEqual({ activity: "unverified", label: "Unverified" });
   });
 
   it("returns failed when last_task_error is set", () => {
@@ -210,19 +228,74 @@ describe("childActivity", () => {
     expect(result).toEqual({ activity: "failed", label: "Failed" });
   });
 
-  it("returns done for completed task status", () => {
+  it("does not infer delivery from a legacy completed turn", () => {
     const result = childActivity(childInfo({ id: "x", current_task_status: "completed" }));
-    expect(result).toEqual({ activity: "done", label: "Done" });
+    expect(result).toEqual({ activity: "unverified", label: "Unverified" });
   });
 
-  it("returns the raw status as label for unknown statuses", () => {
+  it("returns cancelled for cancelled task status", () => {
     const result = childActivity(childInfo({ id: "x", current_task_status: "cancelled" }));
-    expect(result).toEqual({ activity: "other", label: "cancelled" });
+    expect(result).toEqual({ activity: "cancelled", label: "Cancelled" });
   });
 
-  it("returns idle when no status signals are set", () => {
-    const result = childActivity(childInfo({ id: "x" }));
-    expect(result).toEqual({ activity: "idle", label: "Idle" });
+  it("keeps legacy null and arbitrary statuses unverified", () => {
+    expect(childActivity(childInfo({ id: "x" }))).toEqual({
+      activity: "unverified",
+      label: "Unverified",
+    });
+    expect(childActivity(childInfo({ id: "x", current_task_status: "in_progress" })).activity).toBe(
+      "unverified",
+    );
+  });
+
+  it("maps explicit legacy waiting, queued, and launching states", () => {
+    expect(childActivity(childInfo({ id: "x", current_task_status: "waiting" })).activity).toBe(
+      "waiting",
+    );
+    expect(childActivity(childInfo({ id: "x", current_task_status: "queued" })).activity).toBe(
+      "queued",
+    );
+    expect(childActivity(childInfo({ id: "x", current_task_status: "launching" })).activity).toBe(
+      "launching",
+    );
+  });
+
+  it("uses authoritative display_activity states", () => {
+    const status = childStatus(
+      childInfo({
+        id: "x",
+        busy: false,
+        current_task_status: "in_progress",
+        display_activity: { state: "testing", observed_at_ms: 1, test: "running" },
+      }),
+    );
+    expect(status.activity).toBe("testing");
+    expect(status.label).toBe("Testing");
+
+    const queued = childStatus(
+      childInfo({
+        id: "x",
+        display_activity: { state: "test-queued", observed_at_ms: 1, ahead: 4 },
+      }),
+    );
+    expect(queued.activity).toBe("test-queued");
+    expect(queued.details).toContain("#4");
+  });
+
+  it("shows parallel question and test work alongside confirmed working", () => {
+    const status = childStatus(
+      childInfo({
+        id: "x",
+        display_activity: {
+          state: "working",
+          observed_at_ms: 1,
+          needs_response: true,
+          test: "running",
+        },
+      }),
+    );
+    expect(status.activity).toBe("working");
+    expect(status.details).toBe("Needs response · Tests running");
   });
 
   it("prioritizes awaiting over launching", () => {
@@ -279,24 +352,44 @@ describe("activityDotClassName (shared list/graph palette)", () => {
     expect(activityDotClassName("failed")).toContain("bg-destructive");
   });
 
+  it("keeps waiting, pending, unverified, and cancelled neutral", () => {
+    for (const activity of ["waiting", "pending", "unverified", "cancelled"] as const) {
+      expect(activityDotClassName(activity)).toBe("bg-muted-foreground");
+    }
+  });
+
   // The list classifies via ``childStatus``; the graph classifies via
   // ``childActivity``. Both must agree on the activity per status, and both
   // color the dot from the same ``activityDotClassName``, so the rendered dot
   // is identical in both views.
   it("classifies list and graph identically for each status", () => {
-    const cases: { child: ChildSessionInfo; expected: string }[] = [
+    const cases: { child: ChildFixture; expected: string }[] = [
       {
         child: childInfo({ id: "launching", current_task_status: "launching" }),
         expected: "bg-session-active/70",
       },
-      { child: childInfo({ id: "idle" }), expected: "bg-session-active/55" },
       {
-        child: childInfo({ id: "done", current_task_status: "completed" }),
+        child: childInfo({ id: "idle", display_activity: { state: "idle", observed_at_ms: 1 } }),
         expected: "bg-session-active/55",
       },
       {
-        child: childInfo({ id: "other", current_task_status: "cancelled" }),
-        expected: "bg-muted-foreground/55",
+        child: childInfo({ id: "done", display_activity: { state: "done", observed_at_ms: 1 } }),
+        expected: "bg-session-active/55",
+      },
+      {
+        child: childInfo({ id: "cancelled", current_task_status: "cancelled" }),
+        expected: "bg-muted-foreground",
+      },
+      {
+        child: childInfo({ id: "legacy-busy", busy: true, current_task_status: "in_progress" }),
+        expected: "bg-muted-foreground",
+      },
+      {
+        child: childInfo({
+          id: "testing",
+          display_activity: { state: "testing", observed_at_ms: 1 },
+        }),
+        expected: "bg-session-active",
       },
       {
         child: childInfo({ id: "failed", current_task_status: "failed" }),
@@ -541,12 +634,19 @@ describe("buildTree", () => {
   it("builds nested tree from children map", () => {
     const map = new Map<string, ChildSessionInfo[]>();
     map.set("root", [
-      childInfo({ id: "c1", session_name: "auth", tool: "researcher", busy: true }),
+      childInfo({
+        id: "c1",
+        session_name: "auth",
+        tool: "researcher",
+        busy: true,
+        display_activity: { state: "working", observed_at_ms: 1 },
+      }),
       childInfo({
         id: "c2",
         session_name: "docs",
         tool: "writer",
         current_task_status: "completed",
+        display_activity: { state: "done", observed_at_ms: 1 },
       }),
     ]);
     map.set("c1", [childInfo({ id: "c1a", session_name: "search", tool: "Explore" })]);

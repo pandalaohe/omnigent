@@ -47,6 +47,7 @@ import {
 } from "@/hooks/useSessionLiveness";
 import { terminalTabKey, useDeleteTerminal } from "@/hooks/useTerminals";
 import { useWorkspaceResources } from "@/shell/useWorkspaceResources";
+import { CODEX_NATIVE_DISABLED_RUNTIME_OPTIONS } from "@/lib/codexApprovalMode";
 import { supportsBrowser } from "@/lib/nativeBridge";
 import { isNativeWrapper, nativeCodingAgentForSubagentWrapper } from "@/lib/nativeCodingAgents";
 import { isOwnerLevel } from "@/lib/permissionsApi";
@@ -777,7 +778,9 @@ function GridPermissionPicker({ permission }: { permission: GridPermissionContro
       harness={permission.harness}
       selectedValue={permission.readback ? permission.readback.selectedValue : chip.value}
       options={permission.options}
-      disabledOptions={permission.usesCodexReadback ? ["read-only", "configured"] : undefined}
+      disabledOptions={
+        permission.usesCodexReadback ? CODEX_NATIVE_DISABLED_RUNTIME_OPTIONS : undefined
+      }
       readback={permission.readback}
       disabled={permission.disabled}
       disabledReason={

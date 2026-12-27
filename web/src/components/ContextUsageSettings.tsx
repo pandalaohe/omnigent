@@ -109,6 +109,7 @@ import {
   usageContextRecordedEntries,
   usageContextRecordFromKey,
   usageContextRows,
+  usageContextSettingsHref,
   usageContextSourceFromKey,
   usageContextSourceKey,
   writeUsageContextPreferences,
@@ -1098,19 +1099,40 @@ export function AgentContextLimits({
         hidden={hiddenRow}
         data-testid={`agent-context-row-${slug(model || "all-models")}`}
       >
-        <th scope="row" className={cn(TABLE_CELL, FIRST_COLUMN, "max-w-44 min-w-36")}>
-          <span
-            className={cn(
-              "flex min-h-8 items-center px-3 py-0.5 text-sm text-foreground",
-              !model && "text-ui font-medium",
-            )}
-          >
-            <span className="min-w-0 flex-1 truncate" title={rowLabel}>
-              {rowLabel}
-            </span>
-          </span>
-        </th>
-        {columns.map((column) => {
+        {[null, ...columns].map((column) => {
+          if (column === null)
+            return (
+              <th
+                key="row-label"
+                scope="row"
+                className={cn(TABLE_CELL, FIRST_COLUMN, "max-w-44 min-w-36")}
+                data-settings-region-row={readOnly || undefined}
+              >
+                <span
+                  className={cn(
+                    "flex min-h-8 items-center px-3 py-0.5 text-sm text-foreground",
+                    !model && "text-ui font-medium",
+                  )}
+                >
+                  <span className="min-w-0 flex-1 truncate" title={rowLabel}>
+                    {readOnly ? (
+                      <Link
+                        to={usageContextSettingsHref(
+                          usageContextSourceKey({ agentName, harness, model, hostId: null }),
+                        )}
+                        data-settings-row-action="edit"
+                        className="underline underline-offset-2"
+                        aria-label={interfaceText("agentDetailEditContext", { target: rowLabel })}
+                      >
+                        {rowLabel}
+                      </Link>
+                    ) : (
+                      rowLabel
+                    )}
+                  </span>
+                </span>
+              </th>
+            );
           const { source, level, key, editorPreferences, reported, resolved, warning } = cellData(
             model,
             column,
@@ -1121,7 +1143,7 @@ export function AgentContextLimits({
           return (
             <td
               key={key}
-              data-settings-region-row={owner ? true : undefined}
+              data-settings-region-row={owner && !readOnly ? true : undefined}
               data-narrow-selected={selectedNarrow ? "true" : undefined}
               className={cn(
                 TABLE_CELL,
@@ -2481,7 +2503,10 @@ export function ContextUsageSettings() {
         </p>
       ) : null}
 
-      <div className="flex min-w-0 border-t border-border pt-4" data-testid="context-limits">
+      <div
+        className="@container flex min-w-0 border-t border-border pt-4"
+        data-testid="context-limits"
+      >
         {/* As wide as the table: the controls and key below wrap to it instead of widening it. */}
         <div className="flex w-fit max-w-full min-w-0 flex-col gap-2">
           <div className="max-w-full overflow-x-auto rounded-lg border border-border">
@@ -2515,12 +2540,15 @@ export function ContextUsageSettings() {
                     >
                       <span className="flex">
                         <span className={cn("min-w-0 flex-1", CELL_PADDING)}>
+                          {/* Leave room for the sticky first column and the scrollport gutter. */}
                           <span
-                            className="block truncate text-ui font-medium text-foreground"
+                            className="block max-w-[max(5rem,calc(100cqi-200px-0.5rem))] wrap-anywhere whitespace-normal text-ui font-medium text-foreground"
                             title={
-                              column.hostId && column.hostId !== column.label
+                              column.host === null && column.hostId
                                 ? column.hostId
-                                : column.label
+                                : column.hostId && column.hostId !== column.label
+                                  ? `${column.label} (${column.hostId})`
+                                  : column.label
                             }
                           >
                             {column.label}

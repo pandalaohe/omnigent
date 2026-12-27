@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -100,8 +100,21 @@ describe("Settings Skills", () => {
     expect(within(list).getByText("Unreadable")).toBeVisible();
     expect(screen.getByText("One directory was skipped.")).toBeVisible();
 
+    const hostSelect = screen.getByRole("combobox", { name: "Host" });
     const project = screen.getByRole("combobox", { name: "Project" });
     const agent = screen.getByRole("combobox", { name: "Agent" });
+    expect(hostSelect.closest("label")?.parentElement).toHaveClass(
+      "grid-cols-1",
+      "@sm/settings:grid-cols-2",
+      "@lg/settings:grid-cols-3",
+    );
+    expect(hostSelect.closest("label")).toHaveClass(
+      "@sm/settings:col-span-2",
+      "@lg/settings:col-span-1",
+    );
+    for (const select of [hostSelect, project, agent]) {
+      expect(select).toHaveClass("pe-7");
+    }
     await user.selectOptions(project, "docs");
     expect(within(list).getAllByRole("listitem")).toHaveLength(1);
     expect(within(list).getByRole("heading", { name: "Review docs" })).toBeVisible();
@@ -158,5 +171,48 @@ describe("Settings Skills", () => {
     expect(await screen.findByText("Connect a host to view its skills.")).toBeVisible();
     expect(screen.queryByRole("combobox")).toBeNull();
     expect(routes.answered()).toEqual(["GET /v1/hosts"]);
+  });
+
+  it("reveals a clipped host name on touch tap without losing the native click", async () => {
+    const longName = "example-workstation-alpha-with-extended-region-qualifier.local";
+    renderSkills(
+      [{ ...ONLINE, name: longName }, OTHER],
+      [
+        {
+          url: "/v1/skill-inventory?host_id=host-three",
+          body: { items: [], projects: [], warnings: [] },
+        },
+      ],
+    );
+    const select = (await screen.findByLabelText("Host")) as HTMLSelectElement;
+    const wrapper = select.parentElement!;
+    select.style.paddingLeft = "8px";
+    select.style.paddingRight = "8px";
+    Object.defineProperty(wrapper, "scrollWidth", { configurable: true, value: 120 });
+    Object.defineProperty(wrapper, "clientWidth", { configurable: true, value: 120 });
+    Object.defineProperty(select, "scrollWidth", { configurable: true, value: 120 });
+    Object.defineProperty(select, "clientWidth", { configurable: true, value: 120 });
+    const originalOffsetWidth = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "offsetWidth",
+    );
+    const offsetWidthSpy = vi
+      .spyOn(HTMLElement.prototype, "offsetWidth", "get")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.tagName === "SPAN" && this.style.whiteSpace === "pre") return 240;
+        return originalOffsetWidth?.get ? originalOffsetWidth.get.call(this) : 0;
+      });
+    try {
+      fireEvent.pointerDown(select, { pointerType: "touch" });
+      expect(await screen.findByRole("tooltip")).toHaveTextContent(longName);
+      expect(fireEvent.click(select)).toBe(true);
+      expect(screen.getByRole("tooltip")).toHaveTextContent(longName);
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+      fireEvent.change(select, { target: { value: "host-three" } });
+      expect(select).toHaveValue("host-three");
+    } finally {
+      offsetWidthSpy.mockRestore();
+    }
   });
 });

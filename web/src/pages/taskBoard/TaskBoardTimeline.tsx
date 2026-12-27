@@ -7,6 +7,7 @@ import type { BoardSession } from "./taskBoardNative";
 import type { TaskSource } from "./taskBoardData";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@/lib/routing";
+import { OverflowTooltip } from "@/components/ui/overflow-tooltip";
 import {
   buildNarrowTimelineModel,
   buildWideTimelineModel,
@@ -327,16 +328,22 @@ export function TaskBoardTimeline({
   const pastTickHours = narrow ? [0, 12] : [0, 6, 12, 18];
   const futureTickHours = narrow ? [6] : [4, 8];
 
-  const renderFutureItemTrigger = (item: OverviewTaskItem, text: string) =>
-    item.scheduleId ? (
-      <Link
-        to={`/tasks/${encodeURIComponent(item.scheduleId)}`}
-        className="tb-tl-node-inner"
-        title={item.title}
-      >
-        <span className="tb-tl-dot" aria-hidden="true" />
-        <span className="tb-tl-lb">{text}</span>
-      </Link>
+  const renderFutureItemTrigger = (item: OverviewTaskItem, text: string) => {
+    const extraTitle = item.key && item.key !== item.title ? item.title : undefined;
+    return item.scheduleId ? (
+      <OverflowTooltip text={extraTitle ? `${text} · ${extraTitle}` : text}>
+        <Link
+          to={`/tasks/${encodeURIComponent(item.scheduleId)}`}
+          className="tb-tl-node-inner"
+          title={item.title}
+        >
+          <span className="tb-tl-dot" aria-hidden="true" />
+          {/* The swipeable label shares the link's single keyboard stop. */}
+          <span className="tb-tl-lb" tabIndex={-1}>
+            {text}
+          </span>
+        </Link>
+      </OverflowTooltip>
     ) : (
       <button
         type="button"
@@ -348,6 +355,7 @@ export function TaskBoardTimeline({
         <span className="tb-tl-lb">{text}</span>
       </button>
     );
+  };
 
   return (
     <div className={`tb-tl ${narrow ? "narrow" : "wide"}`}>

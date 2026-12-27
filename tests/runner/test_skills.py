@@ -800,3 +800,88 @@ async def test_session_skills_endpoint_expands_and_strips_node_workspace(
     assert "tilde-skill" in tilde.json()["available"]
     assert padded.status_code == 404, padded.text
     assert "tilde-skill" in padded.json()["available"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("harness", ["antigravity-native", "ag-acp", "pi-native", "pi"])
+async def test_mcp_execute_skill_tools_resolve_harness_home_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+) -> None:
+    """Fresh isolated runner apps serve matching load_skill and read_skill_file entries."""
+    home = tmp_path / "home"
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
+
+    workspace = home / "projects" / "app"
+    (workspace / ".git").mkdir(parents=True)
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    pi_agent_dir = home / ".pi" / "agent"
+    pi_agent_dir.mkdir(parents=True)
+    (pi_agent_dir / "settings.json").write_text('{"defaultProjectTrust":"always"}')
+
+    def _seed(skills_dir: Path, name: str, label: str) -> Path:
+        d = skills_dir / name
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {label} desc\n---\n{label} body\n"
+        )
+        (d / "NOTES.md").write_text(f"{label} notes")
+        return d
+
+    gemini_gen = _seed(home / ".gemini" / ".gen" / "1", "shared-skill", "gemini-home")
+    gemini_link = home / ".gemini" / "skills" / "shared-skill"
+    gemini_link.parent.mkdir(parents=True, exist_ok=True)
+    gemini_link.symlink_to(gemini_gen, target_is_directory=True)
+
+    _seed(pi_agent_dir / "skills", "shared-skill", "pi-home")
+
+    agents_gen = _seed(home / ".agents" / ".gen" / "2", "shared-skill", "agents-home")
+    agents_link = home / ".agents" / "skills" / "shared-skill"
+    agents_link.parent.mkdir(parents=True, exist_ok=True)
+    agents_link.symlink_to(agents_gen, target_is_directory=True)
+
+    _seed(workspace / ".agents" / "skills", "project-skill", "ws-agents")
+    _seed(workspace / ".pi" / "skills", "project-skill", "ws-pi")
+    _seed(home / ".agents" / "skills", "project-skill", "agents-home-project")
+    _seed(home / ".agents" / "skills", "portable-only", "agents-portable")
+
+    is_pi = harness in ("pi-native", "pi")
+    expected_shared = "pi-home" if is_pi else "gemini-home"
+    expected_project = "ws-pi" if is_pi else "ws-agents"
+
+    app = _make_app(bundle, [], "all", workspace=workspace, harness=harness)
+    session_id = f"conv_{harness.replace('-', '_')}"
+    async for c in _client(app):
+        for skill_name, expected in (
+            ("shared-skill", expected_shared),
+            ("project-skill", expected_project),
+            ("portable-only", "agents-portable"),
+        ):
+            load_resp = await c.post(
+                f"/v1/sessions/{session_id}/mcp/execute",
+                json={
+                    "method": "tools/call",
+                    "params": {"name": "load_skill", "arguments": {"name": skill_name}},
+                },
+            )
+            read_resp = await c.post(
+                f"/v1/sessions/{session_id}/mcp/execute",
+                json={
+                    "method": "tools/call",
+                    "params": {
+                        "name": "read_skill_file",
+                        "arguments": {"skill_name": skill_name, "path": "NOTES.md"},
+                    },
+                },
+            )
+            assert load_resp.status_code == 200, load_resp.text
+            assert read_resp.status_code == 200, read_resp.text
+            assert load_resp.json()["result"]["output"].splitlines()[0] == f"{expected} body"
+            assert read_resp.json()["result"]["output"] == f"{expected} notes"

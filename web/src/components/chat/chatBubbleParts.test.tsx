@@ -737,12 +737,18 @@ describe("UserBubble messages from another session", () => {
     client.setQueryData(["session", "s_src"], { title: "Reviewer", parentSessionId: null });
     renderOriginBubble(client, "[Message from session s_src]\n\nVerdict: approve\nDetails follow");
     expect(screen.getByTestId("collapsed-session-message")).toBeInTheDocument();
+    expect(screen.getByTestId("collapsed-session-message")).toHaveClass(
+      "grid",
+      "grid-cols-[minmax(0,max-content)_minmax(1rem,1fr)]",
+    );
+    expect(screen.getByTestId("mention-pill")).toHaveClass("overflow-hidden");
     expect(screen.getByTestId("message-origin").textContent).toBe("From@Reviewer");
     expect(screen.getByTestId("expand-session-message").textContent).toBe("Verdict: approve");
     expect(screen.queryByTestId("user-message-content")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("expand-session-message"));
     expect(screen.queryByTestId("collapsed-session-message")).not.toBeInTheDocument();
+    expect(screen.getByTestId("message-origin")).toHaveClass("min-w-0", "shrink");
     expect(screen.getByTestId("user-message-content").textContent).toContain("Details follow");
 
     fireEvent.click(screen.getByTestId("collapse-session-message"));

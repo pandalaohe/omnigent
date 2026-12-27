@@ -409,6 +409,54 @@ def framework_skills(spec: AgentSpec, *, workflows_enabled: bool = False) -> lis
     ]
 
 
+def _project_agents_skills(ctx: SkillSourceContext) -> list[SkillSpec]:
+    """Discover project and ancestor ``.agents/skills`` tiers, excluding HOME."""
+    if ctx.skills_filter == "none" or not ctx.roots:
+        return []
+    filter_names: set[str] | None = (
+        set(ctx.skills_filter) if isinstance(ctx.skills_filter, list) else None
+    )
+    home_real = Path(os.path.realpath(ctx.home))
+    home_agents = Path(os.path.realpath(ctx.home / ".agents" / "skills"))
+    dirs: list[Path] = []
+    seen_dirs: set[Path] = set()
+
+    def _add(root: Path) -> None:
+        if Path(os.path.realpath(root)) == home_real:
+            return
+        candidate = root / ".agents" / "skills"
+        if not candidate.is_dir():
+            return
+        real_candidate = Path(os.path.realpath(candidate))
+        if real_candidate == home_agents or real_candidate in seen_dirs:
+            return
+        seen_dirs.add(real_candidate)
+        dirs.append(candidate)
+
+    # Walk the primary workspace and all ancestors, letting _add skip HOME itself;
+    # secondary roots (e.g. a materialized bundle workdir) are local-only.
+    current = Path(os.path.realpath(ctx.roots[0]))
+    while True:
+        _add(current)
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    for extra_root in ctx.roots[1:]:
+        _add(extra_root)
+
+    out: list[SkillSpec] = []
+    for skills_dir in dirs:
+        skipped: list[str] = []
+        for spec in _discover_skills(skills_dir, skipped=skipped):
+            if filter_names is not None and not skill_matches_names(spec, filter_names):
+                continue
+            out.append(spec)
+        for detail in skipped:
+            _log.warning("Skipping skill under %s: %s", skills_dir, detail)
+    return _dedup(out)
+
+
 def _session_skills(
     spec: AgentSpec,
     roots: tuple[Path, ...],
@@ -449,18 +497,15 @@ def _session_skills(
             *discover_host_skills(roots[0], spec.skills_filter, include_agents=False),
         ]
     elif _harness_family(harness) == "antigravity":
-        # Keep .agents/skills entries first so workspace skills preserve their
-        # directory-name key alongside frontmatter aliases, then merge agy's
-        # ~/.gemini roots ahead of any .claude/skills fallback.
-        generic = discover_host_skills(roots[0], spec.skills_filter, prefer_agents=True)
-        agents_skills = [
-            skill
-            for skill in generic
-            if skill.skill_dir is not None
-            and skill.skill_dir.parent.name == "skills"
-            and skill.skill_dir.parent.parent.name == ".agents"
+        # Project/ancestor .agents/skills (excluding HOME) come first so
+        # workspace mounts keep directory-name keys and frontmatter aliases;
+        # agy's ~/.gemini roots follow ahead of HOME ~/.agents/skills and
+        # .claude/skills fallbacks.
+        host_skills = [
+            *_project_agents_skills(ctx),
+            *_harness_skills(replace(ctx, roots=()), harness),
+            *discover_host_skills(roots[0], spec.skills_filter, prefer_agents=True),
         ]
-        host_skills = [*agents_skills, *_harness_skills(ctx, harness), *generic]
     else:
         host_skills = discover_host_skills(roots[0], spec.skills_filter)
     for skill in host_skills:
@@ -525,11 +570,13 @@ def resolve_session_skill_registry(
 
     Claude and Codex use the menu's host skill sources without the
     user-invocable filter. Antigravity CLI harnesses (``antigravity-native``,
-    ``ag-acp``) merge the menu's agy roots ahead of the portable-first generic
-    walk so ``~/.gemini`` skills and enabled plugins are loadable alongside
-    ancestor and ``~/.agents/skills`` entries. Pi uses its own roots first and
-    retains the generic walk as a tool fallback. Other harnesses use the
-    generic walk at the first root. Bundled skills take precedence in all cases.
+    ``ag-acp``) prefer project and ancestor ``.agents/skills`` (excluding
+    HOME) ahead of agy's ``~/.gemini`` roots (Global, Shared, enabled plugins,
+    and builtins), keeping the portable-first generic walk (including HOME
+    ``~/.agents/skills`` for portable-only skills and ``.claude/skills``) as a
+    fallback. Pi uses its own roots first and retains the generic walk as a
+    tool fallback. Other harnesses use the generic walk at the first root.
+    Bundled skills take precedence in all cases.
 
     :param harness: The harness whose sources to use; ``None`` means the
         spec's declared harness.
@@ -1282,10 +1329,14 @@ def _agy_skill_dirs(ctx: SkillSourceContext) -> list[tuple[Path, str | None]]:
         every source except plugins.
     """
     gemini = ctx.home / ".gemini"
+    home_real = Path(os.path.realpath(ctx.home))
+    home_agents = Path(os.path.realpath(ctx.home / ".agents" / "skills"))
     dirs: list[tuple[Path, str | None]] = []
     for root in ctx.roots:
+        if Path(os.path.realpath(root)) == home_real:
+            continue
         workspace_skills = root / ".agents" / "skills"
-        if workspace_skills.is_dir():
+        if workspace_skills.is_dir() and Path(os.path.realpath(workspace_skills)) != home_agents:
             dirs.append((workspace_skills, None))
     for bare in (
         gemini / "antigravity-cli" / "skills",

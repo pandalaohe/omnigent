@@ -3,33 +3,26 @@
 // the two never drift. The list view is the source of truth; both views
 // classify an agent's activity and color its status dot from here.
 
-import type { ChildSessionInfo } from "@/hooks/useChildSessions";
+import type { ChildSessionInfo, ChildSessionDisplayActivity } from "@/hooks/useChildSessions";
 import { sanitizeRouterRefusalMessage } from "@/lib/poolRecoveryText";
+import { uiLanguage } from "@/lib/uiLanguage";
+import { childStatusText, type ChildActivity, type ChildStatusOptions } from "./ChildStatus";
 
 // Collapsed activity of an agent, shared by the main row (derived from the
-// parent session's snapshot status) and the child rows (derived from
-// ``busy`` + ``current_task_status``). ``awaiting`` = parked on an approval
-// / input prompt and needs the user's attention. ``disconnected`` = the
-// runner dropped its tunnel or exited; the task did NOT genuinely fail, so
-// it renders a quiet, non-destructive grey dot rather than the red "Failed".
-export type AgentActivity =
-  | "launching"
-  | "working"
-  | "awaiting"
-  | "unverified"
-  | "done"
-  | "failed"
-  | "disconnected"
-  | "idle"
-  | "other";
+// parent session's snapshot status) and the child rows (derived from the
+// server's authoritative display_activity evidence, with conservative
+// fallbacks for legacy summaries).
+export type AgentActivity = ChildActivity;
 
 export interface AgentStatus {
   activity: AgentActivity;
   /** Human label, shown inline for notable states and always in the tooltip. */
   label: string;
-  /** Optional detail for the tooltip / accessible label. */
+  /** Concise localized reason (or error detail) for the tooltip / accessible label. */
   details?: string;
 }
+
+export type ChildDisplayActivity = ChildSessionDisplayActivity;
 
 // Error codes that mean "the runner went away", not "the task failed".
 // ``runner_disconnected`` is published when the SSE relay's tunnel drops
@@ -56,35 +49,37 @@ function firstErrorLine(message: string): string {
   return first ?? message;
 }
 
+function sanitizedRecoveryDetail(message: string): string {
+  const clean = sanitizeRouterRefusalMessage(message) ?? message;
+  return firstErrorLine(clean);
+}
+
 // Dot color per dot-rendered state — the single source of truth for both
-// views. Working uses the animated RunningDot and awaiting uses the "Needs
-// response" tag, so both are excluded here. The quiet connected-but-not-
-// working states (launching, idle, done) read in the blue --session-active
-// hue, while the disconnected runner reads in the neutral grey
-// --muted-foreground. Blue --session-active = session alive but not actively
-// working; grey --muted-foreground = disconnected.
+// views. Working uses the animated running treatment and awaiting uses the
+// "Needs response" treatment, so both are excluded here. Active quiet states
+// read in the blue --session-active hue; lost/uncertain/passive states read
+// in the neutral grey --muted-foreground; only failed is destructive.
 const DOT_TONE: Record<Exclude<AgentActivity, "working" | "awaiting">, string> = {
-  // Blue, quiet — "done" is an expected outcome, so it reads as a subtle
-  // (/55) blue dot rather than a loud green one.
   done: "bg-session-active/55",
   failed: "bg-destructive",
-  // Grey, not destructive — a disconnect is a transient liveness loss, not a
-  // task failure, so it reads distinctly from the red "Failed". Full-strength
-  // neutral --muted-foreground (not the shared amber --warning) so the "Needs
-  // response" badge keeps its amber and the dot stays notable.
   disconnected: "bg-muted-foreground",
   unverified: "bg-muted-foreground",
   idle: "bg-session-active/55",
   launching: "bg-session-active/70",
-  // Exception: the verbatim "other status" fallthrough stays neutral grey.
-  other: "bg-muted-foreground/55",
+  queued: "bg-session-active/55",
+  "test-queued": "bg-session-active/70",
+  testing: "bg-session-active",
+  parent: "bg-muted-foreground",
+  peer: "bg-muted-foreground",
+  waiting: "bg-muted-foreground",
+  pending: "bg-muted-foreground",
+  cancelled: "bg-muted-foreground",
 };
 
 /**
  * Map an agent activity to its status-dot color className. Shared by the list
  * and graph views so a given status renders an identical dot in both.
- * ``working`` and ``awaiting`` are rendered specially (RunningDot / badge) and
- * are excluded.
+ * ``working`` and ``awaiting`` are rendered specially and are excluded.
  */
 export function activityDotClassName(
   activity: Exclude<AgentActivity, "working" | "awaiting">,
@@ -92,68 +87,97 @@ export function activityDotClassName(
   return DOT_TONE[activity];
 }
 
+function statusWithCopy(
+  activity: ChildActivity,
+  language: string,
+  options?: ChildStatusOptions,
+  detailOverride?: string,
+): AgentStatus {
+  const copy = childStatusText(activity, language, options);
+  return { activity, label: copy.label, details: detailOverride ?? copy.details };
+}
+
+function displayStatus(
+  child: ChildSessionInfo,
+  display: ChildDisplayActivity,
+  language: string,
+): AgentStatus {
+  const options: ChildStatusOptions = {
+    test: display.test,
+    ahead: display.ahead,
+    needsResponse: display.needs_response === true,
+  };
+  let detailOverride: string | undefined;
+  if (display.state === "peer" && display.target) {
+    detailOverride = display.target;
+  }
+  if ((display.state === "failed" || display.state === "disconnected") && child.last_task_error) {
+    detailOverride = sanitizedRecoveryDetail(child.last_task_error.message);
+  }
+  return statusWithCopy(display.state, language, options, detailOverride);
+}
+
+function legacyStatus(child: ChildSessionInfo, language: string): AgentStatus {
+  // Actionable pending input wins over any legacy busy flag.
+  if (child.pending_elicitations_count > 0) {
+    return statusWithCopy("awaiting", language);
+  }
+  if (child.activity_unverified) {
+    return statusWithCopy("unverified", language);
+  }
+  if (child.native_activity_unverified && child.busy && !child.last_task_error) {
+    return statusWithCopy("unverified", language);
+  }
+  // A runner disconnect/exit is NOT a task failure — branch on the error
+  // code before the generic failed paths so it renders the quiet grey
+  // disconnected state instead of the red "Failed" state.
+  if (isRunnerDisconnectCode(child.last_task_error?.code)) {
+    const details = child.last_task_error
+      ? sanitizedRecoveryDetail(child.last_task_error.message)
+      : undefined;
+    return statusWithCopy("disconnected", language, undefined, details);
+  }
+  if (child.last_task_error) {
+    return statusWithCopy(
+      "failed",
+      language,
+      undefined,
+      sanitizedRecoveryDetail(child.last_task_error.message),
+    );
+  }
+  if (child.current_task_status === "failed") {
+    return statusWithCopy("failed", language);
+  }
+  if (["cancelled", "stopped", "killed"].includes(child.current_task_status ?? "")) {
+    return statusWithCopy("cancelled", language);
+  }
+  if (child.current_task_status === "waiting") {
+    return statusWithCopy("waiting", language);
+  }
+  if (child.current_task_status === "queued") {
+    return statusWithCopy("queued", language);
+  }
+  if (child.current_task_status === "launching") {
+    return statusWithCopy("launching", language);
+  }
+  // Older servers also report "completed" on idle, including unfinished waits.
+  // Legacy busy/in_progress, idle, null and arbitrary statuses lack current
+  // server evidence: surface uncertainty instead of checking or spinning
+  // without proof.
+  return statusWithCopy("unverified", language);
+}
+
 /**
  * Resolve a child session's display status.
  *
  * @param child - One child-session summary from the poll.
- * @returns The collapsed activity + its label, e.g.
- *   ``{ activity: "working", label: "Working" }``.
+ * @param language - UI language (defaults to the active UI language).
+ * @returns The collapsed activity + its localized label and reason.
  */
-export function childStatus(child: ChildSessionInfo): AgentStatus {
-  // Awaiting input outranks ``busy``: a sub-agent parked on an
-  // elicitation is still "running" its turn (the future is pending),
-  // so checking ``busy`` first would hide the prompt behind a generic
-  // "Working" pill — exactly the signal the user needs to act on.
-  if (child.pending_elicitations_count > 0) {
-    return { activity: "awaiting", label: "Needs response" };
-  }
-  if (child.activity_unverified) {
-    return {
-      activity: "unverified",
-      label: "Activity unverified",
-      details: "No current Host activity was found after reconnect",
-    };
-  }
-  if (child.native_activity_unverified && child.busy && !child.last_task_error) {
-    return {
-      activity: "unverified",
-      label: "Activity unverified",
-      details:
-        "Native status updates are unavailable. The task may still be running; reconnect the Host or recheck its status.",
-    };
-  }
-  // ``busy`` is the authoritative live flag (queued or in_progress);
-  // ``current_task_status`` may be "launching", "completed", "failed",
-  // "cancelled", or null when no task has run yet.
-  if (child.current_task_status === "launching") {
-    return { activity: "launching", label: "Launching" };
-  }
-  if (child.busy) return { activity: "working", label: "Working" };
-  // A runner disconnect/exit is NOT a task failure — branch on the error
-  // code before the generic failed paths so it renders the quiet grey
-  // disconnected dot instead of the red "Failed" pill.
-  if (isRunnerDisconnectCode(child.last_task_error?.code)) {
-    return {
-      activity: "disconnected",
-      label: "Disconnected",
-      details: child.last_task_error ? firstErrorLine(child.last_task_error.message) : undefined,
-    };
-  }
-  if (child.last_task_error) {
-    const clean =
-      sanitizeRouterRefusalMessage(child.last_task_error.message) ?? child.last_task_error.message;
-    return {
-      activity: "failed",
-      label: "Failed",
-      details: firstErrorLine(clean),
-    };
-  }
-  if (child.current_task_status === "failed") return { activity: "failed", label: "Failed" };
-  if (child.current_task_status === "completed") return { activity: "done", label: "Done" };
-  if (child.current_task_status) {
-    return { activity: "other", label: child.current_task_status };
-  }
-  return { activity: "idle", label: "Idle" };
+export function childStatus(child: ChildSessionInfo, language: string = uiLanguage): AgentStatus {
+  const display = child.display_activity;
+  if (display) return displayStatus(child, display, language);
+  return legacyStatus(child, language);
 }
 
 /**

@@ -162,10 +162,12 @@ import {
   APPROVAL_TIMEOUT_ENTRY,
   AUTO_REVIEWER_ENTRY,
   BACKGROUND_SESSION_TITLES_ENTRY,
+  CARD_FOLD_ENTRY,
   CHILD_SESSIONS_ENTRY,
   CONTEXT_LIMITS_ENTRY,
   FILE_LINK_ACCESS_ENTRY,
   GENERAL_JUMP_LINKS_ENTRY,
+  GENERAL_SETTINGS,
   HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   KEEP_WARM_ENTRY,
   OPEN_AT_LATEST_ENTRY,
@@ -270,6 +272,7 @@ import {
 import { ALT_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
 import { KeyboardShortcutEditor } from "@/components/KeyboardShortcutEditor";
 import { ApprovalTimeoutSettings } from "@/components/ApprovalTimeoutSettings";
+import { CardFoldSettings } from "@/components/CardFoldSettings";
 import { StandingApprovalDefaults } from "@/components/StandingApprovalDefaults";
 import { ArtifactSharingSettings } from "@/components/ArtifactSharingSettings";
 import { ContextUsageSettings } from "@/components/ContextUsageSettings";
@@ -359,7 +362,11 @@ import {
   readInheritLastRightRailTab,
   writeInheritLastRightRailTab,
 } from "@/lib/sessionWorkspaceState";
-import { settingsLegacyDestination, useSettingsRoute } from "@/shell/settingsNav";
+import {
+  sessionCollabAvailable,
+  settingsLegacyDestination,
+  useSettingsRoute,
+} from "@/shell/settingsNav";
 import { ImportSessionsPanel } from "@/shell/ImportSessionsPanel";
 import { isThemeMode, normalizeThemeMode, type ThemeMode } from "@/components/theme/themeMode";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
@@ -612,10 +619,31 @@ export function SettingsPage() {
   // login_url; gates the Account section so SSO users get it too.
   const hasAuthSession = info !== "loading" && info.login_url !== null;
   const { section } = useSettingsRoute();
+  const showAdminView = useAdminViewSwitchShown();
   useEffect(() => {
+    // Bookmarks from before General was split still include control parts and search state.
+    const target = parseSettingsHash(location.hash);
+    if (
+      section === "general" &&
+      target &&
+      (target.id !== "session-collab" || sessionCollabAvailable(info)) &&
+      (target.id !== "admin-view" || showAdminView)
+    ) {
+      const moved =
+        target.id === "child-idle" || target.id === "session-collab"
+          ? "sessions"
+          : GENERAL_SETTINGS.find((entry) => entry.id === target.id)?.section;
+      if (moved && moved !== "general") {
+        const base = location.pathname.replace(/\/settings(?:\/general)?\/?$/, "/settings");
+        if (base.endsWith("/settings")) {
+          navigate(`${base}/${moved}${location.search}${location.hash}`, { replace: true });
+          return;
+        }
+      }
+    }
     const destination = settingsLegacyDestination(
       location.pathname,
-      isFeatureEnabled(info, "session_peer_messaging"),
+      sessionCollabAvailable(info),
       usageBoardAvailable(info),
     );
     if (destination) {
@@ -630,7 +658,7 @@ export function SettingsPage() {
         },
       );
     }
-  }, [info, location.pathname, location.search, location.hash, navigate]);
+  }, [info, location.pathname, location.search, location.hash, navigate, section, showAdminView]);
   useEffect(() => {
     const id = location.hash.slice(1);
     if (!id) return;
@@ -683,7 +711,8 @@ export function SettingsPage() {
   const wideSection =
     section === "agents" ||
     section === "appearance" ||
-    section === "general" ||
+    section === "sessions" ||
+    section === "routing" ||
     section === "shortcuts" ||
     section === "model-providers";
 
@@ -698,6 +727,27 @@ export function SettingsPage() {
     >
       {section === "appearance" && <AppearanceSection />}
       {section === "general" && <GeneralSection />}
+      {section === "sessions" && <SessionsSection />}
+      {section === "routing" && (
+        <Section title={SESSION_CHOICE_ENTRY.label}>
+          <SettingsItem entry={SESSION_CHOICE_ENTRY} id={SESSION_CHOICE_ENTRY.id}>
+            <SessionChoiceSettings />
+          </SettingsItem>
+        </Section>
+      )}
+      {section === "admin-view" && (
+        <Section title={ADMIN_VIEW_ENTRY.label}>
+          <AdminViewControl />
+        </Section>
+      )}
+      {section === "approvals" && <ApprovalsSection />}
+      {section === "access" && <AccessSection />}
+      {section === "devices" && <DevicesSection />}
+      {section === "snippets" && (
+        <Section title="Saved prompts">
+          <PromptSnippetsSettings />
+        </Section>
+      )}
       {section === "system" && (
         <Section title={interfaceText("settingsSystem")}>
           <UsageTelemetrySetting />
@@ -2528,7 +2578,7 @@ function SendViewingMarkerControl() {
   return (
     <SettingsItem
       entry={SEND_VIEWING_MARKER_ENTRY}
-      className="flex items-start justify-between gap-6"
+      className="flex flex-col items-stretch gap-3 @md/settings:flex-row @md/settings:items-start @md/settings:justify-between @md/settings:gap-6"
     >
       <div className="min-w-0 flex-1">
         <SettingsEntryLabel entry={SEND_VIEWING_MARKER_ENTRY} note={null} />
@@ -2548,7 +2598,7 @@ function SendViewingMarkerControl() {
       >
         <SelectTrigger
           {...settingsControlProps(SEND_VIEWING_MARKER_ENTRY)}
-          className="w-44 shrink-0"
+          className="w-full @md/settings:w-48 @md/settings:shrink-0"
         >
           <SelectValue />
         </SelectTrigger>
@@ -2850,12 +2900,93 @@ function ProactiveAgentGroup() {
 
 function GeneralSection() {
   const info = useServerInfo();
-  const sessionCollabEnabled = isFeatureEnabled(info, "session_peer_messaging");
-  const titleInstructions = info !== "loading" && info.session_title_instructions === true;
   const globalShortcut = supportsGlobalShortcut();
-  const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
+  return (
+    <Section title="General">
+      <div className="flex flex-col gap-6">
+        <SettingsGroup title="Composer" testId="settings-group-composer">
+          <ComposerSendShortcutControl />
+          <div className="mt-4 border-t border-border pt-4">
+            <AlwaysSteerControl />
+          </div>
+          <div className="mt-4 border-t border-border pt-4">
+            <SendViewingMarkerControl />
+          </div>
+        </SettingsGroup>
+        {isFeatureEnabled(info, "project_kanban") && (
+          <SettingsGroup title="Projects" testId="settings-group-projects">
+            <ProjectKanbanBoardControl />
+          </SettingsGroup>
+        )}
+        <SettingsGroup title={interfaceText("voiceInput")} testId="settings-group-voice-input">
+          <SettingsItem entry={VOICE_INPUT_ENTRY}>
+            <VoiceInputSettings />
+          </SettingsItem>
+        </SettingsGroup>
+        {globalShortcut && (
+          <SettingsGroup title="Desktop app" testId="settings-group-desktop-app">
+            <GlobalShortcutControl />
+            {isFeatureEnabled(info, "floating_composer") && (
+              // Empty, and hidden, unless the shell can change the panel's shortcut by id.
+              <div className="mt-4 border-t border-border pt-4 empty:hidden">
+                <GlobalShortcutControl shortcutId="floatingComposer" />
+              </div>
+            )}
+          </SettingsGroup>
+        )}
+        <SettingsGroup title="Sound alerts" testId="settings-group-sound-alerts">
+          <SettingsItem entry={SOUND_ALERTS_ENTRY}>
+            <SoundAlertSettings />
+          </SettingsItem>
+        </SettingsGroup>
+        <SettingsGroup title="Notifications" testId="settings-group-notifications">
+          <HoldNotificationsForBackgroundWorkControl />
+        </SettingsGroup>
+        {taskBoardAvailable(info) && (
+          <SettingsGroup title={taskBoardText("board.title")} testId="settings-group-task-board">
+            <ExpandableSettings id="task-board-settings" title={taskBoardText("board.title")}>
+              <TaskBoardSettings />
+              <TaskBoardSourceSettings />
+              <PersonalAttentionSettingsSection />
+              <TestNoticeSettings />
+              {taskBoardDigestAvailable(info) && (
+                <SettingRow
+                  label={taskBoardText("organizer.title")}
+                  hint={taskBoardText("organizer.settingsLink")}
+                >
+                  <Link
+                    to="/task-board#tab=settings&section=organizer"
+                    className="inline-flex h-8 items-center rounded-md border border-border px-3 text-ui font-medium hover:bg-accent"
+                  >
+                    {taskBoardText("organizer.openSettings")}
+                  </Link>
+                </SettingRow>
+              )}
+            </ExpandableSettings>
+          </SettingsGroup>
+        )}
+        {usageBoardAvailable(info) && (
+          <SettingsGroup title={usageText("boardTitle")} testId="settings-group-usage-settings">
+            <div id="usage-settings">
+              <Suspense fallback={<div className="h-10" />}>
+                <UsageBoardSettingsLazy />
+              </Suspense>
+            </div>
+          </SettingsGroup>
+        )}
+        <SettingsGroup title="Conversation display" testId="settings-group-conversation-display">
+          <CompactProgressIndicatorControl />
+        </SettingsGroup>
+      </div>
+    </Section>
+  );
+}
+
+function SessionsSection() {
+  const info = useServerInfo();
+  const sessionCollabEnabled = sessionCollabAvailable(info);
+  const titleInstructions = info !== "loading" && info.session_title_instructions === true;
   const sectionLinks = [
-    SESSION_CHOICE_ENTRY,
     ...(sessionCollabEnabled ? [{ id: "session-collab", label: "Session collaboration" }] : []),
     PARENT_SESSIONS_ENTRY,
     CHILD_SESSIONS_ENTRY,
@@ -2863,12 +2994,12 @@ function GeneralSection() {
     CONTEXT_LIMITS_ENTRY,
   ];
   return (
-    <Section title="General">
+    <Section title="Session settings">
       <div className="flex flex-col gap-6">
         <SettingsItem entry={GENERAL_JUMP_LINKS_ENTRY}>
           <SettingsDataRegion entry={GENERAL_JUMP_LINKS_ENTRY} region="sections">
             <nav
-              aria-label="General settings sections"
+              aria-label="Session settings sections"
               className="flex flex-wrap gap-x-4 gap-y-2 text-sm"
             >
               {sectionLinks.map(({ id, label }) => (
@@ -2885,57 +3016,7 @@ function GeneralSection() {
             </nav>
           </SettingsDataRegion>
         </SettingsItem>
-        <SettingsGroup title="Composer" testId="settings-group-composer">
-          <ComposerSendShortcutControl />
-          <div className="mt-4 border-t border-border pt-4">
-            <AlwaysSteerControl />
-          </div>
-          <div className="mt-4 border-t border-border pt-4">
-            <SendViewingMarkerControl />
-          </div>
-          <div className="mt-4 border-t border-border pt-4">
-            <PromptSnippetsSettings />
-          </div>
-        </SettingsGroup>
-        {isFeatureEnabled(info, "project_kanban") && (
-          <SettingsGroup title="Projects" testId="settings-group-projects">
-            <ProjectKanbanBoardControl />
-          </SettingsGroup>
-        )}
-        <SettingsGroup
-          title={interfaceText("approvalSettingsGroupTitle")}
-          testId="settings-group-approvals"
-        >
-          <SettingsItem entry={APPROVAL_TIMEOUT_ENTRY}>
-            <ApprovalTimeoutSettings />
-          </SettingsItem>
-          <SettingsItem
-            entry={STANDING_APPROVAL_DEFAULTS_ENTRY}
-            className="mt-5 border-t border-border pt-5"
-          >
-            <StandingApprovalDefaults />
-          </SettingsItem>
-          <SettingsItem entry={AUTO_REVIEWER_ENTRY} className="mt-5 border-t border-border pt-5">
-            <PermissionReviewerSettings />
-          </SettingsItem>
-        </SettingsGroup>
-        <SettingsGroup title="Sound alerts" testId="settings-group-sound-alerts">
-          <SettingsItem entry={SOUND_ALERTS_ENTRY}>
-            <SoundAlertSettings />
-          </SettingsItem>
-        </SettingsGroup>
-        <SettingsGroup title="Links" testId="settings-group-links">
-          <SettingsItem entry={FILE_LINK_ACCESS_ENTRY}>
-            <span className="sr-only">{FILE_LINK_ACCESS_ENTRY.label}</span>
-            <ArtifactSharingSettings />
-          </SettingsItem>
-        </SettingsGroup>
-        <SettingsGroup title={interfaceText("voiceInput")} testId="settings-group-voice-input">
-          <SettingsItem entry={VOICE_INPUT_ENTRY}>
-            <VoiceInputSettings />
-          </SettingsItem>
-        </SettingsGroup>
-        <SettingsGroup title="Sessions" testId="settings-group-sessions" className="max-w-none">
+        <SettingsGroup title="Sessions" testId="settings-group-sessions">
           <BackgroundSessionTitlesControl />
           {titleInstructions && (
             <div className="mt-4 border-t border-border pt-4">
@@ -2951,14 +3032,6 @@ function GeneralSection() {
           >
             <AdvanceAfterSendSetting />
           </SettingsItem>
-          <ExpandableSettings
-            id={SESSION_CHOICE_ENTRY.id}
-            title={SESSION_CHOICE_ENTRY.label}
-            entry={SESSION_CHOICE_ENTRY}
-            className="mt-4 border-t border-border pt-4"
-          >
-            <SessionChoiceSettings />
-          </ExpandableSettings>
           {sessionCollabEnabled && (
             <ExpandableSettings
               id="session-collab"
@@ -3003,88 +3076,84 @@ function GeneralSection() {
             <KeepWarmSettings />
           </ExpandableSettings>
         </SettingsGroup>
-        <SettingsGroup
-          title="Display & usage"
-          testId="settings-group-display-usage"
-          className="max-w-none"
-        >
+        <SettingsGroup title="Display & usage" testId="settings-group-display-usage">
           <ExpandableSettings
             id="context-usage"
             title={CONTEXT_LIMITS_ENTRY.label}
             entry={CONTEXT_LIMITS_ENTRY}
           >
-            <div className="flex flex-col gap-6">
-              <CompactProgressIndicatorControl />
-              <ContextUsageSettings />
-            </div>
+            <ContextUsageSettings />
           </ExpandableSettings>
         </SettingsGroup>
-        <SettingsGroup title="Notifications" testId="settings-group-notifications">
-          <HoldNotificationsForBackgroundWorkControl />
+        <ProactiveAgentGroup />
+      </div>
+    </Section>
+  );
+}
+
+function ApprovalsSection() {
+  return (
+    <Section title="Approvals & questions">
+      <div className="flex flex-col gap-6">
+        <SettingsGroup
+          title={interfaceText("approvalSettingsGroupTitle")}
+          testId="settings-group-approvals"
+        >
+          <SettingsItem entry={CARD_FOLD_ENTRY}>
+            <CardFoldSettings />
+          </SettingsItem>
+          <SettingsItem entry={APPROVAL_TIMEOUT_ENTRY} className="mt-5 border-t border-border pt-5">
+            <ApprovalTimeoutSettings />
+          </SettingsItem>
+          <SettingsItem
+            entry={STANDING_APPROVAL_DEFAULTS_ENTRY}
+            className="mt-5 border-t border-border pt-5"
+          >
+            <StandingApprovalDefaults />
+          </SettingsItem>
+          <SettingsItem entry={AUTO_REVIEWER_ENTRY} className="mt-5 border-t border-border pt-5">
+            <PermissionReviewerSettings />
+          </SettingsItem>
         </SettingsGroup>
+      </div>
+    </Section>
+  );
+}
+
+function AccessSection() {
+  return (
+    <Section title="Links and browser">
+      <div className="flex flex-col gap-6">
+        <SettingsGroup title="Links" testId="settings-group-links">
+          <SettingsItem entry={FILE_LINK_ACCESS_ENTRY}>
+            <span className="sr-only">{FILE_LINK_ACCESS_ENTRY.label}</span>
+            <ArtifactSharingSettings />
+          </SettingsItem>
+        </SettingsGroup>
+        <BrowserAgentToolsSettingsGroup />
+        <TrustedRemoteHostsSettingsGroup />
+      </div>
+    </Section>
+  );
+}
+
+function DevicesSection() {
+  return (
+    <Section title="Device settings">
+      <div className="flex flex-col gap-6">
         <SettingsGroup title="Terminal" testId="settings-group-terminal">
           <TerminalClipboardControl />
         </SettingsGroup>
-        {/* The Usage board module's whole settings surface, present only where
-            the deployment allows the module. Its user switch lives inside, so
-            turning it off here is how a visitor comes back. */}
-        {taskBoardAvailable(info) && (
-          <SettingsGroup title={taskBoardText("board.title")} testId="settings-group-task-board">
-            <ExpandableSettings id="task-board-settings" title={taskBoardText("board.title")}>
-              <TaskBoardSettings />
-              <TaskBoardSourceSettings />
-              <PersonalAttentionSettingsSection />
-              <TestNoticeSettings />
-              {taskBoardDigestAvailable(info) && (
-                <SettingRow
-                  label={taskBoardText("organizer.title")}
-                  hint={taskBoardText("organizer.settingsLink")}
-                >
-                  <Link
-                    to="/task-board#tab=settings&section=organizer"
-                    className="inline-flex h-8 items-center rounded-md border border-border px-3 text-ui font-medium hover:bg-accent"
-                  >
-                    {taskBoardText("organizer.openSettings")}
-                  </Link>
-                </SettingRow>
-              )}
-            </ExpandableSettings>
-          </SettingsGroup>
-        )}
         {desktopAppHandoffSupported() && (
           <SettingsGroup title="Conversation links" testId="settings-group-conversation-links">
             <OpenInDesktopAppControl />
           </SettingsGroup>
         )}
-        {usageBoardAvailable(info) && (
-          <SettingsGroup title={usageText("boardTitle")} testId="settings-group-usage-settings">
-            <div id="usage-settings">
-              <Suspense fallback={<div className="h-10" />}>
-                <UsageBoardSettingsLazy />
-              </Suspense>
-            </div>
-          </SettingsGroup>
-        )}
-        <ProactiveAgentGroup />
-        <BrowserAgentToolsSettingsGroup />
-        <TrustedRemoteHostsSettingsGroup />
-        {(globalShortcut || widenWindowForRightSidebar) && (
+        {supportsWidenWindowForRightSidebar() && (
           <SettingsGroup title="Desktop app" testId="settings-group-desktop-app">
-            {globalShortcut && <GlobalShortcutControl />}
-            {globalShortcut && isFeatureEnabled(info, "floating_composer") && (
-              // Empty, and hidden, unless the shell can change the panel's shortcut by id.
-              <div className="mt-4 border-t border-border pt-4 empty:hidden">
-                <GlobalShortcutControl shortcutId="floatingComposer" />
-              </div>
-            )}
-            {widenWindowForRightSidebar && (
-              <div className={cn(globalShortcut && "mt-4 border-t border-border pt-4")}>
-                <WidenWindowForRightSidebarControl />
-              </div>
-            )}
+            <WidenWindowForRightSidebarControl />
           </SettingsGroup>
         )}
-        <AdminViewControl />
       </div>
     </Section>
   );

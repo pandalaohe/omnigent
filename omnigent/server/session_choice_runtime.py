@@ -2882,12 +2882,15 @@ def _context_request(
     groups = read_provider_groups(getattr(app.state, "user_preferences_store", None), owner)
     pool_admission_blocks: dict[str, float] = {}
     pool_admission_retry_at: dict[str, float] = {}
+    pool_admission_reason_valid_until: dict[str, dict[str | None, float]] = {}
     for observation in pool_admission:
         if observation.admission == "unavailable":
             pool = canonical_pool(observation.pool, groups)
-            pool_admission_blocks[pool] = max(
-                pool_admission_blocks.get(pool, 0), observation.valid_until.timestamp()
-            )
+            valid_until = observation.valid_until.timestamp()
+            by_reason = pool_admission_reason_valid_until.setdefault(pool, {})
+            reason = observation.reason
+            by_reason[reason] = max(by_reason.get(reason, 0), valid_until)
+            pool_admission_blocks[pool] = max(pool_admission_blocks.get(pool, 0), valid_until)
             if observation.retry_at is not None:
                 retry_ts = observation.retry_at.timestamp()
                 existing_retry = pool_admission_retry_at.get(pool)
@@ -3096,6 +3099,7 @@ def _context_request(
         host_capabilities=host_capabilities,
         pool_admission_blocks=pool_admission_blocks,
         pool_admission_retry_at=pool_admission_retry_at,
+        pool_admission_reason_valid_until=pool_admission_reason_valid_until,
         pool_refusals=pool_refusals,
         codex_relay_route=relay_route,
     )

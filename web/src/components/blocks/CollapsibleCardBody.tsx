@@ -8,7 +8,9 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DialogTrigger,
 } from "@/components/ui/dialog";
+import { cardFoldPreferences } from "@/lib/cardFoldPreferences";
 import { copyText } from "@/lib/clipboard";
 import { interfaceText } from "@/lib/interfaceText";
 import { cn } from "@/lib/utils";
@@ -21,19 +23,21 @@ const SIZE_STYLES = {
     maxHeightClass: "max-h-[3.5rem]",
     fadeHeightClass: "h-4",
     fallbackLines: 4,
-    fallbackChars: 240,
   },
   default: {
     maxHeightClass: "max-h-[7.5rem]",
     fadeHeightClass: "h-5",
     fallbackLines: 6,
-    fallbackChars: 360,
   },
   tall: {
     maxHeightClass: "max-h-[10lh]",
     fadeHeightClass: "h-4",
-    fallbackLines: 10,
-    fallbackChars: 600,
+    fallbackLines: cardFoldPreferences.approval.lines.defaultValue,
+  },
+  question: {
+    maxHeightClass: "max-h-[18lh]",
+    fadeHeightClass: "h-4",
+    fallbackLines: cardFoldPreferences.question.lines.defaultValue,
   },
 };
 
@@ -45,7 +49,7 @@ export interface CollapsibleCardBodyProps {
   copyText?: string | null;
   /** Title shown in the full-text dialog header; defaults to `interfaceText("cardBodyDialogTitle")`. */
   dialogTitle?: string;
-  /** `"default"` caps at ~5–6 lines (`7.5rem`); `"compact"` caps at ~2–3 lines (`3.5rem`); `"tall"` caps at `10lh`. */
+  /** "question" and "tall" follow the device's question and approval settings respectively. */
   size?: CollapsibleCardBodySize;
   /** Optional classes on the outer wrapper. */
   className?: string;
@@ -55,34 +59,54 @@ export interface CollapsibleCardBodyProps {
   "data-testid"?: string;
 }
 
-function exceedsTextFallback(
-  text: string | null | undefined,
-  size: CollapsibleCardBodySize,
-): boolean {
+function exceedsTextFallback(text: string | null | undefined, fallbackLines: number): boolean {
   const trimmed = (text ?? "").trim();
   if (!trimmed) return false;
-  const { fallbackLines, fallbackChars } = SIZE_STYLES[size];
   const lines = trimmed.split(/\r?\n/).length;
-  return lines > fallbackLines || trimmed.length > fallbackChars;
+  return lines > fallbackLines || trimmed.length > fallbackLines * 60;
 }
 
 /**
  * Caps tall card body content inside a scrollable viewport and offers an
  * expand action that opens the full body in a modal dialog with Copy and Close.
  */
-export function CollapsibleCardBody({
+export function CollapsibleCardBody(props: CollapsibleCardBodyProps) {
+  if (props.size === "question" || props.size === "tall") {
+    return <ConfiguredCardBody {...props} />;
+  }
+  return <CardBody {...props} />;
+}
+
+function ConfiguredCardBody(props: CollapsibleCardBodyProps) {
+  const preference =
+    props.size === "question" ? cardFoldPreferences.question : cardFoldPreferences.approval;
+  const enabled = preference.enabled.use();
+  const lines = preference.lines.use();
+  return (
+    <CardBody
+      {...props}
+      enabled={enabled}
+      lines={enabled ? lines : preference.lines.defaultValue}
+    />
+  );
+}
+
+function CardBody({
   children,
   copyText: copyValue,
   dialogTitle,
   size = "default",
+  enabled = true,
+  lines = SIZE_STYLES[size].fallbackLines,
   className,
   contentClassName,
   "data-testid": testId,
-}: CollapsibleCardBodyProps) {
+}: CollapsibleCardBodyProps & { enabled?: boolean; lines?: number }) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const innerRef = useRef<HTMLDivElement>(null);
   const copyTimerRef = useRef<number | null>(null);
-  const [isOverflowing, setIsOverflowing] = useState(false);
+  const [isLong, setIsLong] = useState(false);
+  const isOverflowing = enabled && isLong;
   const [open, setOpen] = useState(false);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
 
@@ -97,12 +121,16 @@ export function CollapsibleCardBody({
           ? parseFloat(getComputedStyle(inner).paddingBottom) || 0
           : 0;
       const effectiveScrollHeight = viewport.scrollHeight - pad;
-      setIsOverflowing(effectiveScrollHeight > viewport.clientHeight + OVERFLOW_TOLERANCE_PX);
+      // Unfolded long bodies still offer a separate full-text view and safe copy.
+      const threshold = enabled
+        ? viewport.clientHeight
+        : parseFloat(getComputedStyle(viewport).lineHeight) * lines;
+      setIsLong(effectiveScrollHeight > threshold + OVERFLOW_TOLERANCE_PX);
       return;
     }
     // Unmeasured DOM environments (such as jsdom) report 0/0 heights; fall back to text size.
-    setIsOverflowing(exceedsTextFallback(copyValue, size));
-  }, [copyValue, size]);
+    setIsLong(exceedsTextFallback(copyValue, lines));
+  }, [copyValue, enabled, lines]);
 
   useLayoutEffect(() => {
     measureOverflow();
@@ -148,7 +176,7 @@ export function CollapsibleCardBody({
     }, COPY_FEEDBACK_MS);
   };
 
-  const { maxHeightClass, fadeHeightClass } = SIZE_STYLES[size];
+  const { maxHeightClass, fadeHeightClass, fallbackLines } = SIZE_STYLES[size];
 
   return (
     <div
@@ -161,9 +189,11 @@ export function CollapsibleCardBody({
           ref={viewportRef}
           data-testid="card-body-scroller"
           tabIndex={isOverflowing ? 0 : undefined}
+          style={enabled && lines !== fallbackLines ? { maxHeight: `${lines}lh` } : undefined}
           className={cn(
-            "min-w-0 max-w-full overflow-y-auto overscroll-contain [overflow-wrap:anywhere] [&_pre]:max-h-none [&_code]:max-h-none",
-            maxHeightClass,
+            "min-w-0 max-w-full [overflow-wrap:anywhere] [&_pre]:max-h-none [&_code]:max-h-none",
+            enabled && "overflow-y-auto overscroll-contain",
+            enabled && lines === fallbackLines && maxHeightClass,
             contentClassName,
           )}
         >
@@ -185,21 +215,22 @@ export function CollapsibleCardBody({
           />
         )}
       </div>
-      {isOverflowing && (
-        <Button
-          type="button"
-          variant="ghost"
-          size="xs"
-          className="h-6 self-start gap-1 px-1.5 text-xs text-muted-foreground hover:text-foreground"
-          data-testid="card-body-expand"
-          onClick={() => handleOpenChange(true)}
-        >
-          <Maximize2Icon className="size-3 shrink-0" aria-hidden="true" />
-          {interfaceText("cardBodyExpand")}
-        </Button>
-      )}
-      {(isOverflowing || open) && (
+      {(isLong || open) && (
         <Dialog open={open} onOpenChange={handleOpenChange}>
+          {isLong && (
+            <DialogTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className="h-6 self-start gap-1 px-1.5 text-xs text-muted-foreground hover:text-foreground"
+                data-testid="card-body-expand"
+              >
+                <Maximize2Icon className="size-3 shrink-0" aria-hidden="true" />
+                {interfaceText(enabled ? "cardBodyExpand" : "cardBodyView")}
+              </Button>
+            </DialogTrigger>
+          )}
           <DialogContent
             aria-modal="true"
             data-escape-owner=""
