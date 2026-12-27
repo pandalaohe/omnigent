@@ -9562,6 +9562,69 @@ describe("chatStore — delivered-but-unacked send", () => {
     return { stableId, accept: accept!, drop: drop!, refuse: refuse!, sent };
   }
 
+  it("settles a retry from its private receipt without appending an old item", async () => {
+    useChatStore.setState({
+      conversationId: "conv_existing",
+      abortController: new AbortController(),
+      isNativeTerminalSession: true,
+    });
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST")
+        return Promise.resolve(
+          mockResponse({
+            queued: true,
+            forwarded: true,
+            pending_id: "pending_prior",
+            item_id: "older_mirror",
+            delivery_outcome: "already_consumed",
+          }),
+        );
+      return defaultFetchHandler(input, init);
+    });
+    expect(await useChatStore.getState().send("ship it", "agent_xyz")).toBe(true);
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+    handleSessionEvent({
+      type: "session_input_sending",
+      pendingId: "pending_prior",
+      sinceMs: null,
+      content: [{ type: "input_text", text: "ship it" }],
+      canDismiss: true,
+    });
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+    expect(useChatStore.getState().blocks.filter((b) => b.type === "user_message")).toEqual([]);
+  });
+
+  it("does not replay a consumed pending id when its mirror used a different item id", async () => {
+    const { stableId, accept, sent } = await holdNativeSend();
+    const content = [{ type: "input_text" as const, text: "ship it" }];
+    accept("pending_one");
+    await sent;
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "runner_mirror",
+      itemType: "message",
+      clearedPendingId: "pending_one",
+      data: { role: "user", content },
+    });
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+    for (const [pendingId, sendId] of [
+      ["pending_two", "b".repeat(32)],
+      ["pending_one", stableId],
+    ] as const) {
+      handleSessionEvent({
+        type: "session_input_sending",
+        pendingId,
+        sinceMs: null,
+        stableId: sendId,
+        content,
+        canDismiss: true,
+      });
+    }
+    const state = useChatStore.getState();
+    expect(state.pendingUserMessages.map((p) => p.pendingId)).toEqual(["pending_two"]);
+    expect(state.blocks.filter((block) => block.type === "user_message")).toHaveLength(1);
+  });
+
   it("clears a restored draft on a late receipt naming only the pending input", async () => {
     vi.useFakeTimers();
     onTestFinished(() => {

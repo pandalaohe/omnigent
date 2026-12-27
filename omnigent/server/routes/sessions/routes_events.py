@@ -7445,18 +7445,12 @@ def register_events_routes(
         # restart can put an upload on a build without path-attachment support
         # after its upload checks passed, while retained history still needs
         # these files.
-        if body.type in ("message", _SLASH_COMMAND_TYPE):
-            content = body.data.get("content")
-            attachment = await asyncio.to_thread(
-                _filesystem_attachment_in_history,
-                session_id,
-                conversation_store,
-                file_store,
-                content=content if isinstance(content, list) else [],
-            )
-            if attachment is not None:
-                from omnigent.inner.native_attachments import CAP_FILESYSTEM_ATTACHMENT_DELIVERY
+        if file_store is not None and body.type in ("message", _SLASH_COMMAND_TYPE):
+            from omnigent.inner.native_attachments import CAP_FILESYSTEM_ATTACHMENT_DELIVERY
 
+            # Only page through the chat for attachment references if the
+            # current runtime would reject them.
+            try:
                 await asyncio.to_thread(
                     require_filesystem_attachment_runtime,
                     host_id=conv.host_id,
@@ -7472,6 +7466,19 @@ def register_events_routes(
                         else None
                     ),
                 )
+            except OmnigentError as exc:
+                if exc.code not in (ErrorCode.CONFLICT, ErrorCode.WRONG_REPLICA):
+                    raise
+                content = body.data.get("content")
+                attachment = await asyncio.to_thread(
+                    _filesystem_attachment_in_history,
+                    session_id,
+                    conversation_store,
+                    file_store,
+                    content=content if isinstance(content, list) else [],
+                )
+                if attachment is not None:
+                    raise
         if input_timing is not None:
             input_timing("runner_resolved")
         # A flipped collaboration or terminal-tools setting re-sends the

@@ -7419,6 +7419,12 @@ async def _persist_external_conversation_item_unlocked(
             session_id,
             drained,
             delivery_confirmed=delivery_confirmed,
+            confirmed_item_id=(
+                persisted.id
+                if isinstance(persisted.data, MessageData)
+                and persisted.data.web_stable_id is not None
+                else None
+            ),
             source_less_successors=(
                 source_less_successors if persisted.id == drained.stable_id else frozenset()
             ),
@@ -7896,6 +7902,36 @@ def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) ->
         lifecycle_response_id=response_id if isinstance(response_id, str) else None,
         input_received=input_received,
     )
+    # A retry may be waiting for the original RPC after its transcript
+    # already drained the queue. Bind it by stable id even if its POST is
+    # still in flight, then remove the preview without replaying old text.
+    if (
+        matched is None
+        and (input_received or stage == "rejected_before_handoff")
+        and isinstance(stable_id, str)
+        and isinstance(delivery_attempt_id, str)
+        and (
+            pending_id is None
+            or pending_id == pending_inputs.make_pending_id(session_id, stable_id)
+        )
+        and pending_inputs.settle_mirrored_retry(
+            session_id, stable_id, delivery_attempt_id, received=input_received
+        )
+    ):
+        cleared = pending_inputs.make_pending_id(session_id, stable_id)
+        session_stream.publish(
+            session_id,
+            {
+                "type": "session.input.sending",
+                "pending_id": cleared,
+                "stable_id": stable_id,
+                "since_ms": None,
+                "received": True,
+            },
+        )
+        session_stream.publish(
+            session_id, {"type": "session.input.dismissed", "pending_id": cleared}
+        )
     # The agent may hold a received input queued for a whole turn; stop showing it as sending.
     received = (
         pending_inputs.agent_received(session_id, matched)
@@ -14743,6 +14779,46 @@ async def _dispatch_session_event_to_runner_impl(
                 repeated_pending_id = pending_inputs.pending_id_for_stable_id(
                     session_id, web_stable_id
                 )
+                if (
+                    native_harness == "codex-native"
+                    and repeated_pending_id is None
+                    and startup_input is None
+                    and body.data.get("workflow_answer") is not True
+                    and (
+                        prior := pending_inputs.mirrored_web_retry(
+                            session_id, web_stable_id, content
+                        )
+                    )
+                    is not None
+                ):
+                    # A late HTTP retry must not create another turn or a
+                    # queue entry that will never have its own transcript.
+                    mirror_id, received = prior
+                    if not received:
+                        return _SessionEventDispatchResult(
+                            item_id=None,
+                            pending_id=pending_inputs.make_pending_id(session_id, web_stable_id),
+                            native_receipt_pending=True,
+                        )
+                    mirror = await asyncio.to_thread(
+                        conversation_store.get_item, session_id, mirror_id
+                    )
+                    if (
+                        mirror is None
+                        or not isinstance(mirror.data, MessageData)
+                        or mirror.data.web_stable_id != web_stable_id
+                        or mirror.created_by != created_by
+                    ):
+                        raise OmnigentError(
+                            "Cannot verify the original send.", code=ErrorCode.CONFLICT
+                        )
+                    # A replay is private to this POST. Broadcasting the old
+                    # item would append it to viewers outside its history page.
+                    return _SessionEventDispatchResult(
+                        item_id=mirror.id,
+                        pending_id=pending_inputs.make_pending_id(session_id, web_stable_id),
+                        delivery_outcome="already_consumed",
+                    )
                 if claude_native and repeated_pending_id is None:
                     uncertain_id = _runner_input_error_id(
                         session_id,

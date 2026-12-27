@@ -136,6 +136,9 @@ _UNLOADED_SUBAGENT_FRAGMENT = "cannot resume an unloaded multi-agent v2 sub-agen
 _POST_MAX_ATTEMPTS = 3
 _POST_RETRY_DELAY_SECONDS = 0.1
 _POST_RETRY_MAX_DELAY_SECONDS = 30.0
+# Each timed-out attempt doubles the next deadline up to this cap; a fixed
+# deadline below the server's latency would never be acknowledged.
+_POST_RETRY_MAX_TIMEOUT_SECONDS = 60.0
 _POST_RETRY_STATUS_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 _DURABLE_ITEM_POST_TIMEOUT_SECONDS = 5.0
 _SOURCE_ID_MAX_CHARS = 256
@@ -2707,6 +2710,7 @@ class _OutputTextDeltaCoalescer:
         buffer: list[str] = []
         buffer_chunk: _DeltaChunk | None = None
         buffered_chars = 0
+        buffer_has_newline = False
         flush_deadline: float | None = None
         loop = asyncio.get_running_loop()
         while True:
@@ -2721,6 +2725,7 @@ class _OutputTextDeltaCoalescer:
                 buffer = []
                 buffer_chunk = None
                 buffered_chars = 0
+                buffer_has_newline = False
                 flush_deadline = None
                 continue
             if isinstance(item, _DeltaChunk):
@@ -2729,6 +2734,7 @@ class _OutputTextDeltaCoalescer:
                     buffer = []
                     buffer_chunk = None
                     buffered_chars = 0
+                    buffer_has_newline = False
                     flush_deadline = None
                     continue
                 if (
@@ -2749,22 +2755,26 @@ class _OutputTextDeltaCoalescer:
                     buffer = []
                     buffer_chunk = None
                     buffered_chars = 0
+                    buffer_has_newline = False
                     flush_deadline = None
                 if not buffer:
                     flush_deadline = loop.time() + self._flush_interval_seconds
                     buffer_chunk = item
                 buffer.append(item.delta)
                 buffered_chars += len(item.delta)
+                buffer_has_newline = buffer_has_newline or "\n" in item.delta
                 flush_text_line = (
                     item.tool_call_id is None
                     and item.reasoning_started is None
-                    and "\n" in item.delta
+                    and self._queue.empty()
+                    and buffer_has_newline
                 )
                 if flush_text_line or buffered_chars >= self._flush_char_threshold:
                     await self._flush_buffer(buffer, chunk=buffer_chunk)
                     buffer = []
                     buffer_chunk = None
                     buffered_chars = 0
+                    buffer_has_newline = False
                     flush_deadline = None
                 continue
             if isinstance(item, _DeltaFlushBarrier):
@@ -2773,6 +2783,7 @@ class _OutputTextDeltaCoalescer:
                 buffer = []
                 buffer_chunk = None
                 buffered_chars = 0
+                buffer_has_newline = False
                 flush_deadline = None
                 self._dropping_until_barrier = False
                 _resolve_marker(item.done)
@@ -13017,6 +13028,8 @@ async def _post_session_event_inner(
     :param timeout: Optional per-request timeout in seconds overriding the
         client default, e.g. ``5.0``. Replay passes a short value so a hung
         server fails fast instead of stalling resume on the 30s client default.
+        A retry after a timed-out attempt doubles it, up to
+        :data:`_POST_RETRY_MAX_TIMEOUT_SECONDS`.
     :returns: A :class:`_PostResult` carrying the final response, or — for a
         legacy conversation item without ``source_id`` — whether the POST was
         abandoned after an ambiguous transport failure versus a proven-
@@ -13092,6 +13105,8 @@ async def _post_session_event_inner(
                     may_have_been_delivered=post_may_have_been_delivered(exc),
                     transport_error=type(exc).__name__,
                 )
+            if timeout is not None and isinstance(exc, httpx.TimeoutException):
+                timeout = max(timeout, min(timeout * 2, _POST_RETRY_MAX_TIMEOUT_SECONDS))
             _log_unbounded_post_retry(event_type, session_id, attempt, exc=exc)
             await _sleep(_post_retry_delay(attempt))
             continue

@@ -1442,6 +1442,35 @@ async def test_a_message_a_native_terminal_cannot_take_is_reported_rejected(
     assert items[-1]["data"]["code"] == failure.code
 
 
+async def test_attachment_history_only_needed_when_runtime_would_reject_files(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.routes.sessions import routes_events
+
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    url = f"/v1/sessions/{session['id']}/events"
+    message = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    }
+    runtime = Mock()
+    history = Mock(return_value=None)
+    monkeypatch.setattr(routes_events, "require_filesystem_attachment_runtime", runtime)
+    monkeypatch.setattr(routes_events, "_filesystem_attachment_in_history", history)
+    async with _runtime_runner(lambda request: httpx.Response(202, json={})) as runner:
+        _route_to_runner(monkeypatch, runner)
+        assert (await client.post(url, json=message)).status_code == 202
+        runtime.assert_called_once()
+        history.assert_not_called()
+
+        runtime.side_effect = OmnigentError("Upgrade required", code=ErrorCode.CONFLICT)
+        assert (await client.post(url, json=message)).status_code == 202
+        history.assert_called_once()
+        history.return_value = "retained.zip"
+        assert (await client.post(url, json=message)).status_code == 409
+
+
 @pytest.mark.parametrize(
     "harness,message_text,rejected_auth,active_turn",
     [
@@ -1451,6 +1480,9 @@ async def test_a_message_a_native_terminal_cannot_take_is_reported_rejected(
         ("claude-native", " \n/login workspace", True, False),
         ("claude-native", "/login-help", False, False),
         ("claude-native", "Explain /login", False, False),
+        ("codex-native", "receipt first", False, True),
+        ("codex-native", "mirror first", False, True),
+        ("codex-native", "terminal only", False, True),
         ("codex-native", "/login", False, False),
         ("claude-native", "/login", True, True),
     ],
@@ -1586,6 +1618,64 @@ async def test_native_message_repeat_with_same_stable_id_forwards_once(
             assert second.json()["pending_id"] == first.json()["pending_id"]
             assert message_forwards() == 1
             assert len(pending_inputs.snapshot_for(session_id)) == 1
+            if harness == "codex-native" and active_turn:
+                from omnigent.server.routes._sessions.orchestration import (
+                    _record_native_input_lifecycle,
+                )
+
+                receipt = {
+                    "type": "response.completed",
+                    "input_received": True,
+                    **pending_inputs.delivery_attributes_for(
+                        session_id, first.json()["pending_id"]
+                    ),
+                }
+                if message_text == "receipt first":
+                    _record_native_input_lifecycle(session_id, receipt)
+                mirror = await _mirror_user_message(client, session_id, message_text, "codex:one")
+                if message_text == "mirror first":
+                    early = await client.post(f"/v1/sessions/{session_id}/events", json=message)
+                    assert early.status_code == 202
+                    assert message_forwards() == 1
+                    assert early.json()["native_receipt_pending"] is True
+                    assert "item_id" not in early.json()
+                    _record_native_input_lifecycle(session_id, receipt)
+                    assert published[-1][1] == {
+                        "type": "session.input.dismissed",
+                        "pending_id": first.json()["pending_id"],
+                    }
+                if message_text == "terminal only":
+                    # An unrelated terminal echo and a stale attempt's receipt
+                    # cannot acknowledge the web input.
+                    _record_native_input_lifecycle(
+                        session_id, {**receipt, "delivery_attempt_id": "c" * 32}
+                    )
+                    early = await client.post(f"/v1/sessions/{session_id}/events", json=message)
+                    assert message_forwards() == 1
+                    assert early.json()["native_receipt_pending"] is True
+                    # Only a definitive rejection of the original attempt releases it.
+                    _record_native_input_lifecycle(
+                        session_id,
+                        {**receipt, "type": "response.failed", "error": {"undelivered": True}},
+                    )
+                assert not pending_inputs.snapshot_for(session_id)
+                # The POST response can be lost after the transcript has already landed.
+                retry = await client.post(f"/v1/sessions/{session_id}/events", json=message)
+                assert retry.status_code == 202, retry.text
+                if message_text == "terminal only":
+                    assert message_forwards() == 2
+                    assert "item_id" not in retry.json()
+                    return
+                assert message_forwards() == 1
+                assert not pending_inputs.snapshot_for(session_id)
+                assert retry.json()["item_id"] == mirror["item_id"]
+                assert _consumed_pending_ids(published) == [first.json()["pending_id"]]
+                assert retry.json()["delivery_outcome"] == "already_consumed"
+                message["data"]["stable_id"] = "b" * 32
+                again = await client.post(f"/v1/sessions/{session_id}/events", json=message)
+                assert again.status_code == 202, again.text
+                assert message_forwards() == 2
+                assert again.json()["pending_id"] != first.json()["pending_id"]
         finally:
             for pending in pending_inputs.snapshot_for(session_id):
                 pending_inputs.resolve(session_id, pending["pending_id"])

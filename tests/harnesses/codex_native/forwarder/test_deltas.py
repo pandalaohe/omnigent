@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -291,6 +292,90 @@ async def test_delta_coalescer_batches_newline_heavy_tool_output() -> None:
                 "data": {"call_id": "call_1", "delta": "".join(chunks)},
             },
         )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_delta_coalescer_batches_queued_newline_assistant_burst() -> None:
+    """Queued newline-terminated assistant deltas coalesce while a POST is in flight."""
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    posts: list[dict] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if not posts:
+            entered.set()
+            await release.wait()
+        posts.append(json.loads(request.content)["data"])
+        return httpx.Response(202, json={"queued": False})
+
+    chunks = [f"line {index}\n" for index in range(10)]
+    async with httpx.AsyncClient(
+        base_url="http://test", transport=httpx.MockTransport(handler)
+    ) as client:
+        coalescer = fwd._OutputTextDeltaCoalescer(
+            client, "conv_x", flush_interval_seconds=60.0, flush_char_threshold=100_000
+        )
+        await coalescer.append("first\n", message_id="m1")
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        for chunk in chunks:
+            await coalescer.append(chunk, message_id="m1")
+        release.set()
+        await coalescer.flush()
+        await coalescer.close()
+
+    assert len(posts) == 2
+    assert posts[0] == {
+        "delta": "first\n",
+        "message_id": "m1",
+        "index": 0,
+        "final": False,
+    }
+    assert posts[1] == {
+        "delta": "".join(chunks),
+        "message_id": "m1",
+        "index": 1,
+        "final": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_delta_coalescer_flushes_line_when_queue_drains_with_trailing_fragment() -> None:
+    """A queued newline followed by a trailing fragment flushes once the queue drains."""
+    posted: list[dict] = []
+    posted_event = asyncio.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posted.append(json.loads(request.content))
+        posted_event.set()
+        return httpx.Response(202, json={"queued": False})
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:8000",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        coalescer = fwd._OutputTextDeltaCoalescer(
+            client,
+            "conv_x",
+            flush_interval_seconds=60.0,
+            flush_char_threshold=1000,
+        )
+        await coalescer.append("line 1\n", message_id="m1")
+        await coalescer.append("partial", message_id="m1")
+        await asyncio.wait_for(posted_event.wait(), timeout=5.0)
+        await coalescer.close()
+
+    assert posted == [
+        {
+            "type": "external_output_text_delta",
+            "data": {
+                "delta": "line 1\npartial",
+                "message_id": "m1",
+                "index": 0,
+                "final": False,
+            },
+        }
     ]
 
 

@@ -283,6 +283,8 @@ async def test_idempotent_conversation_item_retries_ambiguous_failure_until_deli
         [
             httpx.ReadTimeout("response lost", request=request),
             httpx.Response(503, request=request),
+            httpx.ConnectError("connection refused", request=request),
+            *[httpx.ReadTimeout("response lost", request=request) for _ in range(4)],
             httpx.Response(202, request=request),
         ]
     )
@@ -305,8 +307,207 @@ async def test_idempotent_conversation_item_retries_ambiguous_failure_until_deli
     assert result.response.status_code == 202
     assert [call[1] for call in client.calls] == [
         {"type": "external_conversation_item", "data": data},
-    ] * 3
-    assert [call[2] for call in client.calls] == [5.0, 5.0, 5.0]
+    ] * 8
+    assert [call[2] for call in client.calls] == [5.0, 10.0, 10.0, 10.0, 20.0, 40.0, 60.0, 60.0]
+
+
+class _SlowServerPostClient:
+    """Answer only POST attempts whose deadline outlasts the server's latency."""
+
+    def __init__(self, latency_seconds: float) -> None:
+        self._latency_seconds = latency_seconds
+        self.timeouts: list[float | None] = []
+
+    async def post(
+        self,
+        url: str,
+        *,
+        json: object,
+        timeout: float | None = None,
+    ) -> httpx.Response:
+        self.timeouts.append(timeout)
+        request = httpx.Request("POST", f"http://test{url}")
+        if timeout is not None and timeout < self._latency_seconds:
+            if len(self.timeouts) >= 20:
+                pytest.fail(f"item never acknowledged; attempt deadlines: {self.timeouts}")
+            raise httpx.ReadTimeout("response not received", request=request)
+        return httpx.Response(202, request=request)
+
+
+@pytest.mark.asyncio
+async def test_idempotent_conversation_item_is_acknowledged_by_a_slow_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each timed-out attempt extends the next deadline so a slow server can answer."""
+    monkeypatch.setattr(fwd, "_sleep", AsyncMock())
+    client = _SlowServerPostClient(latency_seconds=55.0)
+
+    posted = await fwd._post_external_item(
+        client,  # type: ignore[arg-type]
+        "conv_x",
+        item_type="function_call_output",
+        item_data={"call_id": "call_1", "output": "commit abc123"},
+        response_id="codex_turn_1",
+        source_id="thread_1:turn_1:item_1",
+    )
+
+    assert posted is True
+    assert client.timeouts == [5.0, 10.0, 20.0, 40.0, 60.0]
+
+
+@pytest.mark.asyncio
+async def test_slow_idempotent_items_preserve_order_and_dedupe_after_lost_ack(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Committed-but-unacked slow retries dedupe, keep order, and reset the sibling deadline."""
+
+    class _SlowCommitThenAckClient:
+        def __init__(self) -> None:
+            self.committed_ids: list[str] = []
+            self.timeouts_by_source: dict[str, list[float | None]] = {}
+            self.first_attempt_entered = asyncio.Event()
+            self.retry_entered = asyncio.Event()
+            self.release_retry = asyncio.Event()
+
+        async def post(
+            self,
+            url: str,
+            *,
+            json: dict,
+            timeout: float | None = None,
+        ) -> httpx.Response:
+            source_id = json["data"]["source_id"]
+            attempts = self.timeouts_by_source.setdefault(source_id, [])
+            attempts.append(timeout)
+            request = httpx.Request("POST", f"http://test{url}")
+            latency = 8.0 if source_id == "thread_1:turn_1:item_1" else 0.1
+            if source_id not in self.committed_ids:
+                self.committed_ids.append(source_id)
+            if timeout is not None and timeout < latency:
+                self.first_attempt_entered.set()
+                if len(attempts) >= 20:
+                    pytest.fail(f"item never acknowledged; attempt deadlines: {attempts}")
+                raise httpx.ReadTimeout("committed before response arrived", request=request)
+            if source_id == "thread_1:turn_1:item_1" and len(attempts) >= 2:
+                self.retry_entered.set()
+                await self.release_retry.wait()
+            return httpx.Response(202, request=request)
+
+    monkeypatch.setattr(fwd, "_sleep", AsyncMock())
+    client = _SlowCommitThenAckClient()
+    locks_token = fwd._conversation_item_locks.set({})
+    try:
+        older = asyncio.create_task(
+            fwd._post_external_item(
+                client,  # type: ignore[arg-type]
+                "conv_x",
+                item_type="message",
+                item_data={"role": "assistant", "content": []},
+                response_id="codex_turn_1",
+                source_id="thread_1:turn_1:item_1",
+            )
+        )
+        await asyncio.wait_for(client.first_attempt_entered.wait(), timeout=5.0)
+        newer = asyncio.create_task(
+            fwd._post_external_item(
+                client,  # type: ignore[arg-type]
+                "conv_x",
+                item_type="message",
+                item_data={"role": "assistant", "content": []},
+                response_id="codex_turn_2",
+                source_id="thread_1:turn_2:item_2",
+            )
+        )
+        await asyncio.wait_for(client.retry_entered.wait(), timeout=5.0)
+        await asyncio.sleep(0)
+        assert "thread_1:turn_2:item_2" not in client.timeouts_by_source
+        assert client.committed_ids == ["thread_1:turn_1:item_1"]
+        client.release_retry.set()
+        assert await asyncio.wait_for(asyncio.gather(older, newer), timeout=5.0) == [True, True]
+    finally:
+        client.release_retry.set()
+        fwd._conversation_item_locks.reset(locks_token)
+
+    assert client.committed_ids == ["thread_1:turn_1:item_1", "thread_1:turn_2:item_2"]
+    assert client.timeouts_by_source["thread_1:turn_1:item_1"] == [5.0, 10.0]
+    assert client.timeouts_by_source["thread_1:turn_2:item_2"] == [5.0]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_slow_retry_dead_letters_idempotent_item_and_unblocks_next(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling an extended retry dead-letters the item and releases the ordering lock."""
+
+    class _CancelOnRetryClient:
+        def __init__(self) -> None:
+            self.timeouts_by_source: dict[str, list[float | None]] = {}
+            self.retry_entered = asyncio.Event()
+
+        async def post(
+            self,
+            url: str,
+            *,
+            json: dict,
+            timeout: float | None = None,
+        ) -> httpx.Response:
+            source_id = json["data"]["source_id"]
+            attempts = self.timeouts_by_source.setdefault(source_id, [])
+            attempts.append(timeout)
+            request = httpx.Request("POST", f"http://test{url}")
+            if source_id == "thread_1:turn_1:item_1":
+                if len(attempts) == 1:
+                    raise httpx.ReadTimeout("response lost", request=request)
+                self.retry_entered.set()
+                await asyncio.Event().wait()
+                raise AssertionError("unreachable")
+            return httpx.Response(202, request=request)
+
+    monkeypatch.setattr(fwd, "_sleep", AsyncMock())
+    client = _CancelOnRetryClient()
+    dead_letter_token = fwd._dead_letter_dir.set(tmp_path)
+    locks_token = fwd._conversation_item_locks.set({})
+    try:
+        task = asyncio.create_task(
+            fwd._post_external_item(
+                client,  # type: ignore[arg-type]
+                "conv_x",
+                item_type="message",
+                item_data={"role": "assistant", "content": []},
+                response_id="codex_turn_1",
+                source_id="thread_1:turn_1:item_1",
+            )
+        )
+        await asyncio.wait_for(client.retry_entered.wait(), timeout=5.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        posted_next = await asyncio.wait_for(
+            fwd._post_external_item(
+                client,  # type: ignore[arg-type]
+                "conv_x",
+                item_type="message",
+                item_data={"role": "assistant", "content": []},
+                response_id="codex_turn_2",
+                source_id="thread_1:turn_2:item_2",
+            ),
+            timeout=5.0,
+        )
+    finally:
+        fwd._conversation_item_locks.reset(locks_token)
+        fwd._dead_letter_dir.reset(dead_letter_token)
+
+    records = [
+        json.loads(line) for line in (tmp_path / "dead_letter.jsonl").read_text().splitlines()
+    ]
+    assert len(records) == 1
+    assert records[0]["delivered_ambiguous"] is True
+    assert records[0]["payload"]["source_id"] == "thread_1:turn_1:item_1"
+    assert client.timeouts_by_source["thread_1:turn_1:item_1"] == [5.0, 10.0]
+    assert posted_next is True
+    assert client.timeouts_by_source["thread_1:turn_2:item_2"] == [5.0]
 
 
 @pytest.mark.asyncio

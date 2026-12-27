@@ -4181,17 +4181,28 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       } else {
         endPlanStop();
         if (nativeSendWait && postResult.pendingId) {
-          if (setterForState(sessionId)?.confirmedNativePendingIds.includes(postResult.pendingId)) {
+          const pendingId = postResult.pendingId;
+          const privateReceipt = postResult.alreadyConsumed && postResult.itemId && accepted;
+          if (
+            privateReceipt ||
+            setterForState(sessionId)?.confirmedNativePendingIds.includes(pendingId)
+          ) {
             recordInFlightNativeDelivery(sessionId, stableId);
             setterFor(sessionId)((state) => ({
               ...retractDeliveredSendDraft(state, new Set([stableId]), "consumed"),
               ...settleDeliveryCards(sessionId, state.blocks, [stableId]),
+              ...(privateReceipt
+                ? {
+                    ...waitingNativeResendLatchPatch(state, ownedLatchAt),
+                    confirmedNativePendingIds: rememberConfirmedInput(state, pendingId),
+                  }
+                : {}),
               pendingUserMessages: state.pendingUserMessages.filter((p) => p.stableId !== stableId),
             }));
             forgetUnsentSend(sessionId, stableId);
             keepPendingRecord = false;
           } else {
-            linkNativePendingId(nativeSendWait, postResult.pendingId);
+            linkNativePendingId(nativeSendWait, pendingId);
           }
         }
         if (postResult.pendingId && viewingSource) {
@@ -7392,6 +7403,7 @@ async function bindStream(
         };
       };
       const serverPending = pendingInputsById(session.pendingInputs);
+      for (const pendingId of state.confirmedNativePendingIds) serverPending.delete(pendingId);
       let snapshotPending: PendingUserMessage[];
       if (!hydratePending) {
         snapshotPending = syncPendingSendTimes(id, state.pendingUserMessages, serverPending);
@@ -12247,6 +12259,12 @@ function recoverShellInputs(state: ChatState, blocks: AnyBlock[]) {
 /** Bound replay protection to the server's maximum pending queue size. */
 const MAX_SETTLED_SHELL_INPUTS = 64;
 
+function rememberConfirmedInput(state: ConversationState, pendingId: string): string[] {
+  return [...state.confirmedNativePendingIds.filter((id) => id !== pendingId), pendingId].slice(
+    -MAX_SETTLED_SHELL_INPUTS,
+  );
+}
+
 type PendingInputState = Pick<ConversationState, "pendingUserMessages" | "settledShellInputs"> &
   Partial<
     Pick<ConversationState, "failedSendDraft" | "restoredSendDraft" | "pendingRetryStableId">
@@ -13329,6 +13347,9 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
     case "session_input_sending": {
       if (sourceConversationId === null) break;
       setterFor(sourceConversationId)((s) => {
+        // A mirror can name only the pending id. Its item id then cannot
+        // identify a late preview, even while the committed block is visible.
+        if (s.confirmedNativePendingIds.includes(event.pendingId)) return {};
         const matchIdx = s.pendingUserMessages.findIndex(
           (p) =>
             (p.pendingId ?? p.tempId) === event.pendingId ||
@@ -13509,12 +13530,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           ...retractDeliveredSendDraft(s, committedIds, "consumed"),
           ...delivery,
           ...(s.isNativeTerminalSession && confirmedUserMessage && event.clearedPendingId
-            ? {
-                confirmedNativePendingIds: [
-                  ...s.confirmedNativePendingIds.filter((id) => id !== event.clearedPendingId),
-                  event.clearedPendingId,
-                ].slice(-MAX_SETTLED_SHELL_INPUTS),
-              }
+            ? { confirmedNativePendingIds: rememberConfirmedInput(s, event.clearedPendingId) }
             : {}),
         };
       });

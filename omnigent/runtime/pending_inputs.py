@@ -119,6 +119,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import logging
 import re
 import threading
@@ -407,6 +408,22 @@ class _Entry:
 # dicts are popped eagerly so the index doesn't accrete stale keys.
 _pending: WorkspaceScopedCache[str, dict[str, _Entry]] = WorkspaceScopedCache()
 _evicted_live_dismissals: WorkspaceScopedCache[tuple[str, str], bool] = WorkspaceScopedCache(
+    lambda: TTLCache(maxsize=4096, ttl=_TTL_S, timer=_now)
+)
+
+
+@dataclass
+class _WebMirror:
+    """A transcript match alone does not prove Codex accepted the web send."""
+
+    item_id: str
+    attempt_id: str
+    received: bool
+    content_digest: bytes
+    retry_waiting: bool = False
+
+
+_web_mirrors: WorkspaceScopedCache[tuple[str, str], _WebMirror] = WorkspaceScopedCache(
     lambda: TTLCache(maxsize=4096, ttl=_TTL_S, timer=_now)
 )
 
@@ -943,6 +960,41 @@ def pending_id_for_stable_id(conversation_id: str, stable_id: str) -> str | None
             if entry.stable_id == stable_id:
                 return entry.pending_id
     return None
+
+
+def _content_digest(content: list[dict[str, Any]]) -> bytes:
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).digest()
+
+
+def mirrored_web_retry(
+    conversation_id: str, stable_id: str, content: list[dict[str, Any]]
+) -> tuple[str, bool] | None:
+    """Fence an exact retry even if the transcript beat the RPC receipt."""
+    with _lock:
+        mirror = _web_mirrors.get((conversation_id, stable_id))
+    if mirror is None or mirror.content_digest != _content_digest(content):
+        return None
+    with _lock:
+        if _web_mirrors.get((conversation_id, stable_id)) is not mirror:
+            return None
+        mirror.retry_waiting = not mirror.received
+        return mirror.item_id, mirror.received
+
+
+def settle_mirrored_retry(
+    conversation_id: str, stable_id: str, attempt_id: str, *, received: bool
+) -> bool:
+    """Record a late verdict. Notify an outstanding retry only on actual acceptance."""
+    with _lock:
+        key = (conversation_id, stable_id)
+        mirror = _web_mirrors.get(key)
+        if mirror is None or mirror.attempt_id != attempt_id or mirror.received:
+            return False
+        if not received:
+            _web_mirrors.pop(key)
+            return False
+        mirror.received = True
+        return mirror.retry_waiting
 
 
 def is_sdk_runtime_notice(conversation_id: str, pending_id: str) -> bool:
@@ -1574,6 +1626,7 @@ def release(
     drained: DrainedInput,
     *,
     delivery_confirmed: bool = False,
+    confirmed_item_id: str | None = None,
     source_less_successors: frozenset[str] = frozenset(),
 ) -> None:
     """
@@ -1587,12 +1640,37 @@ def release(
         :func:`resolve_matching_text` with ``hold=True``.
     :param delivery_confirmed: Whether the settlement identified this entry's
         own echo. Otherwise, its text alone cannot identify a later send.
+    :param confirmed_item_id: Persisted web mirror to recheck on a late retry.
     :param source_less_successors: Same-text successors already queued when
         a source-less echo was persisted under this entry's stable id.
     """
+    mirror = None
+    if (
+        delivery_confirmed
+        and confirmed_item_id is not None
+        and drained.native_harness == "codex-native"
+        and drained.delivery_attempt_id is not None
+        and not (drained.notice_item or drained.runtime_notice or drained.peer_message_id)
+    ):
+        mirror = _WebMirror(
+            confirmed_item_id,
+            drained.delivery_attempt_id,
+            drained.agent_received,
+            _content_digest(drained.content),
+        )
     with _lock:
         entries = _pending.get(conversation_id)
         if entries is not None and drained.pending_id in entries:
+            entry = entries[drained.pending_id]
+            if (
+                mirror is not None
+                and drained.stable_id is not None
+                and not entry.interrupted
+                and entry.last_delivery_stage != "rejected_before_handoff"
+            ):
+                # The receipt may also have arrived during the store append.
+                mirror.received |= entry.agent_received
+                _web_mirrors[(conversation_id, drained.stable_id)] = mirror
             _settle_locked(
                 conversation_id,
                 entries,
@@ -2582,6 +2660,7 @@ def reset_for_tests() -> None:
     """
     with _lock:
         _pending.clear()
+        _web_mirrors.clear()
         _unconfirmed_input_texts.clear()
         _retired_runtime_notices.clear()
         _queue_mirrors.clear()

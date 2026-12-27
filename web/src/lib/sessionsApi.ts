@@ -122,6 +122,8 @@ export interface PostEventResponse {
    * events.
    */
   pendingId?: string;
+  /** A retry matched an earlier confirmed native send and its persisted mirror. */
+  alreadyConsumed?: boolean;
   /** True only when retry performed a usable runner or terminal recovery. */
   recovered?: boolean;
   /** Machine-readable recovery outcome for retry_session control events. */
@@ -729,6 +731,7 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
 }
 
 function postEventResponseFromWire(wire: {
+  delivery_outcome?: string;
   redirected_to?: string;
   queued: boolean;
   item_id?: string;
@@ -749,6 +752,7 @@ function postEventResponseFromWire(wire: {
     rejected: wire.rejected,
     reason: wire.reason,
     pendingId: wire.pending_id,
+    ...(wire.delivery_outcome === "already_consumed" ? { alreadyConsumed: true } : {}),
     recovered: wire.recovered,
     recovery: wire.recovery,
     ...(wire.redirected_to ? { redirectedTo: wire.redirected_to } : {}),
