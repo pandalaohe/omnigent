@@ -939,6 +939,7 @@ def test_terminal_clipboard_settings_blocks_selection_copying_after_returning_to
     _expect_clipboard(ui.page, "allowed browser selection")
 
     ui.page.get_by_test_id("sidebar-profile-settings").click()
+    ui.page.get_by_role("link", name="Device settings", exact=True).click()
     preference = ui.page.get_by_test_id("terminal-clipboard-preference-select")
     expect(preference).to_contain_text("Allow copying" if remember else "Ask before copying")
     preference.click()

@@ -11,7 +11,7 @@ import pytest
 from playwright.sync_api import Locator, Page, Route, expect
 
 from tests._helpers.workspace_geometry import workspace_bar_needs_collapse
-from tests.browser_ui.chat.session_contract import ChatSessionContract
+from tests.browser_ui.chat.session_contract import ChatSessionContract, list_payload
 
 _MONITOR_TASK = {
     "id": "monitor-ci",
@@ -26,6 +26,8 @@ def _stub_session_bar(page: Page, chat: ChatSessionContract, pr_number: int) -> 
     """Workspace, worktree branch, open PR, busy child, full context and one background task."""
     session_id = chat.session_id
     chat.contract.json("/v1/sessions/acceptance-child/child_sessions", {"data": []})
+    chat.contract.json("/v1/sessions/acceptance-child/items", list_payload([]))
+    chat.contract.json("/v1/sessions/acceptance-child/pull-requests", list_payload([]))
     chat.contract.json(
         f"/v1/sessions/{session_id}/resources/environments/default",
         {
@@ -87,25 +89,27 @@ def _stub_session_bar(page: Page, chat: ChatSessionContract, pr_number: int) -> 
     )
 
     def child_sessions(route: Route) -> None:
-        assert parse_qs(urlparse(route.request.url).query) == {
-            "zone": ["active"],
-            "limit": ["100"],
+        assert route.request.method == "GET"
+        query = parse_qs(urlparse(route.request.url).query, keep_blank_values=True)
+        child = {
+            "id": "acceptance-child",
+            "busy": True,
+            "display_activity": {"state": "working", "observed_at_ms": 1},
+            "title": "Review changes",
+            "task_summary": "Review changes",
+            "tool": "agent",
+            "labels": {},
         }
-        route.fulfill(
-            json={
-                "data": [
-                    {
-                        "id": "acceptance-child",
-                        "busy": True,
-                        "display_activity": {"state": "working", "observed_at_ms": 1},
-                        "title": "Review changes",
-                        "task_summary": "Review changes",
-                        "tool": "agent",
-                        "labels": {},
-                    }
-                ]
+        if "descendants" in query:
+            assert query == {
+                "descendants": ["true"],
+                "max_depth": ["3"],
+                "limit": ["200"],
             }
-        )
+            child.update(parent_session_id=session_id, depth=1)
+        else:
+            assert query == {"zone": ["active"], "limit": ["100"]}
+        route.fulfill(json=list_payload([child]))
 
     page.route(
         re.compile(rf"/v1/sessions/{re.escape(session_id)}/child_sessions(?:\?.*)?$"),
@@ -131,27 +135,33 @@ _BAR_HIT_REPORT = """(bar) => {
     let ownedHeight = 0;
     let stolen = 0;
     for (let x = Math.floor(barBox.left); x < barBox.right; x += 1) {
-      const hit = owner(x + 0.5, midY);
+      // Count only whole pixels inside the control for ownership conflicts.
+      // A fractional shared edge can bisect a pixel even with disjoint boxes.
+      const hit = owner(x, midY);
       if (hit === control) ownedWidth += 1;
-      else if (hit && x >= box.left && x < box.right) stolen += 1;
+      else if (hit && x >= box.left && x + 1 <= box.right) stolen += 1;
     }
     for (let y = Math.floor(barBox.top) - 12; y < barBox.bottom + 12; y += 1) {
       if (owner(midX, y + 0.5) === control) ownedHeight += 1;
     }
     const name = control.getAttribute("aria-label") || control.textContent.trim();
-    return { name, ownedWidth, ownedHeight, stolen };
+    const indicator = !!control.closest('[data-testid="composer-status-indicators"]');
+    return { name, indicator, ownedWidth, ownedHeight, stolen, left: box.left, right: box.right };
   });
 }"""
 
 
 def _assert_phone_bar_hit_boxes(page: Page, bar: Locator) -> None:
-    """Every phone bar control owns a 44x36 tap area that no neighbour covers."""
+    """Status indicators own 32x32 taps, other controls 44x36, with no overlap."""
     report = bar.evaluate(_BAR_HIT_REPORT)
     assert len(report) >= 4, report
+    for first, second in pairwise(sorted(report, key=lambda item: item["left"])):
+        assert first["right"] <= second["left"], report
     for control in report:
         assert control["stolen"] == 0, report
-        assert control["ownedWidth"] >= 44, report
-        assert control["ownedHeight"] >= 36, report
+        width, height = (32, 32) if control["indicator"] else (44, 36)
+        assert control["ownedWidth"] >= width, report
+        assert control["ownedHeight"] >= height, report
     # A tap one pixel inside each edge of the ring / approval boundary opens
     # only the control that edge belongs to.
     ring = bar.get_by_test_id("composer-context-ring").bounding_box()
@@ -369,7 +379,7 @@ def test_pr_context_and_background_tasks_share_workspace_bar(
     subagent = control_bounds["subagent-task-pill"]
     context_ring = control_bounds["composer-context-ring"]
     assert background["x"] + background["width"] == pytest.approx(subagent["x"], abs=0.5)
-    assert subagent["x"] + subagent["width"] + 4 == pytest.approx(context_ring["x"], abs=0.5)
+    assert subagent["x"] + subagent["width"] == pytest.approx(context_ring["x"], abs=0.5)
     # Labels collapse when they no longer fit. The PR's full identity remains
     # available in its hover preview, or its title on touch devices.
     collapsed = bar.get_attribute("data-labels") == "collapsed"
@@ -596,7 +606,7 @@ def test_prompt_history_preserves_drafts_during_real_arrow_navigation(
 _ELIGIBLE_ROTATION = {
     "eligible": True,
     "ineligible_reason": None,
-    "harness": "claude-native",
+    "harness": "codex-native",
     "enabled": True,
     "compactions_setting": 4,
     "remaining_pct_setting": 25,
@@ -616,6 +626,7 @@ _SCROLLER_REPORT = """(scroller) => {
       const box = control.getBoundingClientRect();
       return {
         name: control.getAttribute("aria-label") || control.textContent.trim(),
+        indicator: !!control.closest('[data-testid="composer-status-indicators"]'),
         left: box.left - view.left + scroller.scrollLeft,
         right: box.right - view.left + scroller.scrollLeft,
         width: box.width,
@@ -647,12 +658,29 @@ _REVEAL_AND_PROBE = """(scroller, index) => {
 def _open_full_phone_bar(page: Page, chat: ChatSessionContract) -> tuple[Locator, Locator]:
     """A 360px phone session with every session-bar control present; returns bar and scroller."""
     _stub_session_bar(page, chat, 1234)
+    # Include the goal and model warning so the compact indicators still overflow at 360px.
+    chat.harness = "codex-native"
     chat.update_session(
+        requested="other-model",
+        launched=chat.selected_model,
         labels={
+            "omnigent.wrapper": "codex-native-ui",
             "omnigent.runner_log_runaway": "2026-09-23T09:25:00+00:00",
             "omnigent.runner_log_runaway_mb": "5",
             "omnigent.runner_log_runaway_seen": datetime.now(UTC).isoformat(timespec="seconds"),
-        }
+        },
+    )
+    chat.contract.json(
+        f"/v1/sessions/{chat.session_id}/codex_goal",
+        {
+            "goal": {
+                "thread_id": "acceptance-thread",
+                "objective": "Review the pull request",
+                "status": "active",
+                "tokens_used": 100,
+                "time_used_seconds": 5,
+            }
+        },
     )
     chat.contract.json(f"/v1/sessions/{chat.session_id}/auto-rotation", _ELIGIBLE_ROTATION)
     page.set_viewport_size({"width": 360, "height": 780})
@@ -665,7 +693,9 @@ def _open_full_phone_bar(page: Page, chat: ChatSessionContract) -> tuple[Locator
     for test_id in (
         "composer-pr-link",
         "subagent-task-pill",
+        "composer-goal-mode",
         "runner-log-runaway-indicator",
+        "model-resolution-warning",
         "composer-context-ring",
         "auto-rotation-chip-trigger",
     ):
@@ -679,7 +709,7 @@ def _open_full_phone_bar(page: Page, chat: ChatSessionContract) -> tuple[Locator
 def test_phone_bar_keeps_every_control_reachable_at_360(
     page: Page, chat_session_contract: ChatSessionContract
 ) -> None:
-    """At 360px every session-bar control keeps its own 44x36 box in one scrolling row."""
+    """At 360px every control keeps its own tap area in one scrolling row."""
     bar, scroller = _open_full_phone_bar(page, chat_session_contract)
 
     # One 40px row that scrolls: the far edge fades, the near edge does not.
@@ -689,9 +719,10 @@ def test_phone_bar_keeps_every_control_reachable_at_360(
     expect(scroller).not_to_have_attribute("data-hidden-start", "true")
 
     controls = scroller.evaluate(_SCROLLER_REPORT)
-    assert len(controls) >= 6, json.dumps(controls)
+    assert len(controls) >= 8, json.dumps(controls)
     for control in controls:
-        assert control["width"] >= 44 and control["height"] >= 36, controls
+        width, height = (32, 32) if control["indicator"] else (44, 36)
+        assert control["width"] >= width and control["height"] >= height, controls
     for first, second in pairwise(sorted(controls, key=lambda control: control["left"])):
         assert first["right"] <= second["left"] + 0.5, controls
 
@@ -807,6 +838,15 @@ def test_phone_bar_focus_rings_stay_visible_at_360(
         assert report["focusVisible"] and report["painted"] and report["visible"], report
         visited.append(report["index"])
         page.keyboard.press("Tab")
+        if report["index"] == 0:
+            # Tab enters the PR preview before returning to the next bar control.
+            preview = page.get_by_test_id("composer-pr-preview")
+            expect(preview).to_be_visible()
+            targets = preview.locator("button, a[href]")
+            assert targets.count() > 0
+            for target in targets.all():
+                expect(target).to_be_focused()
+                page.keyboard.press("Tab")
     # Tab reached the first, at least one middle and the last control, in order.
     assert visited[0] == 0 and visited[-1] == count - 1 and len(visited) >= 3, visited
     assert visited == sorted(set(visited)), visited

@@ -4503,7 +4503,9 @@ def test_blind_secret_settings_layout(
     )
     browser_contract.response(f"{sources_path}/onepassword", method="DELETE")
     page.set_viewport_size({"width": width, "height": height})
-    page.goto(f"{appearance_url}/settings/mcp")
+    with page.expect_response(f"{appearance_url}{sources_path}") as sources_response:
+        page.goto(f"{appearance_url}/settings/mcp")
+    assert sources_response.value.ok
 
     sources = page.get_by_role("region", name="Secret sources")
     provider = sources.get_by_role("listitem").filter(
@@ -8851,6 +8853,9 @@ def test_files_location_dropdown_widths_and_phone(
             "last_id": "README.md",
             "has_more": False,
         },
+    )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default/filesystem/docs", list_payload([])
     )
     readme_body = "# Sample Application\n\nWorkspace overview.\n"
     chat.contract.json(

@@ -874,13 +874,17 @@ def test_project_inheritance_cancel_and_copy_preview_fit(
     expect(panel).to_be_visible()
     for field in ("model", "effort", "speed", "permission"):
         expect(page.get_by_test_id(f"project-settings-copy-field-{field}")).to_be_checked()
-    expect(page.get_by_test_id("project-settings-copy-field-agent")).not_to_be_checked()
+    expect(page.get_by_test_id("project-settings-copy-field-agent")).to_have_count(0)
+    expect(panel.get_by_role("switch")).to_have_count(4)
+    expect(panel).to_contain_text("Copies the default agent and selected fields on Example host")
     expect(page.get_by_test_id("project-settings-copy-summary")).to_contain_text(
         "All 1 applicable projects · 1 skipped"
     )
     panel.get_by_role("button", name="Change…", exact=True).click()
     picker = page.get_by_role("dialog", name="Apply to which projects", exact=True)
-    expect(picker.get_by_role("checkbox", name=re.compile(r"^Other"))).to_be_checked()
+    other = picker.get_by_role("checkbox", name=re.compile(r"^Other"))
+    expect(other).to_be_checked()
+    expect(other).to_contain_text("Apply: model, effort, speed, permission, Agent")
     picker.get_by_role("button", name="Skipped (1) · no entry folder on this host").click()
     unavailable = picker.get_by_role("checkbox", name=re.compile(r"^Without folder"))
     expect(unavailable).to_be_disabled()
@@ -1170,6 +1174,21 @@ def test_context_table_lists_saved_values_by_agent_and_keeps_their_layers(
     )
     for host_id in (host_a, host_b):
         browser_contract.json(f"/v1/hosts/{host_id}/mcp-servers", {"servers": []})
+    browser_contract.json(
+        "/v1/calling-defaults/catalogs",
+        {
+            "rows": [
+                {
+                    "host_id": host_a,
+                    "harness": "claude-native",
+                    "models": [{"id": "typed-model"}],
+                    "fetched_at": 1793000000,
+                    "stale": False,
+                    "error": None,
+                }
+            ]
+        },
+    )
 
     def is_preferences_write(response: Response) -> bool:
         return response.request.method == "PATCH" and response.url.endswith(
@@ -1274,13 +1293,17 @@ def test_context_table_lists_saved_values_by_agent_and_keeps_their_layers(
     }
     assert synced["value"]["overrides"][claude_column] == layered[claude_column]
 
-    # A model typed on its agent's name lands in that group and opens its values;
+    # A catalog model selected from its agent's name joins that group and opens its values;
     # a removed row stays removed after a reload.
     claude_group.get_by_role("button", name=re.compile(r"^Add a model to ")).click()
     picker = page.get_by_test_id("context-model-picker")
-    picker.get_by_role("combobox").fill("typed-model")
+    search = picker.get_by_role("combobox")
+    search.fill("unlisted-model")
+    expect(picker.get_by_text("No matching models", exact=True)).to_be_visible()
+    expect(picker.get_by_role("option")).to_have_count(0)
+    search.fill("typed-model")
     with page.expect_response(is_preferences_write):
-        picker.get_by_role("option", name="Add typed-model", exact=True).click()
+        picker.get_by_role("option", name="typed-model", exact=True).click()
     expect(claude_group.get_by_text("typed-model", exact=True)).to_be_visible()
     expect(
         editor.get_by_role("spinbutton", name=re.compile(r"· typed-model, all computers$")).first
@@ -1293,7 +1316,8 @@ def test_context_table_lists_saved_values_by_agent_and_keeps_their_layers(
     expect(opencode_group).to_have_count(0)
     page.reload()
     expect(table.get_by_role("rowheader").first).to_be_visible()
-    table.get_by_test_id("context-auto-groups-toggle").click()
+    # Removing the last default-only group removes the whole folded section.
+    expect(table.get_by_test_id("context-auto-groups-toggle")).to_have_count(0)
     expect(opencode_group).to_have_count(0)
     entries = synced["value"]["contextList"]["entries"]
     assert {"agentName": "opencode", "harness": "opencode", "model": ""} not in entries

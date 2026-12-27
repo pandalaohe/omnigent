@@ -6492,7 +6492,8 @@ async def test_events_rotated_codex_side_chat_uses_the_launch_directory(
             },
         )
     assert response.status_code == 202, response.text
-    assert len(label_calls) == lookups_before + 1
+    expected_lookups = 1 if lookup in {"label-only", "no-map"} else 0
+    assert len(label_calls) - lookups_before == expected_lookups
     assert pm.get_client_calls == spawns_before
     assert fake_client.requests == []
     assert [request.question for request in side_chat.peek_side_chat_requests(expected_dir)] == [
