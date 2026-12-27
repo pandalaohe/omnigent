@@ -402,6 +402,8 @@ def clipboard_browser(
                     resizes[terminal_id].append((control["cols"], control["rows"]))
 
         ws.on_message(_record_input)
+        # The tmux bridge announces attach before any pane output, even for an idle shell.
+        ws.send(json.dumps({"type": "tmux-replies", "queries": []}))
 
     browser_contract.route(terminal_list, _serve_terminal)
     browser_contract.websocket(

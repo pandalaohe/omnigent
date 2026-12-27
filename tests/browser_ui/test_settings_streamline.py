@@ -374,16 +374,16 @@ def test_reserve_width_persists_and_settings_fit(
     page.set_viewport_size({"width": width, "height": 900})
     page.goto(f"{appearance_url}/settings/appearance")
     expect(page.get_by_role("heading", name="Appearance", exact=True)).to_be_visible()
-    reserve = page.get_by_role("spinbutton", name="Chat reserve width", exact=True)
-    expect(reserve).to_have_value("600")
-    reserve.fill("800")
-    reserve.blur()
-    expect(reserve).to_have_value("800")
-    page.reload()
-    expect(reserve).to_have_value("800")
+    reserve = page.get_by_role("spinbutton", name="Chat minimum width", exact=True)
+    expect(reserve).to_have_value("875")
     reserve.fill("1400")
     reserve.blur()
-    expect(reserve).to_have_value("800")
+    expect(reserve).to_have_value("1400")
+    page.reload()
+    expect(reserve).to_have_value("1400")
+    reserve.fill("1800")
+    reserve.blur()
+    expect(reserve).to_have_value("1400")
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     output = Path(request.config.getoption("--output"))
     output.mkdir(parents=True, exist_ok=True)
@@ -391,7 +391,7 @@ def test_reserve_width_persists_and_settings_fit(
     page.screenshot(path=str(output / f"appearance-{width}.png"), full_page=True)
     page.get_by_test_id("reset-appearance-button").click()
     page.get_by_test_id("reset-appearance-confirm").click()
-    expect(reserve).to_have_value("600")
+    expect(reserve).to_have_value("875")
 
 
 @pytest.mark.parametrize(
@@ -574,7 +574,9 @@ def test_keep_warm_table_convert_and_cell_persist_with_support_reasons(
     add_agent.evaluate("element => element.scrollIntoView({block: 'center'})")
     add_agent.click()
     expect(section.get_by_text("No keep-warm:", exact=True)).to_be_visible()
-    expect(section.get_by_title("other-agent", exact=True)).to_contain_text("Other")
+    other = section.get_by_role("link", name="Other", exact=True)
+    expect(other).to_be_visible()
+    expect(other).to_have_attribute("href", "/settings/agents/custom/other-agent")
     expect(section.get_by_role("button", name=re.compile(r"^Edit Other"))).to_have_count(0)
     section.get_by_role("button", name="About agents with no keep-warm channel").click()
     expect(
@@ -806,7 +808,7 @@ def test_project_inheritance_cancel_and_copy_preview_fit(
     page.get_by_test_id("project-settings-host-reset-model-host-a").click()
     expect(model).to_have_text("Master model")
     effort = page.get_by_test_id("project-settings-host-effort-host-a")
-    expect(effort).to_have_text("Default")
+    expect(effort).to_have_text("Default (xHigh)")
     inherited_effort = effort.get_by_role("radio", name="xHigh", exact=True)
     expect(inherited_effort).not_to_be_checked()
     expect(inherited_effort.locator("span")).to_have_class(re.compile(r"bg-companion/45"))
@@ -1208,12 +1210,14 @@ def test_context_table_lists_saved_values_by_agent_and_keeps_their_layers(
         label = table.get_by_text(model, exact=True)
         label.scroll_into_view_if_needed()
         expect(label).to_be_in_viewport()
+        expect(label).to_have_attribute("title", model)
         assert label.evaluate(
             """element => {
                 const style = getComputedStyle(element);
-                return style.textOverflow !== 'ellipsis' && style.whiteSpace !== 'nowrap'
+                return style.textOverflow === 'ellipsis' && style.whiteSpace === 'nowrap'
+                    && style.overflowX === 'hidden'
                     && (style.webkitLineClamp === 'none' || style.webkitLineClamp === '')
-                    && element.scrollWidth <= element.clientWidth + 1
+                    && element.scrollWidth > element.clientWidth
                     && element.scrollHeight <= element.clientHeight + 1;
             }"""
         )

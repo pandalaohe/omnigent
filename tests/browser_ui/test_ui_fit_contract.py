@@ -37,42 +37,6 @@ from tests.browser_ui.usage_long_names import LONG_NAMES
 
 KNOWN_UI_FIT_DEBT: dict[FindingKey, str] = {
     (
-        "approval-card-acp-long-pending",
-        "desktop-1440",
-        "unbounded-card",
-        "approval-card:Parent session passed this to youPar",
-    ): ("approval or question card exceeds 40% viewport height with no inner scroll"),
-    (
-        "approval-card-acp-long-pending",
-        "phone-390",
-        "unbounded-card",
-        "approval-card:Parent session passed this to youPar",
-    ): ("approval or question card exceeds 40% viewport height with no inner scroll"),
-    (
-        "approval-card-acp-long-pending",
-        "side-panel",
-        "unbounded-card",
-        "approval-card:Parent session passed this to youPar",
-    ): ("approval or question card exceeds 40% viewport height with no inner scroll"),
-    (
-        "approval-card-acp-long-settled",
-        "desktop-1440",
-        "unbounded-card",
-        "approval-card:Approved· permissionRun remote deplo",
-    ): ("approval or question card exceeds 40% viewport height with no inner scroll"),
-    (
-        "approval-card-acp-long-settled",
-        "phone-390",
-        "unbounded-card",
-        "approval-card:Approved· permissionRun remote deplo",
-    ): ("approval or question card exceeds 40% viewport height with no inner scroll"),
-    (
-        "approval-card-acp-long-settled",
-        "side-panel",
-        "unbounded-card",
-        "approval-card:Approved· permissionRun remote deplo",
-    ): ("approval or question card exceeds 40% viewport height with no inner scroll"),
-    (
         "automations-list",
         "phone-390",
         "blind-truncation",
