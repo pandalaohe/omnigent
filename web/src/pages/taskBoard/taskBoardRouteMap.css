@@ -136,7 +136,7 @@
 }
 .rt-overview {
   position: relative;
-  height: 52px;
+  height: 54px;
   background: var(--rt-soft);
   border-radius: 8px;
   cursor: ew-resize;
@@ -158,24 +158,24 @@
 .rt-overview-window {
   position: absolute;
   top: 0;
-  height: 38px;
+  height: 33px;
   border: 2px solid var(--primary);
   border-radius: 6.5px;
   background: color-mix(in srgb, var(--primary) 13%, transparent);
-  min-width: 10px;
+  min-width: 24px;
 }
 .rt-grip {
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 11px;
+  width: 10px;
   cursor: ew-resize;
 }
 .rt-grip.left {
-  left: -5.5px;
+  left: -2px;
 }
 .rt-grip.right {
-  right: -5.5px;
+  right: -2px;
 }
 .rt-window-word {
   display: flex;
@@ -196,6 +196,7 @@
   position: relative;
   width: 100%;
   min-width: 0;
+  overflow-x: clip;
   touch-action: pan-y;
 }
 .rt-map.rt-time {
@@ -215,8 +216,13 @@
   position: relative;
   height: 36px;
   border-bottom: 1px solid var(--border);
-  overflow: hidden;
+  overflow: clip;
   cursor: ew-resize;
+}
+.rt-axis-track {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
 }
 .rt-axis span {
   position: absolute;
@@ -230,6 +236,7 @@
   position: relative;
   isolation: isolate;
   contain: layout style;
+  overflow-x: clip;
   min-height: 1px;
 }
 .rt-svg {
@@ -344,7 +351,7 @@
 }
 .rt-source .rt-lane-heading {
   left: 0;
-  width: 192px;
+  width: 184px;
   background: transparent;
 }
 .rt-source.thin .rt-lane-heading {
@@ -819,9 +826,6 @@
   .rt-overview {
     margin-top: 0;
   }
-  .rt-map {
-    overflow: hidden;
-  }
   .rt-future .rt-lane-heading {
     height: 26px;
   }
@@ -1012,12 +1016,18 @@
 .rt-grip::after {
   content: "";
   position: absolute;
-  left: 3.5px;
-  top: 9px;
-  bottom: 9px;
-  width: 3.5px;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
   border-radius: 2px;
   background: var(--primary);
+}
+.rt-grip.left::after {
+  left: 3px;
+}
+.rt-grip.right::after {
+  left: auto;
+  right: 3px;
 }
 .rt-now-chip {
   top: 6.5px !important;
@@ -1410,7 +1420,7 @@
 }
 .rt-svg,
 .rt-plot,
-.rt-axis {
+.rt-axis-track {
   transform-origin: 0 0;
 }
 .rt-stop .rt-running::before {
@@ -1530,6 +1540,23 @@
 .rt-summary .user {
   color: var(--warning);
   background: color-mix(in srgb, var(--warning) 13%, var(--background));
+}
+@media (min-width: 621px) {
+  .rt-source:not(.thin) .rt-lane-heading > button {
+    gap: 6px;
+  }
+  .rt-source:not(.thin) .rt-lane-heading small {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 2px 6px;
+    white-space: normal;
+    line-height: 1.3;
+  }
+  .rt-source:not(.thin) .rt-summary {
+    margin-left: 0;
+    flex-wrap: wrap;
+  }
 }
 .tb-tl-page .tb-tl-legend {
   display: flex;

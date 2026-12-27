@@ -14,6 +14,13 @@ import { cardFoldPreferences } from "@/lib/cardFoldPreferences";
 import { copyText } from "@/lib/clipboard";
 import { interfaceText } from "@/lib/interfaceText";
 import { cn } from "@/lib/utils";
+import { ARCHIVE_TRANSCRIPT_ENTRY } from "@/pages/settings/search/catalog/archived";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
+import {
+  SETTINGS_NO_TOOLTIP,
+  settingsOverlayProps,
+  useSettingsOwnership,
+} from "@/pages/settings/search/settingsOwnership";
 
 const OVERFLOW_TOLERANCE_PX = 2;
 const COPY_FEEDBACK_MS = 2_000;
@@ -103,6 +110,7 @@ function CardBody({
   "data-testid": testId,
 }: CollapsibleCardBodyProps & { enabled?: boolean; lines?: number }) {
   const viewportRef = useRef<HTMLDivElement>(null);
+  const viewportOwner = useSettingsOwnership();
   const innerRef = useRef<HTMLDivElement>(null);
   const copyTimerRef = useRef<number | null>(null);
   const [isLong, setIsLong] = useState(false);
@@ -188,6 +196,7 @@ function CardBody({
         <div
           ref={viewportRef}
           data-testid="card-body-scroller"
+          {...viewportOwner.control(SETTINGS_NO_TOOLTIP)}
           tabIndex={isOverflowing ? 0 : undefined}
           style={enabled && lines !== fallbackLines ? { maxHeight: `${lines}lh` } : undefined}
           className={cn(
@@ -220,6 +229,11 @@ function CardBody({
           {isLong && (
             <DialogTrigger asChild>
               <Button
+                {...settingsControlProps(
+                  ARCHIVE_TRANSCRIPT_ENTRY,
+                  "cardOpen",
+                  enabled ? undefined : { alternative: "view" },
+                )}
                 type="button"
                 variant="ghost"
                 size="xs"
@@ -232,6 +246,7 @@ function CardBody({
             </DialogTrigger>
           )}
           <DialogContent
+            {...settingsOverlayProps(ARCHIVE_TRANSCRIPT_ENTRY, "cardOpen")}
             aria-modal="true"
             data-escape-owner=""
             data-testid="card-body-dialog"
@@ -252,6 +267,11 @@ function CardBody({
             <DialogFooter className="shrink-0 flex-row items-center justify-end gap-2 pt-2">
               {hasCopyText && (
                 <Button
+                  {...settingsControlProps(
+                    ARCHIVE_TRANSCRIPT_ENTRY,
+                    "cardCopy",
+                    copyState === "idle" ? undefined : { alternative: copyState },
+                  )}
                   type="button"
                   variant="outline"
                   size="sm"
@@ -271,6 +291,7 @@ function CardBody({
                 </Button>
               )}
               <Button
+                {...settingsControlProps(ARCHIVE_TRANSCRIPT_ENTRY, "cardClose")}
                 type="button"
                 size="sm"
                 data-testid="card-body-dialog-close"

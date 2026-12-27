@@ -3210,7 +3210,8 @@ def register_events_routes(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
             )
             native_shell_authorized = True
-        if body.type == "message" and _is_native_terminal_session(conv):
+        # A chat-first agent may need a blocking spec lookup to identify its harness.
+        if body.type == "message" and await asyncio.to_thread(_is_native_terminal_session, conv):
             if timing_started_ns is not None:
                 input_timing = partial(
                     log_native_input_timing,
@@ -3649,6 +3650,8 @@ def register_events_routes(
             if archived_user_work and parse_cancel_generation_stamp(body.data) is None:
                 body.data["_cancel_generation"] = admitted_cancel_gen
 
+        if input_timing is not None:
+            input_timing("archive_checked")
         bypass_startup_wait = False
         bound_interrupt_wake: Any | None = None
         discussion_store = getattr(request.app.state, "discussion_store", None)
@@ -3735,6 +3738,8 @@ def register_events_routes(
                 )
                 if held_ack is not None:
                     return held_ack
+        if input_timing is not None:
+            input_timing("focus_checked")
         from omnigent.server.host_load_queue import active_hold_label, start_allowed
         from omnigent.stores.conversation_store import ConversationLabelConditionFailed
 
@@ -3753,10 +3758,14 @@ def register_events_routes(
                 await cancel_for_input(conversation_store, session_id)
             await cancel_turn_recovery(conversation_store, session_id)
 
+        if input_timing is not None:
+            input_timing("recovery_checked")
         if body.type == "message" and body.data.get("role", "user") == "user":
             from omnigent.server.session_choice_runtime import refuse_if_stopped
 
             await asyncio.to_thread(refuse_if_stopped, request.app, conv)
+        if input_timing is not None:
+            input_timing("quota_checked")
         if not start_allowed(conv):
             if body.type == "message" and body.data.get("role", "user") == "user":
                 while (hold_label := active_hold_label(conv)) is not None:
@@ -3802,6 +3811,8 @@ def register_events_routes(
             async with held_inputs.session_barrier(session_id):
                 pass
 
+        if input_timing is not None:
+            input_timing("host_queue_checked")
         if body.type == "message" and body.data.get("role", "user") == "user":
             from omnigent.harnesses.claude_native.bridge import is_auth_slash_command
 
@@ -3862,6 +3873,8 @@ def register_events_routes(
 
             await validate_saved_selection(cast("Request", request), conv, conv.model_override)
 
+        if input_timing is not None:
+            input_timing("selection_checked")
         startup = session_inputs(request.app)
         may_wait_for_startup = (
             not bypass_startup_wait
@@ -3908,6 +3921,8 @@ def register_events_routes(
 
         if (held := await wait_for_startup(conv)) is not None:
             return held
+        if input_timing is not None:
+            input_timing("startup_checked")
         # ── Policy evaluation (path-agnostic) ────────────────
         # Evaluate policies BEFORE persistence/runner forwarding so
         # enforcement fires on both paths. On DENY, persist the
@@ -6803,6 +6818,8 @@ def register_events_routes(
                 "item_id": body.data["call_id"],
                 "forwarded": tool_response.status_code < 400,
             }
+        if input_timing is not None:
+            input_timing("input_policy_checked")
         start_fire_stage("runner_start", session_id=session_id)
         # Whether the runner was initially unavailable or was woken below. In
         # that case the session-init handshake may still be racing the first
@@ -6827,7 +6844,11 @@ def register_events_routes(
                 raise _session_not_found()
             conv = conv_after_wake
             _runner_needs_session_init = True
+        if input_timing is not None:
+            input_timing("runner_lookup_started")
         runner_client = await _get_runner_client(session_id, runner_router)
+        if input_timing is not None and runner_client is None:
+            input_timing("runner_lookup_missed")
         # Managed-launch rendezvous: a ``host_type="managed"`` create
         # returns before the sandbox exists, so the first message (the
         # Web UI auto-sends the composer prompt right after navigate)
@@ -7205,7 +7226,8 @@ def register_events_routes(
                 )
             conv = fresh_conv
             _runner_needs_session_init = runner_client is not None and (
-                conv.kind != "sub_agent" or _is_native_terminal_session(conv)
+                conv.kind != "sub_agent"
+                or await asyncio.to_thread(_is_native_terminal_session, conv)
             )
         if runner_client is None:
             # A native terminal-session message must NOT be silently dropped
@@ -7413,10 +7435,14 @@ def register_events_routes(
                 "No runner bound for session",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
+        if input_timing is not None:
+            input_timing("runner_available")
         refreshed_conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if refreshed_conv is None:
             raise _session_not_found()
         conv = refreshed_conv
+        if input_timing is not None:
+            input_timing("binding_refreshed")
         if human_input:
             await _end_run_pull_request_turn(request.app, session_id, conv.labels)
         # A human's next turn ends attribution from an earlier continuation.
@@ -7450,22 +7476,23 @@ def register_events_routes(
 
             # Only page through the chat for attachment references if the
             # current runtime would reject them.
+            check_runtime = partial(
+                require_filesystem_attachment_runtime,
+                host_id=conv.host_id,
+                runner_id=conv.runner_id,
+                host_registry=getattr(request.app.state, "host_registry", None),
+                tunnel_registry=getattr(request.app.state, "tunnel_registry", None),
+                runner_router=runner_router,
+                # Retained files only need restoring; files sent now must
+                # also reach the harness as files.
+                capability=(
+                    CAP_FILESYSTEM_ATTACHMENT_DELIVERY
+                    if outgoing_needs_delivery_capability
+                    else None
+                ),
+            )
             try:
-                await asyncio.to_thread(
-                    require_filesystem_attachment_runtime,
-                    host_id=conv.host_id,
-                    runner_id=conv.runner_id,
-                    host_registry=getattr(request.app.state, "host_registry", None),
-                    tunnel_registry=getattr(request.app.state, "tunnel_registry", None),
-                    runner_router=runner_router,
-                    # Retained files only need restoring; files sent now must
-                    # also reach the harness as files.
-                    capability=(
-                        CAP_FILESYSTEM_ATTACHMENT_DELIVERY
-                        if outgoing_needs_delivery_capability
-                        else None
-                    ),
-                )
+                await asyncio.to_thread(check_runtime)
             except OmnigentError as exc:
                 if exc.code not in (ErrorCode.CONFLICT, ErrorCode.WRONG_REPLICA):
                     raise
@@ -7478,7 +7505,20 @@ def register_events_routes(
                     content=content if isinstance(content, list) else [],
                 )
                 if attachment is not None:
-                    raise
+                    # A history scan can outlast a rebind or tunnel replacement.
+                    # Only reject files on the current runtime. If it changed,
+                    # retry dispatch from scratch instead of using the old client.
+                    current = await asyncio.to_thread(
+                        conversation_store.get_conversation, session_id
+                    )
+                    if current is None:
+                        raise _session_not_found() from None
+                    if current.runner_id == conv.runner_id and current.host_id == conv.host_id:
+                        await asyncio.to_thread(check_runtime)
+                    raise OmnigentError(
+                        "Session runtime changed during attachment validation. Retry the send.",
+                        code=ErrorCode.WRONG_REPLICA,
+                    ) from None
         if input_timing is not None:
             input_timing("runner_resolved")
         # A flipped collaboration or terminal-tools setting re-sends the
@@ -7498,8 +7538,8 @@ def register_events_routes(
             _runner_needs_session_init
             or (
                 conv.runner_id is not None
-                and _is_native_terminal_session(conv)
                 and initializer is not None
+                and await asyncio.to_thread(_is_native_terminal_session, conv)
                 and not initializer.is_initialized(conv, runner_client)
             )
         ):
@@ -7517,6 +7557,7 @@ def register_events_routes(
                 suppress_recovery_turn=True,
                 require_success=require_init_success,
                 trigger="web_message",
+                input_stable_id=body.data.get("stable_id") if input_timing is not None else None,
             )
             if input_timing is not None:
                 input_timing("runner_init_finished")

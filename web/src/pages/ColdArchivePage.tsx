@@ -9,6 +9,9 @@ import {
 } from "lucide-react";
 import { PageScroll } from "@/components/PageScroll";
 import { Button } from "@/components/ui/button";
+import { COLD_DETAIL_ENTRY } from "@/pages/settings/search/catalog/archived";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
+import { SettingsItem } from "@/pages/settings/search/SettingsItem";
 import { useIsAdmin } from "@/hooks/useIsAdmin";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isSingleUserMode } from "@/lib/capabilities";
@@ -162,10 +165,12 @@ export function ColdArchivePage() {
       </div>
 
       {requestedRootId && (
-        <div
+        <SettingsItem
+          entry={COLD_DETAIL_ENTRY}
           data-testid="cold-archive-session-detail"
           className="mt-6 space-y-3 rounded-lg border border-border bg-card p-5"
         >
+          <span className="sr-only">{COLD_DETAIL_ENTRY.label}</span>
           {coldDetailLoading && (
             <p className="text-ui text-muted-foreground">Loading cold session summary...</p>
           )}
@@ -192,6 +197,13 @@ export function ColdArchivePage() {
                 </div>
                 {canManage && (
                   <Button
+                    {...settingsControlProps(
+                      COLD_DETAIL_ENTRY,
+                      "restore",
+                      restoringRootId === coldDetail.root_id
+                        ? { alternative: "pending" }
+                        : undefined,
+                    )}
                     type="button"
                     size="sm"
                     variant="outline"
@@ -230,6 +242,7 @@ export function ColdArchivePage() {
                       : "sessions"}
                   </span>
                   <Link
+                    {...settingsControlProps(COLD_DETAIL_ENTRY, "open")}
                     to={`/c/${encodeURIComponent(coldDetail.root_id)}`}
                     className="underline underline-offset-2 hover:text-foreground"
                   >
@@ -244,7 +257,7 @@ export function ColdArchivePage() {
               )}
             </>
           )}
-        </div>
+        </SettingsItem>
       )}
 
       {!canManage ? (

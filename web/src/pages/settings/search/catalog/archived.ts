@@ -1,3 +1,4 @@
+import { interfaceText } from "@/lib/interfaceText";
 import { settingsEntry } from "./types";
 
 /** How long an archived session is kept before it's marked expired: the select's choices. */
@@ -115,6 +116,7 @@ export const ARCHIVED_SESSIONS_ENTRY = settingsEntry({
     sessions: {
       rowActions: {
         open: { dataName: true },
+        coldDetail: "Cold detail",
         lock: "Lock session",
         unlock: "Unlock session",
         delete: "Delete session",
@@ -149,9 +151,45 @@ export const ARCHIVE_TRANSCRIPT_ENTRY = settingsEntry({
   label: "Archived conversation",
   description: "Read the selected archived session and search inside it.",
   revealedBy: "archived-sessions",
-  parts: { search: "Search this archived session" },
+  parts: {
+    search: "Search this archived session",
+    coldBack: "Back to archived list",
+    coldRestore: "Restore tree",
+    coldOpen: "Open in Cold Archive",
+    cardText: interfaceText("cardBodyDialogDescription"),
+    cardOpen: interfaceText("cardBodyExpand"),
+    cardCopy: interfaceText("cardBodyCopy"),
+    cardClose: interfaceText("cardBodyClose"),
+  },
+  presence: {
+    coldBack: { states: ["narrow cold preview"] },
+    coldRestore: { states: ["restorable cold preview"] },
+    coldOpen: { states: ["cold preview"] },
+    cardText: { states: ["overflowing card"] },
+    cardOpen: { states: ["long card"] },
+    cardCopy: { overlay: "cardOpen", states: ["copyable card"] },
+    cardClose: { overlay: "cardOpen" },
+  },
+  nameAlternatives: {
+    coldRestore: { pending: "Restoring..." },
+    cardOpen: { view: interfaceText("cardBodyView") },
+    cardCopy: {
+      copied: interfaceText("cardBodyCopied"),
+      failed: interfaceText("cardBodyCopyFailed"),
+    },
+  },
+  overlays: {
+    cardOpen: { captured: true },
+  },
   focus: "search",
   regions: {
+    answers: {
+      rowActions: {
+        toggle: { dataName: true },
+        previous: interfaceText("questionPrevious"),
+        next: interfaceText("questionNext"),
+      },
+    },
     transcript: {
       rowActions: {
         back: "Back to archive list",
@@ -174,6 +212,16 @@ export const ARCHIVE_TRANSCRIPT_ENTRY = settingsEntry({
       },
     },
   },
+});
+
+export const COLD_DETAIL_ENTRY = settingsEntry({
+  id: "cold-session-detail",
+  section: "cold-archive",
+  label: "Cold session details",
+  description: "Restore the selected session tree and open the restored session.",
+  parts: { restore: "Restore tree", open: "Open session" },
+  nameAlternatives: { restore: { pending: "Restoring..." } },
+  presence: { restore: { states: ["can manage"] }, open: { states: ["restored"] } },
 });
 
 export const ARCHIVED_SETTINGS = [

@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from unittest.mock import Mock
 
 import pytest
 
@@ -26,6 +27,27 @@ def test_input_attributes_reject_content_and_malformed_identifiers() -> None:
         }
     ) == {"input_stable_id": "a" * 32, "pending_id": "pending_" + "b" * 32}
     assert input_attributes({"input_stable_id": {"text": "private prompt"}}) == {}
+
+
+def test_init_wait_only_logs_valid_ids_when_enabled(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent.native.input_diagnostics import log_native_init_wait
+
+    logger = logging.getLogger(__name__)
+    caplog.set_level(logging.INFO, logger=__name__)
+    stable, attempt = "a" * 32, "b" * 32
+    monkeypatch.delenv("OMNIGENT_NATIVE_INPUT_TIMING", raising=False)
+    log_native_init_wait(logger, stable, attempt)
+    monkeypatch.setenv("OMNIGENT_NATIVE_INPUT_TIMING", "1")
+    log_native_init_wait(logger, "private prompt", attempt)
+    log_native_init_wait(logger, stable, "private prompt")
+    log_native_init_wait(logger, stable, attempt)
+    assert caplog.messages == [
+        f"native_runner_init_wait input_stable_id={stable} init_attempt_id={attempt}"
+    ]
+    monkeypatch.setattr(logger, "info", Mock(side_effect=RuntimeError))
+    log_native_init_wait(logger, stable, attempt)
 
 
 @pytest.mark.asyncio

@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from omnigent.runner import create_runner_app, subagent_work
@@ -651,13 +652,26 @@ async def test_confirmed_completion_corrects_drained_grace_cancel(
                 await _cleanup_drained_subagent_work(payload, server_client=None)
             assert rig.child_id in subagent_work._drained_delivered_subagent_results
 
+            # After drain the runner resolves parentage from the server. An empty
+            # snapshot describes a top-level session, which owes no parent delivery.
+            original_get = NullServerClient.get
+
+            async def child_snapshot(server: NullServerClient, url: str, **kwargs: Any) -> Any:
+                if url == f"/v1/sessions/{rig.child_id}":
+                    return httpx.Response(200, json={"parent_session_id": rig.parent_id})
+                return await original_get(server, url, **kwargs)
+
+            monkeypatch.setattr(NullServerClient, "get", child_snapshot)
             resp = await rig.post_status(
                 client, {"status": "idle", "turn_completed": True, "output": "the verdict"}
             )
             assert resp.status_code == 204, resp.text
-        assert [(item["status"], item["output"]) for item in rig.drained()] == [
+        delivered = rig.drained()
+        assert [(item["status"], item["output"]) for item in delivered] == [
             ("completed", "the verdict")
         ], "a confirmed completion must correct even a drained provisional cancellation"
+        assert delivered[0]["corrected_status"] == "cancelled"
+        assert delivered[0]["work_id"] == cancelled[0]["work_id"]
     finally:
         rig.close()
 

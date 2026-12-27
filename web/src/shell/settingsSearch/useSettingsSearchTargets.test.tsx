@@ -15,8 +15,12 @@ import {
 } from "@/lib/keyboardShortcutPreferences";
 import { NATIVE_CODING_AGENTS } from "@/lib/nativeCodingAgents";
 import { shortcutPageGroups } from "@/lib/shortcuts/shortcutPage";
-import { effectiveShortcutPageGroups } from "@/pages/settings/mergedShortcuts";
+import { buildMergedShortcutGroups } from "@/pages/settings/mergedShortcuts";
 import { searchSettings, settingsSearchPath } from "@/pages/settings/search/settingsSearchIndex";
+import {
+  editableShortcutSettingsEntry,
+  shortcutSettingsEntry,
+} from "@/pages/settings/search/shortcutEntries";
 
 import { useSettingsSearchTargets } from "./useSettingsSearchTargets";
 
@@ -43,15 +47,17 @@ function searchTargets(info: ServerInfo | "loading" = "loading") {
   return renderHook(() => useSettingsSearchTargets(), { wrapper }).result.current;
 }
 
-/** The shortcut of every row the merged Keyboard shortcuts page lists. */
-function pageShortcutIds(info: ServerInfo | "loading") {
+/** Read the editor's rows with the same feature switches that decide what it lists. */
+function pageShortcutEntries(info: ServerInfo | "loading") {
   const wrapper = settingsWrapper(info);
   const context = renderHook(() => useShortcutPageContext(), { wrapper }).result.current;
-  const groups = effectiveShortcutPageGroups(shortcutPageGroups(context), {
-    environment: { mac: false },
-    defaultContext: { submitWithModEnter: context.submitWithModEnter, nativeShell: context.native },
-  });
-  return groups.flatMap((group) => group.items.map((row) => row.shortcutId));
+  return buildMergedShortcutGroups(shortcutPageGroups(context), context).flatMap((group) =>
+    group.items.map((item) =>
+      item.kind === "editable"
+        ? editableShortcutSettingsEntry(item.actionId, group.label)
+        : shortcutSettingsEntry({ ...item.row, editable: false }, { title: group.label }),
+    ),
+  );
 }
 
 /** The harnesses search offers a row of, by their entries' harness. */
@@ -99,9 +105,29 @@ describe("useSettingsSearchTargets and harness curation", () => {
 describe("useSettingsSearchTargets and the Keyboard shortcuts page", () => {
   it("offers every row the page lists, the composer's keys included", () => {
     const { targets, shortcutRows, matchers } = searchTargets();
-    const shortcutIds = targets.flatMap((target) => target.entry.shortcutId ?? []);
-    expect(shortcutIds.toSorted()).toEqual(pageShortcutIds("loading").toSorted());
+    const entries = pageShortcutEntries("loading");
+    const shortcutIds = targets.flatMap(({ entry, part }) =>
+      part === undefined ? (entry.shortcutId ?? []) : [],
+    );
+    expect(shortcutIds.toSorted()).toEqual(
+      entries.flatMap((entry) => entry.shortcutId ?? []).toSorted(),
+    );
     expect([...shortcutRows.keys()].toSorted()).toEqual(shortcutIds.toSorted());
+    // A binding has one page row and a separate target for each editable control.
+    const keys = targets
+      .filter(
+        ({ entry }) => entry.shortcutId !== undefined || entry.id.startsWith("shortcut-action."),
+      )
+      .map(({ key }) => key);
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(keys.toSorted()).toEqual(
+      entries
+        .flatMap(({ id, parts }) => [
+          id,
+          ...Object.keys(parts ?? {}).map((part) => `${id}:${part}`),
+        ])
+        .toSorted(),
+    );
     expect(shortcutIds).toEqual(
       expect.arrayContaining([
         "composer.send",

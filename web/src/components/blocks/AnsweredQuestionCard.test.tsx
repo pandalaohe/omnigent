@@ -1,8 +1,40 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
+import { ARCHIVE_TRANSCRIPT_ENTRY } from "@/pages/settings/search/catalog/archived";
+import { auditSettingsDom } from "@/test/settingsDomAudit";
 import { AnsweredQuestionCard } from "./AnsweredQuestionCard";
 
 afterEach(cleanup);
+
+it("owns archive answer actions and preserves focus while paging", () => {
+  const entry = ARCHIVE_TRANSCRIPT_ENTRY;
+  const question = { question: "First?", options: [], multiSelect: false };
+  const { container } = render(
+    <div data-settings-item={entry.id}>
+      <div data-settings-region="archive-transcript:transcript">
+        <AnsweredQuestionCard
+          payload={{ questions: [question, { ...question, question: "Second?" }] }}
+          answers={{ "First?": "One", "Second?": "Two" }}
+        />
+      </div>
+    </div>,
+  );
+  const audit = () =>
+    auditSettingsDom({ roots: [container], entries: new Map([[entry.id, entry]]) });
+  const toggle = screen.getByRole("button", { name: /Answered.*First/ });
+  fireEvent.click(toggle);
+  const next = screen.getByRole("button", { name: "Next question" });
+  next.focus();
+  fireEvent.click(next);
+  expect(next).toHaveFocus();
+  expect(screen.getByText("Two")).toBeVisible();
+  expect(audit()).toEqual([]);
+  fireEvent.click(screen.getByRole("button", { name: "Previous question" }));
+  expect(screen.getByText("One")).toBeVisible();
+  fireEvent.click(toggle);
+  expect(screen.queryByText("One")).toBeNull();
+  expect(audit()).toEqual([]);
+});
 
 it("looks up repeated prompts by ID and never discloses a secret answer", () => {
   const question = { question: "Which one?", options: [{ label: "Default" }], multiSelect: false };

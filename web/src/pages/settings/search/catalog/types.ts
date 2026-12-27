@@ -206,6 +206,8 @@ export interface SettingsAvailability {
   blindCredentials: boolean;
   /** The server offers task board test run notice settings. */
   taskBoardTestNotices: boolean;
+  /** The board and its organizer settings link are both available. */
+  taskBoardOrganizer?: boolean;
 }
 
 export interface SettingsEntry {

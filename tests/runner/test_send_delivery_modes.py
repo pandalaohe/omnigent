@@ -16,6 +16,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -993,29 +994,35 @@ async def test_pi_native_pty_quiescence_idle_recovers_raced_queue_and_avoids_dou
     from tests.runner.conftest import _runner_client
 
     conv_id = "conv_pi_pty_idle_race"
-    app_ref: dict[str, Any] = {}
     inject_race = False
+    session_get_calls = 0
+    items_get_calls = 0
+    race_injections = 0
+    snapshot_entered = asyncio.Event()
+    release_snapshot = asyncio.Event()
 
-    def _server_handler(request: httpx.Request) -> httpx.Response:
-        nonlocal inject_race
-        if (
-            inject_race
-            and request.method == "GET"
-            and request.url.path == f"/v1/sessions/{conv_id}/items"
-        ):
-            inject_race = False
-            # Simulate a post-turn PTY prompt redraw arriving while external_session_status
-            # reads items before _maybe_drain_queued_native_turn runs.
-            publish = app_ref["app"].state.session_resource_registry._session_status_publisher
-            assert publish is not None
-            publish(conv_id, "running", None)
-            return httpx.Response(200, json={"data": [], "has_more": False})
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal inject_race, session_get_calls, items_get_calls, race_injections
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{conv_id}":
+            session_get_calls += 1
+            if inject_race:
+                inject_race = False
+                race_injections += 1
+                # Simulate a post-turn PTY prompt redraw arriving while external_session_status
+                # awaits _session_snapshot before _maybe_drain_queued_native_turn runs.
+                snapshot_entered.set()
+                await asyncio.wait_for(release_snapshot.wait(), timeout=5.0)
+            return httpx.Response(
+                200,
+                json={"id": conv_id, "agent_id": "ag", "labels": {}, "claimed": True},
+            )
         if request.method == "GET" and request.url.path == f"/v1/sessions/{conv_id}/items":
+            items_get_calls += 1
             return httpx.Response(200, json={"data": [], "has_more": False})
         return httpx.Response(200, json={"id": conv_id, "labels": {}, "claimed": True})
 
     app, _pm, harness_client, server_client = await _build_pi_native_app(conv_id, _server_handler)
-    app_ref["app"] = app
+    ext_idle_task: asyncio.Task[httpx.Response] | None = None
 
     try:
         async with _runner_client(app, permission_harness="pi-native") as client:
@@ -1043,13 +1050,35 @@ async def test_pi_native_pty_quiescence_idle_recovers_raced_queue_and_avoids_dou
             assert len(app.state.session_message_buffers[conv_id]) == 1
             assert harness_client.posted_bodies == []
 
-            inject_race = True
-            ext_idle = await client.post(
-                f"/v1/sessions/{conv_id}/events",
-                json={"type": "external_session_status", "data": {"status": "idle"}},
+            reset_resp = await client.post(
+                f"/v1/sessions/{conv_id}/agent-cache/reset", json={"agent_id": "ag"}
             )
+            assert reset_resp.status_code == 200
+            app.state.session_harness_names[conv_id] = "pi-native"
+
+            session_gets_before_ext_idle = session_get_calls
+            items_gets_before_ext_idle = items_get_calls
+            inject_race = True
+            ext_idle_task = asyncio.create_task(
+                client.post(
+                    f"/v1/sessions/{conv_id}/events",
+                    json={"type": "external_session_status", "data": {"status": "idle"}},
+                )
+            )
+            await asyncio.wait_for(snapshot_entered.wait(), timeout=5.0)
+            assert app.state.native_pane_status[conv_id] == "idle"
+            assert len(app.state.session_message_buffers[conv_id]) == 1
+            assert harness_client.posted_bodies == []
+
+            publish(conv_id, "running", None)
+            release_snapshot.set()
+            ext_idle = await asyncio.wait_for(ext_idle_task, timeout=5.0)
+            ext_idle_task = None
             inject_race = False
             assert ext_idle.status_code == 204
+            assert race_injections == 1
+            assert session_get_calls == session_gets_before_ext_idle + 1
+            assert items_get_calls == items_gets_before_ext_idle
             assert app.state.native_pane_status[conv_id] == "running"
             assert len(app.state.session_message_buffers[conv_id]) == 1
             assert harness_client.posted_bodies == []
@@ -1066,12 +1095,16 @@ async def test_pi_native_pty_quiescence_idle_recovers_raced_queue_and_avoids_dou
                 timeout_s=5.0,
             )
 
-            # A subsequent external idle edge must not re-deliver anything.
+            # A subsequent external idle edge hits warm snapshot cache and skips /items.
+            session_gets_before_second_idle = session_get_calls
+            items_gets_before_second_idle = items_get_calls
             ext_idle_2 = await client.post(
                 f"/v1/sessions/{conv_id}/events",
                 json={"type": "external_session_status", "data": {"status": "idle"}},
             )
             assert ext_idle_2.status_code == 204
+            assert session_get_calls == session_gets_before_second_idle
+            assert items_get_calls == items_gets_before_second_idle
             await app.state.check_and_start_next_turn(conv_id, require_idle_native_pane=True)
             assert harness_client.delivered_texts == ["queued-1"]
 
@@ -1102,6 +1135,11 @@ async def test_pi_native_pty_quiescence_idle_recovers_raced_queue_and_avoids_dou
                 "queued-failed",
             ]
     finally:
+        release_snapshot.set()
+        if ext_idle_task is not None:
+            ext_idle_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await ext_idle_task
         await server_client.aclose()
 
 

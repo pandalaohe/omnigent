@@ -5658,6 +5658,12 @@ class _StagedRunners:
                     )
                 return httpx.Response(202, json={"status": "buffered"})
             return httpx.Response(202, json={"queued": True})
+        if self._confirm_answer is not None and request.url.path.endswith("/resources/terminals"):
+            return httpx.Response(
+                200,
+                json={},
+                headers={"X-Omnigent-Confirm-Native-Input": "1"},
+            )
         return httpx.Response(200, json={})
 
     async def get_runner_client(

@@ -49,6 +49,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { coldSessionRoute, useRestoreSessionArchiveTree } from "@/lib/sessionArchiveApi";
 import { ARCHIVE_TRANSCRIPT_ENTRY } from "@/pages/settings/search/catalog/archived";
 import { settingsControlProps } from "@/pages/settings/search/settingsControl";
+import { SettingsOwner } from "@/pages/settings/search/settingsOwnership";
 
 interface ArchiveTranscriptViewerProps {
   conversation: Conversation | null;
@@ -417,7 +418,14 @@ export function ArchiveTranscriptViewer({
       >
         <div className="mx-auto w-full max-w-2xl space-y-4">
           {onBack && (
-            <Button type="button" variant="ghost" size="sm" onClick={onBack} className="-ml-2">
+            <Button
+              {...settingsControlProps(ARCHIVE_TRANSCRIPT_ENTRY, "coldBack")}
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={onBack}
+              className="-ml-2"
+            >
               <ArrowLeftIcon className="mr-1.5 size-4" />
               Back to archived list
             </Button>
@@ -461,6 +469,11 @@ export function ArchiveTranscriptViewer({
             <div className="flex flex-wrap items-center gap-2 pt-1">
               {canManageCold ? (
                 <Button
+                  {...settingsControlProps(
+                    ARCHIVE_TRANSCRIPT_ENTRY,
+                    "coldRestore",
+                    restoreColdTree.isPending ? { alternative: "pending" } : undefined,
+                  )}
                   type="button"
                   size="sm"
                   disabled={restoreColdTree.isPending}
@@ -485,7 +498,13 @@ export function ArchiveTranscriptViewer({
                   Archived to cold storage — ask a workspace admin to restore full transcript.
                 </p>
               )}
-              <Button type="button" size="sm" variant="outline" onClick={() => navigate(coldRoute)}>
+              <Button
+                {...settingsControlProps(ARCHIVE_TRANSCRIPT_ENTRY, "coldOpen")}
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => navigate(coldRoute)}
+              >
                 <ExternalLinkIcon className="mr-1.5 size-4" />
                 Open in Cold Archive
               </Button>
@@ -860,12 +879,14 @@ export function ArchiveTranscriptViewer({
                         {statusText("File open requested", "请求打开文件")} <code>{openPath}</code>
                       </p>
                     ) : (
-                      <BubbleView
-                        bubble={bubble}
-                        readOnly
-                        sessionId={conversation.id}
-                        isLastAssistant={false}
-                      />
+                      <SettingsOwner entry={ARCHIVE_TRANSCRIPT_ENTRY} part="cardText">
+                        <BubbleView
+                          bubble={bubble}
+                          readOnly
+                          sessionId={conversation.id}
+                          isLastAssistant={false}
+                        />
+                      </SettingsOwner>
                     )}
                     {text && (
                       <div className="flex justify-end gap-1 pt-1 opacity-60 transition-opacity md:opacity-0 md:group-hover/archive:opacity-100 md:group-focus-within/archive:opacity-100">

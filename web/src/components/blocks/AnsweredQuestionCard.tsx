@@ -4,6 +4,8 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import type { AskUserQuestionPayload, ClaudeQuestion } from "@/lib/askUserQuestion";
 import { interfaceText } from "@/lib/interfaceText";
 import { eventMatchesShortcutAction } from "@/lib/keyboardShortcutPreferences";
+import { ARCHIVE_TRANSCRIPT_ENTRY } from "@/pages/settings/search/catalog/archived";
+import { SettingsDataRegion } from "@/pages/settings/search/settingsOwnership";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 
 function answerText(value: unknown): string {
@@ -14,25 +16,47 @@ function answerText(value: unknown): string {
   return typeof value === "string" ? value : interfaceText("questionAnswerUnavailable");
 }
 
-export function AnsweredQuestionCard({
-  payload,
-  fromReceipt = false,
-  context,
-  answers,
-}: {
+interface AnsweredQuestionCardProps {
   payload: AskUserQuestionPayload;
   fromReceipt?: boolean;
   context?: string;
   answers?: Record<string, unknown>;
-}) {
+}
+
+export function AnsweredQuestionCard(props: AnsweredQuestionCardProps) {
   const [page, setPage] = useState(0);
+  const { questions } = props.payload;
+  const index = Math.min(page, questions.length - 1);
+  if (index < 0) return null;
+  return (
+    <SettingsDataRegion entry={ARCHIVE_TRANSCRIPT_ENTRY} region="answers" className="contents">
+      {/* Only the current row is mounted. Keep its controls focused across page changes. */}
+      {questions.slice(index, index + 1).map((question) => (
+        <div key="current" data-settings-region-row="" className="contents">
+          <AnswerPage {...props} question={question} index={index} setPage={setPage} />
+        </div>
+      ))}
+    </SettingsDataRegion>
+  );
+}
+
+function AnswerPage({
+  payload,
+  fromReceipt = false,
+  context,
+  answers,
+  question,
+  index,
+  setPage,
+}: AnsweredQuestionCardProps & {
+  question: ClaudeQuestion;
+  index: number;
+  setPage: (page: number) => void;
+}) {
   const [open, setOpen] = useState(false);
   const start = useRef<{ x: number; y: number; time: number } | null>(null);
   const { questions } = payload;
   const last = questions.length - 1;
-  const index = Math.min(page, last);
-  const question = questions[index];
-  if (!question) return null;
   // Live forms key answers by protocol id or prompt. A shared key cannot
   // tell us which question the user answered, even if a value is present.
   // Reloaded Codex calls retain the ID but store the answer by prompt.
@@ -71,21 +95,25 @@ export function AnsweredQuestionCard({
       data-testid="answered-question"
       className="min-w-0 rounded-lg border border-border text-sm"
     >
-      <CollapsibleTrigger
-        data-question-nav=""
-        className="group flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-lg px-3 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-      >
-        {!fromReceipt && <CheckIcon aria-hidden className="size-4 shrink-0 text-success" />}
-        <span className="shrink-0 font-medium">
-          {interfaceText(fromReceipt ? "questionAnswerRecord" : "questionAnswered")}
-        </span>
-        <span className="min-w-0 flex-1 truncate text-muted-foreground">
-          {payload.questions[0]?.question}
-        </span>
-        <ChevronRightIcon
-          aria-hidden
-          className="size-4 shrink-0 text-muted-foreground group-data-[state=open]:rotate-90"
-        />
+      <CollapsibleTrigger asChild>
+        <button
+          type="button"
+          data-settings-row-action="toggle"
+          data-question-nav=""
+          className="group flex min-h-10 w-full cursor-pointer items-center gap-2 rounded-lg px-3 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          {!fromReceipt && <CheckIcon aria-hidden className="size-4 shrink-0 text-success" />}
+          <span className="shrink-0 font-medium">
+            {interfaceText(fromReceipt ? "questionAnswerRecord" : "questionAnswered")}
+          </span>
+          <span className="min-w-0 flex-1 truncate text-muted-foreground">
+            {payload.questions[0]?.question}
+          </span>
+          <ChevronRightIcon
+            aria-hidden
+            className="size-4 shrink-0 text-muted-foreground group-data-[state=open]:rotate-90"
+          />
+        </button>
       </CollapsibleTrigger>
       <CollapsibleContent className="min-w-0 space-y-3 border-t border-border p-3 wrap-anywhere">
         {context && (
@@ -139,6 +167,7 @@ export function AnsweredQuestionCard({
             <div className="mb-2 flex items-center justify-between gap-2">
               <button
                 type="button"
+                data-settings-row-action="previous"
                 data-question-nav=""
                 aria-disabled={index === 0}
                 className="flex min-h-10 items-center gap-1 rounded-md px-1 hover:bg-muted aria-disabled:opacity-50"
@@ -152,6 +181,7 @@ export function AnsweredQuestionCard({
               </span>
               <button
                 type="button"
+                data-settings-row-action="next"
                 data-question-nav=""
                 aria-disabled={index === last}
                 className="flex min-h-10 items-center gap-1 rounded-md px-1 hover:bg-muted aria-disabled:opacity-50"

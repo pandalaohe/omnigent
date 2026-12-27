@@ -745,6 +745,7 @@ export function RouteMap({
   const mapRef = useRef<HTMLDivElement>(null),
     overviewRef = useRef<HTMLDivElement>(null),
     axisRef = useRef<HTMLDivElement>(null),
+    axisTrackRef = useRef<HTMLDivElement>(null),
     panelRef = useRef<HTMLDivElement>(null),
     svgRef = useRef<SVGSVGElement>(null),
     plotRef = useRef<HTMLDivElement>(null);
@@ -1028,19 +1029,7 @@ export function RouteMap({
         })(),
         header: true,
         collapsed: !opened,
-        height: opened
-          ? phone || compact
-            ? 34
-            : 40
-          : phone
-            ? 74
-            : level === "segment" && mode === "time"
-              ? compact
-                ? 44
-                : 54
-              : compact
-                ? 46
-                : 58,
+        height: opened ? (phone || compact ? 34 : 40) : phone ? 92 : compact ? 58 : 64,
       });
       if (!opened) continue;
       const page = Math.min(groupPages[source] ?? 0, Math.max(0, Math.ceil(list.length / 10) - 1));
@@ -1460,7 +1449,7 @@ export function RouteMap({
         ((view.from - from.from) / (from.to - from.from)) * (right - gutter) -
         scale * gutter;
     if (scale < 1 / 8 || scale > 8 || Math.abs(shift) > 2 * width) return;
-    for (const element of [svgRef.current, plotRef.current, axisRef.current])
+    for (const element of [svgRef.current, plotRef.current, axisTrackRef.current])
       element?.animate?.(
         [{ transform: `translateX(${shift}px) scaleX(${scale})` }, { transform: "none" }],
         { duration: 260, easing: "cubic-bezier(.2, .7, .2, 1)" },
@@ -2010,7 +1999,7 @@ export function RouteMap({
             }
           }}
         >
-          <svg width="100%" height="46" aria-hidden="true">
+          <svg width="100%" height="52" aria-hidden="true">
             {overview.map((bucket) => (
               <rect
                 key={bucket.from}
@@ -2027,7 +2016,7 @@ export function RouteMap({
               const edge = Math.max(22, Math.ceil(measureLabel(label, 11, 400) / 2) + 4);
               if (tx <= edge || tx >= width - edge) return [];
               return [
-                <text key={+date} x={tx} y="43">
+                <text key={+date} x={tx} y="48">
                   {label}
                 </text>,
               ];
@@ -2038,20 +2027,23 @@ export function RouteMap({
             style={{
               left: Math.min(
                 Math.max(0, ((view.from - oldest) / (now - oldest)) * width),
-                width -
-                  Math.max(
-                    10,
+                Math.max(
+                  0,
+                  width -
                     Math.min(
                       width,
-                      ((Math.min(now, view.to) - Math.max(oldest, view.from)) / (now - oldest)) *
-                        width,
+                      Math.max(
+                        24,
+                        ((Math.min(now, view.to) - Math.max(oldest, view.from)) / (now - oldest)) *
+                          width,
+                      ),
                     ),
-                  ),
+                ),
               ),
-              width: Math.max(
-                10,
-                Math.min(
-                  width,
+              width: Math.min(
+                width,
+                Math.max(
+                  24,
                   ((Math.min(now, view.to) - Math.max(oldest, view.from)) / (now - oldest)) * width,
                 ),
               ),
@@ -2126,20 +2118,23 @@ export function RouteMap({
       >
         {mode === "time" && (
           <div ref={axisRef} className="rt-axis">
-            {axisTicks.map(({ date, pos, major, label }) => (
-              <span
-                className={`${major ? "major" : ""} ${+date > now ? "future" : ""}`}
-                key={+date}
-                style={{ left: pos }}
-              >
-                {label}
-              </span>
-            ))}
-            {nowOn ? (
-              <span className="rt-now-chip" style={{ left: nowX }}>
-                {nowLabel}
-              </span>
-            ) : (
+            <div ref={axisTrackRef} className="rt-axis-track">
+              {axisTicks.map(({ date, pos, major, label }) => (
+                <span
+                  className={`${major ? "major" : ""} ${+date > now ? "future" : ""}`}
+                  key={+date}
+                  style={{ left: pos }}
+                >
+                  {label}
+                </span>
+              ))}
+              {nowOn && (
+                <span className="rt-now-chip" style={{ left: nowX }}>
+                  {nowLabel}
+                </span>
+              )}
+            </div>
+            {!nowOn && (
               <button
                 className="rt-back-now"
                 type="button"

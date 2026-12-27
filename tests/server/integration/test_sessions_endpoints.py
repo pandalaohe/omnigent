@@ -1443,7 +1443,7 @@ async def test_a_message_a_native_terminal_cannot_take_is_reported_rejected(
 
 
 async def test_attachment_history_only_needed_when_runtime_would_reject_files(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, db_uri: str
 ) -> None:
     from omnigent.server.routes.sessions import routes_events
 
@@ -1469,6 +1469,49 @@ async def test_attachment_history_only_needed_when_runtime_would_reject_files(
         history.assert_called_once()
         history.return_value = "retained.zip"
         assert (await client.post(url, json=message)).status_code == 409
+
+        # The tunnel can be replaced by an upgraded runner while the scan is in flight.
+        runtime.side_effect = [OmnigentError("Upgrade required", code=ErrorCode.CONFLICT), None]
+        changed = await client.post(url, json=message)
+        assert changed.status_code == 400
+        assert changed.json()["error"]["code"] == "wrong_replica"
+
+        def rebind(*args: Any, **kwargs: Any) -> str:
+            SqlAlchemyConversationStore(db_uri).replace_runner_id(session["id"], "other-runner")
+            return "retained.zip"
+
+        runtime.side_effect = OmnigentError("Upgrade required", code=ErrorCode.CONFLICT)
+        history.side_effect = rebind
+        changed = await client.post(url, json=message)
+        assert changed.status_code == 400
+        assert changed.json()["error"]["code"] == "wrong_replica"
+
+
+async def test_custom_native_message_reads_agent_off_event_loop(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A chat-first agent has no terminal wrapper label to resolve its harness."""
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+
+    agent = await create_test_agent(
+        client,
+        name="native-chat",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+    )
+    session = SqlAlchemyConversationStore(db_uri).create_conversation(agent_id=agent["id"])
+    loop_thread = threading.get_ident()
+    reads: list[int] = []
+    original = SqlAlchemyAgentStore.get
+
+    def read(store: SqlAlchemyAgentStore, agent_id: str) -> Any:
+        if agent_id == agent["id"]:
+            reads.append(threading.get_ident())
+        return original(store, agent_id)
+
+    monkeypatch.setattr(SqlAlchemyAgentStore, "get", read)
+    response = await _post_native_message(client, session.id)
+    assert response.status_code == 202
+    assert reads and loop_thread not in reads
 
 
 @pytest.mark.parametrize(
@@ -1595,6 +1638,17 @@ async def test_native_message_repeat_with_same_stable_id_forwards_once(
             trace = [m for m in caplog.messages if m.startswith("native_first_input_dispatch ")]
             assert [m.split()[1] for m in trace] == [
                 "stage=authorized_ingress",
+                "stage=archive_checked",
+                "stage=focus_checked",
+                "stage=recovery_checked",
+                "stage=quota_checked",
+                "stage=host_queue_checked",
+                "stage=selection_checked",
+                "stage=startup_checked",
+                "stage=input_policy_checked",
+                "stage=runner_lookup_started",
+                "stage=runner_available",
+                "stage=binding_refreshed",
                 "stage=runner_resolved",
                 "stage=relay_check_started",
                 "stage=relay_check_finished",
@@ -16074,11 +16128,14 @@ async def test_retry_session_retries_native_terminal_ensure_after_runner_reconne
         await runner_client.aclose()
 
 
+@pytest.mark.parametrize("reinitialize", [False, True])
 async def test_native_message_is_refused_with_input_kept_when_host_runner_tunnel_drops(
     client: httpx.AsyncClient,
     db_uri: str,
     app: Any,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    reinitialize: bool,
 ) -> None:
     """A send as a host runner's tunnel drops is refused, not recorded as a failed turn."""
     from omnigent.runner.routing import RunnerRouter
@@ -16120,6 +16177,8 @@ async def test_native_message_is_refused_with_input_kept_when_host_runner_tunnel
     }
     wait_for_runner = AsyncMock(return_value=False)
     monkeypatch.setattr(RunnerRouter, "wait_for_runner", wait_for_runner)
+    if reinitialize:
+        message["data"]["stable_id"] = "7" * 32
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(runner), base_url="http://runner"
     ) as runner_client:
@@ -16159,10 +16218,26 @@ async def test_native_message_is_refused_with_input_kept_when_host_runner_tunnel
 
             # Once the tunnel is back the same message goes through.
             tunnel_up = True
+            if reinitialize:
+                app.state.runner_session_initializer.invalidate_session(session["id"])
+                monkeypatch.setenv("OMNIGENT_NATIVE_INPUT_TIMING", "1")
+                caplog.set_level("INFO", logger="omnigent.server.runner_session_init")
+                caplog.clear()
             resent = await client.post(f"/v1/sessions/{session['id']}/events", json=message)
 
             assert resent.status_code == 202, resent.text
             assert runner_paths[-1] == f"/v1/sessions/{session['id']}/events"
+            if reinitialize:
+                assert runner_paths.count("/v1/sessions") == 1
+                [attempt] = [
+                    record.attributes["init_attempt_id"]
+                    for record in caplog.records
+                    if getattr(record, "event_name", None) == "runner_session_init_started"
+                ]
+                assert (
+                    f"native_runner_init_wait input_stable_id={'7' * 32} init_attempt_id={attempt}"
+                    in caplog.messages
+                )
         finally:
             for pending in pending_inputs.snapshot_for(session["id"]):
                 pending_inputs.resolve(session["id"], pending["pending_id"])

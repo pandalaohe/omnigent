@@ -83,14 +83,13 @@ class _OriginServerClient(NullServerClient):
             return None
 
     async def get(self, url: str, **kwargs: Any) -> Any:
-        del kwargs
         if url.rstrip("/").endswith(f"/v1/sessions/{CHILD_SESSION_ID}"):
             return self._Resp(self.child_body)
         if url.rstrip("/").endswith(f"/v1/sessions/{SECOND_CHILD_ID}"):
             return self._Resp({**self.child_body, "id": SECOND_CHILD_ID})
         if url.rstrip("/").endswith("/items"):
             return self._Resp({"data": self.items, "has_more": False})
-        return self._Resp({})
+        return await super().get(url, **kwargs)
 
     async def post(self, url: str, **kwargs: Any) -> Any:
         if url != self._parent_events_path:

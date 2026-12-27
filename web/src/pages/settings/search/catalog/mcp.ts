@@ -37,6 +37,7 @@ export const MCP_SERVICES_ENTRY = settingsEntry({
   },
   // The server's services: each card's own actions, by name; none of their data is searchable.
   regions: {
+    scopes: { rowActions: { select: { dataName: true } } },
     services: {
       rowActions: {
         connect: "Connect",

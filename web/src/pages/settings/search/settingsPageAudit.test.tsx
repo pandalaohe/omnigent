@@ -26,6 +26,8 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { ArchiveTranscriptViewer } from "@/components/archive/ArchiveTranscriptViewer";
+import { CollapsibleCardBody } from "@/components/blocks/CollapsibleCardBody";
 import {
   useShortcutPageContext,
   useShortcutPageGroups,
@@ -58,10 +60,13 @@ import {
 
 import { SECTION_CATALOGS, SETTINGS_ENTRIES } from "./catalog";
 import { ARCHIVE_LIST_DIVIDER_ENTRY, ARCHIVE_TRANSCRIPT_ENTRY } from "./catalog/archived";
+import { SettingsOwner } from "./settingsOwnership";
 import {
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
+  PARENT_SESSIONS_ENTRY,
   QUOTA_RECOVERY_ENTRY,
   SESSION_CHOICE_ENTRY,
+  TASK_BOARD_ORGANIZER_ENTRY,
 } from "./catalog/general";
 import type { SettingsEntry } from "./catalog/types";
 import { editableShortcutSettingsEntry, shortcutSettingsEntry } from "./shortcutEntries";
@@ -585,6 +590,7 @@ const FLOATING_PANES_UNAVAILABLE =
   "Shows only where sidebar v2 or floating panes is on; the web › sidebar v2 scenario checks it.";
 const APPEARANCE_HIDES = { "pane-corners": FLOATING_PANES_UNAVAILABLE };
 const GENERAL_WEB_HIDES = {
+  "task-board-settings": "The web fixture has no task board. The organizer scenario enables it.",
   "open-links-in-app": DESKTOP_ONLY,
   "global-shortcut": DESKTOP_ONLY,
   "floating-composer-shortcut": DESKTOP_ONLY,
@@ -2389,6 +2395,74 @@ describe("every Settings section, rendered by the real page", () => {
     ).toHaveAttribute("data-settings-control", `${entry.id}:save`);
     const entries = new Map([[entry.id, entry]]);
     expect(auditSettingsDomFindings({ roots: [row!], entries })).toEqual([]);
+    observeRendered(entries, ALL_AUDITS.observedRows, ALL_AUDITS.observedParts);
+  });
+
+  it.each([
+    [PARENT_SESSIONS_ENTRY, "continuousChat", "switch"],
+    [TASK_BOARD_ORGANIZER_ENTRY, "organizer", "link"],
+  ] as const)("reveals and owns the control in $0.id", async (entry, part, role) => {
+    resetScenario();
+    vi.stubGlobal("fetch", settingsRouteTable(ROUTES).fetch);
+    renderSettingsPage(`/settings/${entry.section}#${entry.id}:${part}`, {
+      task_board_enabled: true,
+      task_board_digest_contract: 1,
+    });
+    const control = await screen.findByRole(role, { name: (entry as SettingsEntry).parts![part] });
+    expect(control).toHaveAttribute("data-settings-control", `${entry.id}:${part}`);
+    expect(control.closest(rowSelector(entry.id))).not.toBeNull();
+    const entries = new Map<string, SettingsEntry>([[entry.id, entry]]);
+    expect(auditSettingsDomFindings({ roots: [control], entries })).toEqual([]);
+    observeRendered(entries, ALL_AUDITS.observedRows, ALL_AUDITS.observedParts);
+  });
+
+  it("owns the cold preview and full-text dialog in the archived conversation", async () => {
+    resetScenario();
+    const entry = ARCHIVE_TRANSCRIPT_ENTRY;
+    const entries = new Map([[entry.id, entry]]);
+    const body = "A long detail\n".repeat(30);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <CapabilitiesProvider info={{ ...SERVER_INFO, single_user: true }}>
+          <MemoryRouter>
+            <div data-settings-item={entry.id}>
+              <ArchiveTranscriptViewer
+                inSettings
+                onBack={vi.fn()}
+                conversation={{
+                  ...ARCHIVED_PAGE.data[0],
+                  object: "conversation",
+                  storage_tier: "cold",
+                }}
+              />
+              <SettingsOwner entry={entry} part="cardText">
+                <CollapsibleCardBody copyText={body}>{body}</CollapsibleCardBody>
+              </SettingsOwner>
+            </div>
+          </MemoryRouter>
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
+    );
+    for (const part of ["coldBack", "coldRestore", "coldOpen", "cardOpen"] as const) {
+      expect(screen.getByRole("button", { name: entry.parts[part] })).toHaveAttribute(
+        "data-settings-control",
+        `${entry.id}:${part}`,
+      );
+    }
+    expect(screen.getByTestId("card-body-scroller")).toHaveAttribute(
+      "data-settings-control",
+      `${entry.id}:cardText`,
+    );
+    expect(auditSettingsDomFindings({ roots: [document.body], entries })).toEqual([]);
+    const origin = provenOverlayOrigin(`${entry.id}:cardOpen`);
+    await userEvent.click(screen.getByTestId("card-body-expand"));
+    expect(screen.getByTestId("card-body-dialog")).toHaveAttribute(
+      "data-settings-overlay-owner",
+      origin,
+    );
+    expect(
+      auditSettingsDomFindings({ roots: [document.body], entries, origins: [origin] }),
+    ).toEqual([]);
     observeRendered(entries, ALL_AUDITS.observedRows, ALL_AUDITS.observedParts);
   });
 

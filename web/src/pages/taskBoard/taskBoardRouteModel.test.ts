@@ -642,4 +642,37 @@ describe("S16c task state order from S16a liveness", () => {
       ),
     ).toBe("stopped");
   });
+
+  it("offsets collapsed phone source stops below the mobile heading while keeping expanded lanes unchanged", () => {
+    const item = task("solo");
+    item["omnigent.ai:sourceDisplay"]!.lastActivity = new Date(now - DAY / 2).toISOString();
+    const group = mapGroups([item], [{ id: "example", name: "Example", source: null }], {})[0];
+    const view = { from: now - DAY, to: now + DAY };
+    const collapsed = mapScene(
+      [{ ...group, top: 0, height: 92, nodes: [], header: true, collapsed: true }],
+      "time",
+      view,
+      336,
+      now,
+      "phase",
+      [],
+      new Map(),
+      {},
+      () => "",
+    );
+    expect(collapsed.nodes[0].y).toBe(62);
+    const expanded = mapScene(
+      [{ ...group, top: 0, height: 96, nodes: [], header: false, collapsed: false }],
+      "time",
+      view,
+      336,
+      now,
+      "phase",
+      [],
+      new Map(),
+      {},
+      () => "",
+    );
+    expect(expanded.nodes[0].y).toBe(96 / 2 + 12);
+  });
 });

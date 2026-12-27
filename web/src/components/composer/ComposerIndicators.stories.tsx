@@ -10,6 +10,7 @@ import { ComposerContextRing } from "./ComposerContextRing";
 import { SubagentTaskIndicator } from "./SubagentTaskIndicator";
 
 const conversationId = "conversation-story";
+const workingActivity = { state: "working", observed_at_ms: 1 } as const;
 
 function child(overrides: Partial<ChildSessionInfo> & { id: string }): ChildSessionInfo {
   return {
@@ -49,19 +50,36 @@ function compactIndicatorEnvironment(Story: ComponentType) {
         route={`/c/${conversationId}`}
         seed={(queryClient) => {
           queryClient.setQueryData(childSessionsQueryKey(conversationId), [
-            child({ id: "child-active", task_summary: "Verify task controls", busy: true }),
+            child({
+              id: "child-active",
+              task_summary: "Verify task controls",
+              busy: true,
+              display_activity: workingActivity,
+            }),
             child({
               id: "child-active-2",
               task_summary: "Review task output",
               busy: true,
+              display_activity: workingActivity,
             }),
             child({
               id: "child-active-3",
               task_summary: "Check visual snapshots",
               busy: true,
+              display_activity: workingActivity,
             }),
-            child({ id: "child-active-4", task_summary: "Run focused tests", busy: true }),
-            child({ id: "child-active-5", task_summary: "Update PR notes", busy: true }),
+            child({
+              id: "child-active-4",
+              task_summary: "Run focused tests",
+              busy: true,
+              display_activity: workingActivity,
+            }),
+            child({
+              id: "child-active-5",
+              task_summary: "Update PR notes",
+              busy: true,
+              display_activity: workingActivity,
+            }),
           ]);
         }}
       >
@@ -142,6 +160,7 @@ export const SubagentStatesAndNavigation: Story = {
               task_summary: "Build active task indicators",
               tool: "frontend-engineer",
               busy: true,
+              display_activity: workingActivity,
             }),
             child({
               id: "child-parked",

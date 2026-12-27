@@ -158,6 +158,24 @@ def native_input_timing_start() -> int | None:
     return None
 
 
+def log_native_init_wait(
+    logger: logging.Logger, input_stable_id: object, init_attempt_id: str
+) -> None:
+    """Link each waiting input to its shared attempt without logging request data."""
+    if not isinstance(input_stable_id, str) or os.environ.get(NATIVE_INPUT_TIMING_ENV_VAR) != "1":
+        return
+    if not _IDENTIFIERS["input_stable_id"].fullmatch(input_stable_id):
+        return
+    if not _IDENTIFIERS["delivery_attempt_id"].fullmatch(init_attempt_id):
+        return
+    with contextlib.suppress(Exception):
+        logger.info(
+            "native_runner_init_wait input_stable_id=%s init_attempt_id=%s",
+            input_stable_id,
+            init_attempt_id,
+        )
+
+
 def prompt_policy_timing_id(payload: object) -> str | None:
     """Join a prompt policy request across the relay and server by its existing ID."""
     if not isinstance(payload, dict):

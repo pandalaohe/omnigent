@@ -182,6 +182,7 @@ import {
   SOUND_ALERTS_ENTRY,
   STANDING_APPROVAL_DEFAULTS_ENTRY,
   SUBMIT_WITH_MOD_ENTER_ENTRY,
+  TASK_BOARD_ORGANIZER_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
   VOICE_INPUT_ENTRY,
 } from "@/pages/settings/search/catalog/general";
@@ -2944,7 +2945,11 @@ function GeneralSection() {
         </SettingsGroup>
         {taskBoardAvailable(info) && (
           <SettingsGroup title={taskBoardText("board.title")} testId="settings-group-task-board">
-            <ExpandableSettings id="task-board-settings" title={taskBoardText("board.title")}>
+            <ExpandableSettings
+              id="task-board-settings"
+              entry={taskBoardDigestAvailable(info) ? TASK_BOARD_ORGANIZER_ENTRY : undefined}
+              title={taskBoardText("board.title")}
+            >
               <TaskBoardSettings />
               <TaskBoardSourceSettings />
               <PersonalAttentionSettingsSection />
@@ -2955,6 +2960,7 @@ function GeneralSection() {
                   hint={taskBoardText("organizer.settingsLink")}
                 >
                   <Link
+                    {...settingsControlProps(TASK_BOARD_ORGANIZER_ENTRY, "organizer")}
                     to="/task-board#tab=settings&section=organizer"
                     className="inline-flex h-8 items-center rounded-md border border-border px-3 text-ui font-medium hover:bg-accent"
                   >
@@ -5621,6 +5627,7 @@ function ArchivedRow({
         <div className="flex shrink-0 items-center gap-1 pr-2">
           <Button asChild type="button" variant="outline" size="sm">
             <Link
+              data-settings-row-action="coldDetail"
               to={coldSessionRoute(
                 conversation.archive_month,
                 conversation.root_id ?? conversation.id,

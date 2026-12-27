@@ -584,3 +584,58 @@ it("keeps phone axis ticks clear of the back-to-now button when panned past now"
     }
   });
 });
+
+function withMapWidth<T>(width: number, run: () => T): T {
+  const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+  const spy = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    if (this.classList.contains("rt-map")) return width;
+    return original?.get ? original.get.call(this) : 0;
+  });
+  try {
+    return run();
+  } finally {
+    spy.mockRestore();
+  }
+}
+
+it("separates overview SVG ticks from the window, isolates axis track from back-to-now, and sizes collapsed lanes", () => {
+  const midday = new Date(2026, 11, 27, 12, 56, 0).getTime();
+  vi.spyOn(Date, "now").mockReturnValue(midday);
+  const olderTask = card("old", "busy", {
+    updated: new Date(midday - 5 * DAY).toISOString(),
+  });
+  withPhoneMapWidth(() => {
+    const view = render(board([...tasks, olderTask], "/", { mode: "time", now: midday }));
+    const overviewSvg = view.container.querySelector(".rt-overview svg")!;
+    expect(overviewSvg.getAttribute("height")).toBe("52");
+    for (const text of overviewSvg.querySelectorAll("text")) {
+      expect(text.getAttribute("y")).toBe("48");
+    }
+    const axis = view.container.querySelector(".rt-axis")!;
+    const track = axis.querySelector(":scope > .rt-axis-track")!;
+    expect(track).toBeTruthy();
+    expect(track.querySelector(":scope > .rt-now-chip")).toBeTruthy();
+    const map = view.container.querySelector<HTMLElement>(".rt-map")!;
+    for (let step = 0; step < 12; step++) {
+      if (view.container.querySelector(".rt-back-now")) break;
+      fireEvent.keyDown(map, { key: "ArrowLeft" });
+    }
+    expect(axis.querySelector(":scope > .rt-back-now")).toBeTruthy();
+    expect(track.querySelector(".rt-back-now")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    const collapsedLane = view.container.querySelector<HTMLElement>(".rt-lane.rt-source")!;
+    expect(collapsedLane.style.height).toBe("92px");
+    fireEvent.click(screen.getByRole("button", { name: "12h" }));
+    const overviewWin = view.container.querySelector<HTMLElement>(".rt-overview-window")!;
+    expect(Number.parseFloat(overviewWin.style.width)).toBeGreaterThanOrEqual(24);
+  });
+  cleanup();
+  withMapWidth(1042, () => {
+    const view = render(board([...tasks, olderTask], "/", { mode: "time", now: midday }));
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    const collapsedLane = view.container.querySelector<HTMLElement>(".rt-lane.rt-source")!;
+    expect(["58px", "64px"]).toContain(collapsedLane.style.height);
+  });
+});

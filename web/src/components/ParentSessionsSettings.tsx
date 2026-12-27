@@ -13,6 +13,8 @@ import {
   type SessionCollabPreferences,
 } from "@/lib/sessionCollabPreferences";
 import { USER_PREFERENCES_PATCH_REJECTED_EVENT } from "@/lib/userPreferencesSync";
+import { PARENT_SESSIONS_ENTRY } from "@/pages/settings/search/catalog/general";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 
 type SaveState = "idle" | "pending" | "saved" | "failed";
 
@@ -177,7 +179,7 @@ export function ParentSessionsSettings() {
 
       <SettingRow label={t("continuousChatLabel")} hint={t("continuousChatHint")}>
         <Switch
-          aria-label={t("continuousChatLabel")}
+          {...settingsControlProps(PARENT_SESSIONS_ENTRY, "continuousChat")}
           checked={draft.continuousChatAcrossRotation}
           onCheckedChange={(checked) => {
             clearPendingSave();

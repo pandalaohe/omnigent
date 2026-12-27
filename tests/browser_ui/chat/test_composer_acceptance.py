@@ -97,6 +97,7 @@ def _stub_session_bar(page: Page, chat: ChatSessionContract, pr_number: int) -> 
                     {
                         "id": "acceptance-child",
                         "busy": True,
+                        "display_activity": {"state": "working", "observed_at_ms": 1},
                         "title": "Review changes",
                         "task_summary": "Review changes",
                         "tool": "agent",

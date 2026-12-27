@@ -1478,9 +1478,12 @@ def test_supervise_forwarder_reports_running_from_first_live_item_of_missed_turn
     _write_forwarder_bridge(tmp_path, active_turn_id="turn_1")
     user_message = _user_message_item("item_1", "Review the change.")
     item_params = {"threadId": "thread_123", "turnId": "turn_1", "item": user_message}
+    # A failed running post must let the input receipt through before retrying.
+    next_item = {"type": "agentMessage", "id": "item_2", "text": ""}
     events = [
         {"method": "item/started", "params": item_params},
         {"method": "item/completed", "params": item_params},
+        {"method": "item/started", "params": {**item_params, "item": next_item}},
     ]
     fake_client = _FakeCodexAppServerClient(events=events)
     posted: list[dict[str, Any]] = []
@@ -1510,10 +1513,12 @@ def test_supervise_forwarder_reports_running_from_first_live_item_of_missed_turn
     assert [call.kwargs["event"]["method"] for call in handle_event.await_args_list] == [
         "item/started",
         "item/completed",
+        "item/started",
     ]
     for call, event in zip(handle_event.await_args_list, events, strict=True):
         assert call.kwargs["event"] is event
-        assert call.kwargs["event"]["params"]["item"] is user_message
+    assert events[0]["params"]["item"] is events[1]["params"]["item"] is user_message
+    assert events[2]["params"]["item"] is next_item
     assert user_message == _user_message_item("item_1", "Review the change.")
     assert [body["data"] for body in posted if body["type"] == "external_conversation_item"] == [
         {
@@ -1528,7 +1533,20 @@ def test_supervise_forwarder_reports_running_from_first_live_item_of_missed_turn
     ]
     statuses = [body["data"] for body in posted if body["type"] == "external_session_status"]
     assert status_poster.await_count == (2 if status_publish_fails else 1)
-    assert statuses == [_expected_status_data("running", "turn_1")]
+    expected = _expected_status_data("running", "turn_1")
+    if status_publish_fails:
+        expected["input_id"] = "thread_123:turn_1:item_1"
+    assert statuses == [expected]
+    order = [
+        body["type"]
+        for body in posted
+        if body["type"] in ("external_conversation_item", "external_session_status")
+    ]
+    assert order == (
+        ["external_conversation_item", "external_session_status"]
+        if status_publish_fails
+        else ["external_session_status", "external_conversation_item"]
+    )
 
 
 def test_codex_discover_thread_and_forward_writes_routing_summary_on_timeout(

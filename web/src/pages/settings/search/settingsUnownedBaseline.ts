@@ -845,7 +845,7 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: ARCHIVED_TRANSCRIPT_REASON,
   },
   "src/components/blocks/AskUserQuestionForm.tsx › QuestionForm › input": {
-    count: 4,
+    count: 3,
     reason: ARCHIVED_TRANSCRIPT_REASON,
   },
   "src/components/blocks/AskUserQuestionForm.tsx › QuestionForm › textarea": {

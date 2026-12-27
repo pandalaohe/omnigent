@@ -154,7 +154,7 @@ async def test_policy_hook_storage_waits_leave_health_responsive(
     elif stage == "presence":
         owner, method = routes_hooks, "any_policies_apply"
     elif stage.endswith("tree"):
-        owner, method = SqlAlchemyConversationStore, "list_conversations"
+        owner, method = SqlAlchemyConversationStore, "list_spawn_tree_for_policy_page"
     elif stage.endswith("state"):
         owner, method = SqlAlchemyConversationStore, "set_session_state"
     else:

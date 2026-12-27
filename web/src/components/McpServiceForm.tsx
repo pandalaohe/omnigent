@@ -7,6 +7,7 @@ import {
   SparklesIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -37,7 +38,10 @@ import {
 import { cn } from "@/lib/utils";
 import { MCP_SERVICES_ENTRY } from "@/pages/settings/search/catalog/mcp";
 import { settingsControlProps } from "@/pages/settings/search/settingsControl";
-import { settingsOverlayProps } from "@/pages/settings/search/settingsOwnership";
+import {
+  SettingsDataRegion,
+  settingsOverlayProps,
+} from "@/pages/settings/search/settingsOwnership";
 
 interface McpServiceFormProps {
   open: boolean;
@@ -1139,25 +1143,33 @@ export function McpServiceForm({
                     {supportedScopes.length > 0 && (
                       <div className="space-y-1 text-xs">
                         <p>{interfaceText("mcpOAuthSupportedScopes")}</p>
-                        {supportedScopes.map((scope) => (
-                          <label key={scope} className="flex items-center gap-2">
-                            <input
-                              type="checkbox"
-                              checked={parseListInput(scopesText).includes(scope)}
-                              onChange={(event) => {
-                                const selected = parseListInput(scopesText).filter(
-                                  (s) => s !== scope,
-                                );
-                                setScopesText(
-                                  (event.target.checked ? [...selected, scope] : selected).join(
-                                    " ",
-                                  ),
-                                );
-                              }}
-                            />
-                            <span className="min-w-0 break-all">{scope}</span>
-                          </label>
-                        ))}
+                        <SettingsDataRegion
+                          entry={MCP_SERVICES_ENTRY}
+                          region="scopes"
+                          className="space-y-1"
+                        >
+                          {supportedScopes.map((scope) => (
+                            <label
+                              key={scope}
+                              data-settings-region-row
+                              className="flex items-center gap-2"
+                            >
+                              <Checkbox
+                                data-settings-row-action="select"
+                                checked={parseListInput(scopesText).includes(scope)}
+                                onCheckedChange={(checked) => {
+                                  const selected = parseListInput(scopesText).filter(
+                                    (s) => s !== scope,
+                                  );
+                                  setScopesText(
+                                    (checked === true ? [...selected, scope] : selected).join(" "),
+                                  );
+                                }}
+                              />
+                              <span className="min-w-0 break-all">{scope}</span>
+                            </label>
+                          ))}
+                        </SettingsDataRegion>
                         {supportedScopes.includes("offline_access") && (
                           <p className="text-muted-foreground">
                             {interfaceText("mcpOAuthOfflineHint")}

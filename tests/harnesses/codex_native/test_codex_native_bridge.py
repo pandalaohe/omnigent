@@ -2334,18 +2334,6 @@ def test_prune_orphan_plugin_bundle(
             raise PermissionError("unreadable tree")
 
         monkeypatch.setattr(codex_native_bridge.os, "walk", fail_scan)
-    if guard == "replaced-lock":
-        open_file = os.open
-
-        def replace_lock(path: Any, flags: int, mode: int = 0o777) -> int:
-            fd = open_file(path, flags, mode)
-            if path == lock:
-                replacement = bundle / "replacement"
-                replacement.touch()
-                replacement.replace(lock)
-            return fd
-
-        monkeypatch.setattr(codex_native_bridge.os, "open", replace_lock)
     if guard == "staging-symlink":
         external = tmp_path / "external"
         external.mkdir()
@@ -2435,7 +2423,25 @@ def test_prune_orphan_plugin_bundle(
                 return probe(paths, lock_fd)
 
         monkeypatch.setattr(codex_native_bridge, "_plugin_bundle_in_use", controlled_probe)
+        if guard == "replaced-lock":
+            open_file = os.open
+
+            def replace_lock(
+                path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+            ) -> int:
+                fd = open_file(path, flags, mode, dir_fd=dir_fd)
+                if path == lock:
+                    replacement = bundle / "replacement"
+                    replacement.write_text("new owner")
+                    os.utime(replacement, (aged, aged))
+                    replacement.replace(lock)
+                return fd
+
+            # Restore os.open before pytest cleans its own temporary directories.
+            stack.enter_context(patch.object(codex_native_bridge.os, "open", replace_lock))
         assert codex_native_bridge.prune_orphaned_bridge_dirs() == 0
+        if guard == "replaced-lock":
+            assert lock.read_text() == "new owner"
         for path in (plugins, sha, lock):
             if path == lock and guard == "missing-lock":
                 assert not path.exists()

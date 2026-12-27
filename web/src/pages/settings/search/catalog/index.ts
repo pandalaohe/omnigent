@@ -6,7 +6,7 @@ import type { SettingsSectionId } from "@/shell/settingsNav";
 import { ACCOUNT_SETTINGS } from "./account";
 import { ADMIN_SETTINGS } from "./admin";
 import { APPEARANCE_SETTINGS, HIDE_UNCONFIGURED_HARNESSES_ENTRY } from "./appearance";
-import { ARCHIVED_SETTINGS } from "./archived";
+import { ARCHIVED_SETTINGS, COLD_DETAIL_ENTRY } from "./archived";
 import { OPEN_LINKS_IN_APP_ENTRY } from "./browser";
 import { CLI_SETTINGS } from "./cli";
 import { CUSTOM_AGENTS_SETTINGS } from "./customAgents";
@@ -46,7 +46,7 @@ export const SECTION_CATALOGS: Readonly<Record<SettingsSectionId, readonly Setti
   "api-keys": [],
   account: ACCOUNT_SETTINGS,
   admin: ADMIN_SETTINGS,
-  "cold-archive": [],
+  "cold-archive": [COLD_DETAIL_ENTRY],
   members: MEMBERS_SETTINGS,
   policies: POLICIES_SETTINGS,
   sharing: SHARING_SETTINGS,

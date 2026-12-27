@@ -58,6 +58,7 @@ from omnigent.server._elicitation_registry import (
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.routes import sessions as sessions_route
 from omnigent.server.routes._sessions.approval_grants import approval_grants
+from omnigent.server.routes._sessions.orchestration import _CardAnswerWake
 from omnigent.server.routes.sessions import routes_hooks as hooks_routes
 from omnigent.server.user_preferences_store import ApprovalTimeout
 from omnigent.stores.conversation_store.sqlalchemy_store import (
@@ -339,6 +340,7 @@ class _DeliveryRecorder:
         conversation_store: Any,
         runner_router: Any,
         persist_failure: bool = True,
+        card_answer_wake: _CardAnswerWake | None = None,
     ) -> bool:
         self.calls.append((session_id, text))
         return True
@@ -6710,6 +6712,7 @@ async def test_codex_answer_stops_inflight_pending_notice(
         conversation_store: Any,
         runner_router: Any,
         persist_failure: bool = True,
+        card_answer_wake: _CardAnswerWake | None = None,
     ) -> bool:
         if text.startswith("Approval pending"):
             pending_started.set()

@@ -15,8 +15,19 @@ import httpx
 
 from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import Conversation
-from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory, ErrorCode, ErrorImpact
+from omnigent.errors import (
+    SESSION_AGENT_MISSING_MESSAGE,
+    ErrorCategory,
+    ErrorCode,
+    ErrorImpact,
+    OmnigentError,
+)
 from omnigent.member_snapshot import MEMBER_LABEL_PREFIX
+from omnigent.native.input_diagnostics import (
+    log_native_init_wait,
+    log_native_input_timing,
+    native_input_timing_start,
+)
 from omnigent.permission_tiers import AGY_PERMISSION_TIER_LABEL_KEY
 from omnigent.runner.session_init_protocol import (
     ProjectCodeLocation,
@@ -484,6 +495,7 @@ class RunnerSessionInitializer:
         generation: int | None = None,
         store_slots: asyncio.Semaphore | None = None,
         trigger: str = "unspecified",
+        input_stable_id: str | None = None,
     ) -> httpx.Response:
         """Initialize once for the current connection and persisted snapshot."""
         from omnigent.server.host_load_queue import require_start_allowed
@@ -650,6 +662,7 @@ class RunnerSessionInitializer:
             conversation,
             task,
             key,
+            input_stable_id=input_stable_id,
             runner_id=runner_id,
             runner_client=runner_client,
             generation=generation,
@@ -695,6 +708,7 @@ class RunnerSessionInitializer:
             conversation,
             retry,
             key,
+            input_stable_id=input_stable_id,
             runner_id=runner_id,
             runner_client=runner_client,
             generation=generation,
@@ -855,6 +869,21 @@ class RunnerSessionInitializer:
         )
 
         async def post_session_init() -> httpx.Response:
+            # A joined init can have multiple input IDs. Correlate the work once
+            # by the attempt ID also carried by runner_session_init_decision.
+            started_ns = native_input_timing_start()
+
+            def mark(stage: str) -> None:
+                if started_ns is not None:
+                    log_native_input_timing(
+                        _logger,
+                        "native_runner_init",
+                        conversation.id,
+                        init_attempt_id,
+                        started_ns,
+                        stage,
+                    )
+
             # Built here, not before create_task: the store read blocks,
             # and awaiting between the single-flight lookup and the task
             # registration would let a second caller start its own init.
@@ -867,67 +896,14 @@ class RunnerSessionInitializer:
                 )
                 project_code = await self.resolve_project_code(conversation)
                 instructions_override = await self.resolve_instructions_override(conversation)
-            payload = build_runner_session_init_payload(
-                conversation,
-                usage_storage_location=getattr(self._conversation_store, "storage_location", None),
-                server_version=self._server_version,
-                suppress_recovery_turn=suppress_recovery_turn,
-                archive_states=archive_states,
-                peer_messaging_enabled=peer,
-                allow_terminals=allow_terminals,
-                global_instructions=global_instructions,
-                instructions_override=instructions_override,
-                project_code=project_code,
-                resume_interrupted_turn=resume_interrupted_turn,
-                recovery_id=recovery_id,
-                recovery_prompt=recovery_prompt,
-                require_recovery_admission=trigger == "host_recovery",
-            )
-            if self._conversation_store is not None and self._file_store is not None:
-                from omnigent.server.routes._sessions.helpers import (
-                    _filesystem_attachment_in_history,
-                    require_filesystem_attachment_runtime,
-                )
+            mark("instructions_ready")
 
+            async def build_payload(current: Conversation) -> dict[str, object]:
+                # Building the envelope checks the persisted usage hold, including on retry.
                 async with store_slots or nullcontext():
-                    attachment = await asyncio.to_thread(
-                        _filesystem_attachment_in_history,
-                        conversation.id,
-                        self._conversation_store,
-                        self._file_store,
-                    )
-                if attachment is not None:
-                    require_filesystem_attachment_runtime(
-                        host_id=None,
-                        runner_id=runner_id,
-                        host_registry=None,
-                        tunnel_registry=self._registry,
-                    )
-            session_payload = await with_session_instructions(
-                payload, conversation, store_slots=store_slots
-            )
-            self.require_generation(runner_id, runner_client, generation)
-            response = await self._post_initialize(
-                runner_client,
-                conversation=conversation,
-                runner_id=runner_id,
-                payload=session_payload,
-                timeout=timeout,
-                resume_interrupted_turn=resume_interrupted_turn,
-                suppress_recovery_turn=suppress_recovery_turn,
-                recovery_id=recovery_id,
-                generation=generation,
-                trigger=trigger,
-                init_attempt_id=init_attempt_id,
-            )
-            refreshed = await self._advance_permission_epoch(
-                conversation, response, store_slots=store_slots
-            )
-            if refreshed is not None:
-                self.require_generation(runner_id, runner_client, generation)
-                refreshed_payload = await with_session_instructions(
-                    build_runner_session_init_payload(
-                        refreshed,
+                    return await asyncio.to_thread(
+                        build_runner_session_init_payload,
+                        current,
                         usage_storage_location=getattr(
                             self._conversation_store, "storage_location", None
                         ),
@@ -943,10 +919,70 @@ class RunnerSessionInitializer:
                         recovery_id=recovery_id,
                         recovery_prompt=recovery_prompt,
                         require_recovery_admission=trigger == "host_recovery",
-                    ),
+                    )
+
+            payload = await build_payload(conversation)
+            mark("payload_ready")
+            if self._conversation_store is not None and self._file_store is not None:
+                from omnigent.server.routes._sessions.helpers import (
+                    _filesystem_attachment_in_history,
+                    require_filesystem_attachment_runtime,
+                )
+
+                # Only a runner unable to restore paths needs a retained-file scan.
+                try:
+                    require_filesystem_attachment_runtime(
+                        host_id=None,
+                        runner_id=runner_id,
+                        host_registry=None,
+                        tunnel_registry=self._registry,
+                    )
+                except OmnigentError as exc:
+                    if exc.code != ErrorCode.CONFLICT:
+                        raise
+                    async with store_slots or nullcontext():
+                        attachment = await asyncio.to_thread(
+                            _filesystem_attachment_in_history,
+                            conversation.id,
+                            self._conversation_store,
+                            self._file_store,
+                        )
+                    # The caller must retry a changed binding, not an upgrade of the old runner.
+                    self.require_generation(runner_id, runner_client, generation)
+                    if attachment is not None:
+                        raise
+            mark("attachments_checked")
+            session_payload = await with_session_instructions(
+                payload, conversation, store_slots=store_slots
+            )
+            self.require_generation(runner_id, runner_client, generation)
+            mark("post_started")
+            response = await self._post_initialize(
+                runner_client,
+                conversation=conversation,
+                runner_id=runner_id,
+                payload=session_payload,
+                timeout=timeout,
+                resume_interrupted_turn=resume_interrupted_turn,
+                suppress_recovery_turn=suppress_recovery_turn,
+                recovery_id=recovery_id,
+                generation=generation,
+                trigger=trigger,
+                init_attempt_id=init_attempt_id,
+            )
+            mark("post_finished")
+            refreshed = await self._advance_permission_epoch(
+                conversation, response, store_slots=store_slots
+            )
+            if refreshed is not None:
+                self.require_generation(runner_id, runner_client, generation)
+                refreshed_payload = await with_session_instructions(
+                    await build_payload(refreshed),
                     refreshed,
                     store_slots=store_slots,
                 )
+                self.require_generation(runner_id, runner_client, generation)
+                mark("retry_started")
                 response = await self._post_initialize(
                     runner_client,
                     conversation=refreshed,
@@ -960,6 +996,7 @@ class RunnerSessionInitializer:
                     trigger=trigger,
                     init_attempt_id=init_attempt_id,
                 )
+                mark("retry_finished")
                 conversation.labels = refreshed.labels
             if 200 <= response.status_code < 300 and runner_permission_verified(
                 conversation, response
@@ -995,6 +1032,7 @@ class RunnerSessionInitializer:
                     )
                     if name in conversation.labels
                 }
+            mark("confirmation_finished")
             return response
 
         task = asyncio.create_task(
@@ -1043,11 +1081,15 @@ class RunnerSessionInitializer:
         task: asyncio.Task[httpx.Response],
         key: _SessionInitKey,
         *,
+        input_stable_id: str | None,
         runner_id: str,
         runner_client: httpx.AsyncClient,
         generation: int,
     ) -> httpx.Response:
         """Await one post and normalize a rejected inference snapshot."""
+        log_native_init_wait(
+            _logger, input_stable_id, task.get_name().removeprefix("runner-session-init-")
+        )
         try:
             response = await asyncio.shield(task)
         except asyncio.CancelledError:

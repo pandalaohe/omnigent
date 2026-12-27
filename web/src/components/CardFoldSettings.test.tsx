@@ -34,6 +34,7 @@ it("applies independent limits live, hides unused inputs and restores saved line
   expect(approval).toHaveAttribute("data-card-body-capped", "true");
   expect(screen.queryByRole("spinbutton", { name: "Question lines to show" })).toBeNull();
   const approvalLines = screen.getByRole("spinbutton", { name: "Approval lines to show" });
+  expect(approvalLines).toHaveAttribute("data-settings-control", "question-cards:approvalLines");
   expect(approvalLines).toHaveValue(10);
   fireEvent.change(approvalLines, { target: { value: "6" } });
   expect(within(approval).getByTestId("card-body-scroller").style.maxHeight).toBe("6lh");
@@ -43,6 +44,7 @@ it("applies independent limits live, hides unused inputs and restores saved line
   expect(within(approval).getByRole("button", { name: "View full text" })).toBeVisible();
   fireEvent.click(screen.getByRole("switch", { name: "Fold long questions and context" }));
   const questionLines = screen.getByRole("spinbutton", { name: "Question lines to show" });
+  expect(questionLines).toHaveAttribute("data-settings-control", "question-cards:questionLines");
   expect(questionLines).toHaveValue(18);
   expect(question).toHaveAttribute("data-card-body-capped", "true");
   fireEvent.change(questionLines, { target: { value: "40" } });

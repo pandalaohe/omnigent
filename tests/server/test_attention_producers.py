@@ -1439,7 +1439,18 @@ async def test_native_ambiguous_confirmation_and_lost_codex_reply_ride_along(
         mode="ride_along",
         dedupe_key=f"star_list:{claude_sid}",
     )
-    claude_runner = _FakeRunnerClient(exc=httpx.ReadTimeout("lost reply"))
+
+    class _ConfirmingClaudeRunner(_FakeRunnerClient):
+        async def post(self, path: str, *, json: dict[str, Any], **kwargs: Any) -> Any:
+            if path == f"/v1/sessions/{claude_sid}/resources/terminals":
+                return httpx.Response(
+                    200, json={}, headers={"X-Omnigent-Confirm-Native-Input": "1"}
+                )
+            assert path == f"/v1/sessions/{claude_sid}/events?stream=true"
+            assert json["confirm_delivery"] is True
+            return await super().post(path, json=json, **kwargs)
+
+    claude_runner = _ConfirmingClaudeRunner(exc=httpx.ReadTimeout("lost reply"))
     claude_body = SessionEventInput(
         type="message",
         data={
@@ -1449,7 +1460,7 @@ async def test_native_ambiguous_confirmation_and_lost_codex_reply_ride_along(
             "stable_id": uuid.uuid4().hex,
         },
     )
-    with pytest.raises(_NativeDeliveryUncertain):
+    with pytest.raises(_NativeDeliveryUncertain) as uncertain:
         await _dispatch_session_event_to_runner(
             claude_sid,
             claude_conv,
@@ -1460,9 +1471,10 @@ async def test_native_ambiguous_confirmation_and_lost_codex_reply_ride_along(
             file_store=None,
             artifact_store=None,
             created_by="user:alice",
-            native_terminal_ready=True,
             attention_hub=hub,
         )
+    assert isinstance(uncertain.value.__cause__, _NativeForwardReplyLost)
+    assert uncertain.value.__cause__.__cause__ is claude_runner.exc
     # Ride-along MUST be released back to pending (not spent without positive confirmation).
     assert hub.get_delivery(RESERVED_USER_LOCAL, claude_deliv.id).state == "pending"  # type: ignore[union-attr]
     # Pending input metadata MUST remain enrolled so a late mirror echo still restores cleanly.

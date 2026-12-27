@@ -633,7 +633,7 @@ describe("running Codex speed and catalog refresh", () => {
     ["sdk", "codex"],
     ["sdk", "claude-sdk"],
   ] as const)(
-    "refreshes %s and preserves live rows when the cached response is empty",
+    "refreshes %s (%s) only on demand and preserves live rows on an empty response",
     async (modelPickerKind, sessionHarness) => {
       const rows = [{ id: "actual", isActive: true }, { id: "other" }];
       useChatStore.setState({
@@ -648,35 +648,47 @@ describe("running Codex speed and catalog refresh", () => {
         />,
       );
       await openSessionModels();
-      await waitFor(() => expect(refresh).toHaveBeenCalledWith("conv_refresh", "auto"));
+      expect(refresh).not.toHaveBeenCalled();
+      const button = screen.getByRole("button", { name: "Refresh models" });
+      fireEvent.click(button);
+      await waitFor(() => expect(button).toBeEnabled());
+      expect(refresh).toHaveBeenCalledExactlyOnceWith("conv_refresh", "force");
       expect(useChatStore.getState().codexModelOptions).toEqual(rows);
-      fireEvent.click(screen.getByTestId("composer-model-refresh"));
-      await waitFor(() => expect(refresh).toHaveBeenCalledWith("conv_refresh", "force"));
-      expect(useChatStore.getState().codexModelOptions).toEqual(rows);
+      expect(screen.queryByRole("alert")).toBeNull();
     },
   );
 
-  it("refreshes the session-owned catalog on model menu open and reports force failure without dropping rows", async () => {
-    useChatStore.setState({ conversationId: "conv_refresh", sessionHarness: "codex-native" });
+  it("refreshes the session catalog on demand and keeps the last successful rows on failure", async () => {
+    const rows = [{ id: "gpt-a", isDefault: true }];
+    useChatStore.setState({
+      conversationId: "conv_refresh",
+      sessionHarness: "codex-native",
+      codexModelOptions: [],
+    });
     const refresh = vi
       .spyOn(sessionsApi, "refreshSessionModelOptions")
-      .mockResolvedValueOnce([{ id: "gpt-a", isDefault: true }])
+      .mockResolvedValueOnce(rows)
       .mockRejectedValueOnce(new Error("probe failed"));
-    renderWithTooltips(
-      <Composer
-        {...composerProps({
-          showModels: true,
-          modelPickerKind: "codex",
-          codexModelOptions: [{ id: "gpt-a", isDefault: true }],
-        })}
-      />,
-    );
+    function SessionComposer() {
+      const codexModelOptions = useChatStore((state) => state.codexModelOptions);
+      return (
+        <Composer
+          {...composerProps({ showModels: true, modelPickerKind: "codex", codexModelOptions })}
+        />
+      );
+    }
+    renderWithTooltips(<SessionComposer />);
     await openSessionModels();
-    await waitFor(() => expect(refresh).toHaveBeenCalledWith("conv_refresh", "auto"));
-    fireEvent.click(screen.getByTestId("composer-model-refresh"));
-    await waitFor(() => expect(refresh).toHaveBeenCalledWith("conv_refresh", "force"));
+    expect(refresh).not.toHaveBeenCalled();
+    const button = screen.getByRole("button", { name: "Refresh models" });
+    fireEvent.click(button);
+    expect(await screen.findByTestId("composer-agent-model-gpt-a")).toBeVisible();
+    expect(refresh).toHaveBeenNthCalledWith(1, "conv_refresh", "force");
+    fireEvent.click(button);
     expect(await screen.findByRole("alert")).toHaveTextContent("probe failed");
-    expect(screen.getByTestId("composer-agent-model-gpt-a")).toBeInTheDocument();
+    expect(refresh).toHaveBeenNthCalledWith(2, "conv_refresh", "force");
+    expect(useChatStore.getState().codexModelOptions).toEqual(rows);
+    expect(screen.getByTestId("composer-agent-model-gpt-a")).toBeVisible();
   });
 });
 
@@ -4126,9 +4138,10 @@ describe("Composer cached model labels", () => {
   it("uses a loading label for the synthetic current row without a catalog", async () => {
     renderWithTooltips(<Composer {...props()} codexModelOptions={[]} />);
     await openSessionModels();
-    expect(
-      screen.getByRole("menuitemcheckbox", { name: "Loading model… (current)" }),
-    ).toHaveAttribute("aria-checked", "true");
+    const current = screen.getByRole("menuitemcheckbox", { name: "Loading model…" });
+    expect(current).toHaveAttribute("aria-checked", "true");
+    expect(current).toHaveAttribute("aria-disabled", "true");
+    expect(current).toHaveAttribute("data-model-id", model);
     expect(screen.getByTestId("composer-agent-config-menu")).not.toHaveTextContent(model);
   });
 
@@ -12946,9 +12959,7 @@ describe("Composer config gear", () => {
       const { rerender } = render(<Composer {...props} />, { wrapper: TooltipProvider });
       await openSessionModels();
       const models = screen.getByTestId("composer-agent-models");
-      expect(within(models).getByRole("status")).toHaveTextContent(
-        "No usable models are available for this session.",
-      );
+      expect(within(models).getByRole("status")).toHaveTextContent("Model catalog unavailable");
       expect(screen.getByRole("menuitem", { name: "Smart Routing" })).toBeVisible();
       if (currentModel) {
         expect(within(models).getByRole("menuitemcheckbox")).toHaveAttribute(
@@ -13134,9 +13145,10 @@ describe("Composer config gear", () => {
     );
 
     await openSessionModels();
-    expect(
-      screen.getByRole("menuitemcheckbox", { name: "gpt-unlisted (current)" }),
-    ).toHaveAttribute("aria-checked", "true");
+    const current = screen.getByRole("menuitemcheckbox", { name: "Unavailable (gpt-unlisted)" });
+    expect(current).toHaveAttribute("aria-checked", "true");
+    expect(current).toHaveAttribute("aria-disabled", "true");
+    expect(current).toHaveAttribute("data-model-id", "gpt-unlisted");
     expect(screen.getByRole("menuitemcheckbox", { name: "Codex Pretty 5.5" })).toHaveAttribute(
       "aria-checked",
       "false",
@@ -13364,9 +13376,12 @@ describe("Composer config gear", () => {
     expect(textarea()).toBeInTheDocument();
   });
 
-  it.each([[[]], [[{ id: "only" }]]])(
-    "sends typed ACP models for a small catalog",
-    async (options) => {
+  it.each([
+    { options: [], pick: null },
+    { options: [{ id: "only" }], pick: "only" },
+  ])(
+    "limits ACP to catalog choices and reset with a small catalog ($options)",
+    async ({ options, pick }) => {
       const setModel = vi.fn().mockResolvedValue(undefined);
       useChatStore.setState({
         sessionHarness: "acp",
@@ -13385,12 +13400,15 @@ describe("Composer config gear", () => {
         />,
       );
       await openSessionModels();
-      const input = screen.getByRole("textbox", { name: "Model" });
-      expect(input).toHaveValue("actual");
-      fireEvent.change(input, { target: { value: "new-model" } });
-      fireEvent.keyDown(input, { key: "Enter" });
+      expect(screen.queryByRole("textbox", { name: "Model" })).toBeNull();
+      const current = screen.getByRole("menuitemcheckbox", { checked: true });
+      expect(current).toHaveAttribute("data-model-id", "actual");
+      expect(current).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(current);
+      expect(setModel).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: pick ?? "Default" }));
       await waitFor(() =>
-        expect(setModel).toHaveBeenCalledWith("new-model", { expectConfirmation: false }),
+        expect(setModel).toHaveBeenCalledExactlyOnceWith(pick, { expectConfirmation: false }),
       );
     },
   );
@@ -13919,9 +13937,7 @@ describe("saved sandbox inference policy", () => {
       );
       await openSessionModels();
       const models = within(screen.getByTestId("composer-agent-models"));
-      expect(models.getByRole("status")).toHaveTextContent(
-        error ?? "No usable models are available for this session.",
-      );
+      expect(models.getByRole("status")).toHaveTextContent(error ?? "Model catalog unavailable");
       expect(screen.queryByRole("menuitem", { name: "Use default model" })).toBeNull();
       expect(screen.queryByRole("menuitemcheckbox", { name: "Default" })).toBeNull();
       for (const choice of screen.getAllByRole("menuitemcheckbox")) {

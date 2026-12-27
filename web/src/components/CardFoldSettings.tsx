@@ -24,16 +24,14 @@ function CardFoldRow({ kind }: { kind: keyof typeof cardFoldPreferences }) {
       </SettingRow>
       {enabled && (
         <SettingRow label={labels[linePart]} indent={1}>
-          <SettingsOwner entry={CARD_FOLD_ENTRY} part={linePart}>
-            <NumericField
-              ariaLabel={labels[linePart]}
-              min={MIN_CARD_LINES}
-              max={MAX_CARD_LINES}
-              disabled={false}
-              value={lines}
-              onCommit={preference.lines.write}
-            />
-          </SettingsOwner>
+          <NumericField
+            ariaLabel={labels[linePart]}
+            min={MIN_CARD_LINES}
+            max={MAX_CARD_LINES}
+            disabled={false}
+            value={lines}
+            onCommit={preference.lines.write}
+          />
         </SettingRow>
       )}
     </>
@@ -44,8 +42,12 @@ export function CardFoldSettings() {
   return (
     <section className="flex flex-col gap-3">
       <SettingsEntryLabel entry={CARD_FOLD_ENTRY} />
-      <CardFoldRow kind="question" />
-      <CardFoldRow kind="approval" />
+      <SettingsOwner entry={CARD_FOLD_ENTRY} part="questionLines">
+        <CardFoldRow kind="question" />
+      </SettingsOwner>
+      <SettingsOwner entry={CARD_FOLD_ENTRY} part="approvalLines">
+        <CardFoldRow kind="approval" />
+      </SettingsOwner>
     </section>
   );
 }

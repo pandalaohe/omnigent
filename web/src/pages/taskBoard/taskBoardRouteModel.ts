@@ -1515,7 +1515,7 @@ export function mapScene(
     lane.top += grown;
     if (lane.quiet || lane.pager || (lane.header && !lane.collapsed)) continue;
     const base = lane.height,
-      y = lane.top + base / 2 + (phone && mode === "time" ? 12 : 0);
+      y = lane.top + base / 2 + (phone && mode === "time" ? (lane.collapsed ? 16 : 12) : 0);
     const wrap = (rows: number) => {
       lane.height = base * rows;
       grown += base * (rows - 1);

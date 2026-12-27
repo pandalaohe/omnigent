@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import json
 import logging
+import threading
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -228,12 +229,23 @@ async def test_fresh_ready_pi_session_and_missing_ack_initialize_without_409(db_
 
 
 @pytest.mark.asyncio
-async def test_permission_epoch_recovery_is_shared_by_distinct_joiners(db_uri: str) -> None:
+async def test_permission_epoch_recovery_is_shared_by_distinct_joiners(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent.server import usage_cutover
     from omnigent.server.permission_tiers import (
         PERMISSION_RUNTIME_ID_LABEL_KEY,
         PERMISSION_STATE_LABEL_KEY,
     )
 
+    monkeypatch.setenv("OMNIGENT_NATIVE_INPUT_TIMING", "1")
+    caplog.set_level(logging.INFO, logger="omnigent.server.runner_session_init")
+    checks: list[int] = []
+
+    def check_hold(*args: object) -> None:
+        checks.append(threading.get_ident())
+
+    monkeypatch.setattr(usage_cutover, "active_hold", check_hold)
     store = SqlAlchemyConversationStore(db_uri)
     conversation = store.create_conversation(
         agent_id=generate_agent_id(), runner_id="runner-init", workspace="/opt/work/fixture"
@@ -273,15 +285,32 @@ async def test_permission_epoch_recovery_is_shared_by_distinct_joiners(db_uri: s
     initializer = RunnerSessionInitializer(
         _Registry(), server_version="test", conversation_store=store
     )
-    first = asyncio.create_task(initializer.initialize(conversation, client, timeout=1))
+    first = asyncio.create_task(
+        initializer.initialize(conversation, client, timeout=1, input_stable_id="1" * 32)
+    )
     await client.entered.wait()
-    second = asyncio.create_task(initializer.initialize(joiner, client, timeout=1))
+    second = asyncio.create_task(
+        initializer.initialize(joiner, client, timeout=1, input_stable_id="2" * 32)
+    )
     await asyncio.sleep(0)
     client.release.set()
     responses = await asyncio.gather(first, second)
     assert [response.status_code for response in responses] == [201, 201]
     assert responses[0] is responses[1]
     assert len(client.calls) == 2
+    assert len(checks) == 2 and threading.get_ident() not in checks
+    attempts = [
+        record.attributes["init_attempt_id"]
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "runner_session_init_started"
+    ]
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert [m for m in caplog.messages if m.startswith("native_runner_init_wait ")] == [
+        f"native_runner_init_wait input_stable_id={digit * 32} init_attempt_id={attempts[0]}"
+        for digit in ("1", "2")
+    ]
+    retry = [m for m in caplog.messages if m.startswith("native_runner_init stage=retry_")]
+    assert len(retry) == 2 and all(f"correlation_id={attempts[0]} " in m for m in retry)
     assert json.loads(joiner.labels[PERMISSION_STATE_LABEL_KEY])["status"] == "ready"
     assert joiner.labels[PERMISSION_RUNTIME_ID_LABEL_KEY] == "b" * 32
     assert initializer.is_initialized(joiner, client)
@@ -329,6 +358,7 @@ async def test_initializer_shares_result_for_one_tunnel_generation(
     monkeypatch.setattr(
         "omnigent.server.runner_session_init._read_build_info", lambda: (123.0, "a" * 40)
     )
+    monkeypatch.setenv("OMNIGENT_NATIVE_INPUT_TIMING", "1")
     caplog.set_level(logging.INFO, logger="omnigent.server.runner_session_init")
     # A routing server, so the envelope's routing answer is the one under test.
     monkeypatch.setattr(
@@ -361,7 +391,9 @@ async def test_initializer_shares_result_for_one_tunnel_generation(
     assert client.calls[0]["session_init"]["snapshot"]["workspace"] == "/tmp/workspace"
     assert client.calls[0]["session_init"]["smart_routing_available"] is True
 
-    cached = await initializer.initialize(conversation, client, timeout=10)  # type: ignore[arg-type]
+    cached = await initializer.initialize(
+        conversation, client, timeout=10, input_stable_id="3" * 32
+    )
     assert cached is first_response
     assert len(client.calls) == 1
     decisions = [
@@ -393,6 +425,21 @@ async def test_initializer_shares_result_for_one_tunnel_generation(
     assert completion.attributes["init_attempt_id"] == decisions[0].attributes["init_attempt_id"]
     assert completion.attributes["duration_ms"] >= 0
     assert completion.attributes["init_trigger"] == "web_message"
+    stages = [m for m in caplog.messages if m.startswith("native_runner_init ")]
+    assert [m.split()[1] for m in stages] == [
+        "stage=instructions_ready",
+        "stage=payload_ready",
+        "stage=attachments_checked",
+        "stage=post_started",
+        "stage=post_finished",
+        "stage=confirmation_finished",
+    ]
+    attempt = completion.attributes["init_attempt_id"]
+    assert (
+        f"native_runner_init_wait input_stable_id={'3' * 32} init_attempt_id={attempt}"
+        in caplog.messages
+    )
+    assert all(f"correlation_id={attempt} " in m and "/tmp/workspace" not in m for m in stages)
     conversation.inference_snapshot = {"runtime_config": {"providers": {}}}
     assert not initializer.is_initialized(conversation, client)  # type: ignore[arg-type]
     conversation.inference_snapshot = None
@@ -918,11 +965,16 @@ async def test_attachment_init_error_propagates_and_can_retry_after_upgrade(
 
 
 @pytest.mark.asyncio
-async def test_attachment_validation_preserves_single_flight(db_uri: str) -> None:
+async def test_attachment_validation_preserves_single_flight(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Concurrent reconnect and message initialization share the async validation/post."""
     initializer, conversation, _, client = _attachment_initializer(
         db_uri, "sample.zip", [CAP_PATH_ATTACHMENTS]
     )
+    assert initializer._conversation_store is not None
+    history = Mock(wraps=initializer._conversation_store.list_items)
+    monkeypatch.setattr(initializer._conversation_store, "list_items", history)
     first = asyncio.create_task(initializer.initialize(conversation, client, timeout=10))  # type: ignore[arg-type]
     await client.entered.wait()
     second = asyncio.create_task(initializer.initialize(conversation, client, timeout=10))  # type: ignore[arg-type]
@@ -931,6 +983,30 @@ async def test_attachment_validation_preserves_single_flight(db_uri: str) -> Non
     first_response, second_response = await asyncio.gather(first, second)
     assert first_response is second_response
     assert len(client.calls) == 1
+    history.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_usage_hold_on_init_does_not_block_other_sessions(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import usage_cutover
+
+    initializer, conv, _, client = _attachment_initializer(db_uri, None, [CAP_PATH_ATTACHMENTS])
+    conv.host_id = "a" * 32
+    conv.harness_override = "codex-native"
+    loop_thread = threading.get_ident()
+    checks: list[int] = []
+
+    def held(*args: object) -> dict[str, object]:
+        checks.append(threading.get_ident())
+        return {}
+
+    monkeypatch.setattr(usage_cutover, "active_hold", held)
+    client.release.set()
+    await initializer.initialize(conv, client, timeout=10, resume_interrupted_turn=True)
+    assert client.calls[0]["session_init"]["suppress_recovery_turn"] is True
+    assert checks and loop_thread not in checks
 
 
 @pytest.mark.asyncio
@@ -1199,26 +1275,27 @@ async def test_retiring_old_generation_cancels_only_its_initialization() -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("retained", [None, "archive.zip"])
 async def test_replaced_connection_cannot_post_after_attachment_lookup(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, retained: str | None
 ) -> None:
-    import threading
-
     from omnigent.server.routes._sessions import helpers
 
     initializer, conv, registry, client = _attachment_initializer(db_uri, None, [])
     entered, release = threading.Event(), threading.Event()
 
-    def blocked_lookup(*_args: Any) -> None:
+    def blocked_lookup(*_args: Any) -> str | None:
         entered.set()
         assert release.wait(5)
+        return retained
 
     monkeypatch.setattr(helpers, "_filesystem_attachment_in_history", blocked_lookup)
     client.release.set()
     init = asyncio.create_task(initializer.initialize(conv, client, timeout=10))  # type: ignore[arg-type]
     try:
         assert await asyncio.to_thread(entered.wait, 5)
-        registry.connection = SimpleNamespace(generation=2)
+        registry.connection = _AdvertisedRunner([CAP_PATH_ATTACHMENTS])
+        registry.connection.generation = 2
         release.set()
         with pytest.raises(ConnectionError, match="tunnel changed"):
             await init

@@ -11531,6 +11531,7 @@ async def _ensure_runner_session_initialized(
     suppress_recovery_turn: bool = False,
     require_success: bool = False,
     trigger: str = "session_ensure",
+    input_stable_id: str | None = None,
 ) -> bool:
     """
     Drive — and wait for — the runner's session-init handshake.
@@ -11606,6 +11607,7 @@ async def _ensure_runner_session_initialized(
                 archive_states=archive_states,
                 trigger=trigger,
                 generation=generation,
+                input_stable_id=input_stable_id,
             )
         else:
             from omnigent.server.feature_flags import Feature, resolve_feature_flags

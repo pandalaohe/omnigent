@@ -2501,6 +2501,7 @@ async def test_native_subagent_message_uses_native_terminal_forward(
                 "input_id": forwarded_event["input_id"],
                 "input_admission_deadline": forwarded_event["input_admission_deadline"],
                 **({"pending_input_claim_required": True} if harness == "claude-native" else {}),
+                **({"native_turn_labels": {}} if harness == "codex-native" else {}),
             },
         },
     ]

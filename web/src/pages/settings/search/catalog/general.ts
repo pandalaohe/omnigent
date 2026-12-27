@@ -3,6 +3,7 @@ import { t as autoRotationText } from "@/lib/autoRotationText";
 import { interfaceText } from "@/lib/interfaceText";
 import { PROACTIVE_AGENT_DISPLAY_NAME } from "@/lib/proactiveInbox";
 import { BUILTIN_SOUNDS, type SoundLevel } from "@/lib/soundAlertPreferences";
+import { t as taskBoardText } from "@/pages/taskBoard/taskBoardText";
 
 import { settingsEntry, settingsEntryFamily } from "./types";
 
@@ -446,7 +447,8 @@ export const PARENT_SESSIONS_ENTRY = settingsEntry({
   section: "sessions",
   label: PARENT_SESSIONS_LABEL,
   description: "Configure parent sessions and their rotation.",
-  parts: { open: PARENT_SESSIONS_LABEL },
+  parts: { open: PARENT_SESSIONS_LABEL, continuousChat: autoRotationText("continuousChatLabel") },
+  presence: { continuousChat: { states: ["parent sessions open"] } },
 });
 
 export const CHILD_SESSIONS_ENTRY = settingsEntry({
@@ -908,7 +910,19 @@ export const TEST_NOTICE_ENTRY = settingsEntry({
   nameTemplates: { environment: { before: "Notification policy for " } },
 });
 
+export const TASK_BOARD_ORGANIZER_ENTRY = settingsEntry({
+  id: "task-board-settings",
+  section: "general",
+  available: (availability) => availability.taskBoardOrganizer === true,
+  label: taskBoardText("board.title"),
+  description: taskBoardText("organizer.settingsLink"),
+  parts: { open: taskBoardText("board.title"), organizer: taskBoardText("organizer.openSettings") },
+  partLabels: { organizer: taskBoardText("organizer.title") },
+  presence: { organizer: { states: ["task board open"] } },
+});
+
 export const GENERAL_SETTINGS = [
+  TASK_BOARD_ORGANIZER_ENTRY,
   AUTO_REVIEWER_ENTRY,
   VOICE_INPUT_ENTRY,
   SUBMIT_WITH_MOD_ENTER_ENTRY,
