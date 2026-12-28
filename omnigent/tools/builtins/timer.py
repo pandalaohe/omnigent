@@ -188,6 +188,10 @@ class SysTimerSetTool(Tool):
                                 "multiple timers."
                             ),
                         },
+                        "plan_step": {
+                            "type": "string",
+                            "description": "Optional plan step ID to link.",
+                        },
                     },
                     "required": ["seconds"],
                     "additionalProperties": False,
@@ -222,6 +226,9 @@ class SysTimerSetTool(Tool):
         validated = validate_timer_set_args(args)
         if isinstance(validated, str):
             return json.dumps({"error": validated})
+        plan_step = args.get("plan_step")
+        if plan_step is not None and not isinstance(plan_step, str):
+            return json.dumps({"error": "plan_step must be a string"})
 
         if ctx.conversation_id is None:
             # Match the runner contract: a timer needs a destination

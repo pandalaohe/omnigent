@@ -18,6 +18,8 @@ import math
 import re
 import threading
 import time
+import unicodedata
+import uuid
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from copy import deepcopy
@@ -45,9 +47,9 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql.dml import Insert
 from typing_extensions import TypedDict
 
-from omnigent.db.account_authority import lock_account
+from omnigent.db.account_authority import account_generation, lock_account
 from omnigent.db.compression import decode
-from omnigent.db.db_models import SqlPreference, current_workspace_id
+from omnigent.db.db_models import SqlPreference, SqlUser, current_workspace_id
 from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
@@ -63,6 +65,7 @@ from omnigent.models.model_reference import (
     provider_groups,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.peer_reach import PeerReach
 from omnigent.server.session_choice import (
     SESSION_CHOICE_MAX_BYTES,
     DrainLock,
@@ -156,6 +159,30 @@ _DRAIN_LOCKS_MAX_BYTES = 2 * 1024 * 1024
 # Stored outside the ``settings.`` prefix so older server revisions that
 # allowlist ``settings.*`` namespaces stay rollback-compatible (design §2.7).
 _PERMISSION_REVIEWER_KEY = "permission_reviewer"
+_PARENT_APPROVAL_PREFERENCE_KEY = "parent_approval_preference"
+_PARENT_APPROVAL_DEFAULT_REVISION = "initial"
+PARENT_APPROVAL_CLASSES: tuple[str, ...] = ("C1", "C2", "C3", "C4", "C5")
+PARENT_APPROVAL_LEVELS: tuple[str, ...] = ("hidden", "advice", "approve")
+PARENT_HIGH_RISK_CATEGORIES: tuple[str, ...] = (
+    "destructive_ops",
+    "external_actions",
+    "secrets_credentials",
+    "governance_controls",
+)
+_PARENT_HIGH_RISK_UNSET: Any = object()
+PARENT_APPROVAL_GUIDANCE_MAX_CHARS = 2000
+DEFAULT_PARENT_OFFER_GUIDANCE = (
+    "Within the authorized goal, proactively approve recoverable or low-risk actions. "
+    "When declining, provide a safe, concrete decline_reason and an independently "
+    "permitted next_step so the child keeps advancing remaining authorized work "
+    "without retrying the declined action."
+)
+DEFAULT_DECLINE_CONTINUATION_GUIDANCE = (
+    "Stop the declined method immediately; do not retry, rephrase, or disguise it. "
+    "Follow the safe alternative to continue remaining authorized work, or isolate "
+    "any genuine blocker and state the exact missing condition."
+)
+_PARENT_GUIDANCE_UNSET: Any = object()
 _TEST_NOTICES_KEY = "test_notices"
 
 PreferencesEnvelope: TypeAlias = dict[str, Any]
@@ -377,6 +404,10 @@ class UserPreferencesValidationError(ValueError):
     """A preferences payload violates the persisted envelope contract."""
 
 
+class ParentApprovalPreferenceConflict(Exception):
+    """The caller's revision no longer matches their parent-approval preference."""
+
+
 class AttentionDigestNotFoundError(UserPreferencesValidationError):
     """A targeted single-digest deletion referenced a digest id that does not exist."""
 
@@ -503,6 +534,7 @@ class ChildIdleSettings:
     checkin_configured_fields: frozenset[str] = field(default_factory=frozenset, compare=False)
     quota_report_to_mother: bool = True
     quota_max_wait_hours: int = 12
+    drift_stale_hours: int = 4
 
 
 def normalize_checkin_instructions(value: Any) -> str | None:
@@ -551,10 +583,13 @@ def parse_child_idle_settings(value: Any) -> ChildIdleSettings:
         raise UserPreferencesValidationError("child_idle.enabled must be a boolean")
     quota_report = value.get("quotaReportToMother", True)
     quota_hours = value.get("quotaMaxWaitHours", 12)
+    drift_stale_hours = value.get("driftStaleHours", 4)
     if type(quota_report) is not bool:
         raise UserPreferencesValidationError("child_idle.quotaReportToMother must be a boolean")
     if type(quota_hours) is not int or not 1 <= quota_hours <= 168:
         raise UserPreferencesValidationError("child_idle.quotaMaxWaitHours must be 1..168")
+    if type(drift_stale_hours) is not int or not 1 <= drift_stale_hours <= 72:
+        raise UserPreferencesValidationError("child_idle.driftStaleHours must be 1..72")
     numbers: list[int] = []
     for key, default, minimum, maximum in (
         ("idleThresholdSeconds", 3600, 60, 604800),
@@ -599,6 +634,7 @@ def parse_child_idle_settings(value: Any) -> ChildIdleSettings:
         frozenset(value.keys() & {"minGapSeconds", "coverage"}),
         quota_report_to_mother=quota_report,
         quota_max_wait_hours=quota_hours,
+        drift_stale_hours=drift_stale_hours,
     )
 
 
@@ -1184,6 +1220,7 @@ class CollabSettings:
     """
 
     enabled: bool = True
+    reach: PeerReach | None = field(default_factory=PeerReach)
     session_restrictions: Literal["off", "subagents", "all"] = "subagents"
     open_rate_count: int = 10
     open_rate_window_s: int = 60
@@ -1323,6 +1360,10 @@ def _parse_collab_settings(value: Any) -> CollabSettings:
     if not isinstance(value, dict):
         return CollabSettings()
     resolved: dict[str, Any] = {}
+    try:
+        resolved["reach"] = PeerReach.parse(value)
+    except ValueError:
+        resolved["reach"] = None
     from omnigent.server.session_choice import parse_session_choice
 
     if "sessionChoice" in value:
@@ -1399,6 +1440,29 @@ def _parse_collab_settings(value: Any) -> CollabSettings:
     return CollabSettings(**resolved)
 
 
+def _validate_collab_reach(value: Any) -> None:
+    """Reject invalid explicitly supplied policy fields without changing defaults."""
+    if not isinstance(value, dict):
+        raise UserPreferencesValidationError("session_collab preferences must be an object")
+    if "enabled" in value and not isinstance(value["enabled"], bool):
+        raise UserPreferencesValidationError("session_collab.enabled must be a boolean")
+    try:
+        PeerReach.parse(value)
+    except ValueError as exc:
+        raise UserPreferencesValidationError(str(exc)) from exc
+
+
+def _legacy_collab_reset(existing: dict[str, Any]) -> dict[str, Any]:
+    protected = {
+        key: existing[key]
+        for key in ("sessionChoice", "childPeerReach", "crossTreeInitiator")
+        if key in existing
+    }
+    if existing.get("enabled") is False:
+        protected["enabled"] = False
+    return protected
+
+
 def read_collab_settings(
     store: SqlAlchemyUserPreferencesStore | None,
     owner: str | None,
@@ -1461,6 +1525,7 @@ def read_collab_settings(
         return CollabSettings()
     parsed = _parse_collab_settings(raw_collab)
     if strict:
+        _validate_collab_reach(raw_collab)
         if parsed.session_choice_error is not None:
             raise UserPreferencesValidationError("sessionChoice preferences are invalid")
         rules = raw_collab.get("quotaPeriodRules")
@@ -1493,6 +1558,7 @@ def read_authoritative_collab_policy(
         raise UserPreferencesValidationError("session_collab preferences must be an object")
     else:
         collab = _parse_collab_settings(raw_collab)
+        _validate_collab_reach(raw_collab)
         if collab.session_choice_error is not None:
             raise UserPreferencesValidationError("sessionChoice preferences are invalid")
         rules = raw_collab.get("quotaPeriodRules")
@@ -2730,6 +2796,8 @@ def _merge_task_board(
 def read_approval_timeout_raw(
     store: SqlAlchemyUserPreferencesStore | None,
     user_id: str | None,
+    *,
+    raise_on_error: bool = False,
 ) -> dict[str, Any]:
     """Read the raw ``approval_timeout`` dict from ``store``, or ``{}`` on any gap."""
     if store is None or not user_id:
@@ -2737,6 +2805,8 @@ def read_approval_timeout_raw(
     try:
         envelope = store.get(user_id)
     except Exception:
+        if raise_on_error:
+            raise
         logger.warning(
             "Could not read approval_timeout preferences for %s; using defaults",
             user_id,
@@ -3035,7 +3105,7 @@ def _assemble_envelope(
     )
 
 
-def _require_user_row(session: Session, user_id: str, create_if_missing: bool) -> None:
+def _require_user_row(session: Session, user_id: str, create_if_missing: bool) -> SqlUser | None:
     """Fail closed when an accounts-mode caller outlived its user row.
 
     The locking read of the account is the write transaction's first statement,
@@ -3046,10 +3116,139 @@ def _require_user_row(session: Session, user_id: str, create_if_missing: bool) -
     matching upstream's project-order rows.
     """
     if create_if_missing:
-        return
+        return None
     row = lock_account(session, user_id)
     if row is None or row.deleted_at is not None:
         raise UserPreferencesUserNotFoundError(user_id)
+    return row
+
+
+def _validate_parent_approval_levels(value: object) -> dict[str, str]:
+    if not isinstance(value, Mapping):
+        raise UserPreferencesValidationError("Parent-approval levels must be an object")
+    if set(value.keys()) != set(PARENT_APPROVAL_CLASSES):
+        raise UserPreferencesValidationError("Parent-approval levels must include C1..C5")
+    normalized: dict[str, str] = {}
+    for cls in PARENT_APPROVAL_CLASSES:
+        level = value[cls]
+        if not isinstance(level, str) or level not in PARENT_APPROVAL_LEVELS:
+            raise UserPreferencesValidationError("Invalid parent-approval level")
+        normalized[cls] = level
+    return normalized
+
+
+def _validate_parent_high_risk_categories(value: object) -> list[str]:
+    if not isinstance(value, list):
+        raise UserPreferencesValidationError("high_risk_categories must be a list")
+    selected: set[str] = set()
+    for item in value:
+        if not isinstance(item, str) or item not in PARENT_HIGH_RISK_CATEGORIES:
+            raise UserPreferencesValidationError("Invalid high-risk category")
+        selected.add(item)
+    return [cat for cat in PARENT_HIGH_RISK_CATEGORIES if cat in selected]
+
+
+def normalize_parent_approval_guidance(value: object, *, field_name: str) -> str | None:
+    """Validate optional parent-approval guidance text (None=default, ''=none)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise UserPreferencesValidationError(f"{field_name} must be text or null")
+    normalized = value.replace("\r\n", "\n").replace("\r", "\n")
+    if any(
+        char in {"\x00", "\ufeff"}
+        or (unicodedata.category(char) in {"Cc", "Cs"} and char not in "\n\t")
+        or "\u202a" <= char <= "\u202e"
+        or "\u2066" <= char <= "\u2069"
+        for char in normalized
+    ):
+        raise UserPreferencesValidationError(
+            f"{field_name} contains unsupported control characters"
+        )
+    if normalized == "":
+        return ""
+    cleaned = normalized.strip()
+    if not cleaned:
+        raise UserPreferencesValidationError(f"{field_name} cannot contain only whitespace")
+    if len(cleaned) > PARENT_APPROVAL_GUIDANCE_MAX_CHARS:
+        raise UserPreferencesValidationError(
+            f"{field_name} must be at most {PARENT_APPROVAL_GUIDANCE_MAX_CHARS} characters"
+        )
+    from omnigent.runtime import pending_elicitations
+
+    if pending_elicitations.redact_for_c4_text(cleaned) != cleaned:
+        raise UserPreferencesValidationError(
+            f"Remove credentials or secret values from {field_name}"
+        )
+    return cleaned
+
+
+def _read_parent_approval_preference(session: Session, user_id: str) -> dict[str, Any]:
+    raw = session.scalar(
+        select(type_coerce(SqlPreference.value, LargeBinary)).where(
+            SqlPreference.workspace_id == current_workspace_id(),
+            SqlPreference.user_id == user_id,
+            SqlPreference.key == _PARENT_APPROVAL_PREFERENCE_KEY,
+        )
+    )
+    if raw is None:
+        return {
+            "enabled": False,
+            "revision": _PARENT_APPROVAL_DEFAULT_REVISION,
+            "version": 1,
+            "levels": None,
+            "high_risk_categories": None,
+            "offer_guidance": None,
+            "decline_guidance": None,
+        }
+
+    try:
+        value = json.loads(decode(raw, max_decoded_bytes=USER_PREFERENCES_MAX_BYTES) or "")
+    except (ValueError, zstandard.ZstdError) as exc:
+        raise UserPreferencesValidationError(
+            "Stored parent-approval preference is invalid"
+        ) from exc
+    if (
+        not isinstance(value, dict)
+        or not isinstance(value.get("enabled"), bool)
+        or not isinstance(value.get("revision"), str)
+        or not value["revision"]
+        or (
+            "authorization_revision" in value
+            and (
+                not isinstance(value["authorization_revision"], str)
+                or not value["authorization_revision"]
+            )
+        )
+    ):
+        raise UserPreferencesValidationError("Stored parent-approval preference is invalid")
+    if "levels" in value and value["levels"] is not None:
+        value = {**value, "levels": _validate_parent_approval_levels(value["levels"])}
+    high_risk_categories = (
+        _validate_parent_high_risk_categories(value["high_risk_categories"])
+        if "high_risk_categories" in value and value["high_risk_categories"] is not None
+        else None
+    )
+    offer_guidance = (
+        normalize_parent_approval_guidance(
+            value.get("offer_guidance"), field_name="offer_guidance"
+        )
+        if "offer_guidance" in value
+        else None
+    )
+    decline_guidance = (
+        normalize_parent_approval_guidance(
+            value.get("decline_guidance"), field_name="decline_guidance"
+        )
+        if "decline_guidance" in value
+        else None
+    )
+    return {
+        **value,
+        "high_risk_categories": high_risk_categories,
+        "offer_guidance": offer_guidance,
+        "decline_guidance": decline_guidance,
+    }
 
 
 @dataclass(frozen=True)
@@ -3201,7 +3400,15 @@ class SqlAlchemyUserPreferencesStore:
         self._memo_lock = threading.Lock()
         self._last_read: tuple[int, str, _SettingsRows, bytes] | None = None
 
-    def _upsert_row(self, session: Session, *, user_id: str, key: str, value: str) -> None:
+    def _upsert_row(
+        self,
+        session: Session,
+        *,
+        user_id: str,
+        key: str,
+        value: str,
+        preserve_existing: bool = False,
+    ) -> None:
         """Write one row with the backend's native upsert."""
         values = {
             "workspace_id": current_workspace_id(),
@@ -3209,10 +3416,13 @@ class SqlAlchemyUserPreferencesStore:
             "key": key,
             "value": value,
         }
+        update_value = SqlPreference.__table__.c.value if preserve_existing else value
         stmt: Insert
         if self._dialect == "mysql":
             stmt = (
-                mysql_insert(SqlPreference).values(**values).on_duplicate_key_update(value=value)
+                mysql_insert(SqlPreference)
+                .values(**values)
+                .on_duplicate_key_update(value=update_value)
             )
         elif self._dialect == "sqlite":
             stmt = (
@@ -3220,7 +3430,7 @@ class SqlAlchemyUserPreferencesStore:
                 .values(**values)
                 .on_conflict_do_update(
                     index_elements=["workspace_id", "user_id", "key"],
-                    set_={"value": value},
+                    set_={"value": update_value},
                 )
             )
         else:
@@ -3229,7 +3439,7 @@ class SqlAlchemyUserPreferencesStore:
                 .values(**values)
                 .on_conflict_do_update(
                     index_elements=["workspace_id", "user_id", "key"],
-                    set_={"value": value},
+                    set_={"value": update_value},
                 )
             )
         session.execute(stmt)
@@ -3266,6 +3476,280 @@ class SqlAlchemyUserPreferencesStore:
                 with self._memo_lock:
                     self._last_read = (workspace, user_id, rows, encoded)
         return envelope
+
+    def get_parent_approval_preference(self, user_id: str) -> dict[str, Any]:
+        """Read the explicit opt-in, levels, guidance, and revision."""
+        with self._session("read_parent_approval_preference") as session:
+            document = _read_parent_approval_preference(session, user_id)
+            raw_levels = document.get("levels")
+            has_levels = isinstance(raw_levels, dict)
+            raw_high_risk = document.get("high_risk_categories")
+            return {
+                "enabled": bool(document["enabled"]),
+                "revision": document["revision"],
+                "authorization_revision": document.get(
+                    "authorization_revision", document["revision"]
+                ),
+                "version": 2 if has_levels else 1,
+                "levels": dict(raw_levels) if has_levels else None,
+                "high_risk_categories": (
+                    list(raw_high_risk) if isinstance(raw_high_risk, list) else None
+                ),
+                "offer_guidance": document.get("offer_guidance"),
+                "decline_guidance": document.get("decline_guidance"),
+            }
+
+    def update_parent_approval_preference(
+        self,
+        user_id: str,
+        *,
+        expected_revision: str,
+        enabled: bool | None = None,
+        levels: Mapping[str, str] | None = None,
+        high_risk_categories: Any = _PARENT_HIGH_RISK_UNSET,
+        offer_guidance: Any = _PARENT_GUIDANCE_UNSET,
+        decline_guidance: Any = _PARENT_GUIDANCE_UNSET,
+        create_if_missing: bool = True,
+    ) -> dict[str, Any]:
+        """Compare and update the dedicated row within the preference writer."""
+        has_high_risk = high_risk_categories is not _PARENT_HIGH_RISK_UNSET
+        has_offer = offer_guidance is not _PARENT_GUIDANCE_UNSET
+        has_decline = decline_guidance is not _PARENT_GUIDANCE_UNSET
+        if (
+            not isinstance(expected_revision, str)
+            or not expected_revision
+            or (enabled is not None and levels is not None)
+            or (
+                enabled is None
+                and levels is None
+                and not has_high_risk
+                and not has_offer
+                and not has_decline
+            )
+            or (enabled is not None and not isinstance(enabled, bool))
+        ):
+            raise UserPreferencesValidationError("Invalid parent-approval preference update")
+        normalized_levels = (
+            _validate_parent_approval_levels(levels) if levels is not None else None
+        )
+        normalized_high_risk: Any = (
+            _validate_parent_high_risk_categories(high_risk_categories)
+            if has_high_risk
+            else _PARENT_HIGH_RISK_UNSET
+        )
+        normalized_offer = (
+            normalize_parent_approval_guidance(offer_guidance, field_name="offer_guidance")
+            if has_offer
+            else _PARENT_GUIDANCE_UNSET
+        )
+        normalized_decline = (
+            normalize_parent_approval_guidance(decline_guidance, field_name="decline_guidance")
+            if has_decline
+            else _PARENT_GUIDANCE_UNSET
+        )
+
+        def write(session: Session) -> dict[str, Any]:
+            row = _require_user_row(session, user_id, create_if_missing)
+            generation = account_generation(user_id)
+            if row is not None and generation is not None and row.account_generation != generation:
+                raise UserPreferencesUserNotFoundError(user_id)
+            # Use the dedicated row as the write lock, leaving settings.version
+            # alone so upgrading cannot preempt a device's first envelope import.
+            self._upsert_row(
+                session,
+                user_id=user_id,
+                key=_PARENT_APPROVAL_PREFERENCE_KEY,
+                value=_encode_value(
+                    {"enabled": False, "revision": _PARENT_APPROVAL_DEFAULT_REVISION}
+                ),
+                preserve_existing=True,
+            )
+            document = _read_parent_approval_preference(session, user_id)
+            if document["revision"] != expected_revision:
+                raise ParentApprovalPreferenceConflict(
+                    "Parent-approval preference changed. Read it again before saving."
+                )
+            authorization_revision = document.get("authorization_revision", expected_revision)
+            existing_levels = document.get("levels")
+            existing_high_risk = document.get("high_risk_categories")
+            existing_offer = document.get("offer_guidance")
+            existing_decline = document.get("decline_guidance")
+            next_high_risk: list[str] | None = (
+                list(normalized_high_risk) if has_high_risk else existing_high_risk
+            )
+            high_risk_changed = has_high_risk and next_high_risk != existing_high_risk
+            next_offer = normalized_offer if has_offer else existing_offer
+            next_decline = normalized_decline if has_decline else existing_decline
+            guidance_changed = next_offer != existing_offer or next_decline != existing_decline
+
+            if normalized_levels is not None:
+                next_enabled = any(
+                    normalized_levels[cls] == "approve" for cls in ("C2", "C3", "C4", "C5")
+                )
+                if (
+                    existing_levels == normalized_levels
+                    and document.get("version") == 2
+                    and document["enabled"] is next_enabled
+                    and not high_risk_changed
+                    and not guidance_changed
+                ):
+                    return {
+                        "enabled": next_enabled,
+                        "revision": expected_revision,
+                        "authorization_revision": authorization_revision,
+                        "version": 2,
+                        "levels": dict(normalized_levels),
+                        "high_risk_categories": (
+                            list(next_high_risk) if next_high_risk is not None else None
+                        ),
+                        "offer_guidance": next_offer,
+                        "decline_guidance": next_decline,
+                    }
+                updated: dict[str, Any] = {
+                    "version": 2,
+                    "enabled": next_enabled,
+                    "levels": dict(normalized_levels),
+                    "offer_guidance": next_offer,
+                    "decline_guidance": next_decline,
+                    "revision": uuid.uuid4().hex,
+                }
+            elif enabled is not None:
+                if isinstance(existing_levels, dict):
+                    next_levels = dict(existing_levels)
+                    if not enabled:
+                        for cls in ("C2", "C3", "C4", "C5"):
+                            if next_levels[cls] == "approve":
+                                next_levels[cls] = "advice"
+                    if (
+                        document["enabled"] is enabled
+                        and next_levels == existing_levels
+                        and not high_risk_changed
+                        and not guidance_changed
+                    ):
+                        return {
+                            "enabled": enabled,
+                            "revision": expected_revision,
+                            "authorization_revision": authorization_revision,
+                            "version": 2,
+                            "levels": dict(existing_levels),
+                            "high_risk_categories": (
+                                list(next_high_risk) if next_high_risk is not None else None
+                            ),
+                            "offer_guidance": next_offer,
+                            "decline_guidance": next_decline,
+                        }
+                    updated = {
+                        "version": 2,
+                        "enabled": enabled,
+                        "levels": next_levels,
+                        "offer_guidance": next_offer,
+                        "decline_guidance": next_decline,
+                        "revision": uuid.uuid4().hex,
+                    }
+                else:
+                    if (
+                        document["enabled"] is enabled
+                        and not high_risk_changed
+                        and not guidance_changed
+                    ):
+                        return {
+                            "enabled": enabled,
+                            "revision": expected_revision,
+                            "authorization_revision": authorization_revision,
+                            "version": 1,
+                            "levels": None,
+                            "high_risk_categories": (
+                                list(next_high_risk) if next_high_risk is not None else None
+                            ),
+                            "offer_guidance": next_offer,
+                            "decline_guidance": next_decline,
+                        }
+                    updated = {
+                        "enabled": enabled,
+                        "offer_guidance": next_offer,
+                        "decline_guidance": next_decline,
+                        "revision": uuid.uuid4().hex,
+                    }
+            else:
+                has_existing_levels = isinstance(existing_levels, dict)
+                if not high_risk_changed and not guidance_changed:
+                    return {
+                        "enabled": bool(document["enabled"]),
+                        "revision": expected_revision,
+                        "authorization_revision": authorization_revision,
+                        "version": 2 if has_existing_levels else 1,
+                        "levels": dict(existing_levels) if has_existing_levels else None,
+                        "high_risk_categories": (
+                            list(next_high_risk) if next_high_risk is not None else None
+                        ),
+                        "offer_guidance": next_offer,
+                        "decline_guidance": next_decline,
+                    }
+                updated = {
+                    "enabled": bool(document["enabled"]),
+                    "offer_guidance": next_offer,
+                    "decline_guidance": next_decline,
+                    "revision": uuid.uuid4().hex,
+                }
+                if has_existing_levels:
+                    updated["version"] = 2
+                    updated["levels"] = dict(existing_levels)
+
+            if next_high_risk is not None:
+                updated["high_risk_categories"] = list(next_high_risk)
+
+            base_doc = {
+                k: v
+                for k, v in document.items()
+                if k
+                not in {
+                    "version",
+                    "levels",
+                    "high_risk_categories",
+                    "offer_guidance",
+                    "decline_guidance",
+                    "authorization_revision",
+                }
+            }
+            to_store = {**base_doc, **updated}
+            if (
+                updated["enabled"] != document["enabled"]
+                or updated.get("levels") != existing_levels
+                or next_high_risk != existing_high_risk
+            ):
+                authorization_revision = updated["revision"]
+            else:
+                # Text edits still participate in compare-and-save, but leave
+                # the authorization of already-issued offers intact.
+                to_store["authorization_revision"] = authorization_revision
+            if to_store.get("offer_guidance") is None:
+                to_store.pop("offer_guidance", None)
+            if to_store.get("decline_guidance") is None:
+                to_store.pop("decline_guidance", None)
+            encoded = _encode_value(to_store)
+            if len(encoded.encode("utf-8")) > USER_PREFERENCES_MAX_BYTES:
+                raise UserPreferencesValidationError(
+                    "Stored parent-approval preference is too large"
+                )
+            self._upsert_row(
+                session, user_id=user_id, key=_PARENT_APPROVAL_PREFERENCE_KEY, value=encoded
+            )
+            return {
+                "enabled": updated["enabled"],
+                "revision": updated["revision"],
+                "authorization_revision": authorization_revision,
+                "version": 2 if "levels" in updated else 1,
+                "levels": dict(updated["levels"]) if "levels" in updated else None,
+                "high_risk_categories": (
+                    list(next_high_risk) if next_high_risk is not None else None
+                ),
+                "offer_guidance": next_offer,
+                "decline_guidance": next_decline,
+            }
+
+        return run_write_transaction(
+            self._write_session, "update_parent_approval_preference", write
+        )
 
     def reply_tier_enabled(self, user_id: str) -> bool:
         """Read only the owner's opt-in task-board preference."""
@@ -3742,6 +4226,9 @@ class SqlAlchemyUserPreferencesStore:
         loser retries into the winner's envelope.
         """
         validated = validate_preferences_envelope(envelope)
+        collab_value = validated["settings"].get(SESSION_COLLAB_NAMESPACE)
+        if isinstance(collab_value, dict):
+            _validate_collab_reach(collab_value)
         if "attention" in validated["settings"]:
             attention = PersonalAttentionSettings.model_validate(
                 validated["settings"]["attention"]
@@ -3898,6 +4385,8 @@ class SqlAlchemyUserPreferencesStore:
         if namespace == SESSION_COLLAB_NAMESPACE:
             value = _approval_preference(value)
             if isinstance(value, dict):
+                _validate_collab_reach(value)
+            if isinstance(value, dict):
                 value = {key: item for key, item in value.items() if key != "sessionChoice"}
         if value is not None:
             _validate_json(value)
@@ -3963,12 +4452,12 @@ class SqlAlchemyUserPreferencesStore:
                         settings[namespace] = {"board": protected}
                     else:
                         settings.pop(namespace, None)
-                elif (
-                    namespace == SESSION_COLLAB_NAMESPACE
-                    and isinstance(existing, dict)
-                    and "sessionChoice" in existing
-                ):
-                    settings[namespace] = {"sessionChoice": existing["sessionChoice"]}
+                elif namespace == SESSION_COLLAB_NAMESPACE and isinstance(existing, dict):
+                    protected = _legacy_collab_reset(existing)
+                    if protected:
+                        settings[namespace] = protected
+                    else:
+                        settings.pop(namespace, None)
                 elif (
                     namespace == KEEP_WARM_NAMESPACE
                     and isinstance(existing, dict)
@@ -4170,12 +4659,8 @@ class SqlAlchemyUserPreferencesStore:
                             ),
                         )
                     settings[namespace] = merged_value
-                    if (
-                        namespace == SESSION_COLLAB_NAMESPACE
-                        and isinstance(existing, dict)
-                        and "sessionChoice" in existing
-                    ):
-                        settings[namespace] = {"sessionChoice": existing["sessionChoice"]}
+                    if namespace == SESSION_COLLAB_NAMESPACE and isinstance(existing, dict):
+                        settings[namespace] = _legacy_collab_reset(existing)
             if terminal_keyboard is not None:
                 settings[namespace] = _terminal_keyboard_patch(
                     settings.get(namespace), terminal_keyboard

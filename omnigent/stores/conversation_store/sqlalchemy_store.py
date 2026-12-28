@@ -57,6 +57,7 @@ from omnigent.child_checkin import (
     FOLLOWUP_PREFIX,
     INSTRUCTIONS_PREFIX,
     LAST_KEY,
+    decode_followup,
     next_followup_due,
 )
 from omnigent.db.account_authority import AccountAuthority, require_active_account
@@ -307,6 +308,7 @@ from omnigent.util.session_lifecycle import (
     is_session_closed,
     title_without_closed_marker,
 )
+from omnigent.util.uuid import parse_uuid
 
 _logger = logging.getLogger(__name__)
 
@@ -1160,7 +1162,9 @@ def _delete_wait_labels(session: Session, conversation_id: str) -> None:
     )
 
 
-def _transfer_checkin_labels(session: Session, old_id: str, new_id: str, stamp: int) -> None:
+def _transfer_checkin_labels(
+    session: Session, old_id: str, new_id: str, stamp: int
+) -> list[dict[str, Any]]:
     """Move durable check-in state while preserving the successor's overrides."""
     source = {
         key: value
@@ -1212,6 +1216,18 @@ def _transfer_checkin_labels(session: Session, old_id: str, new_id: str, stamp: 
                 SqlConversationLabel.key.in_(source),
             )
         )
+    return [
+        {
+            "kind": "follow-up",
+            "id": key.removeprefix(FOLLOWUP_PREFIX),
+            "name": item.text,
+            "due_at": item.due,
+            "target": new_id,
+            "uncertain": item.uncertain,
+        }
+        for key, value in updates.items()
+        if key.startswith(FOLLOWUP_PREFIX) and (item := decode_followup(value)) is not None
+    ]
 
 
 def _assert_conversation_restore_admits(
@@ -7707,6 +7723,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         before_position: int | None = None,
         response_id: str | None = None,
+        created_since: int | None = None,
     ) -> PagedList[ConversationItem]:
         """
         List items in a conversation with cursor-based pagination.
@@ -7725,6 +7742,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             with this type are returned, e.g. ``"compaction"``. ``None``
             means return all types.
         :param before_position: Exclusive transcript position bound captured by a turn event.
+        :param created_since: Inclusive creation timestamp bound, independent of position.
         :returns: A :class:`PagedList` of
             :class:`ConversationItem` objects.
         """
@@ -7760,6 +7778,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if before_position is not None:
                 stmt = stmt.where(SqlConversationItem.position < before_position)
+            if created_since is not None:
+                stmt = stmt.where(SqlConversationItem.created_at >= created_since)
             if type is not None:
                 stmt = stmt.where(SqlConversationItem.type == encode_item_type(type))
             if response_id is not None:
@@ -8001,7 +8021,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         conversation_id: str,
         items: list[NewConversationItem],
         *,
-        while_label: str | tuple[str, str] | None = None,
+        while_label: str | tuple[str, str | None] | None = None,
         claim_absent_label: str | None = None,
     ) -> list[ConversationItem]:
         """
@@ -8117,8 +8137,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                         SqlConversationLabel.key == label_key,
                     )
                 )
-                if present is None or (expected_value is not None and present != expected_value):
+                if isinstance(while_label, tuple):
+                    if present != expected_value:
+                        raise ConversationLabelConditionFailed
+                elif present is None:
                     raise ConversationLabelConditionFailed
+                if not items:
+                    return []
 
             if claim_absent_label is not None:
                 from omnigent.stores.conversation_store import ConversationLabelConditionFailed
@@ -11749,9 +11774,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             if candidates or SUCCESSION_PARENT_HISTORY_LABEL_KEY in old_labels:
                 successor_labels[SUCCESSION_PARENT_HISTORY_LABEL_KEY] = "1"
             _upsert_labels(ap_sess, new_id, successor_labels, now)
-            _transfer_checkin_labels(ap_sess, old_id, new_id, now)
-            if self._conv_engine is self._engine:
-                self._retarget_succession_tasks(ap_sess, old_id, new_id)
+            carried = _transfer_checkin_labels(ap_sess, old_id, new_id, now)
+            shared_db = self._conv_engine is self._engine
+            if shared_db:
+                carried.extend(self._retarget_succession_tasks(ap_sess, old_id, new_id))
                 ap_sess.flush()
                 for moved_sid in moved_ids:
                     self.search_index.sync_metadata_in_tx(ap_sess, workspace_id, moved_sid)
@@ -11763,6 +11789,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                     phase="moved",
                     direct_ids=json.dumps(kept_ids),
                     moved_ids=json.dumps(moved_ids),
+                    opening=(
+                        json.dumps({"carried": carried, "tasks_captured": shared_db})
+                        if carried
+                        else None
+                    ),
                     created_at=now,
                     updated_at=now,
                 )
@@ -11825,7 +11856,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             and grants[0].level >= LEVEL_OWNER
         )
 
-    def _retarget_succession_tasks(self, session: Session, old_id: str, new_id: str) -> None:
+    def _retarget_succession_tasks(
+        self, session: Session, old_id: str, new_id: str
+    ) -> list[dict[str, Any]]:
         from omnigent.server.auth import RESERVED_USER_LOCAL
         from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
             retarget_continued_tasks_in_session,
@@ -11833,8 +11866,8 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         owner = self._session_owner_authority(session, old_id, owner_only=True)
         if owner != self._session_owner_authority(session, new_id, owner_only=True):
-            return
-        retarget_continued_tasks_in_session(
+            return []
+        return retarget_continued_tasks_in_session(
             session,
             old_id,
             new_id,
@@ -11893,6 +11926,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         receipt_id: str,
         *,
         expected_phase: str,
+        expected_snapshot: SessionSuccession | None = None,
         **fields: Any,
     ) -> bool:
         """Advance a receipt with a phase compare-and-set.
@@ -11909,6 +11943,34 @@ class SqlAlchemyConversationStore(ConversationStore):
         values["updated_at"] = now_epoch()
 
         def write(session: Session) -> bool:
+            if expected_phase == "rekeyed" and (
+                expected_snapshot is not None
+                or {"opening", "questions", "dropped"} & fields.keys()
+            ):
+                # Several preparation writes share a phase. Compare decoded state under the
+                # same lock as the write, independent of SQL text collation or clock precision.
+                row = session.get(
+                    SqlSessionSuccession,
+                    (current_workspace_id(), receipt_id),
+                    with_for_update=self._supports_for_update,
+                )
+                if row is None or row.phase != expected_phase:
+                    return False
+                saved = _to_session_succession(row)
+                if expected_snapshot is not None and (
+                    saved.id != expected_snapshot.id
+                    or saved.old_id != expected_snapshot.old_id
+                    or saved.new_id != expected_snapshot.new_id
+                    or saved.opening != expected_snapshot.opening
+                    or saved.questions != expected_snapshot.questions
+                    or saved.dropped != expected_snapshot.dropped
+                ):
+                    return False
+                if "text" in (saved.opening or {}) and any(
+                    key in fields and fields[key] != getattr(saved, key)
+                    for key in ("opening", "questions", "dropped")
+                ):
+                    return False
             result = cast(
                 _RowCountResult,
                 session.execute(
@@ -11938,6 +12000,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                 delete(SqlDetachedCard).where(
                     SqlDetachedCard.workspace_id == workspace_id,
                     SqlDetachedCard.expires_at <= now_epoch(),
+                    # The existing expiry/restore handlers must reconcile
+                    # guidance before an unrelated card can remove its row.
+                    ~(
+                        SqlDetachedCard.verdict.is_not(None)
+                        & SqlDetachedCard.verdict.contains('"decline_guidance":')
+                        & (
+                            (SqlDetachedCard.state == "answered")
+                            | SqlDetachedCard.verdict.contains('"state": "dispatch_started"')
+                        )
+                    ),
                 )
             )
             session.add(
@@ -11969,26 +12041,67 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             return [_to_detached_card(row) for row in rows]
 
-    def update_detached_card(self, elicitation_id: str, **fields: Any) -> None:
+    def get_detached_card(self, elicitation_id: str) -> DetachedCard | None:
+        with self._conv_session("get_detached_card") as session:
+            row = session.scalar(
+                select(SqlDetachedCard).where(
+                    SqlDetachedCard.workspace_id == current_workspace_id(),
+                    SqlDetachedCard.elicitation_id == elicitation_id,
+                )
+            )
+            return _to_detached_card(row) if row is not None else None
+
+    def list_detached_cards_for_session(self, session_id: str) -> list[DetachedCard]:
+        """Return detached card records for *session_id*, oldest first."""
+        canonical = parse_uuid(session_id)
+        if canonical is None:
+            return []
+        with self._conv_session("list_detached_cards_for_session") as session:
+            rows = session.scalars(
+                select(SqlDetachedCard)
+                .where(
+                    SqlDetachedCard.workspace_id == current_workspace_id(),
+                    SqlDetachedCard.session_id == canonical,
+                )
+                .order_by(SqlDetachedCard.created_at, SqlDetachedCard.elicitation_id)
+            )
+            return [_to_detached_card(row) for row in rows]
+
+    def update_detached_card(
+        self,
+        elicitation_id: str,
+        *,
+        expected_state: str | None = None,
+        expected_verdict: dict[str, Any] | None = None,
+        unexpired: bool = False,
+        **fields: Any,
+    ) -> bool:
         """Patch one detached card record."""
         superseded_ids = fields.pop("superseded_ids", ())
         values: dict[str, Any] = dict(fields)
         stamp = (values.get("verdict") or {}).get("answer_stamp", 0)
+        if expected_verdict is not None and expected_verdict.get("answer_stamp") == stamp:
+            # A delivery-state update is part of the same decision revision.
+            stamp = 0
         if values.get("verdict") is not None:
             values["verdict"] = json.dumps(values["verdict"])
         if values.get("payload") is not None:
             values["payload"] = json.dumps(values["payload"])
         workspace_id = current_workspace_id()
 
-        def write(session: Session) -> None:
+        def write(session: Session) -> bool:
+            target = (
+                SqlDetachedCard.workspace_id == workspace_id,
+                SqlDetachedCard.elicitation_id == elicitation_id,
+            )
+            conditions = list(target)
+            if expected_state is not None:
+                conditions.append(SqlDetachedCard.state == expected_state)
+            if expected_verdict is not None:
+                conditions.append(SqlDetachedCard.verdict == json.dumps(expected_verdict))
             if stamp:
                 source_session = (
-                    select(SqlDetachedCard.session_id)
-                    .where(
-                        SqlDetachedCard.workspace_id == workspace_id,
-                        SqlDetachedCard.elicitation_id == elicitation_id,
-                    )
-                    .scalar_subquery()
+                    select(SqlDetachedCard.session_id).where(*target).scalar_subquery()
                 )
                 rows = list(
                     session.scalars(
@@ -12002,8 +12115,17 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                 )
                 current = next((row for row in rows if row.elicitation_id == elicitation_id), None)
-                if current is None:
-                    return
+                now = time.time()
+                if (
+                    current is None
+                    or (expected_state is not None and current.state != expected_state)
+                    or (unexpired and current.expires_at <= now)
+                    or (
+                        expected_verdict is not None
+                        and current.verdict != json.dumps(expected_verdict)
+                    )
+                ):
+                    return False
                 matching = [
                     row
                     for row in rows
@@ -12017,23 +12139,29 @@ class SqlAlchemyConversationStore(ConversationStore):
                     for row in matching
                 ):
                     session.delete(current)
-                    return
+                    return False
                 for row in matching:
                     if row.state != "pending" or row.elicitation_id in superseded_ids:
                         session.delete(row)
-            session.execute(
-                update(SqlDetachedCard)
-                .where(
-                    SqlDetachedCard.workspace_id == workspace_id,
-                    SqlDetachedCard.elicitation_id == elicitation_id,
-                )
-                .values(**values)
+            else:
+                now = time.time()
+            if unexpired:
+                conditions.append(SqlDetachedCard.expires_at > now)
+            return bool(
+                cast(
+                    CursorResult[Any],
+                    session.execute(update(SqlDetachedCard).where(*conditions).values(**values)),
+                ).rowcount
             )
 
-        run_write_transaction(self._conv_session_immediate, "update_detached_card", write)
+        return run_write_transaction(self._conv_session_immediate, "update_detached_card", write)
 
     def delete_detached_card(
-        self, elicitation_id: str, *, expected_verdict: dict[str, Any] | None = None
+        self,
+        elicitation_id: str,
+        *,
+        expected_verdict: dict[str, Any] | None = None,
+        expected_state: str | None = None,
     ) -> bool:
         """Delete one detached card record."""
         workspace_id = current_workspace_id()
@@ -12048,6 +12176,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlDetachedCard.verdict == json.dumps(expected_verdict),
                     SqlDetachedCard.expires_at > time.time(),
                 )
+            if expected_state is not None:
+                stmt = stmt.where(SqlDetachedCard.state == expected_state)
             return bool(cast(CursorResult[Any], session.execute(stmt)).rowcount)
 
         return run_write_transaction(self._conv_session_immediate, "delete_detached_card", write)
@@ -14778,6 +14908,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 and not key.startswith(f"{_SANDBOX_REPO_LABEL_KEY}.")
                 and not key.startswith(f"{ARCHIVE_CASCADE_LABEL_KEY}.")
                 and not key.startswith(CHECKIN_LABEL_PREFIX)
+                and not key.startswith("omnigent.checkin_drift.")
+                and not key.startswith("omnigent.timer_waits.")
+                and not key.startswith("omnigent.aq_idem.")
                 and not key.startswith("omnigent.auto_rotation_state.")
                 and not key.startswith("omnigent.standing_approval.")
                 and not key.startswith("omnigent.standing_pass.")

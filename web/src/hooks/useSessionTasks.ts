@@ -2,7 +2,7 @@
 // steps when it has a plan, otherwise the agent's own task list.
 
 import { QueryClient, QueryClientContext, skipToken, useQuery } from "@tanstack/react-query";
-import { useContext, useMemo } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useChildSessions } from "@/hooks/useChildSessions";
 import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
 import { useOptionalHosts } from "@/hooks/useHosts";
@@ -30,10 +30,14 @@ import {
   type LinkedSessionLive,
   type PausedLabel,
   type SessionTaskList,
+  type StepWaitSummaryWire,
 } from "@/lib/sessionJournal";
 import type { Session } from "@/lib/types";
+import { currentWorkProgress } from "@/lib/workBlocks";
 
 const NO_ENTRIES: JournalEntry[] = [];
+const NO_STEP_WAITS: Record<string, StepWaitSummaryWire[]> = {};
+const TIMER_BACKOFF_MS = [5_000, 10_000, 15_000] as const;
 const NO_SESSION_QUERY_CLIENT = new QueryClient();
 
 export interface SessionTasksView extends SessionTaskList {
@@ -60,10 +64,12 @@ export interface SessionTasksView extends SessionTaskList {
 /**
  * @param conversationId - The session; undefined while it has none.
  * @param enabled - Whether to load the journal now, e.g. while the tab shows.
+ * @param surface - Only the open Tasks panel schedules automatic wait refreshes.
  */
 export function useSessionTasks(
   conversationId: string | undefined,
   enabled: boolean,
+  surface: "preview" | "panel" = "preview",
 ): SessionTasksView {
   const serverInfo = useServerInfo();
   const workflowsEnabled = isFeatureEnabled(serverInfo, "workflows");
@@ -102,6 +108,9 @@ export function useSessionTasks(
   );
   const entries = journalSupported ? journal.entries : NO_ENTRIES;
   const journalLinked = journalSupported ? journal.linkedSessions : undefined;
+  const stepWaits = journalSupported ? (journal.stepWaits ?? NO_STEP_WAITS) : NO_STEP_WAITS;
+  const panelActive = enabled && journalSupported && surface === "panel";
+  const refreshWaits = panelActive ? journal.refreshWaits : undefined;
   useExternalLinkedSummaryPolling(
     conversationId,
     enabled && journalSupported && journal.hydrated === true,
@@ -109,7 +118,49 @@ export function useSessionTasks(
     journalLinked,
     journal.hasOlder,
     childIds,
+    panelActive ? stepWaits : undefined,
   );
+  const respondedElicitationIdsJson = useConversationEntryValue(conversationId ?? null, (state) =>
+    JSON.stringify(
+      state.blocks
+        .flatMap((block) =>
+          block.type === "elicitation" && block.status === "responded" ? [block.elicitationId] : [],
+        )
+        .sort(),
+    ),
+  );
+  const respondedElicitationIds = useMemo(
+    () => new Set<string>(JSON.parse(respondedElicitationIdsJson) as string[]),
+    [respondedElicitationIdsJson],
+  );
+  const invalidatedCardsRef = useRef<{ conv: string | undefined; ids: Set<string> }>({
+    conv: conversationId,
+    ids: new Set(),
+  });
+  if (invalidatedCardsRef.current.conv !== conversationId) {
+    invalidatedCardsRef.current = { conv: conversationId, ids: new Set() };
+  }
+  useEffect(() => {
+    if (!refreshWaits) return;
+    let newlyAnswered = false;
+    for (const waits of Object.values(stepWaits)) {
+      for (const wait of waits) {
+        if (
+          wait.kind === "user_card" &&
+          wait.active &&
+          wait.elicitation_id &&
+          respondedElicitationIds.has(wait.elicitation_id) &&
+          !invalidatedCardsRef.current.ids.has(wait.elicitation_id)
+        ) {
+          invalidatedCardsRef.current.ids.add(wait.elicitation_id);
+          newlyAnswered = true;
+        }
+      }
+    }
+    if (newlyAnswered) {
+      refreshWaits();
+    }
+  }, [refreshWaits, stepWaits, respondedElicitationIds]);
   const plan = useMemo(() => currentPlan(entries), [entries]);
   const activeStepIds = useMemo(
     () => (plan ? new Set(planSteps(plan).map((step) => step.id)) : null),
@@ -124,6 +175,18 @@ export function useSessionTasks(
     }
     return set;
   }, [stepLinks, activeStepIds]);
+  const allHydratableSessionIds = useMemo(() => {
+    const set = new Set<string>(allLinkedIds);
+    for (const [stepId, waits] of Object.entries(stepWaits)) {
+      if (activeStepIds && !activeStepIds.has(stepId)) continue;
+      for (const wait of waits) {
+        if (wait.kind === "peer_message" && wait.peer_session_id) {
+          set.add(wait.peer_session_id);
+        }
+      }
+    }
+    return set;
+  }, [allLinkedIds, stepWaits, activeStepIds]);
   const hasDelegatedChildren = children.some(
     (child) =>
       nativeCodingAgentForSubagentWrapper(child.labels?.[WRAPPER_LABEL_KEY]) == null &&
@@ -137,6 +200,66 @@ export function useSessionTasks(
     !isChildSession &&
     !isWorkflowPlan &&
     (hasDelegatedChildren || allLinkedIds.size > 0);
+  const earliestTimer = useMemo(() => {
+    if (isWorkflowPlan) return null;
+    let earliest: { fireAt: number; durable: boolean } | null = null;
+    for (const [stepId, waits] of Object.entries(stepWaits)) {
+      if (activeStepIds && !activeStepIds.has(stepId)) continue;
+      for (const wait of waits) {
+        if (wait.kind === "timer" && wait.active && typeof wait.fire_at === "number") {
+          const isDurable = wait.durable === true;
+          if (
+            earliest === null ||
+            wait.fire_at < earliest.fireAt ||
+            (wait.fire_at === earliest.fireAt && isDurable && !earliest.durable)
+          ) {
+            earliest = { fireAt: wait.fire_at, durable: isDurable };
+          }
+        }
+      }
+    }
+    return earliest;
+  }, [stepWaits, activeStepIds, isWorkflowPlan]);
+  const [timerRetryNonce, setTimerRetryNonce] = useState(0);
+  const [nowSeconds, setNowSeconds] = useState(() => Math.floor(Date.now() / 1000));
+  const timerRetryRef = useRef<{ key: string | null; attempt: number }>({
+    key: null,
+    attempt: 0,
+  });
+  useEffect(() => {
+    if (!refreshWaits || !conversationId || earliestTimer === null) {
+      timerRetryRef.current = { key: null, attempt: 0 };
+      return;
+    }
+    const slotKey = `${conversationId}:${earliestTimer.fireAt}:${earliestTimer.durable ? "d" : "m"}`;
+    if (timerRetryRef.current.key !== slotKey) {
+      timerRetryRef.current = { key: slotKey, attempt: 0 };
+    }
+    const nowSec = Math.floor(Date.now() / 1000);
+    setNowSeconds(nowSec);
+    if (!earliestTimer.durable && nowSec > earliestTimer.fireAt + 35) return;
+    const attempt = timerRetryRef.current.attempt;
+    const delayMs =
+      attempt === 0 && nowSec <= earliestTimer.fireAt
+        ? Math.max(1_000, (earliestTimer.fireAt + 1) * 1000 - Date.now())
+        : TIMER_BACKOFF_MS[Math.min(Math.max(0, attempt - 1), TIMER_BACKOFF_MS.length - 1)];
+    const timer = window.setTimeout(() => {
+      const nextNow = Math.floor(Date.now() / 1000);
+      setNowSeconds(nextNow);
+      refreshWaits();
+      if (
+        earliestTimer.durable ||
+        (nextNow <= earliestTimer.fireAt + 35 && attempt < TIMER_BACKOFF_MS.length)
+      ) {
+        timerRetryRef.current = {
+          key: slotKey,
+          attempt: Math.min(attempt + 1, TIMER_BACKOFF_MS.length),
+        };
+        setTimerRetryNonce((value) => value + 1);
+      }
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [refreshWaits, conversationId, earliestTimer, timerRetryNonce]);
 
   const linkedSessions = useMemo(() => {
     const map = new Map<string, LinkedSessionLive>();
@@ -167,10 +290,10 @@ export function useSessionTasks(
       });
     }
     const childIdsLocal = childIds;
-    if (allLinkedIds.size > 0 && loadedPages) {
+    if (allHydratableSessionIds.size > 0 && loadedPages) {
       for (const page of loadedPages.pages) {
         for (const conv of page.data) {
-          if (!allLinkedIds.has(conv.id)) continue;
+          if (!allHydratableSessionIds.has(conv.id)) continue;
           const prev = map.get(conv.id);
           if (childIdsLocal.has(conv.id)) {
             if (conv.host_online === false && prev) {
@@ -201,7 +324,7 @@ export function useSessionTasks(
       }
     }
     return map;
-  }, [journalLinked, children, childIds, loadedPages, hosts, allLinkedIds]);
+  }, [journalLinked, children, childIds, loadedPages, hosts, allHydratableSessionIds]);
 
   // Plans without step links keep upstream's sub-agent activity contract;
   // linked mother plans isolate unlinked started steps to foreground work.
@@ -215,14 +338,19 @@ export function useSessionTasks(
       motherPlan,
       selfWorking: effectiveSelfWorking,
       linkedSessions,
+      stepWaits,
+      respondedElicitationIds,
+      nowSeconds,
     },
   );
+  const progress = currentWorkProgress(tasks.plan, tasks.progress);
   return {
     ...tasks,
+    progress,
     journal,
     journalSupported,
     loading: serverInfo === "loading" || journal.isLoading,
     sessionWorking,
-    paused: pausedLabel(tasks.progress, entries, sessionWorking, undefined, motherPlan),
+    paused: pausedLabel(progress, entries, sessionWorking, undefined, motherPlan),
   };
 }

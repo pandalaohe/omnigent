@@ -1701,6 +1701,11 @@ async def _send_hello(
         CAP_PATH_ATTACHMENTS,
     )
     from omnigent.runner.background_titles.service import CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS
+    from omnigent.runtime.c2_recoverability import (
+        CAP_C2_EXECUTION_BINDING,
+        CAP_C2_RECOVERABILITY,
+    )
+    from omnigent.server.decline_guidance import CAP_DECLINE_GUIDANCE, CAP_DECLINE_NOTICE_WAIT
     from omnigent.startup_observation import registered_observation_capabilities
 
     await send_text(
@@ -1722,6 +1727,10 @@ async def _send_hello(
                     CAP_SIDE_CHAT_SETTINGS,
                     CAP_CODEX_SIDE_CHAT_RESUME,
                     CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS,
+                    CAP_DECLINE_GUIDANCE,
+                    CAP_DECLINE_NOTICE_WAIT,
+                    CAP_C2_RECOVERABILITY,
+                    CAP_C2_EXECUTION_BINDING,
                     *([EVENT_INGEST_CAPABILITY] if event_dispatcher is not None else []),
                 ],
                 telemetry_opt_out=_tel_opt_out,

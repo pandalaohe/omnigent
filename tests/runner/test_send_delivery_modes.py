@@ -301,9 +301,12 @@ async def test_runner_post_session_events_enforces_queue_and_strict_steer(
             )
 
     pm = _FakePM()
+    refused_pending = "pending_" + "a" * 32
     server_client = httpx.AsyncClient(
         transport=httpx.MockTransport(
-            lambda _req: httpx.Response(200, json={"labels": {}, "claimed": True})
+            lambda req: httpx.Response(
+                200, json={"labels": {}, "claimed": refused_pending not in req.url.path}
+            )
         ),
         base_url="http://server",
     )
@@ -470,7 +473,7 @@ async def test_runner_post_session_events_enforces_queue_and_strict_steer(
                 f'"claim": {{"input_id": "pend_1", "boundary": "native_delivery", '
                 f'"turn_id": "resp_nat_1", "delivery_attempt_id": "att_1", '
                 f'"admission_deadline": {_time.time() + 30.0}}}}}\n\n'
-                'data: {"type": "response.completed", "response": {}}\n\n'
+                'data: {"type": "response.completed", "response": {}, "input_received": true}\n\n'
             )
             nat_s_ok = await client.post(
                 "/v1/sessions/conv_nat/events",
@@ -484,6 +487,7 @@ async def test_runner_post_session_events_enforces_queue_and_strict_steer(
             )
             assert nat_s_ok.status_code == 202
             assert nat_s_ok.json()["delivery_outcome"] == "steered"
+            assert nat_s_ok.json()["input_received"] is True
             assert any(p.get("type") == "input_execution_result" for p in harness_posts)
 
             # pi-native supports strict steer via synchronous extension acks, carrying
@@ -539,6 +543,22 @@ async def test_runner_post_session_events_enforces_queue_and_strict_steer(
                 return await _native_get_client(conversation_id, harness, env=env)
 
             monkeypatch.setattr(pm, "get_client", _pi_and_native_get_client)
+            posts_before = len(harness_posts)
+            denied = await client.post(
+                "/v1/sessions/conv_pi_nat/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "delivery_mode": "steer",
+                    "content": [{"type": "input_text", "text": "held peer"}],
+                    "pending_id": refused_pending,
+                    "delivery_attempt_id": "b" * 32,
+                    "_peer_input_claim": True,
+                },
+            )
+            assert denied.status_code == 409
+            assert denied.json()["reason"] == "native_input_claim_refused"
+            assert len(harness_posts) == posts_before
             pi_nat_ok = await client.post(
                 "/v1/sessions/conv_pi_nat/events",
                 json={
@@ -928,6 +948,155 @@ async def test_codex_queue_after_a_lost_terminal_edge_starts_the_turn(
     assert resp.status_code == 202, resp.text
     assert resp.json()["status"] == ("queued" if queued else "accepted")
     assert bool(app.state.session_message_buffers.get("conv_codex")) is queued
+
+
+@pytest.mark.asyncio
+async def test_runner_guidance_ack_reaches_only_the_original_codex_turn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState, write_bridge_state
+    from omnigent.inner.codex_native_executor import CodexNativeExecutor
+    from tests.runner.conftest import _build_app_for_spec, _runner_client
+    from tests.runner.native_helpers import _harness_spec
+
+    session_id = "conv_codex_guidance"
+    message_id = "3" * 32
+    rpc: list[tuple[str, dict[str, Any]]] = []
+
+    def entry(item: dict[str, Any], started: int, completed: int) -> dict[str, Any]:
+        return {
+            "turnId": "turn_original",
+            "item": item,
+            "startedAtMs": started,
+            "completedAtMs": completed,
+        }
+
+    class _MockCodex:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        async def connect(self) -> None:
+            pass
+
+        async def close(self) -> None:
+            pass
+
+        async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            rpc.append((method, params))
+            if method == "thread/items/list":
+                work = {
+                    "type": "commandExecution",
+                    "id": "check_result",
+                    "source": "agent",
+                    "status": "completed",
+                    "exitCode": 0,
+                    "aggregatedOutput": "private result",
+                }
+                receipt = {"type": "userMessage", "id": "guidance", "clientId": message_id}
+                return {"result": {"data": [entry(work, 101, 102), entry(receipt, 99, 100)]}}
+            if method == "thread/turns/list":
+                return {"result": {"data": [{"id": "turn_original", "status": "completed"}]}}
+            assert method == "turn/steer"
+            return {"result": {"turnId": "turn_original"}}
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient", _MockCodex
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.bridge.bridge_dir_for_bridge_id", lambda _bid: tmp_path
+    )
+    write_bridge_state(
+        tmp_path,
+        CodexNativeBridgeState(
+            session_id=session_id,
+            socket_path=str(tmp_path / "app-server.sock"),
+            thread_id="thread_original",
+            codex_home=str(tmp_path / "codex-home"),
+            active_turn_id="turn_original",
+        ),
+    )
+    harness = ExecutorAdapter(executor_factory=lambda: CodexNativeExecutor(bridge_dir=tmp_path))
+    harness_app = harness.build()
+    harness_app.state.conversation_id = session_id
+    app, pm = await _build_app_for_spec(_harness_spec("codex-native"))
+    app.state.session_harness_names[session_id] = "codex-native"
+    app.state.native_pane_status[session_id] = "running"
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=harness_app), base_url="http://harness.test"
+        ) as native_client,
+        _runner_client(app) as client,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=("tunnel", 0)),
+            base_url="http://runner.test",
+        ) as tunnel_client,
+    ):
+
+        async def native(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+            return native_client
+
+        monkeypatch.setattr(pm, "get_client", native)
+        url = f"/v1/sessions/{session_id}/events"
+        body = {
+            "type": "message",
+            "role": "user",
+            "model": "fixture",
+            "content": [{"type": "input_text", "text": "Check the existing result."}],
+            "delivery_mode": "steer",
+            "stable_id": message_id,
+            "delivery_attempt_id": message_id,
+            "_cancel_generation": 0,
+        }
+        for mismatch in (
+            {"thread_id": "thread_other", "turn_id": "turn_original"},
+            {"thread_id": "thread_original", "turn_id": "turn_other"},
+        ):
+            refused = await client.post(url, json={**body, "_decline_guidance_target": mismatch})
+            assert refused.status_code == 409, refused.text
+            assert refused.json()["reason"] == "approval_turn_changed"
+        targeted = {
+            **body,
+            "_decline_guidance_target": {
+                "thread_id": "thread_original",
+                "turn_id": "turn_original",
+            },
+        }
+        app.state.known_cancel_generation[session_id] = 1
+        stale = await client.post(url, json=targeted)
+        assert stale.status_code == 409
+        assert stale.json()["error"] == "subtree_cancelled"
+        assert rpc == []
+        response = await client.post(url, json={**targeted, "_cancel_generation": 1})
+        status_url = f"/v1/sessions/{session_id}/decline-guidance-progress"
+        query = {
+            "thread_id": "thread_original",
+            "turn_id": "turn_original",
+            "message_id": message_id,
+        }
+        direct = await client.get(status_url, params={**query, "cancel_generation": 1})
+        assert direct.json() == {"status": "unavailable"}
+        cancelled = await tunnel_client.get(status_url, params={**query, "cancel_generation": 0})
+        assert cancelled.json() == {"status": "unavailable"}
+        assert len(rpc) == 1
+        for _ in range(2):
+            observed = await tunnel_client.get(
+                status_url, params={**query, "cancel_generation": 1}
+            )
+            assert observed.json() == {"status": "continued"}
+            assert observed.headers["Cache-Control"] == "no-store"
+    assert response.status_code == 202, response.text
+    assert response.json()["decline_guidance_ack"] == message_id
+    assert [method for method, _ in rpc] == [
+        "turn/steer",
+        "thread/turns/list",
+        "thread/items/list",
+        "thread/turns/list",
+        "thread/items/list",
+    ]
+    assert rpc[0][1]["expectedTurnId"] == "turn_original"
+    assert rpc[0][1]["clientUserMessageId"] == message_id
+    assert rpc[2][1]["turnId"] == "turn_original"
+    assert not app.state.session_message_buffers.get(session_id)
 
 
 def _posted_body_text(body: dict[str, Any]) -> str:

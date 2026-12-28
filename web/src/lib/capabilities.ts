@@ -67,6 +67,8 @@ export type FeatureKey =
   | "harness_install"
   | "canvas"
   | "session_peer_messaging"
+  | "session_peer_reach"
+  | "session_peer_reach_ready"
   | "discussions"
   | "import_review"
   | "sidebar_grouping_ui"

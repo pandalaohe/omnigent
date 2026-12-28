@@ -44,6 +44,8 @@ import * as sessionsApi from "@/lib/sessionsApi";
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
   getSession: vi.fn(),
+  getSessionSlim: vi.fn(),
+  getDeclineGuidanceStatus: vi.fn(),
   approve: vi.fn(),
 }));
 
@@ -796,6 +798,17 @@ describe("SpaceFrame", () => {
       elicitation_id: "eli_1",
       params: { message: "Deploy to staging?", mode: "form", requested_schema: {} },
     };
+    const GUIDED_PROMPT = {
+      ...PROMPT,
+      params: {
+        ...PROMPT.params,
+        target_session_id: "child",
+        async_kind: "approval",
+        decline_guidance_v1: true,
+        decline_guidance_structured: true,
+        decline_guidance_fingerprint: "mirrored-request",
+      },
+    };
     beforeEach(() => {
       // The page has transient activation, as after any click in Omnigent.
       Object.defineProperty(navigator, "userActivation", {
@@ -806,6 +819,8 @@ describe("SpaceFrame", () => {
         pendingElicitations: [PROMPT],
       } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
       vi.mocked(sessionsApi.approve).mockReset();
+      vi.mocked(sessionsApi.getDeclineGuidanceStatus).mockReset();
+      vi.mocked(sessionsApi.getSessionSlim).mockReset();
       vi.mocked(sessionsApi.approve).mockResolvedValue(
         {} as Awaited<ReturnType<typeof sessionsApi.approve>>,
       );
@@ -832,14 +847,40 @@ describe("SpaceFrame", () => {
       server: Record<string, number>;
       /** When the server's rows last changed; a change reloads their snapshots. */
       serverUpdatedAt?: number;
+      permissionLevel?: Conversation["permission_level"];
+      pendingApprovalIds?: string[];
+      childPendingCount?: number;
     }
-    const sidebarFor = ({ local, server, serverUpdatedAt = 1_700_000_000 }: Counts) =>
+    const sidebarFor = ({
+      local,
+      server,
+      serverUpdatedAt = 1_700_000_000,
+      permissionLevel = null,
+      pendingApprovalIds,
+      childPendingCount,
+    }: Counts) =>
       ({
-        inboxRows: Object.entries(local).map(([id, count]) => row(id, count)),
-        serverInboxRows: Object.entries(server).map(([id, count], index) =>
-          row(id, count, serverUpdatedAt + index),
-        ),
+        inboxRows: Object.entries(local).map(([id, count]) => ({
+          ...row(id, count),
+          permission_level: permissionLevel,
+          pending_approval_ids: pendingApprovalIds,
+          child_pending_elicitations_count: childPendingCount,
+        })),
+        serverInboxRows: Object.entries(server).map(([id, count], index) => ({
+          ...row(id, count, serverUpdatedAt + index),
+          permission_level: permissionLevel,
+          pending_approval_ids: pendingApprovalIds,
+          child_pending_elicitations_count: childPendingCount,
+        })),
       }) as never;
+
+    // Actions on behalf of the viewer have a one-second interval in the gesture gate.
+    const waitForNextGesture = () =>
+      act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 1_100);
+        });
+      });
 
     function connectWithPendingInput(initial: Counts) {
       const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -986,12 +1027,7 @@ describe("SpaceFrame", () => {
         await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
       };
       await showsThePrompt("s0", "parent");
-      // Calls that act for the viewer are a second apart at least.
-      await act(async () => {
-        await new Promise((resolve) => {
-          setTimeout(resolve, 1_100);
-        });
-      });
+      await waitForNextGesture();
       await showsThePrompt("s1", "child");
     });
 
@@ -1002,18 +1038,18 @@ describe("SpaceFrame", () => {
           { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child" } },
         ],
       } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
-      const { allow, show, responseFor, eventsOf, setCounts } = connectWithPendingInput({
-        local: { parent: 1 },
-        server: { parent: 1 },
-      });
+      const counts = {
+        local: { parent: 0 },
+        server: { parent: 0 },
+        childPendingCount: 1,
+        pendingApprovalIds: ["eli_1"],
+      };
+      const { allow, show, responseFor, eventsOf, setCounts } = connectWithPendingInput(counts);
       await allow("p1");
       await waitFor(() =>
         expect(responseFor("p1")).toMatchObject({
           result: {
-            items: expect.arrayContaining([
-              expect.objectContaining({ sessionId: "parent", kind: "permission" }),
-              expect.objectContaining({ sessionId: "child", kind: "permission", count: 1 }),
-            ]),
+            items: [{ sessionId: "child", kind: "permission", count: 1, since: 1_700_000_000 }],
           },
         }),
       );
@@ -1036,12 +1072,45 @@ describe("SpaceFrame", () => {
       vi.mocked(sessionsApi.getSession).mockResolvedValue({
         pendingElicitations: [],
       } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
-      setCounts({ local: { parent: 0 }, server: { parent: 0 } });
+      setCounts({ ...counts, childPendingCount: 0, pendingApprovalIds: [] });
       await waitFor(() =>
         expect(eventsOf("sessions.pendingInputClosed")).toEqual([
           expect.objectContaining({ token, answered: true }),
         ]),
       );
+    });
+
+    it("closes an indexed child popover when the source snapshot denies access", async () => {
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [GUIDED_PROMPT],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      const counts = {
+        local: { parent: 0 },
+        server: { parent: 0 },
+        childPendingCount: 1,
+        pendingApprovalIds: ["eli_1"],
+      };
+      const { allow, show, responseFor, eventsOf, setCounts } = connectWithPendingInput(counts);
+      await allow("p1");
+      const token = await show("s1", "child");
+      expect(await screen.findByTestId("space-pending-input-popover")).toHaveTextContent(
+        "Deploy to staging?",
+      );
+
+      vi.mocked(sessionsApi.getSession).mockRejectedValue(
+        new sessionsApi.ApiError("Forbidden", 403, null),
+      );
+      setCounts({ ...counts, serverUpdatedAt: 1_700_000_100 });
+      await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+        expect.objectContaining({ token, answered: false }),
+      ]);
+      expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({ items: [] });
+
+      await waitForNextGesture();
+      expect(await show("s2", "child")).toBeUndefined();
+      expect(responseFor("s2")).toMatchObject({ ok: false });
+      expect(sessionsApi.approve).not.toHaveBeenCalled();
     });
 
     it("keeps a mirrored child's card while its answer is in flight, and back after it fails", async () => {
@@ -1103,6 +1172,248 @@ describe("SpaceFrame", () => {
         ).toBeEnabled(),
       );
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+    });
+
+    it("drops an open guidance draft when the current parent row loses write access", async () => {
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [GUIDED_PROMPT],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      const counts = { local: { parent: 1 }, server: { parent: 1 } };
+      const { allow, show, setCounts } = connectWithPendingInput(counts);
+      await allow("p1");
+      await show("s1", "child");
+      const openEditor = () =>
+        fireEvent.click(screen.getByRole("button", { name: "Reject with guidance" }));
+      const reason = () => screen.getByRole("textbox", { name: "Why are you rejecting this?" });
+      openEditor();
+      fireEvent.change(reason(), { target: { value: "Draft before permission changed" } });
+
+      // The pending count and snapshot revision stay the same during the permission update.
+      setCounts({ ...counts, permissionLevel: 0 });
+      expect(screen.queryByRole("button", { name: "Reject with guidance" })).toBeNull();
+      expect(screen.queryByText("Draft before permission changed")).toBeNull();
+      await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+      setCounts(counts);
+      await waitForNextGesture();
+      await show("s2", "child");
+      await screen.findByRole("button", { name: "Reject with guidance" });
+      openEditor();
+      expect(reason()).toHaveValue("");
+      expect(sessionsApi.approve).not.toHaveBeenCalled();
+    });
+
+    it.each(["pending", "revoked"] as const)(
+      "keeps a lost guided reply locked across mirrors until fresh readback proves it is %s",
+      async (outcome) => {
+        vi.mocked(sessionsApi.getSession).mockResolvedValue({
+          pendingElicitations: [GUIDED_PROMPT],
+        } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+        vi.mocked(sessionsApi.approve).mockRejectedValueOnce(new TypeError("Connection lost"));
+        const counts = {
+          local: { parent: 1, child: 1 },
+          server: { parent: 1, child: 1 },
+          pendingApprovalIds: ["eli_1"],
+        };
+        const { allow, show, setCounts } = connectWithPendingInput(counts);
+        const check = () => screen.getByRole("button", { name: "Check guidance status" });
+        const rejectWithGuidance = () =>
+          screen.getByRole("button", { name: "Reject with guidance" });
+        const submitGuidance = () => {
+          fireEvent.click(rejectWithGuidance());
+          fireEvent.change(screen.getByRole("textbox", { name: "Why are you rejecting this?" }), {
+            target: { value: "Check the target first." },
+          });
+          fireEvent.change(
+            screen.getByRole("textbox", { name: "What should the session do next?" }),
+            {
+              target: { value: "Read the staging result." },
+            },
+          );
+          fireEvent.click(screen.getByRole("button", { name: "Confirm rejection with guidance" }));
+        };
+        await allow("p1");
+        await show("s1", "parent");
+        submitGuidance();
+        await screen.findByRole("button", { name: "Check guidance status" });
+        fireEvent.click(screen.getByRole("button", { name: "Close" }));
+        await waitForNextGesture();
+        expect(await show("s2", "child")).toBeDefined();
+        expect(screen.getByTestId("space-pending-input-popover")).toBeVisible();
+        expect(screen.queryByRole("button", { name: "Reject" })).toBeNull();
+        expect(screen.queryByText("Check the target first.")).toBeNull();
+
+        // A receipt doesn't prove either continuation or that a retry is safe.
+        vi.mocked(sessionsApi.getDeclineGuidanceStatus).mockResolvedValueOnce("uncertain");
+        fireEvent.click(check());
+        expect(await screen.findByText("Guidance delivery is unconfirmed.")).toBeVisible();
+        expect(sessionsApi.getDeclineGuidanceStatus).toHaveBeenCalledExactlyOnceWith(
+          "child",
+          "eli_1",
+          "mirrored-request",
+          expect.any(AbortSignal),
+        );
+        expect(sessionsApi.getSessionSlim).not.toHaveBeenCalled();
+        expect(sessionsApi.approve).toHaveBeenCalledTimes(1);
+
+        let resolveSnapshot!: (
+          session: Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>,
+        ) => void;
+        const pendingSnapshot = {
+          id: "child",
+          permissionLevel: null,
+          pendingElicitations: [GUIDED_PROMPT],
+        } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>;
+        vi.mocked(sessionsApi.getDeclineGuidanceStatus).mockResolvedValue("unavailable");
+        vi.mocked(sessionsApi.getSessionSlim).mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              resolveSnapshot = resolve;
+            }),
+        );
+        fireEvent.click(check());
+        await waitFor(() => expect(sessionsApi.getSessionSlim).toHaveBeenCalledTimes(1));
+        const freshRead = vi.mocked(sessionsApi.getSessionSlim).mock.calls[0]?.[1]?.signal;
+        if (outcome === "revoked") {
+          setCounts({ ...counts, permissionLevel: 0 });
+          expect(freshRead?.aborted).toBe(true);
+          expect(screen.queryByRole("button", { name: "Check guidance status" })).toBeNull();
+        }
+        await act(async () => resolveSnapshot(pendingSnapshot));
+        expect(sessionsApi.approve).toHaveBeenCalledTimes(1);
+        if (outcome === "revoked") {
+          setCounts(counts);
+          await waitForNextGesture();
+          expect(await show("s3", "child")).toBeDefined();
+          fireEvent.click(await screen.findByRole("button", { name: "Check guidance status" }));
+          expect(await screen.findByText("Guidance status is unavailable.")).toBeVisible();
+          expect(sessionsApi.getSessionSlim).toHaveBeenCalledTimes(1);
+          expect(screen.queryByRole("button", { name: "Reject with guidance" })).toBeNull();
+          expect(screen.queryByText("Check the target first.")).toBeNull();
+          return;
+        }
+        await waitFor(() => expect(rejectWithGuidance()).toBeEnabled());
+        expect(sessionsApi.approve).toHaveBeenCalledTimes(1);
+        submitGuidance();
+        await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalledTimes(2));
+        await waitFor(() => expect(screen.queryByRole("textbox")).toBeNull());
+      },
+    );
+
+    it("preserves an authorized read-only status after the server removes the pending card", async () => {
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [GUIDED_PROMPT],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      vi.mocked(sessionsApi.approve).mockRejectedValueOnce(new TypeError("Reply lost after POST"));
+      const { allow, show, setCounts } = connectWithPendingInput({
+        local: { parent: 1 },
+        server: { parent: 1 },
+        pendingApprovalIds: ["eli_1"],
+      });
+      await allow("p1");
+      await show("s1", "child");
+      fireEvent.click(screen.getByRole("button", { name: "Reject with guidance" }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Why are you rejecting this?" }), {
+        target: { value: "The first result has expired." },
+      });
+      fireEvent.change(screen.getByRole("textbox", { name: "What should the session do next?" }), {
+        target: { value: "Read the current result." },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Confirm rejection with guidance" }));
+      await screen.findByRole("button", { name: "Check guidance status" });
+      const settled = { local: { parent: 0 }, server: { parent: 0 }, pendingApprovalIds: [] };
+      setCounts(settled);
+      await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+
+      const status = "Guidance was delivered. Continuation is unconfirmed.";
+      vi.mocked(sessionsApi.getDeclineGuidanceStatus).mockResolvedValueOnce("acknowledged");
+      fireEvent.click(screen.getByRole("button", { name: "Check guidance status" }));
+      expect(await screen.findByText(status)).toBeVisible();
+      expect(sessionsApi.getDeclineGuidanceStatus).toHaveBeenCalledExactlyOnceWith(
+        "child",
+        "eli_1",
+        "mirrored-request",
+        expect.any(AbortSignal),
+      );
+      expect(sessionsApi.getSessionSlim).not.toHaveBeenCalled();
+      expect(sessionsApi.approve).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText("The first result has expired.")).toBeNull();
+
+      setCounts({ ...settled, permissionLevel: 0 });
+      expect(screen.queryByRole("button", { name: "Check guidance status" })).toBeNull();
+      expect(screen.queryByText(status)).toBeNull();
+    });
+
+    it("shows a live guided submission after reopening and refreshes after a late success", async () => {
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [GUIDED_PROMPT],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      let finish!: (response: Awaited<ReturnType<typeof sessionsApi.approve>>) => void;
+      vi.mocked(sessionsApi.approve).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+      const { allow, show, queryClient } = connectWithPendingInput({
+        local: { parent: 1 },
+        server: { parent: 1 },
+      });
+      const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+      await allow("p1");
+      await show("s1", "child");
+      fireEvent.click(screen.getByRole("button", { name: "Reject with guidance" }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Why are you rejecting this?" }), {
+        target: { value: "The source is stale." },
+      });
+      fireEvent.change(screen.getByRole("textbox", { name: "What should the session do next?" }), {
+        target: { value: "Check the current source." },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Confirm rejection with guidance" }));
+      fireEvent.click(screen.getByRole("button", { name: "Close" }));
+      await waitForNextGesture();
+      expect(await show("s2", "child")).toBeDefined();
+      const popover = within(screen.getByTestId("space-pending-input-popover"));
+      expect(popover.getByText("Submitting rejection…")).toBeVisible();
+      expect(popover.queryByRole("button", { name: "Reject" })).toBeNull();
+      expect(popover.queryByRole("button", { name: "Reject with guidance" })).toBeNull();
+      fireEvent.click(popover.getByRole("button", { name: "Close" }));
+
+      await act(async () => finish({} as Awaited<ReturnType<typeof sessionsApi.approve>>));
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["conversations"] });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["inbox-elicitations", "parent"] });
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: ["inbox-elicitations", "child"] });
+      expect(screen.queryByTestId("space-pending-input-popover")).toBeNull();
+      expect(sessionsApi.approve).toHaveBeenCalledTimes(1);
+    });
+
+    it("removes just the withdrawn card while its parent's replacement snapshot is in flight", async () => {
+      const other = {
+        elicitation_id: "eli_2",
+        params: { ...PROMPT.params, target_session_id: "child", message: "Check the next result?" },
+      };
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [GUIDED_PROMPT, other],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      const counts = { local: { parent: 2 }, server: { parent: 2 } };
+      const { allow, show, setCounts } = connectWithPendingInput({
+        ...counts,
+        pendingApprovalIds: ["eli_1", "eli_2"],
+      });
+      await allow("p1");
+      await show("s1", "child");
+      fireEvent.click(screen.getByRole("button", { name: "Reject with guidance" }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Why are you rejecting this?" }), {
+        target: { value: "Draft for the withdrawn request" },
+      });
+      vi.mocked(sessionsApi.getSession).mockImplementation(() => new Promise(() => {}));
+      setCounts({ local: { parent: 1 }, server: { parent: 1 }, pendingApprovalIds: ["eli_2"] });
+
+      const popover = screen.getByTestId("space-pending-input-popover");
+      expect(popover).toHaveTextContent("Check the next result?");
+      expect(popover).not.toHaveTextContent("Deploy to staging?");
+      expect(popover).not.toHaveTextContent("Draft for the withdrawn request");
+      expect(within(popover).queryByRole("button", { name: "Reject with guidance" })).toBeNull();
+      expect(sessionsApi.approve).not.toHaveBeenCalled();
     });
 
     it("keeps a mirrored child's card open while its parent's snapshot reloads or fails", async () => {

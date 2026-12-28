@@ -190,6 +190,7 @@ class _RouteTarget:
 class _QuotaResolutionSnapshot:
     owner: str
     now: float
+    sampled_at: float
     settings: Any
     model_groups: Any
     tiers: QuotaTiers
@@ -3990,21 +3991,48 @@ class AgentQuotaService:
         reported_limits: dict[str, Any] | None = None
         reported_ts = 0.0
         has_group_source = False
+        group_order: dict[str, float] = {}
         if matching:
             _, _, matched_id, record = max(matching, key=lambda item: (item[0], item[1]))
-            if _has_active_account_group(record) is not None:
-                has_group_source = True
-                group_view = self.resolve_quota_view(owner_id, matched_id, None, now)
-                if group_view is not None:
-                    reported_limits = self._provider_usage_limits_from_view(
-                        matched_id, active_pool, group_view, now=now
-                    )
-                    reported_ts = float(
-                        group_view.read_at
-                        if group_view.read_at is not None
-                        else _account_sort_ts(record)
-                    )
-            else:
+            if (record.get("sections") or {}).get("account_group"):
+                # Order membership separately from the selected member's window age.
+                # Use the same scoped snapshot for both, even during a concurrent report.
+                snapshot = self._resolve_quota_snapshot(
+                    owner_id,
+                    host_id=host_id,
+                    now=now,
+                    collab_settings=settings,
+                    model_groups=model_groups,
+                )
+                record = {}
+                # Shared visibility does not override the footer's window host
+                # filter if a new report replaced the group during this read.
+                if matched_id in (snapshot.visible_account_ids or ()) and _windows_host_id(
+                    snapshot.raw_accounts[matched_id]
+                ) in {None, host_id}:
+                    record = snapshot.raw_accounts[matched_id]
+                    group_section = (record.get("sections") or {}).get("account_group") or {}
+                    observed = _finite_number(group_section.get("observed_at"))
+                    if observed is not None:
+                        group_order = {
+                            "group_observed_at": observed,
+                            "group_snapshot_at": snapshot.sampled_at,
+                        }
+                if record and matched_id in snapshot.group_decls:
+                    has_group_source = True
+                    group_view = self._resolve_from_snapshot(
+                        snapshot, pool=matched_id, route=None, host_id=host_id
+                    ).view
+                    if group_view is not None and group_view.id == matched_id and group_view.group:
+                        reported_limits = self._provider_usage_limits_from_view(
+                            matched_id, active_pool, group_view, now=now
+                        )
+                        reported_ts = float(
+                            group_view.read_at
+                            if group_view.read_at is not None
+                            else _account_sort_ts(record)
+                        )
+            if record and not has_group_source:
                 reported_limits = self._provider_usage_limits_from_account(
                     matched_id,
                     active_pool,
@@ -4028,6 +4056,7 @@ class AgentQuotaService:
                     "rate_limits": None,
                     "provider_usage_limits": reported_limits,
                     "pool": active_pool,
+                    **group_order,
                 }
             return {
                 "rate_limits": fresh_native,
@@ -4038,6 +4067,7 @@ class AgentQuotaService:
             "rate_limits": None,
             "provider_usage_limits": reported_limits,
             "pool": active_pool,
+            **group_order,
         }
 
     def payload(
@@ -4818,6 +4848,7 @@ class AgentQuotaService:
         )
         workspace = current_workspace_id()
         with self._lock:
+            sampled_at = time.time()
             owner_records: dict[str, dict[str, Any]] = {
                 key[2]: deepcopy(record)
                 for key, record in self._accounts.items()
@@ -4861,6 +4892,7 @@ class AgentQuotaService:
         return _QuotaResolutionSnapshot(
             owner=owner,
             now=now,
+            sampled_at=sampled_at,
             settings=settings,
             model_groups=model_groups,
             tiers=tiers,

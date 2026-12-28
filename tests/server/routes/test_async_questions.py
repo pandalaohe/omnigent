@@ -218,6 +218,78 @@ async def test_async_question_happy_path(
         await collector.stop()
 
 
+async def test_revisioned_question_ack_waits_for_restart_recoverable_verdict(
+    client: httpx.AsyncClient,
+    conv_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, session_id = await _create_agent_session(client, "test-async-question-commit")
+    response = await client.post(
+        f"/v1/sessions/{session_id}/async-questions",
+        json={
+            "questions": [{"question": "Which framework?"}],
+            "interaction_id": "elicit_other_interaction",
+        },
+    )
+    assert response.status_code == 200, response.text
+    card = response.json()
+    elicitation_id = card["elicitation_id"]
+    [event] = pending_elicitations.snapshot_for(session_id)
+    assert "interaction_id" not in event["params"]
+
+    started_save = asyncio.Event()
+    allow_save = asyncio.Event()
+    original_write = hooks_routes._write_card_record
+
+    async def delay_save(write: Any, *args: Any, **kwargs: Any) -> bool:
+        if args == (elicitation_id,) and kwargs.get("state") == "answered":
+            started_save.set()
+            await allow_save.wait()
+        return await original_write(write, *args, **kwargs)
+
+    async def block_delivery(*args: Any, **kwargs: Any) -> bool:
+        await asyncio.Event().wait()
+        return True
+
+    monkeypatch.setattr(hooks_routes, "_write_card_record", delay_save)
+    monkeypatch.setattr(hooks_routes, "_deliver_with_retry", block_delivery)
+    submission = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+            json={"action": "accept", "content": {"Which framework?": "Django"}, "revision": 7},
+        )
+    )
+    try:
+        await asyncio.wait_for(started_save.wait(), timeout=3)
+        finished, _ = await asyncio.wait({submission}, timeout=0.05)
+        assert not finished
+        [pending] = conv_store.list_detached_cards()
+        assert pending.state == "pending"
+        allow_save.set()
+        ack = await asyncio.wait_for(submission, timeout=3)
+        assert ack.status_code == 202, ack.text
+        assert ack.json() == {"queued": False, "interaction_id": elicitation_id, "revision": 7}
+        [saved] = conv_store.list_detached_cards()
+        assert saved.state == "answered"
+    finally:
+        allow_save.set()
+        await asyncio.gather(submission, return_exceptions=True)
+        await orchestration.cancel_detached_elicitation_tasks()
+
+    pending_elicitations.reset_for_tests()
+    delivered = _DeliveryRecorder()
+    monkeypatch.setattr(hooks_routes, "_deliver_with_retry", delivered)
+    await hooks_routes.restore_detached_cards(conv_store, runner_router=None)
+    await _wait_until(lambda: not conv_store.list_detached_cards())
+    assert pending_elicitations.snapshot_for(session_id) == []
+    assert delivered.calls == [
+        (
+            session_id,
+            f"[System: answers to your question card #{card['qid']}]\nWhich framework? → Django",
+        )
+    ]
+
+
 @pytest.mark.parametrize(
     ("harness", "resolved_harness", "expected_message", "expected_policy"),
     [

@@ -25,7 +25,7 @@ import shlex
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 from pydantic import (
     AliasChoices,
@@ -84,6 +84,16 @@ APPROVAL_CLASSES: tuple[ApprovalClass, ...] = ("C1", "C2", "C3", "C4", "C5")
 HARD_LOCKED_NO_AUTO: frozenset[ApprovalClass] = frozenset({"C4", "C5"})
 HARD_LOCKED_NO_TIMEOUT_APPROVE: frozenset[ApprovalClass] = frozenset({"C4", "C5"})
 
+#: Project-scoped scheduling governance tools eligible when C5 is explicitly delegated.
+DELEGABLE_PROJECT_GOVERNANCE_TOOLS: frozenset[str] = frozenset(
+    {
+        "sys_scheduled_task_create",
+        "sys_scheduled_task_update",
+        "sys_scheduled_task_delete",
+        "sys_reminder_set",
+    }
+)
+
 #: Server-owned tools restricted strictly to human decisions (C5 / user-only).
 USER_ONLY_TOOLS: frozenset[str] = frozenset(
     {
@@ -115,6 +125,9 @@ USER_ONLY_TOOLS: frozenset[str] = frozenset(
         "sys_mcp_service_delete",
     }
 )
+
+#: Governance and question tools that never delegate to a parent session in any mode.
+OWNER_ONLY_GOVERNANCE_TOOLS: frozenset[str] = USER_ONLY_TOOLS - DELEGABLE_PROJECT_GOVERNANCE_TOOLS
 
 _GOVERNANCE_POLICY_NAMES: frozenset[str] = frozenset(
     {
@@ -182,9 +195,21 @@ _SECRET_LITERAL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b"),
     re.compile(r"\bBearer\s+[A-Za-z0-9._-]{16,}\b"),
     re.compile(
-        r"\b(?:API_KEY|SECRET_KEY|ACCESS_TOKEN|AUTH_TOKEN|PASSWORD|PRIVATE_KEY)\s*=\s*\S+",
+        r"\b[A-Z0-9_]*(?:API_KEY|APIKEY|SECRET_KEY|SECRET|ACCESS_TOKEN|AUTH_TOKEN|TOKEN|"
+        r"PASSWORD|PASSWD|PRIVATE_KEY|CREDENTIAL)[A-Z0-9_]*\s*=\s*"
+        r"(?:[^\s'\"`]+|['\"][^'\"]{1,200}['\"])",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"\b(?:https?|postgres(?:ql)?|mysql|mariadb|redis|rediss|amqp|amqps|"
+        r"mongodb(?:\+srv)?|ssh|sftp|ftp|ftps|ldap|ldaps|mssql|oracle|"
+        r"couchdb|nats|mqtt|neo4j|clickhouse)://[^:@/\s]+:[^@/\s]+@",
+        re.IGNORECASE,
+    ),
+)
+_SECRET_ENV_NAME_RE = re.compile(
+    r"(?:SECRET|TOKEN|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|CREDENTIAL)",
+    re.IGNORECASE,
 )
 _SECRET_CLI_TOOLS: frozenset[str] = frozenset({"op", "bao", "vault", "pass"})
 _DOTENV_TEMPLATE_NAMES: frozenset[str] = frozenset(
@@ -583,11 +608,41 @@ def apply_project_override(
     return ApprovalCardPolicy.model_validate(data)
 
 
+def effective_timeout_action_for_card(
+    timeout_action: str | None,
+    approval_class: str | None,
+    params: Mapping[str, Any] | None = None,
+    *,
+    tool_name: str | None = None,
+    tool_input: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Enforce central timeout-approval locks including C2 file removals."""
+    if timeout_action != "approve":
+        return timeout_action
+    if approval_class in HARD_LOCKED_NO_TIMEOUT_APPROVE:
+        return "deny"
+    if approval_class == "C2":
+        from omnigent.runtime.c2_recoverability import is_file_removal_approval
+
+        merged: dict[str, Any] = dict(params) if isinstance(params, Mapping) else {}
+        merged["approval_class"] = {"code": "C2"}
+        if tool_name is not None and "tool_name" not in merged:
+            merged["tool_name"] = tool_name
+        if tool_input is not None and "tool_input" not in merged:
+            merged["tool_input"] = tool_input
+        if is_file_removal_approval(merged):
+            return "deny"
+    return timeout_action
+
+
 def resolve_class_decision(
     policy: ApprovalCardPolicy,
     approval_class: ApprovalClass,
     *,
     session_mode: SessionCardMode = "inherit",
+    params: Mapping[str, Any] | None = None,
+    tool_name: str | None = None,
+    tool_input: Mapping[str, Any] | None = None,
 ) -> ResolvedClassDecision:
     """Resolve effective handling, advice source, and timeout action for one card."""
     rule = policy.effective_class_rule(approval_class)
@@ -600,8 +655,15 @@ def resolve_class_decision(
     # Hard locks cannot be bypassed.
     if approval_class in HARD_LOCKED_NO_AUTO and degree == "auto":
         degree = "advise"
-    if approval_class in HARD_LOCKED_NO_TIMEOUT_APPROVE and timeout_action == "approve":
-        timeout_action = "deny"
+    clamped_timeout = effective_timeout_action_for_card(
+        timeout_action,
+        approval_class,
+        params,
+        tool_name=tool_name,
+        tool_input=tool_input,
+    )
+    if clamped_timeout in {"deny", "keep_waiting", "approve"}:
+        timeout_action = cast(TimeoutAction, clamped_timeout)
 
     # Session mode is tighten-only.
     if session_mode == "advise_only":
@@ -643,20 +705,35 @@ def resolve_approval_policy(
     *,
     project_store: ProjectStore | None = None,
     project_id: str | None = None,
+    raise_on_error: bool = False,
 ) -> ApprovalCardPolicy:
     """Resolve account default + optional project override synchronously."""
     from omnigent.server.user_preferences_store import read_approval_timeout_raw
 
-    raw_prefs = read_approval_timeout_raw(user_preferences_store, owner_id)
+    raw_prefs = (
+        read_approval_timeout_raw(user_preferences_store, owner_id, raise_on_error=True)
+        if raise_on_error
+        else read_approval_timeout_raw(user_preferences_store, owner_id)
+    )
     account_policy = _parse_policy_lenient(raw_prefs)
-    if project_store is None or not project_id:
+    if not project_id:
+        return account_policy
+    if project_store is None:
+        if raise_on_error:
+            raise LookupError("Approval project store is unavailable")
         return account_policy
     try:
         project = project_store.get(project_id, user_id=owner_id)
-    except Exception:  # noqa: BLE001 — fail open to account policy on store read error
+    except Exception:
+        if raise_on_error:
+            raise
         _logger.warning("Failed to read project %s for approval policy; using account", project_id)
         return account_policy
-    if project is None or not isinstance(project.config, Mapping):
+    if project is None:
+        if raise_on_error:
+            raise LookupError("Approval project is unavailable")
+        return account_policy
+    if not isinstance(project.config, Mapping):
         return account_policy
     orchestration = project.config.get("orchestration")
     if not isinstance(orchestration, Mapping):
@@ -673,6 +750,7 @@ def resolve_session_approval_policy(
     user_preferences_store: SqlAlchemyUserPreferencesStore | None,
     project_store: ProjectStore | None = None,
     conversation: Conversation | None = None,
+    raise_on_error: bool = False,
 ) -> tuple[ApprovalCardPolicy, SessionCardMode, str | None]:
     """Resolve ``(policy, session_mode, owner_id)`` for ``session_id``."""
     from omnigent.server.auth import RESERVED_USER_LOCAL
@@ -685,7 +763,12 @@ def resolve_session_approval_policy(
     if auth_provider is None:
         owner_id: str | None = RESERVED_USER_LOCAL
     elif conv is not None and conversation_store is not None:
-        owner_id = collab_owner_for(conv, conversation_store, permission_store)
+        if raise_on_error:
+            from omnigent.server.routes.sessions.routes_peer import effective_owner_id
+
+            owner_id = effective_owner_id(conv, conversation_store, permission_store)
+        else:
+            owner_id = collab_owner_for(conv, conversation_store, permission_store)
     else:
         owner_id = None
     project_id = getattr(conv, "project_id", None) if conv is not None else None
@@ -708,6 +791,7 @@ def resolve_session_approval_policy(
         owner_id,
         project_store=project_store,
         project_id=project_id,
+        **({"raise_on_error": True} if raise_on_error else {}),
     )
     session_mode = parse_session_card_mode(conv.labels if conv is not None else None)
     return policy, session_mode, owner_id
@@ -769,7 +853,14 @@ def _extract_paths(
     if isinstance(path, str) and path.strip():
         paths.append(path.strip())
     if isinstance(tool_input, Mapping):
-        for key in ("file_path", "path", "target_file", "notebook_path"):
+        for key in (
+            "file_path",
+            "path",
+            "target_file",
+            "TargetFile",
+            "AbsolutePath",
+            "notebook_path",
+        ):
             val = tool_input.get(key)
             if isinstance(val, str) and val.strip():
                 paths.append(val.strip())
@@ -780,7 +871,12 @@ def _extract_paths(
                     if isinstance(entry, str) and entry.strip():
                         paths.append(entry.strip())
                     elif isinstance(entry, Mapping):
-                        nested = entry.get("path") or entry.get("file_path")
+                        nested = (
+                            entry.get("path")
+                            or entry.get("file_path")
+                            or entry.get("TargetFile")
+                            or entry.get("AbsolutePath")
+                        )
                         if isinstance(nested, str) and nested.strip():
                             paths.append(nested.strip())
     file_edit = params.get("file_edit")
@@ -832,6 +928,78 @@ def _is_non_local_url(text: str) -> bool:
         if host not in _LOCAL_HOSTS:
             return True
     return False
+
+
+def _is_env_assignment(arg: str) -> bool:
+    return bool(re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", arg))
+
+
+def _is_env_dump(args: list[str], *, depth: int = 0) -> bool:
+    """Return True when env/printenv prints environment values instead of running a command."""
+    if depth > 8:
+        return True
+    long_value_flags = frozenset(
+        {"--unset", "--chdir", "--block-signal", "--default-signal", "--ignore-signal"}
+    )
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--":
+            return all(_is_env_assignment(rest) for rest in args[index + 1 :])
+        if arg in {"--null", "--ignore-environment", "--debug"}:
+            index += 1
+            continue
+        if arg in long_value_flags:
+            index += 2
+            continue
+        if any(arg.startswith(f"{flag}=") for flag in long_value_flags):
+            index += 1
+            continue
+        if arg == "--split-string" or arg.startswith("--split-string="):
+            if arg == "--split-string":
+                if index + 1 >= len(args):
+                    return True
+                payload = args[index + 1]
+                next_idx = index + 2
+            else:
+                payload = arg.partition("=")[2]
+                next_idx = index + 1
+            try:
+                split_parts = shlex.split(payload)
+            except ValueError:
+                return True
+            return _is_env_dump([*split_parts, *args[next_idx:]], depth=depth + 1)
+        if arg.startswith("-") and len(arg) > 1 and not arg.startswith("--"):
+            consumed_next = False
+            for offset, ch in enumerate(arg[1:], start=1):
+                if ch in {"0", "i", "v"}:
+                    continue
+                if ch in {"u", "C", "P"}:
+                    if offset == len(arg) - 1:
+                        consumed_next = True
+                    break
+                if ch == "S":
+                    if offset < len(arg) - 1:
+                        payload = arg[offset + 1 :]
+                        next_idx = index + 1
+                    else:
+                        if index + 1 >= len(args):
+                            return True
+                        payload = args[index + 1]
+                        next_idx = index + 2
+                    try:
+                        split_parts = shlex.split(payload)
+                    except ValueError:
+                        return True
+                    return _is_env_dump([*split_parts, *args[next_idx:]], depth=depth + 1)
+                return False
+            index += 2 if consumed_next else 1
+            continue
+        if _is_env_assignment(arg):
+            index += 1
+            continue
+        return False
+    return True
 
 
 def classify_approval_class(
@@ -937,7 +1105,9 @@ def classify_approval_class(
             cmd_name = _command_name(words[0])
             args = words[1:]
             lowered = [arg.lower() for arg in args]
-            if cmd_name in {"env", "printenv"} and not args:
+            if cmd_name in {"env", "printenv"} and _is_env_dump(args):
+                return "C4"
+            if cmd_name == "printenv" and any(_SECRET_ENV_NAME_RE.search(arg) for arg in args):
                 return "C4"
             if cmd_name in _SECRET_CLI_TOOLS:
                 return "C4"
@@ -1061,8 +1231,10 @@ __all__ = [
     "APPROVAL_EXPIRY_MIN_MINUTES",
     "APPROVAL_MAX_WAIT_SECONDS",
     "CLASS_METADATA",
+    "DELEGABLE_PROJECT_GOVERNANCE_TOOLS",
     "HARD_LOCKED_NO_AUTO",
     "HARD_LOCKED_NO_TIMEOUT_APPROVE",
+    "OWNER_ONLY_GOVERNANCE_TOOLS",
     "USER_ONLY_TOOLS",
     "AdviceSource",
     "ApprovalCardPolicy",
@@ -1080,6 +1252,7 @@ __all__ = [
     "approval_class_metadata",
     "clamp_approval_minutes",
     "classify_approval_class",
+    "effective_timeout_action_for_card",
     "format_expiry_window",
     "parse_session_card_mode",
     "resolve_approval_policy",

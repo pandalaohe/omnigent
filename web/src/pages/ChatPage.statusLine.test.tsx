@@ -816,9 +816,7 @@ describe("Composer status line (branch + context ring)", () => {
       llmModel: "route-b/model-x",
     });
 
-    // Pre-upgrade tagged entry on the legacy source key stays hidden before pool resolution,
-    // then becomes usable once its exact pool resolves, and mounted live transitions switch
-    // pools cleanly while retaining pool-b's cache on return.
+    // A pool name alone cannot identify its current member.
     const rerenderComposer = (
       rerender: ReturnType<typeof render>["rerender"],
       overrides: Partial<Parameters<typeof Composer>[0]>,
@@ -906,7 +904,7 @@ describe("Composer status line (branch + context ring)", () => {
     });
     expect(screen.queryByTestId("composer-provider-usage-limits")).toBeNull();
 
-    // 5. Returning to pool-b without a fresh reading reuses pool-b's cache (never pool-a).
+    // 5. Returning to pool-b without a reading cannot reuse the previous member.
     rerenderComposer(rerender, {
       modelPickerKind: "codex",
       codexRateLimits: {
@@ -916,9 +914,9 @@ describe("Composer status line (branch + context ring)", () => {
         provider_usage_limits: null,
       },
     });
-    expect(screen.getByTestId("composer-provider-usage-limits")).toHaveTextContent("5h:14% w:27%");
+    expect(screen.queryByTestId("composer-provider-usage-limits")).toBeNull();
 
-    // 6. Switching to pool-a without a fresh reading reuses the pre-upgrade pool-a entry.
+    // 6. A pre-upgrade entry is no proof of the current member either.
     rerenderComposer(rerender, {
       modelPickerKind: "codex",
       codexRateLimits: {
@@ -928,7 +926,57 @@ describe("Composer status line (branch + context ring)", () => {
         provider_usage_limits: null,
       },
     });
-    expect(screen.getByTestId("composer-provider-usage-limits")).toHaveTextContent("w:98%");
+    expect(screen.queryByTestId("composer-provider-usage-limits")).toBeNull();
+  });
+
+  it("orders same-pool readings, clears unknown members and isolates inherited hosts", () => {
+    useChatStore.setState({
+      boundAgentName: "codex",
+      sessionHarness: "codex-native",
+      llmModel: "r/model",
+    });
+    const now = Math.floor(Date.now() / 1000);
+    const frame = (host: string, offset: number, used: number | null) => {
+      useSessionMock.mockReturnValue({ session: { effectiveHostId: host } });
+      const capturedAt = now + offset;
+      const codexRateLimits = {
+        pool: "router",
+        limits: [],
+        captured_at: used === null ? 0 : capturedAt,
+        provider_usage_limits:
+          used === null
+            ? null
+            : {
+                provider: "Codex",
+                pool: "router",
+                capturedAt,
+                windows: [{ label: "5h", ariaLabel: "5 hour", usedPercent: used }],
+              },
+      };
+      return (
+        <MemoryRouter>
+          <TooltipProvider>
+            <Composer {...composerProps({ modelPickerKind: "codex", codexRateLimits })} />
+          </TooltipProvider>
+        </MemoryRouter>
+      );
+    };
+    const value = () => screen.queryByTestId("composer-provider-usage-limits")?.textContent;
+    const { rerender } = render(frame("host-a", -3, 70));
+    expect(value()).toBe("5h:70%");
+    rerender(frame("host-a", -3, 20));
+    expect(value()).toBe("5h:20%");
+    rerender(frame("host-a", -2, 70));
+    rerender(frame("host-a", -3, 20));
+    expect(value()).toBe("5h:70%");
+    rerender(frame("host-a", -1, null));
+    expect(value()).toBeUndefined();
+    rerender(frame("host-b", -3, 0));
+    expect(value()).toBe("5h:0%");
+    rerender(frame("host-a", -3, 20));
+    expect(value()).toBeUndefined();
+    rerender(frame("host-a", 0, 100));
+    expect(value()).toBe("5h:100%");
   });
 
   it("keeps a bound host visible in the shared toolbar without an empty footer", () => {

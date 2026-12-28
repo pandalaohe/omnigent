@@ -11,6 +11,7 @@ application-owned, never DB foreign keys (schema Rule R032).
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 
 from omnigent.entities import SessionPeerMessage
 
@@ -51,12 +52,15 @@ class PeerMessageStore(ABC):
         expected_states: tuple[str, ...],
         *,
         exclude_reason_prefix: str | None = None,
+        expected_receiver_id: str | None = None,
+        expected_reason: str | None = None,
     ) -> bool:
         """Claim the oldest actionable message in its sender/receiver pair.
 
         An older pending, queued, or delivering record blocks the claim.
         The successful claim moves the target to delivering and stores reason.
         A target whose stored reason starts with ``exclude_reason_prefix`` is not claimed.
+        A supplied receiver pins both receiver and reason, including a null reason.
         """
         ...
 
@@ -69,6 +73,15 @@ class PeerMessageStore(ABC):
         :returns: The :class:`SessionPeerMessage` if found, else ``None``.
         """
         ...
+
+    def get_many(self, peer_ids: Sequence[str]) -> dict[str, SessionPeerMessage]:
+        """Return peer messages keyed by id, skipping missing or invalid IDs."""
+        found: dict[str, SessionPeerMessage] = {}
+        for peer_id in dict.fromkeys(peer_ids):
+            record = self.get(peer_id)
+            if record is not None:
+                found[record.id] = record
+        return found
 
     @abstractmethod
     def list_for_session(
@@ -123,6 +136,8 @@ class PeerMessageStore(ABC):
         expected_states: tuple[str, ...] | None = None,
         *,
         expected_reason: str | None = None,
+        expected_receiver_id: str | None = None,
+        accepted: bool = False,
         expires_at: int | None = None,
         relay_depth: int | None = None,
         notice: bool = False,
@@ -143,6 +158,9 @@ class PeerMessageStore(ABC):
             move makes this return ``False``.
         :param expected_reason: When supplied, the exact reason the caller
             last saw; a newer delivery attempt makes this return ``False``.
+        :param expected_receiver_id: Pin both the receiver and reason, including NULL.
+        :param accepted: This transition confirms actual input acceptance and may
+            publish the first confirmed reply atomically.
         :param expires_at: New expiry, or omitted to leave it. Used by the
             sweeper's startup reconciliation, which resets a crash-orphaned
             ``delivering`` record's expiry when it reverts to ``pending``.
@@ -270,6 +288,21 @@ class PeerMessageStore(ABC):
             instead of the newest.
         :returns: The newest matching :class:`SessionPeerMessage`, or the
             earliest when ``oldest`` is set, or ``None``.
+        """
+        ...
+
+    @abstractmethod
+    def find_origins(
+        self,
+        sender_ids: tuple[str, ...],
+        receiver_ids: tuple[str, ...],
+        ref: str,
+        created_after: int,
+    ) -> list[SessionPeerMessage]:
+        """Return up to two matching origin records in the current workspace.
+
+        Two results signal ambiguity; linked replies are not origins. The time
+        bound is inclusive. Empty endpoint sets cannot match.
         """
         ...
 

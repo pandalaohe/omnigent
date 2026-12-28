@@ -3994,6 +3994,7 @@ async def test_runner_os_env_dispatch_preserves_shared_and_fork_ownership(
     from omnigent.runner.tool_dispatch import _execute_os_env_tool
 
     primary = Mock(spec=OSEnvironment)
+    primary.cwd = tmp_path.resolve()
     primary.read = AsyncMock(return_value={"content": "primary"})
     primary.shell = AsyncMock(return_value={"stdout": "primary", "exit_code": 0})
     disposable = [Mock(spec=OSEnvironment) for _ in range(2)]
@@ -13791,6 +13792,56 @@ async def test_approval_event_without_content_flattened() -> None:
     assert resp.status_code == 204
     assert captured["body"] == {"type": "approval", "elicitation_id": "e2", "action": "decline"}
     ApprovalEvent.model_validate(captured["body"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial", [202, 503, 204, None])
+async def test_runner_retries_one_verdict_without_interrupting_twice(
+    initial: int | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    class Receiver:
+        async def post(self, url: str, *, json: dict[str, Any], timeout: float) -> httpx.Response:
+            calls.append(json["type"])
+            assert "approval_delivery_id" not in json
+            return httpx.Response(
+                initial if initial and calls == ["interrupt", "approval"] else 204
+            )
+
+    mgr = _FakeProcessManager(harness_client=cast(Any, Receiver()))
+    if initial is None:
+        from unittest.mock import AsyncMock
+
+        monkeypatch.setattr(
+            mgr,
+            "get_client",
+            AsyncMock(
+                side_effect=[
+                    RuntimeError("offline"),
+                    RuntimeError("offline"),
+                    Receiver(),
+                    Receiver(),
+                ]
+            ),
+        )
+    app = create_runner_app(
+        process_manager=cast(HarnessProcessManager, mgr),
+        server_client=cast(httpx.AsyncClient, NullServerClient()),
+    )
+    async with _runner_test_client(app) as http:
+        body = {
+            "type": "approval",
+            "approval_delivery_id": "a" * 32,
+            "data": {"elicitation_id": "test", "action": "decline"},
+        }
+
+        async def send() -> int:
+            return (await http.post("/v1/sessions/conv_y/events", json=body)).status_code
+
+        assert await send() == (initial or 503)
+        assert await asyncio.gather(send(), send()) == [204, 204]
+    assert calls == ["interrupt"] + ["approval"] * (1 if initial in (204, None) else 2)
 
 
 @pytest.mark.asyncio

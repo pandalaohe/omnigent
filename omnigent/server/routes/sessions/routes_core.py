@@ -71,7 +71,7 @@ from omnigent.entities import (
     StoredFile,
     synthesize_conversation_title,
 )
-from omnigent.entities.conversation import MessageData
+from omnigent.entities.conversation import MessageData, PeerInputOrigin
 from omnigent.entities.permission import SessionPermission
 from omnigent.errors import (
     ErrorCategory,
@@ -162,7 +162,7 @@ from omnigent.server.child_cap import (
 from omnigent.server.child_checkin import (
     ChildCheckinPatch,
     ChildFollowupAdd,
-    add_checkin_followup,
+    add_checkin_followup_with_hint,
     patch_checkin_labels,
     remove_checkin_followup,
 )
@@ -2253,8 +2253,12 @@ def register_core_routes(
 
         conv = await checkin_session(request, session_id, LEVEL_EDIT)
         try:
-            item = await asyncio.to_thread(
-                add_checkin_followup, conversation_store, session_id, body, int(time.time())
+            item, duplicate_id = await asyncio.to_thread(
+                add_checkin_followup_with_hint,
+                conversation_store,
+                session_id,
+                body,
+                int(time.time()),
             )
         except ConversationNotFoundError as exc:
             raise _session_not_found() from exc
@@ -2268,7 +2272,12 @@ def register_core_routes(
             getattr(request.app.state, "user_preferences_store", None),
             owner,
         )
-        return {"id": item.id, "due": item.due, "delivery": "on" if settings.enabled else "off"}
+        return {
+            "id": item.id,
+            "due": item.due,
+            "delivery": "on" if settings.enabled else "off",
+            **({"possible_duplicate_id": duplicate_id} if duplicate_id is not None else {}),
+        }
 
     @router.delete(
         "/sessions/{session_id}/child-checkin/follow-ups/{fid}", include_in_schema=False
@@ -3050,11 +3059,28 @@ def register_core_routes(
         user_id: str | None,
         *,
         first: bool = True,
+        source: Conversation | None = None,
     ) -> None:
         """Save a checked first input; a create runs this under its undo guard."""
         if event is None:
             return
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        origin = None
+        if source is not None:
+            from omnigent.server.peer_input import require_input_reach
+
+            origin = PeerInputOrigin(
+                source_id=source.id, orchestration_user=user_id, first_task=True
+            )
+            await asyncio.to_thread(
+                require_input_reach,
+                origin,
+                session_id,
+                request.app.state,
+                conversation_store,
+                permission_store,
+                None,
+            )
         from omnigent.server.session_choice import SLOT_LABEL
 
         startup = (
@@ -3098,7 +3124,12 @@ def register_core_routes(
                 }
             )
         await startup.enqueue(
-            session_id, event, user_id=user_id, headers=request.headers, first=first
+            session_id,
+            event,
+            user_id=user_id,
+            headers=request.headers,
+            first=first,
+            peer_origin=origin,
         )
         if not first:
             await startup.deliver_pending(request.app, session_id)
@@ -4356,6 +4387,16 @@ def register_core_routes(
                         "The first task must be text", code=ErrorCode.INVALID_INPUT
                     )
                 ordinary_message = orchestration_message(source.id, content[0].get("text"))
+                from omnigent.server.peer_input import require_first_task_reach
+
+                assert user_id is not None  # require_orchestration_source checked ownership.
+                await asyncio.to_thread(
+                    require_first_task_reach,
+                    source.id,
+                    user_id,
+                    request.app.state,
+                    conversation_store,
+                )
                 if request.app.state.feature_flags.enabled(Feature.SESSION_PEER_MESSAGING):
                     orchestrated_first_message = content[0]["text"]
                     if peer_send is None:
@@ -4665,7 +4706,9 @@ def register_core_routes(
                         conv,
                         owner_id=user_id,
                     )
-                await _accept_initial_input(request, resp.id, body.initial_input, user_id)
+                await _accept_initial_input(
+                    request, resp.id, body.initial_input, user_id, source=source
+                )
                 if conv is not None and PROJECT_IDENTITY_PENDING_LABEL_KEY in conv.labels:
                     await to_thread_joined(
                         request.app.state.factory.finish_identity_session_start, resp.id
@@ -4705,7 +4748,7 @@ def register_core_routes(
                 _announce_session_added(user_id, resp.id)
         except IdentitySessionTaken as taken:
             await _accept_initial_input(
-                request, taken.winner_id, body.initial_input, user_id, first=False
+                request, taken.winner_id, body.initial_input, user_id, first=False, source=source
             )
             if propagate_identity_race:
                 from omnigent.factory.runtime import IdentitySessionLive

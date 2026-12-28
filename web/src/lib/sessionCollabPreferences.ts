@@ -3,6 +3,7 @@ import {
   queueAcknowledgedUserPreferencePatch,
   queueUserPreferencePatch,
 } from "./userPreferencesSync";
+import { normalizePeerReach, type PeerReachPreferences } from "./peerReach";
 
 export const SESSION_COLLAB_STORAGE_KEY = "omnigent:session-collab";
 export const SESSION_COLLAB_CHANGED_EVENT = "omnigent:session-collab-changed";
@@ -307,32 +308,62 @@ export function mirrorLegacyChildKeepWarm(childKeepWarmEnabled: boolean): void {
     // Storage denial or quota exhaustion must not break the keep-warm save.
   }
   window.dispatchEvent(new Event(SESSION_COLLAB_CHANGED_EVENT));
-  queueUserPreferencePatch("session_collab", merged);
+  queueUserPreferencePatch("session_collab", { childKeepWarmEnabled });
 }
 
 export function isSessionCollabPreferenceDirty(rawDirty?: string | null): boolean {
   return isUserPreferenceNamespaceDirty("session_collab", rawDirty);
 }
 
-function persistNormalizedPreferences(
-  normalized: SessionCollabPreferences,
-  isDefault: boolean,
-): void {
+function persistNormalizedPreferences(normalized: SessionCollabPreferences): void {
   try {
-    if (isDefault) window.localStorage.removeItem(SESSION_COLLAB_STORAGE_KEY);
-    else window.localStorage.setItem(SESSION_COLLAB_STORAGE_KEY, JSON.stringify(normalized));
+    const raw = JSON.parse(window.localStorage.getItem(SESSION_COLLAB_STORAGE_KEY) || "{}");
+    const previous = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    window.localStorage.setItem(
+      SESSION_COLLAB_STORAGE_KEY,
+      JSON.stringify({ ...previous, ...normalized }),
+    );
   } catch {
     // Storage denial or quota exhaustion must not break the settings page.
   }
   window.dispatchEvent(new Event(SESSION_COLLAB_CHANGED_EVENT));
 }
 
+function collabDelta(
+  previous: SessionCollabPreferences,
+  next: SessionCollabPreferences,
+): Partial<SessionCollabPreferences> {
+  return Object.fromEntries(
+    Object.keys(next)
+      .filter((key) => {
+        const field = key as keyof SessionCollabPreferences;
+        return JSON.stringify(previous[field]) !== JSON.stringify(next[field]);
+      })
+      .map((key) => [key, next[key as keyof SessionCollabPreferences]]),
+  );
+}
+
+export function readPeerReachPreferences(): PeerReachPreferences | null {
+  try {
+    const raw = window.localStorage.getItem(SESSION_COLLAB_STORAGE_KEY);
+    return normalizePeerReach(raw === null ? null : JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+export function savePeerReachPreferences(
+  patch: Partial<PeerReachPreferences> & { enabled?: boolean },
+): Promise<void> {
+  return queueAcknowledgedUserPreferencePatch("session_collab", patch);
+}
+
 export function writeSessionCollabPreferences(preferences: SessionCollabPreferences): void {
   if (typeof window === "undefined") return;
   const normalized = normalizePreferences(preferences);
-  const isDefault = isSessionCollabPreferencesDefault(normalized);
-  queueUserPreferencePatch("session_collab", isDefault ? null : normalized);
-  persistNormalizedPreferences(normalized, isDefault);
+  const patch = collabDelta(readSessionCollabPreferences(), normalized);
+  if (Object.keys(patch).length) queueUserPreferencePatch("session_collab", patch);
+  persistNormalizedPreferences(normalized);
 }
 
 export async function saveSessionCollabPreferences(
@@ -341,12 +372,9 @@ export async function saveSessionCollabPreferences(
 ): Promise<void> {
   if (typeof window === "undefined") return;
   const normalized = normalizePreferences(preferences);
-  const isDefault = isSessionCollabPreferencesDefault(normalized);
-  const patchPromise = queueAcknowledgedUserPreferencePatch(
-    "session_collab",
-    isDefault ? null : normalized,
-    signal,
-  );
-  persistNormalizedPreferences(normalized, isDefault);
+  const patch = collabDelta(readSessionCollabPreferences(), normalized);
+  if (!Object.keys(patch).length) return;
+  const patchPromise = queueAcknowledgedUserPreferencePatch("session_collab", patch, signal);
+  persistNormalizedPreferences(normalized);
   await patchPromise;
 }

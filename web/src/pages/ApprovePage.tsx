@@ -16,9 +16,11 @@
  *   or the id is unknown.
  */
 
-import { ApprovalCard } from "@/components/blocks/ApprovalCard";
+import { ApprovalCard, CommandReviewBlock } from "@/components/blocks/ApprovalCard";
 import { CollapsibleCardBody } from "@/components/blocks/CollapsibleCardBody";
+import { parseApprovalCommandReview } from "@/lib/approvalCommand";
 import { interfaceText } from "@/lib/interfaceText";
+import type { QuestionSubmission } from "@/components/blocks/AskUserQuestionForm";
 import {
   parseNativePermissionDelivery,
   type NativePermissionDelivery,
@@ -40,6 +42,7 @@ import {
 import { formatPreview } from "@/lib/previewFormat";
 import { parseApprovalAdvice, parseApprovalClassStamp, parseApprovalExpiryStamp } from "@/lib/sse";
 import { fileEditRequestFromWire } from "@/lib/toolEditDiff";
+import { captureQuestionDraftAck } from "@/lib/askUserQuestionDrafts";
 
 interface ElicitationData {
   status: "pending" | "resolved";
@@ -48,6 +51,16 @@ interface ElicitationData {
   phase?: string;
   policy_name?: string;
   content_preview?: string;
+  tool_name?: string;
+  cwd?: string;
+  command?: string;
+  full_command?: string;
+  command_incomplete?: boolean;
+  tool_input?: unknown;
+  interaction_id?: string;
+  async_kind?: "question" | "approval";
+  ask_user_question?: Record<string, unknown>;
+  context?: string;
   native_delivery?: NativePermissionDelivery;
   approval_request_fingerprint?: string;
   permission_directories?: string[];
@@ -154,11 +167,15 @@ export function ApprovePage() {
       action: "accept" | "decline" | "cancel",
       content?: Record<string, unknown>,
       meta?: Record<string, unknown>,
+      question?: QuestionSubmission,
     ) => {
       if (!sessionId || !elicitationId || state.kind !== "pending" || submission.current.pending) {
         return;
       }
       const fingerprint = state.data.approval_request_fingerprint;
+      const interactionId = state.data.interaction_id ?? elicitationId;
+      const acknowledgeDraft =
+        question?.acknowledgeDraft ?? captureQuestionDraftAck(interactionId, question?.revision);
       const requestContent = fingerprint
         ? { ...content, request_fingerprint: fingerprint }
         : content;
@@ -189,16 +206,24 @@ export function ApprovePage() {
               action,
               ...(requestContent ? { content: requestContent } : {}),
               ...(meta ? { _meta: meta } : {}),
+              ...(question ? { revision: question.revision } : {}),
             }),
           },
         );
         if (!res.ok && submission.current === submitted) {
           setState({ kind: "error", message: `Resolve failed: ${res.status}` });
+          return false;
         }
+        if (res.ok && question) {
+          const ack = (await res.json()) as { interaction_id?: string; revision?: number };
+          await acknowledgeDraft({ interactionId: ack.interaction_id, revision: ack.revision });
+        }
+        return res.ok;
       } catch (err) {
         if (submission.current === submitted) {
           setState({ kind: "error", message: `Network error: ${String(err)}` });
         }
+        return false;
       } finally {
         submitted.pending = false;
       }
@@ -214,9 +239,24 @@ export function ApprovePage() {
   const approvalExpiry =
     state.kind === "pending" ? parseApprovalExpiryStamp(state.data.approval_expiry) : undefined;
   const approvalBlind = state.kind === "pending" ? state.data.approval_blind === true : false;
+  const commandReview =
+    state.kind === "pending" && !approvalBlind && state.data.async_kind !== "question"
+      ? parseApprovalCommandReview({
+          phase: state.data.phase,
+          toolName: state.data.tool_name,
+          command: state.data.command,
+          fullCommand: state.data.full_command,
+          commandIncomplete: state.data.command_incomplete === true,
+          toolInput: state.data.tool_input,
+          contentPreview: state.data.content_preview ?? "",
+          fileEdit,
+          terminalAccess: parseTerminalAccess(state.data),
+        })
+      : null;
   const usesApprovalCard =
     state.kind === "pending" &&
     (Boolean(state.data.native_delivery) ||
+      Boolean(state.data.ask_user_question) ||
       Boolean(state.data.permission_directories?.length) ||
       Boolean(approvalClass) ||
       Boolean(approvalAdvice) ||
@@ -284,6 +324,7 @@ export function ApprovePage() {
       {state.kind === "pending" && usesApprovalCard && (
         <ApprovalCard
           elicitationId={elicitationId!}
+          interactionId={state.data.interaction_id}
           approvalClass={approvalClass}
           approvalAdvice={approvalAdvice}
           approvalExpiry={approvalExpiry}
@@ -293,6 +334,12 @@ export function ApprovePage() {
           phase={state.data.phase ?? ""}
           policyName={state.data.policy_name ?? ""}
           contentPreview={state.data.content_preview ?? ""}
+          toolName={state.data.tool_name}
+          cwd={state.data.cwd}
+          commandReview={commandReview}
+          askUserQuestion={state.data.ask_user_question}
+          asyncKind={state.data.async_kind}
+          context={state.data.context}
           requestedSchema={{}}
           status="pending"
           response={null}
@@ -301,7 +348,9 @@ export function ApprovePage() {
           fileEdit={fileEdit}
           terminalAccess={state.kind === "pending" ? parseTerminalAccess(state.data) : undefined}
           cardSessionId={sessionId}
-          onSubmit={(_id, action, content, meta) => void submit(action, content, meta)}
+          onSubmit={(_id, action, content, meta, question) =>
+            submit(action, content, meta, question)
+          }
           keyboardActive
         />
       )}
@@ -319,6 +368,8 @@ export function ApprovePage() {
           </AlertTitle>
           <AlertDescription className="flex flex-col gap-2">
             {((state.data.message ?? "").trim().length > 0 ||
+              commandReview !== null ||
+              Boolean(state.data.cwd) ||
               Boolean(state.data.content_preview)) && (
               <CollapsibleCardBody
                 data-testid="approval-card-body"
@@ -326,7 +377,12 @@ export function ApprovePage() {
                 dialogTitle={interfaceText("cardBodyApprovalTitle")}
                 copyText={[
                   state.data.message ?? "",
-                  state.data.content_preview ? formatPreview(state.data.content_preview) : "",
+                  commandReview !== null
+                    ? commandReview.command
+                    : state.data.content_preview
+                      ? formatPreview(state.data.content_preview)
+                      : "",
+                  commandReview !== null && state.data.cwd ? `cwd: ${state.data.cwd}` : "",
                 ]
                   .filter((part) => part.trim().length > 0)
                   .join("\n\n")}
@@ -338,10 +394,30 @@ export function ApprovePage() {
                       className="whitespace-pre-line"
                     />
                   )}
-                  {state.data.content_preview && (
-                    <pre className="max-h-64 max-w-full min-w-0 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words wrap-anywhere">
-                      {formatPreview(state.data.content_preview)}
-                    </pre>
+                  {commandReview !== null ? (
+                    <>
+                      <CommandReviewBlock
+                        resetKey={`${elicitationId}:${commandReview.status}:${commandReview.command}`}
+                        review={commandReview}
+                      />
+                      {state.data.cwd && (
+                        <span
+                          className="min-w-0 text-sm wrap-anywhere"
+                          data-testid="approval-card-cwd"
+                        >
+                          <span className="text-muted-foreground">cwd: </span>
+                          <code className="rounded bg-muted px-1 py-0.5 font-mono break-all wrap-anywhere">
+                            {state.data.cwd}
+                          </code>
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    state.data.content_preview && (
+                      <pre className="max-h-64 max-w-full min-w-0 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words wrap-anywhere">
+                        {formatPreview(state.data.content_preview)}
+                      </pre>
+                    )
                   )}
                 </div>
               </CollapsibleCardBody>

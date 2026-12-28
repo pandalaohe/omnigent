@@ -29,6 +29,7 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import InboxItem
 from omnigent.stores.inbox_item_store import (
+    DECLINE_GUIDANCE_KEY_PREFIX,
     INBOX_ITEMS_PER_SESSION,
     SYSTEM_INBOX_ITEMS_PER_USER,
     DuplicateInboxItemError,
@@ -109,9 +110,14 @@ def _expired(item: InboxItem) -> bool:
 
 
 def _system_key(user_id: str, dedupe_key: str) -> str:
-    """Make system keys unique for exact identities even on a collation-folded index."""
+    """Hash exact identities while preserving the human-only guidance namespace."""
     encoded = json.dumps([user_id, dedupe_key], ensure_ascii=False).encode()
-    return "system:" + hashlib.sha256(encoded).hexdigest()
+    prefix = (
+        DECLINE_GUIDANCE_KEY_PREFIX
+        if dedupe_key.startswith(DECLINE_GUIDANCE_KEY_PREFIX)
+        else "system:"
+    )
+    return prefix + hashlib.sha256(encoded).hexdigest()
 
 
 class SqlAlchemyInboxItemStore(InboxItemStore):
@@ -393,17 +399,20 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         created_after: int | None,
         after: tuple[int, str] | None,
         limit: int,
+        include_decline_guidance: bool = True,
     ) -> list[SqlInboxItem]:
         """One newest-first page over the owner's items, optionally in one status.
 
         With a status, the filter and order match ``ix_inbox_items_user_status_created``;
-        without, ``ix_inbox_items_user_created``. Either way the scan is O(limit).
+        without, ``ix_inbox_items_user_created``. SQL filters guidance before taking the page.
         """
         stmt: Select[tuple[SqlInboxItem]] = select(SqlInboxItem).where(
             SqlInboxItem.workspace_id == current_workspace_id(),
             SqlInboxItem.user_id == user_id,
             self._system_owner_scope(user_id),
         )
+        if not include_decline_guidance:
+            stmt = stmt.where(self._omit_decline_guidance())
         if status is not None:
             stmt = stmt.where(SqlInboxItem.status == encode_inbox_item_status(status))
         if created_after is not None:
@@ -424,6 +433,13 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                 func.binary(SqlInboxItem.user_id) == func.binary(user_id),
             )
         return SqlInboxItem.user_id == user_id
+
+    @staticmethod
+    def _omit_decline_guidance() -> ColumnElement[bool]:
+        return or_(
+            SqlInboxItem.origin != "system",
+            ~SqlInboxItem.dedupe_key.startswith(DECLINE_GUIDANCE_KEY_PREFIX, autoescape=True),
+        )
 
     def _before_cursor(self, after: tuple[int, str]) -> ColumnElement[bool]:
         """Rows older than the ``(created_at, id)`` cursor, as a predicate that seeks.
@@ -447,6 +463,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         created_after: int | None = None,
         after: tuple[int, str] | None = None,
         limit: int = 50,
+        include_decline_guidance: bool = True,
     ) -> tuple[list[InboxItem], tuple[int, str] | None]:
         """See base class.
 
@@ -464,6 +481,7 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                     created_after=created_after,
                     after=after,
                     limit=limit + 1,
+                    include_decline_guidance=include_decline_guidance,
                 )
                 for status in page_statuses
             ]
@@ -483,19 +501,19 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             next_cursor = (items[-1].created_at, items[-1].id)
         return items, next_cursor
 
-    def count_unread(self, user_id: str, *, limit: int) -> int:
+    def count_unread(
+        self, user_id: str, *, limit: int, include_decline_guidance: bool = True
+    ) -> int:
         """See base class."""
-        bounded = (
-            select(SqlInboxItem.id)
-            .where(
-                SqlInboxItem.workspace_id == current_workspace_id(),
-                SqlInboxItem.user_id == user_id,
-                self._system_owner_scope(user_id),
-                SqlInboxItem.status == encode_inbox_item_status("unread"),
-            )
-            .limit(limit)
-            .subquery()
+        unread = select(SqlInboxItem.id).where(
+            SqlInboxItem.workspace_id == current_workspace_id(),
+            SqlInboxItem.user_id == user_id,
+            self._system_owner_scope(user_id),
+            SqlInboxItem.status == encode_inbox_item_status("unread"),
         )
+        if not include_decline_guidance:
+            unread = unread.where(self._omit_decline_guidance())
+        bounded = unread.limit(limit).subquery()
         with self._session("count_unread_inbox_items") as session:
             return int(session.execute(select(func.count()).select_from(bounded)).scalar_one())
 

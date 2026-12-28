@@ -2,7 +2,13 @@
 // and `withStallGuard` — the byte-level silence watchdog.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { parseEvent, parseEventLines, parseSseStream, withStallGuard } from "./sse";
+import {
+  isBlindApprovalParams,
+  parseEvent,
+  parseEventLines,
+  parseSseStream,
+  withStallGuard,
+} from "./sse";
 import { decodeCodexPermissionObservation } from "./codexApprovalMode";
 
 describe("native permission SSE readback", () => {
@@ -827,6 +833,123 @@ describe("parseEvent — response.elicitation_request", () => {
         cwd: "/tmp/ws",
       },
     });
+  });
+
+  it.each([
+    ["approval", true, "bound-request", false, "bound-request"],
+    ["approval", "true", "bound-request", false, undefined],
+    ["approval", true, "", false, undefined],
+    ["approval", true, "bound-request", true, undefined],
+    ["question", true, "bound-request", false, undefined],
+  ])(
+    "keeps only a bound, supported guidance capability (%s, %j, %s, %j)",
+    (kind, capability, fingerprint, blind, expected) => {
+      const event = parseEvent("response.elicitation_request", {
+        elicitation_id: "elic_guidance",
+        params: {
+          async_kind: kind,
+          decline_guidance_v1: capability,
+          decline_guidance_fingerprint: fingerprint,
+          approval_blind: blind,
+        },
+      });
+      expect(event?.type === "elicitation_request" && event.declineGuidanceFingerprint).toBe(
+        expected,
+      );
+      expect(event?.type === "elicitation_request" && event.declineGuidanceStructured).toBe(
+        undefined,
+      );
+    },
+  );
+
+  it.each([
+    ["approval", true, "bound-request", false, true, true],
+    ["approval", true, "bound-request", false, false, undefined],
+    ["approval", true, "bound-request", false, "true", undefined],
+    ["approval", true, "bound-request", true, true, undefined],
+    ["approval", false, "bound-request", false, true, undefined],
+    ["approval", true, "", false, true, undefined],
+  ])(
+    "parses structured guidance flag only on bound non-blind approvals (%s, %j, %s, %j, %j)",
+    (kind, capability, fingerprint, blind, structured, expected) => {
+      const event = parseEvent("response.elicitation_request", {
+        elicitation_id: "elic_guidance",
+        params: {
+          async_kind: kind,
+          decline_guidance_v1: capability,
+          decline_guidance_structured: structured,
+          decline_guidance_fingerprint: fingerprint,
+          approval_blind: blind,
+        },
+      });
+      expect(event?.type === "elicitation_request" && event.declineGuidanceStructured).toBe(
+        expected,
+      );
+    },
+  );
+
+  it.each([
+    ["approval_blind flag", { approval_blind: true }, false],
+    ["raw source-only blind", { approval_advice: { source: "blind" } }, true],
+    ["raw status-only blind", { approval_advice: { status: "blind" } }, true],
+    [
+      "mixed source blind + ready",
+      { approval_advice: { source: "blind", status: "ready", note: "Secret note" } },
+      false,
+    ],
+    [
+      "mixed mother + status blind",
+      { approval_advice: { source: "mother", status: "blind", note: "Secret note" } },
+      false,
+    ],
+  ] as const)(
+    "marks approvalBlind and suppresses decline guidance for %s (offered and non-offered)",
+    (_label, blindPatch, expectAdviceUndefined) => {
+      expect(isBlindApprovalParams(blindPatch)).toBe(true);
+      for (const triage of [
+        undefined,
+        { offer_id: "off-1", root_session_id: "parent", mode: "answer", state: "offered" },
+      ]) {
+        const event = parseEvent("response.elicitation_request", {
+          elicitation_id: "elic_blind_signal",
+          params: {
+            async_kind: "approval",
+            decline_guidance_v1: true,
+            decline_guidance_structured: true,
+            decline_guidance_fingerprint: "bound-blind-request",
+            ...blindPatch,
+            ...(triage ? { triage } : {}),
+          },
+        });
+        expect(event?.type).toBe("elicitation_request");
+        if (event?.type !== "elicitation_request") continue;
+        expect(event.approvalBlind).toBe(true);
+        expect(event.declineGuidanceFingerprint).toBeUndefined();
+        expect(event.declineGuidanceStructured).toBeUndefined();
+        if (expectAdviceUndefined) expect(event.approvalAdvice).toBeUndefined();
+      }
+    },
+  );
+
+  it("preserves decline guidance on non-blind bound approvals", () => {
+    expect(isBlindApprovalParams({ approval_advice: { source: "mother", status: "ready" } })).toBe(
+      false,
+    );
+    const event = parseEvent("response.elicitation_request", {
+      elicitation_id: "elic_ordinary_bound",
+      params: {
+        async_kind: "approval",
+        decline_guidance_v1: true,
+        decline_guidance_structured: true,
+        decline_guidance_fingerprint: "bound-ordinary",
+        approval_advice: { source: "mother", status: "ready", recommend: "approve" },
+      },
+    });
+    expect(event?.type).toBe("elicitation_request");
+    if (event?.type !== "elicitation_request") return;
+    expect(event.approvalBlind).toBeUndefined();
+    expect(event.declineGuidanceFingerprint).toBe("bound-ordinary");
+    expect(event.declineGuidanceStructured).toBe(true);
   });
 
   it("drops an unknown async kind and a malformed source without dropping the card", () => {

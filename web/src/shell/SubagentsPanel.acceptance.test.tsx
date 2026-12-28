@@ -150,12 +150,15 @@ function expectRowState(
   const row = rows[0];
   const avatar = within(row).getByTestId("subagent-status-avatar");
   expect(avatar).toHaveAttribute("data-activity", expected.activity);
-  expect(within(row).getByTestId("subagent-status-label")).toHaveTextContent(expected.label);
+  expect(within(row).queryByText(expected.label)).toBeNull();
+  const reason = within(row).getByTestId("subagent-status-reason");
+  expect(reason).toHaveTextContent(/\S/);
   if (expected.reasonContains !== undefined) {
-    expect(within(row).getByTestId("subagent-status-reason")).toHaveTextContent(
-      expected.reasonContains,
-    );
+    expect(reason).toHaveTextContent(expected.reasonContains);
   }
+  const accessibleName = `${expected.label}: ${reason.textContent}`;
+  expect(avatar).toHaveAttribute("title", accessibleName);
+  expect(avatar).toHaveAccessibleName(accessibleName);
   const icon = avatar.querySelector("svg");
   expect(icon).not.toBeNull();
   if (expected.iconClass) {

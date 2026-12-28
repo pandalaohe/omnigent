@@ -108,6 +108,10 @@ class AskUserAsyncTool(Tool):
                                 "questions, e.g. links or paths the user needs."
                             ),
                         },
+                        "plan_step": {
+                            "type": "string",
+                            "description": "Optional plan step ID to link.",
+                        },
                     },
                     "required": ["questions"],
                     "additionalProperties": False,

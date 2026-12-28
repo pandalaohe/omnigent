@@ -22,7 +22,9 @@ from omnigent.db.db_models import INBOX_MAX_STORED_BYTES
 from omnigent.entities import InboxItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime.workflow import _find_spec_by_name
+from omnigent.server.approval_advice import is_agent_http_request
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.decline_guidance import is_guidance_inbox_item, project_guidance_inbox_item
 from omnigent.server.inbox_dedupe import (
     DedupeInputs,
     InvalidLinkError,
@@ -199,6 +201,11 @@ def create_inbox_items_router(
 
     router = APIRouter(dependencies=[Depends(require_enabled)])
 
+    def _item_for_human(item: InboxItem, request: Request) -> dict[str, Any]:
+        if is_guidance_inbox_item(item):
+            item = project_guidance_inbox_item(item, conversation_store, request.app.state)
+        return _item_json(item)
+
     def _posting_agent(source_session_id: str) -> str:
         """Return the source session's agent id, if it may post."""
         conversation = conversation_store.get_conversation(source_session_id)
@@ -322,20 +329,37 @@ def create_inbox_items_router(
         """List the caller's items, newest first, with a bounded unread count."""
         owner = _owner(request)
         cursor = _parse_cursor(after)
+        statuses = frozenset(status) if status else None
+        agent_request = is_agent_http_request(request)
         items, next_cursor = await asyncio.to_thread(
-            lambda: store.list_for_user(
-                owner,
-                statuses=frozenset(status) if status else None,
-                created_after=created_after,
-                after=cursor,
-                limit=limit,
-            )
+            store.list_for_user,
+            owner,
+            statuses=statuses,
+            created_after=created_after,
+            after=cursor,
+            limit=limit,
+            include_decline_guidance=not agent_request,
         )
         unread = await asyncio.to_thread(
-            lambda: store.count_unread(owner, limit=UNREAD_COUNT_LIMIT)
+            store.count_unread,
+            owner,
+            limit=UNREAD_COUNT_LIMIT,
+            include_decline_guidance=not agent_request,
         )
+        if agent_request:
+            # Older experimental MySQL notices used the generic system hash.
+            # Their contents still identify them, but only after a bounded read.
+            items = [item for item in items if not is_guidance_inbox_item(item)]
+            if next_cursor is not None:
+                last = items[-1] if items else None
+                next_cursor = (last.created_at, last.id) if last is not None else None
+            data = [_item_json(item) for item in items]
+        else:
+            data = await asyncio.to_thread(
+                lambda: [_item_for_human(item, request) for item in items]
+            )
         return {
-            "data": [_item_json(item) for item in items],
+            "data": data,
             "next_cursor": f"{next_cursor[0]}:{next_cursor[1]}" if next_cursor else None,
             "unread_count": unread,
             "unread_count_capped": unread >= UNREAD_COUNT_LIMIT,
@@ -345,6 +369,10 @@ def create_inbox_items_router(
     async def mark_inbox_items_read(request: Request, body: MarkAllReadRequest) -> dict[str, Any]:
         """Mark one batch of the caller's unread items read, and report the unread total after."""
         owner = _owner(request)
+        if is_agent_http_request(request):
+            raise OmnigentError(
+                "Only a human may mark Inbox items read.", code=ErrorCode.FORBIDDEN
+            )
         cursor = _parse_cursor(body.after)
         marked, next_cursor = await asyncio.to_thread(
             lambda: store.mark_read_batch(
@@ -367,12 +395,20 @@ def create_inbox_items_router(
     ) -> dict[str, Any]:
         """Record the caller's response to one of their items."""
         owner = _owner(request)
+        agent_request = is_agent_http_request(request)
         if _ITEM_ID.fullmatch(item_id) is None:
             raise OmnigentError("Inbox item not found", code=ErrorCode.NOT_FOUND)
-        if body.resolution_action is not None:
+        if body.resolution_action is not None or agent_request:
             current = await asyncio.to_thread(store.get, item_id, owner)
-            if current is not None and body.resolution_action >= len(current.actions):
-                raise OmnigentError("No such action on this item", code=ErrorCode.INVALID_INPUT)
+            if current is not None:
+                if agent_request and is_guidance_inbox_item(current):
+                    raise OmnigentError("Inbox item not found", code=ErrorCode.NOT_FOUND)
+                if body.resolution_action is not None and body.resolution_action >= len(
+                    current.actions
+                ):
+                    raise OmnigentError(
+                        "No such action on this item", code=ErrorCode.INVALID_INPUT
+                    )
         status = (
             _RESOLUTION_STATUS[body.resolution] if body.resolution is not None else body.status
         )
@@ -399,10 +435,13 @@ def create_inbox_items_router(
         # badge from the server's count instead of inferring the move from a
         # page it fetched at some unknown point during the request.
         unread = await asyncio.to_thread(
-            lambda: store.count_unread(owner, limit=UNREAD_COUNT_LIMIT)
+            store.count_unread,
+            owner,
+            limit=UNREAD_COUNT_LIMIT,
+            include_decline_guidance=not agent_request,
         )
         return {
-            **_item_json(item),
+            **await asyncio.to_thread(_item_for_human, item, request),
             "unread_count": unread,
             "unread_count_capped": unread >= UNREAD_COUNT_LIMIT,
         }

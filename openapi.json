@@ -7304,7 +7304,8 @@
               {
                 "enum": [
                   "unanswered",
-                  "timed_out"
+                  "timed_out",
+                  "carried"
                 ],
                 "type": "string"
               },
@@ -7328,6 +7329,18 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "target_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Target Session Id"
           },
           "type": {
             "const": "response.elicitation_resolved",
@@ -21284,7 +21297,134 @@
       },
       "SessionJournalDispatchRequest": {
         "additionalProperties": false,
-        "description": "Body of `POST /v1/sessions/{id}/journal/dispatches`, sent by the runner.\n\nAppends an Omnigent-authored `dispatch` entry linking *step* to\n*session_id* when `sys_session_create` or `sys_session_send` is called\nwith `plan_step`.",
+        "description": "Body of `POST /v1/sessions/{id}/journal/dispatches`, sent by the runner.\n\nAppends an Omnigent-authored `dispatch` entry linking *step* to a child\nsession (default/`wait_kind=\"session\"`), timer, or peer message wait.",
+        "properties": {
+          "durable": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Durable"
+          },
+          "fire_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fire At"
+          },
+          "idempotency_key": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Idempotency Key",
+            "type": "string"
+          },
+          "peer_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Peer Id"
+          },
+          "receiver_session_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Receiver Session Id"
+          },
+          "repeat": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Repeat"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          },
+          "step": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Step",
+            "type": "string"
+          },
+          "timer_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timer Id"
+          },
+          "wait_kind": {
+            "anyOf": [
+              {
+                "enum": [
+                  "session",
+                  "timer",
+                  "peer_message"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait Kind"
+          }
+        },
+        "required": [
+          "step",
+          "idempotency_key"
+        ],
+        "title": "SessionJournalDispatchRequest",
+        "type": "object"
+      },
+      "SessionJournalDispatchResultRequest": {
+        "additionalProperties": false,
+        "description": "Body of `POST /v1/sessions/{id}/journal/dispatch-results`, sent by the runner.\n\nSettles a non-durable runner timer wait attached to *step*.",
         "properties": {
           "idempotency_key": {
             "maxLength": 128,
@@ -21292,10 +21432,12 @@
             "title": "Idempotency Key",
             "type": "string"
           },
-          "session_id": {
-            "maxLength": 128,
-            "minLength": 1,
-            "title": "Session Id",
+          "outcome": {
+            "enum": [
+              "fired",
+              "cancelled"
+            ],
+            "title": "Outcome",
             "type": "string"
           },
           "step": {
@@ -21303,14 +21445,27 @@
             "minLength": 1,
             "title": "Step",
             "type": "string"
+          },
+          "timer_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Timer Id",
+            "type": "string"
+          },
+          "wait_kind": {
+            "const": "timer",
+            "title": "Wait Kind",
+            "type": "string"
           }
         },
         "required": [
           "step",
-          "session_id",
+          "wait_kind",
+          "timer_id",
+          "outcome",
           "idempotency_key"
         ],
-        "title": "SessionJournalDispatchRequest",
+        "title": "SessionJournalDispatchResultRequest",
         "type": "object"
       },
       "SessionJournalEntry": {
@@ -21506,6 +21661,16 @@
             "default": "list",
             "title": "Object",
             "type": "string"
+          },
+          "step_waits": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/StepWaitSummary"
+              },
+              "type": "array"
+            },
+            "title": "Step Waits",
+            "type": "object"
           }
         },
         "title": "SessionJournalPage",
@@ -27578,6 +27743,114 @@
           }
         },
         "title": "StartupInputOptions",
+        "type": "object"
+      },
+      "StepWaitSummary": {
+        "description": "Hydrated live status of an automatic wait attached to a plan step.",
+        "properties": {
+          "active": {
+            "title": "Active",
+            "type": "boolean"
+          },
+          "durable": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Durable"
+          },
+          "elicitation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Elicitation Id"
+          },
+          "fire_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fire At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "user_card",
+              "timer",
+              "peer_message"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "peer_session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Peer Session Id"
+          },
+          "position": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Position"
+          },
+          "qid": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Qid"
+          },
+          "terminal_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Terminal State"
+          }
+        },
+        "required": [
+          "kind",
+          "id",
+          "active"
+        ],
+        "title": "StepWaitSummary",
         "type": "object"
       },
       "StoppedSessionList": {
@@ -60535,9 +60808,62 @@
         ]
       }
     },
+    "/v1/sessions/{session_id}/journal/dispatch-results": {
+      "post": {
+        "description": "Record settlement of a non-durable runner timer wait.",
+        "operationId": "append_session_journal_dispatch_result_v1_sessions__session_id__journal_dispatch_results_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionJournalDispatchResultRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionJournalEntry"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Append Session Journal Dispatch Result",
+        "tags": [
+          "session_journal"
+        ]
+      }
+    },
     "/v1/sessions/{session_id}/journal/dispatches": {
       "post": {
-        "description": "Append an Omnigent-authored dispatch link for a plan step.",
+        "description": "Append an Omnigent-authored dispatch or wait attachment for a plan step.",
         "operationId": "append_session_journal_dispatch_v1_sessions__session_id__journal_dispatches_post",
         "parameters": [
           {

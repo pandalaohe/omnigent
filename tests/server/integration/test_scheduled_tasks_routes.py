@@ -368,6 +368,85 @@ async def test_create_lists_and_gets(auth_client: httpx.AsyncClient, db_uri: str
     assert got.json()["max_cost_usd"] == 2.5
 
 
+async def test_create_hints_at_an_active_duplicate_without_reusing_its_id(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    _make_user(db_uri)
+    _make_user(db_uri, "bob@example.com")
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    tasks.create(
+        uuid4().hex,
+        "nightly triage",
+        "foreign",
+        "FREQ=DAILY",
+        "bob@example.com",
+        builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME),
+        "UTC",
+    )
+    tasks.create(
+        uuid4().hex,
+        "nightly triage",
+        "paused",
+        "FREQ=DAILY",
+        "alice@example.com",
+        builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME),
+        "UTC",
+        state="paused",
+    )
+
+    async def create(headers: dict[str, str] | None = None, **overrides: object) -> dict[str, Any]:
+        response = await auth_client.post(
+            "/v1/scheduled-tasks",
+            json=_create_body(**overrides),
+            headers=headers if headers is not None else _headers(),
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    first = await create()
+    same_name = await create(rrule="FREQ=DAILY")
+    same_schedule = await create(name="weekday review")
+    distinct = await create(name="monthly report", rrule="FREQ=MONTHLY")
+    assert same_name["possible_duplicate_id"] == first["id"]
+    assert same_schedule["possible_duplicate_id"] == first["id"]
+    assert "possible_duplicate_id" not in first and "possible_duplicate_id" not in distinct
+    assert len({first["id"], same_name["id"], same_schedule["id"], distinct["id"]}) == 4
+    for matching in (first, same_name, same_schedule):
+        deleted = await auth_client.delete(
+            f"/v1/scheduled-tasks/{matching['id']}", headers=_headers()
+        )
+        assert deleted.status_code == 200, deleted.text
+    recreated = await create()
+    assert "possible_duplicate_id" not in recreated
+    assert recreated["id"] not in {
+        first["id"],
+        same_name["id"],
+        same_schedule["id"],
+        distinct["id"],
+    }
+
+    agent_headers = _agent_headers(db_uri)
+    agent_first = await create(
+        headers=agent_headers, name="agent check", rrule="FREQ=WEEKLY", reasoning_effort="high"
+    )
+    agent_dup = await create(
+        headers=agent_headers, name="agent check", rrule="FREQ=WEEKLY", reasoning_effort="high"
+    )
+    assert "possible_duplicate_id" not in agent_first
+    assert agent_dup["possible_duplicate_id"] == agent_first["id"]
+    assert agent_dup["id"] != agent_first["id"]
+    for matching in (agent_first, agent_dup):
+        deleted = await auth_client.delete(
+            f"/v1/scheduled-tasks/{matching['id']}", headers=_headers()
+        )
+        assert deleted.status_code == 200, deleted.text
+    agent_recreated = await create(
+        headers=agent_headers, name="agent check", rrule="FREQ=WEEKLY", reasoning_effort="high"
+    )
+    assert "possible_duplicate_id" not in agent_recreated
+    assert agent_recreated["id"] not in {agent_first["id"], agent_dup["id"]}
+
+
 @pytest.mark.parametrize(
     ("mode", "expected_status"),
     [
@@ -7143,16 +7222,19 @@ async def test_revoke_removes_the_grant_under_the_spelling_the_store_holds(
     from omnigent.server.routes import scheduled_task_permissions
 
     refused: set[str] = set()
+    refused_lookups: list[str] = []
 
     def canonical(
         self: SqlAlchemyPermissionStore, grants: list[tuple[str, int]]
     ) -> list[tuple[str, int]]:
-        if any(user_id.lower() in refused for user_id, _ in grants):
+        normalized = [(user_id.lower().removeprefix("alias-"), level) for user_id, level in grants]
+        if any(user_id in refused for user_id, _ in normalized):
+            refused_lookups.extend(user_id for user_id, _ in grants)
             if refusal == "unavailable":
                 raise RuntimeError("directory unavailable")
             code = ErrorCode.INVALID_INPUT if refusal == "invalid_input" else ErrorCode.FORBIDDEN
             raise OmnigentError("No such principal", code=code)
-        return [(user_id.lower(), level) for user_id, level in grants]
+        return normalized
 
     monkeypatch.setattr(SqlAlchemyPermissionStore, "validate_grants", canonical)
     session_id = _owned_session(db_uri)
@@ -7169,9 +7251,11 @@ async def test_revoke_removes_the_grant_under_the_spelling_the_store_holds(
         scheduled_task_permissions, "add_audit_attrs", lambda **attrs: audited.append(attrs)
     )
 
+    # MySQL already matches case variants, so use a distinct directory alias there.
+    prefix = "alias-" if permissions._engine.dialect.name == "mysql" else ""
     # A spelling that holds no grant is canonicalized.
     revoked = await auth_client.delete(
-        _permissions_url(task_id, "BOB@example.com"), headers=_headers()
+        _permissions_url(task_id, f"{prefix}BOB@example.com"), headers=_headers()
     )
     assert revoked.status_code == 204, revoked.text
     assert audited[-1] == {"target_user_id": "bob@example.com"}
@@ -7187,10 +7271,11 @@ async def test_revoke_removes_the_grant_under_the_spelling_the_store_holds(
     # A spelling the directory refuses, or can't look up, is used as given.
     refused.add("erin@example.com")
     revoked = await auth_client.delete(
-        _permissions_url(task_id, "ERIN@example.com"), headers=_headers()
+        _permissions_url(task_id, f"{prefix}ERIN@example.com"), headers=_headers()
     )
     assert revoked.status_code == 204, revoked.text
     assert _task_grantees(db_uri, task_id) == ["erin@example.com"]
+    assert refused_lookups == [f"{prefix}ERIN@example.com"]
     # So a grantee it now refuses is still removed by their listed ID.
     revoked = await auth_client.delete(
         _permissions_url(task_id, "erin@example.com"), headers=_headers()
@@ -9746,6 +9831,136 @@ async def test_timer_routes_keep_to_the_callers_own_session(
         )
         assert late.status_code == 400, late.text
         assert reason in late.text
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_timer_create_hints_at_matching_live_timers_in_the_callers_session(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    from sqlalchemy import event
+
+    session_id = _owned_session(db_uri)
+    other_session = _owned_session(db_uri)
+    _make_user(db_uri, "bob@example.com")
+    foreign_id = uuid4().hex
+    SqlAlchemyScheduledTaskStore(db_uri).create(
+        foreign_id,
+        "Timer: check",
+        f"[System: timer {foreign_id} fired]\nnote: 'check'",
+        "FREQ=SECONDLY;INTERVAL=600;COUNT=1",
+        "bob@example.com",
+        builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME),
+        "UTC",
+        session_mode="continue",
+        session_id=session_id,
+        first_run_at=int(time.time()) + 600,
+        kind="timer",
+    )
+
+    async def create(target: str, **args: object) -> dict[str, Any]:
+        response = await auth_client.post(
+            f"/v1/sessions/{target}/timers", json=args, headers=_headers()
+        )
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    async def short_hint(target: str, email: str = "alice@example.com") -> httpx.Response:
+        return await auth_client.post(
+            f"/v1/sessions/{target}/timers/duplicate-hint",
+            json={"seconds": 60, "note": "check"},
+            headers=_headers(email),
+        )
+
+    # Another owner's exact match is in this session, but the lookup cannot see it.
+    foreign = await short_hint(session_id)
+    assert foreign.status_code == 200 and foreign.json() == {}
+    first = await create(session_id, seconds=600, note="check")
+    matching = await short_hint(session_id)
+    assert matching.status_code == 200 and matching.json() == {
+        "possible_duplicate_id": first["timer_id"]
+    }
+    elsewhere_hint = await short_hint(other_session)
+    assert elsewhere_hint.status_code == 200 and elsewhere_hint.json() == {}
+    unauthorized = await short_hint(session_id, "bob@example.com")
+    assert unauthorized.status_code == 404, unauthorized.text
+
+    same_name = await create(session_id, seconds=900, note="check")
+    statements: list[str] = []
+
+    def record_sql(
+        _conn: Any, _cursor: Any, statement: str, _params: Any, _context: Any, _many: Any
+    ) -> None:
+        statements.append(statement)
+
+    engine = auth_app.state.scheduled_task_store._engine
+    event.listen(engine, "before_cursor_execute", record_sql)
+    try:
+        same_schedule = await create(session_id, seconds=600)
+    finally:
+        event.remove(engine, "before_cursor_execute", record_sql)
+    schedule_selects = [
+        stmt
+        for stmt in statements
+        if stmt.lstrip().upper().startswith("SELECT")
+        and "scheduled_tasks" in stmt
+        and "rrule" in stmt.lower()
+    ]
+    assert schedule_selects
+    assert all("prompt" not in stmt.lower() for stmt in schedule_selects)
+    assert not any(
+        stmt.lstrip().upper().startswith("SELECT")
+        and "scheduled_tasks" in stmt
+        and "prompt" in stmt.lower()
+        and "name" in stmt.lower()
+        for stmt in statements
+    )
+    distinct = await create(session_id, seconds=601, repeat=True)
+    elsewhere = await create(other_session, seconds=600, note="check")
+    assert same_name["possible_duplicate_id"] == first["timer_id"]
+    assert same_schedule["possible_duplicate_id"] == first["timer_id"]
+    assert all("possible_duplicate_id" not in item for item in (first, distinct, elsewhere))
+    assert len({first["timer_id"], same_name["timer_id"], same_schedule["timer_id"]}) == 3
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    tasks.update(first["timer_id"], state="paused")
+    tasks.update(same_name["timer_id"], state="paused")
+    paused = await short_hint(session_id)
+    assert paused.status_code == 200 and paused.json() == {}
+    for matching in (first, same_name, same_schedule):
+        cancelled = await auth_client.delete(
+            f"/v1/sessions/{session_id}/timers/{matching['timer_id']}", headers=_headers()
+        )
+        assert cancelled.status_code == 200, cancelled.text
+        assert cancelled.json()["status"] == "cancelled"
+    cleared = await short_hint(session_id)
+    assert cleared.status_code == 200 and cleared.json() == {}
+    recreated = await create(session_id, seconds=600, note="check")
+    assert "possible_duplicate_id" not in recreated
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+async def test_timer_hints_compare_the_full_note_after_the_truncated_name(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    session_id = _owned_session(db_uri)
+    path = f"/v1/sessions/{session_id}/timers"
+    prefix = "check 100%_\n'quote' " + "x" * 256
+    notes = (prefix + "one", prefix + "two", prefix + "two")
+    results = []
+    for index, note in enumerate(notes):
+        response = await auth_client.post(
+            path, json={"seconds": 600 + index, "note": note}, headers=_headers()
+        )
+        assert response.status_code == 201, response.text
+        results.append(response.json())
+
+    assert "possible_duplicate_id" not in results[1]
+    assert results[2]["possible_duplicate_id"] == results[1]["timer_id"]
+    hint = await auth_client.post(
+        f"{path}/duplicate-hint", json={"seconds": 60, "note": notes[0]}, headers=_headers()
+    )
+    assert hint.status_code == 200 and hint.json() == {
+        "possible_duplicate_id": results[0]["timer_id"]
+    }
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)

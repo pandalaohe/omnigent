@@ -25,10 +25,13 @@ from omnigent.runner import app as runner_app
 from omnigent.runner import create_runner_app, subagent_work, tool_dispatch
 from omnigent.server import session_succession
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.polling import poll_until_async
 from tests.runner.conftest import (
+    _BlockingHarnessClient,
     _FakeProcessManager,
     _runner_client,
     _ScriptedHarnessClient,
+    _sse,
 )
 from tests.runner.helpers import NullServerClient
 
@@ -114,9 +117,11 @@ def _clean_succession_state() -> Iterator[None]:
         subagent_work._peer_copy_seen.update(saved[12])
 
 
-def _build_runner() -> tuple[FastAPI, _RecordingServerClient]:
+def _build_runner(
+    harness: _ScriptedHarnessClient | None = None,
+) -> tuple[FastAPI, _RecordingServerClient]:
     """Build a runner app over the process-wide registries with a recording server."""
-    process_manager = _FakeProcessManager(_ScriptedHarnessClient([]))
+    process_manager = _FakeProcessManager(harness or _ScriptedHarnessClient([]))
     server_client = _RecordingServerClient()
     app = create_runner_app(
         process_manager=process_manager,  # type: ignore[arg-type]
@@ -142,6 +147,117 @@ async def _post_succession(
             "archive_states": {} if archive_states is None else archive_states,
         },
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unconfirmed",
+    [
+        {},
+        {"input_execution_skipped": "refused"},
+        {"input_received": False},
+        {"input_stable_id": "c" * 32},
+    ],
+)
+async def test_replayed_opening_runs_once_after_a_matching_completion(
+    _clean_succession_state: None, unconfirmed: dict[str, object]
+) -> None:
+    finished = asyncio.Event()
+    terminal = {
+        "type": "response.completed",
+        "response": {"id": "opening", "status": "completed"},
+    }
+    frames = [_sse({"type": "response.created", "response": {"id": "opening"}}), _sse(terminal)]
+    harness = _ScriptedHarnessClient(frames, stream_finished=finished)
+    app, _ = _build_runner(harness)
+    sid = NEW_SESSION_ID
+    url = f"/v1/sessions/{sid}/events"
+    opening = {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "Handover"}],
+        "runtime_notice": True,
+        "stable_id": "a" * 32,
+    }
+    move = {"target_session_id": sid, "moved_ids": [], "opening_id": opening["stable_id"]}
+
+    async def settle() -> None:
+        await asyncio.wait_for(finished.wait(), timeout=5)
+        if task := app.state.active_turns.get(sid):
+            await asyncio.wait_for(asyncio.shield(task), timeout=5)
+        finished.clear()
+
+    async with _runner_client(app) as client:
+        route = f"/v1/sessions/{OLD_SESSION_ID}/succession"
+        assert (await client.post(route, json=move)).status_code == 200
+        if unconfirmed:
+            frames[1] = _sse({**terminal, **unconfirmed})
+            assert (await client.post(url, json=opening)).status_code == 202
+            await settle()
+            frames[1] = _sse(terminal)
+        results = await asyncio.gather(*(client.post(url, json=opening) for _ in range(3)))
+        assert all(result.is_success for result in results)
+        await settle()
+        assert len(harness.posted_bodies) == 1 + int(bool(unconfirmed))
+        assert (await client.post(route, json=move)).status_code == 200
+        assert (await client.post(url, json=opening)).status_code == 204
+        assert (await client.post(url, json={**opening, "stable_id": "b" * 32})).status_code == 202
+        await settle()
+        assert len(harness.posted_bodies) == 2 + int(bool(unconfirmed))
+
+
+@pytest.mark.asyncio
+async def test_opening_keeps_ordinary_buffered_prefix_in_one_turn(
+    _clean_succession_state: None,
+) -> None:
+    gate = asyncio.Event()
+    harness = _BlockingHarnessClient(
+        [
+            ": waiting\n\n",
+            _sse({"type": "response.created", "response": {"id": "work"}}),
+            _sse(
+                {"type": "response.completed", "response": {"id": "work", "status": "completed"}}
+            ),
+        ],
+        gate,
+    )
+    app, _ = _build_runner(harness)
+    sid = NEW_SESSION_ID
+    async with _runner_client(app) as client:
+        move = {"target_session_id": sid, "moved_ids": [], "opening_id": "4" * 32}
+        assert (
+            await client.post(f"/v1/sessions/{OLD_SESSION_ID}/succession", json=move)
+        ).is_success
+
+        async def send(index: int, text: str) -> None:
+            response = await client.post(
+                f"/v1/sessions/{sid}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": text}],
+                    "stable_id": str(index) * 32,
+                    "runtime_notice": index == 4,
+                },
+            )
+            assert response.is_success
+
+        try:
+            await send(1, "First turn")
+            await asyncio.wait_for(harness.post_seen.wait(), timeout=5)
+            await send(2, "Ordinary A")
+            await send(3, "Ordinary B")
+            await send(4, "Opening notice")
+            await send(4, "Opening notice")
+        finally:
+            gate.set()
+        await poll_until_async(
+            lambda: len(harness.posted_bodies) >= 3 and sid not in app.state.active_turns
+        )
+        assert len(harness.posted_bodies) == 3
+        assert "Ordinary A" in str(harness.posted_bodies[1])
+        assert "Ordinary B" in str(harness.posted_bodies[1])
+        assert "Opening notice" in str(harness.posted_bodies[2])
 
 
 @pytest.mark.asyncio
@@ -488,6 +604,8 @@ class _TimerServer:
         self.refused_posts = 0
 
     async def _handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/timers/duplicate-hint"):
+            return httpx.Response(404)
         if request.method == "POST":
             if self.refused_posts:
                 self.refused_posts -= 1
@@ -520,6 +638,96 @@ async def _cancel_timer(session_id: str, timer_id: str) -> str:
         {"timer_id": timer_id}, conversation_id=session_id
     )
     return json.loads(output)["status"]
+
+
+@pytest.mark.asyncio
+async def test_runner_timer_hints_use_the_current_sessions_active_timers(
+    _clean_succession_state: None,
+) -> None:
+    timer_server = _TimerServer()
+    async with timer_server.client() as client:
+
+        async def set_timer(session_id: str, **args: Any) -> dict[str, Any]:
+            output = await tool_dispatch._execute_timer_set(
+                args, server_client=client, conversation_id=session_id
+            )
+            return json.loads(output)
+
+        first = await set_timer(OLD_SESSION_ID, seconds=60, note="check")
+        try:
+            same_note = await set_timer(OLD_SESSION_ID, seconds=50, note="check")
+            same_schedule = await set_timer(OLD_SESSION_ID, seconds=60)
+            distinct = await set_timer(OLD_SESSION_ID, seconds=62)
+            elsewhere = await set_timer(NEW_SESSION_ID, seconds=60, note="check")
+            assert same_note["possible_duplicate_id"] == first["timer_id"]
+            assert same_schedule["possible_duplicate_id"] == first["timer_id"]
+            assert len({first["timer_id"], same_note["timer_id"], same_schedule["timer_id"]}) == 3
+            assert all(
+                "possible_duplicate_id" not in item for item in (first, distinct, elsewhere)
+            )
+            assert await _cancel_timer(OLD_SESSION_ID, first["timer_id"]) == "cancelled"
+            after_cancel = await set_timer(OLD_SESSION_ID, seconds=60, note="check")
+            assert after_cancel["possible_duplicate_id"] != first["timer_id"]
+            for remaining in (same_note, same_schedule, after_cancel):
+                assert await _cancel_timer(OLD_SESSION_ID, remaining["timer_id"]) == "cancelled"
+            recreated = await set_timer(OLD_SESSION_ID, seconds=60, note="check")
+            assert recreated["status"] == "scheduled"
+            assert "possible_duplicate_id" not in recreated
+        finally:
+            tasks = [
+                *runner_app._session_timers.get(OLD_SESSION_ID, {}).values(),
+                *runner_app._session_timers.get(NEW_SESSION_ID, {}).values(),
+            ]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("short_first", [False, True], ids=["durable-first", "runner-first"])
+async def test_timer_set_hints_across_durable_and_runner_timers(
+    _clean_succession_state: None, short_first: bool
+) -> None:
+    saved_id = "a" * 32
+    durable_exists = False
+
+    async def timer_server(request: httpx.Request) -> httpx.Response:
+        nonlocal durable_exists
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"session_timers": True})
+        if request.url.path == f"/v1/sessions/{OLD_SESSION_ID}/timers":
+            durable_exists = True
+            return httpx.Response(201, json={"durable": True, "timer_id": saved_id})
+        assert request.url.path == f"/v1/sessions/{OLD_SESSION_ID}/timers/duplicate-hint"
+        assert json.loads(request.content) == {"seconds": 60, "note": "check"}
+        assert runner_app._session_timers[OLD_SESSION_ID]
+        return httpx.Response(
+            200, json={"possible_duplicate_id": saved_id} if durable_exists else {}
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(timer_server), base_url="http://server"
+    ) as client:
+        first, second = (60, 600) if short_first else (600, 60)
+        try:
+            initial, duplicate = [
+                json.loads(
+                    await tool_dispatch._execute_timer_set(
+                        {"seconds": seconds, "note": "check"},
+                        server_client=client,
+                        conversation_id=OLD_SESSION_ID,
+                    )
+                )
+                for seconds in (first, second)
+            ]
+            assert "possible_duplicate_id" not in initial
+            assert duplicate["possible_duplicate_id"] == initial["timer_id"]
+            assert initial["timer_id"] != duplicate["timer_id"]
+        finally:
+            tasks = list(runner_app._session_timers.get(OLD_SESSION_ID, {}).values())
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 @pytest.mark.asyncio

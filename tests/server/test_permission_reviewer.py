@@ -1445,8 +1445,19 @@ async def test_conflicting_binding_operations_do_not_collide_or_reuse_verdicts(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "no-relay",
+        "relay-timeout",
+        "relay-parent",
+        "project-read",
+        "project-relay",
+        "project-missing",
+    ],
+)
 async def test_corrupt_reviewer_row_and_recheck_store_errors_degrade_to_card(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, case
 ):
     """D11/D12: corrupt stored reviewer bytes and store exceptions fall back cleanly to CARD."""
     from omnigent.server.routes._sessions import orchestration
@@ -1479,6 +1490,18 @@ async def test_corrupt_reviewer_row_and_recheck_store_errors_degrade_to_card(
 
     async def fake_card(*_, **kwargs):
         cards.append(kwargs)
+        if len(cards) == 2:
+            if case == "relay-timeout":
+                return ElicitationResult(
+                    action="accept",
+                    _meta={"omnigent_timeout": True, "omnigent_timeout_approved": True},
+                )
+            if case == "relay-parent":
+                return ElicitationResult(
+                    action="accept", _meta={"omnigent_answered_by": {"session_id": "conv_parent"}}
+                )
+            if case.startswith("project-"):
+                return ElicitationResult(action="accept")
         return ElicitationResult(action="decline")
 
     monkeypatch.setattr(orchestration, "_publish_and_wait_for_harness_elicitation", fake_card)
@@ -1504,13 +1527,53 @@ async def test_corrupt_reviewer_row_and_recheck_store_errors_degrade_to_card(
             mode="json"
         ),
     )
-    _enable_auto_c1_c3(prefs_store)
+    prefs_store.patch_namespace(
+        "local",
+        "approval_timeout",
+        {
+            "policy": {
+                "mode": "advanced",
+                "classes": {
+                    code: {"degree": "auto", "timeout_action": "approve"}
+                    for code in ("C1", "C2", "C3")
+                },
+            }
+        },
+    )
 
     class _FlakyStore(_FakeConvStore):
         def get_conversation(self, session_id: str) -> Conversation | None:
             raise RuntimeError("transient db error")
 
-    flaky_store = _FlakyStore(conversations={conv.id: conv}, items={conv.id: []})
+    request = None
+    if case.startswith("project-"):
+        from omnigent.stores.conversation_store import PROJECT_LABEL_KEY
+
+        conv.labels[PROJECT_LABEL_KEY] = "project_example"
+
+        class _FlakyProjectStore:
+            def get(self, project_id, *, user_id):
+                assert project_id == "project_example" and user_id == "local"
+                if case != "project-missing":
+                    raise RuntimeError("transient project store error")
+
+        app = FastAPI()
+        app.state.project_store = _FlakyProjectStore()
+        if case == "project-read":
+            request = SimpleNamespace(app=app, receive=asyncio.Event().wait)
+        else:
+            monkeypatch.setattr(
+                orchestration, "_get_relay_auto_rotation_app_state", lambda _: app.state
+            )
+        recheck_store = store
+    else:
+        recheck_store = _FlakyStore(conversations={conv.id: conv}, items={conv.id: []})
+    if case.startswith("relay-"):
+        monkeypatch.setattr(
+            orchestration,
+            "_get_relay_auto_rotation_app_state",
+            lambda _: SimpleNamespace(user_preferences_store=prefs_store),
+        )
     ins2 = _make_inspection(conv, call_id="call_recheck_err")
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(
@@ -1519,17 +1582,158 @@ async def test_corrupt_reviewer_row_and_recheck_store_errors_degrade_to_card(
     ) as client:
         res2 = await gate.authorize_permission_call(
             ins2,
-            request=None,
+            request=request,
             harness="pi",
             arguments={"command": "rm -rf tmp/pytest-runs"},
-            conversation_store=flaky_store,  # type: ignore[arg-type]
+            conversation_store=recheck_store,  # type: ignore[arg-type]
             runner_router=None,
             conversation=conv,
             user_preferences_store=prefs_store,
             reviewer_client=client,
         )
-    assert res2.action == Verdict.DENY
+    assert res2.action == (Verdict.ALLOW if case.startswith("project-") else Verdict.DENY)
     assert len(cards) == 2
+    assert cards[-1]["params"].approval_blind is True
+    assert cards[-1]["params"].approval_advice == {"source": "blind", "status": "blind"}
+    assert cards[-1]["timeout_policy"].timeout_action == "deny"
+    assert cards[-1]["timeout_policy"].require_human is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cached_source", "fallback_answer", "preference_failure"),
+    [
+        pytest.param("reviewer", "human", "transient", id="reviewer-human"),
+        pytest.param("reviewer", "timeout", "persistent", id="reviewer-timeout"),
+        pytest.param("timeout", "timeout", "persistent", id="timeout-timeout"),
+        pytest.param("reviewer", "human", "missing", id="reviewer-missing-store"),
+    ],
+)
+async def test_cached_automatic_allow_requires_human_when_preferences_are_unavailable(
+    tmp_path, monkeypatch, cached_source, fallback_answer, preference_failure
+):
+    from omnigent.server.routes import sessions
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.user_preferences_store import ApprovalTimeout
+
+    conv = _make_pi_auto_conversation("conv_cached_policy_recheck")
+    store = _FakeConvStore(conversations={conv.id: conv}, items={})
+    prefs = SqlAlchemyUserPreferencesStore(f"sqlite:///{tmp_path / 'prefs.db'}")
+    if cached_source == "reviewer":
+        prefs.write_permission_reviewer(
+            "local",
+            pr.ReviewerSettings(enabled=True, connection="litellm").model_dump(mode="json"),
+        )
+    else:
+        monkeypatch.setattr(
+            sessions, "read_approval_timeout", lambda *_: ApprovalTimeout(12, False, False)
+        )
+    prefs.patch_namespace(
+        "local",
+        "approval_timeout",
+        {
+            "policy": {
+                "mode": "advanced",
+                "classes": {
+                    code: {"degree": "auto", "timeout_action": "approve"}
+                    for code in ("C1", "C2", "C3")
+                },
+            },
+        },
+    )
+    arguments = {"command": "git status"}
+    inspection = _make_inspection(conv, arguments=arguments)
+    assert inspection.binding is not None
+    approval_id = inspection.binding.approval_id()
+    reviewer_calls = 0
+    cards = []
+    snapshots = []
+    unavailable = False
+
+    async def allow_from_reviewer(*_args, **_kwargs):
+        nonlocal reviewer_calls
+        reviewer_calls += 1
+        return pr.ReviewOutcome("allow", "Synthetic verdict", None, 0, "")
+
+    async def answer_card(*_args, **kwargs):
+        cards.append(kwargs)
+        if cached_source == "timeout":
+            fingerprint = kwargs.get("request_fingerprint") or (
+                orchestration._harness_elicitation_request_fingerprint(kwargs["params"])
+            )
+            snapshots.append(
+                orchestration._harness_timeout_snapshot(
+                    kwargs["elicitation_id"], fingerprint, kwargs["timeout_policy"]
+                )
+            )
+        if unavailable and fallback_answer == "human":
+            return ElicitationResult(action="accept")
+        return ElicitationResult(action="accept", _meta={"omnigent_timeout_approved": True})
+
+    monkeypatch.setattr(pr, "answer_with_reviewer", allow_from_reviewer)
+    monkeypatch.setattr(orchestration, "_harness_elicitation_timeouts", {})
+    monkeypatch.setattr(orchestration, "_publish_and_wait_for_harness_elicitation", answer_card)
+
+    async def authorize(deadline=None):
+        return await gate.authorize_permission_call(
+            inspection,
+            request=None,
+            harness="pi",
+            arguments=arguments,
+            conversation_store=store,  # type: ignore[arg-type]
+            runner_router=None,
+            conversation=conv,
+            user_preferences_store=None
+            if unavailable and preference_failure == "missing"
+            else prefs,
+            caller_deadline=deadline,
+        )
+
+    initial = await authorize()
+    assert initial.action == Verdict.ALLOW
+    assert gate._settled_authorizations[approval_id] == initial
+    if cached_source == "timeout":
+        assert initial.reason == "approval-wait:timeout-approved"
+        assert cards[-1]["timeout_s"] == 12
+        assert cards[-1]["params"].command_sha256 is not None
+    else:
+        assert initial.rule_id == "auto_reviewer"
+        assert not cards
+    original_reviewer_calls = reviewer_calls
+    cards.clear()
+
+    read_preferences = prefs.get
+    failed_reads = 0
+
+    def read_during_retry(owner):
+        nonlocal failed_reads
+        if failed_reads == 0 or preference_failure == "persistent":
+            failed_reads += 1
+            raise RuntimeError("Synthetic preference store outage")
+        return read_preferences(owner)
+
+    unavailable = True
+    monkeypatch.setattr(prefs, "get", read_during_retry)
+    deadline = time.monotonic() + 20
+    retry = await authorize(deadline)
+
+    if preference_failure != "missing":
+        assert failed_reads >= 1
+    assert reviewer_calls == original_reviewer_calls
+    assert len(cards) == 1
+    card = cards[0]
+    assert card["elicitation_id"] == approval_id
+    assert 0 < card["timeout_s"] <= 20
+    assert card["timeout_policy"].timeout_s == card["timeout_s"]
+    assert card["timeout_policy"].require_human is True
+    assert card["timeout_policy"].timeout_action == "deny"
+    assert card["params"].approval_advice == {"source": "blind", "status": "blind"}
+    assert getattr(card["params"], "command_sha256", None) is None
+    if cached_source == "timeout":
+        assert snapshots[-1].deadline == snapshots[0].deadline
+        assert snapshots[-1].timeout_action == "deny"
+    assert retry.action == (Verdict.ALLOW if fallback_answer == "human" else Verdict.DENY)
+    assert gate._settled_authorizations[approval_id] != initial
 
 
 def test_conservative_provenance_and_full_credential_projection():
@@ -1703,7 +1907,7 @@ async def test_breaker_uses_authoritative_turn_id_when_ask_turn_id_is_empty(tmp_
 
 @pytest.mark.asyncio
 async def test_mother_pass_to_user_settlement_preserves_reviewer_reason(tmp_path, monkeypatch):
-    """Mother-first routes child ask to mother before reviewer; off routes to reviewer -> user."""
+    """Auto-reviewer runs first even with mother_first=True; ask falls back to mother or user."""
     from omnigent.server.routes._sessions import orchestration
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
@@ -1781,7 +1985,7 @@ async def test_mother_pass_to_user_settlement_preserves_reviewer_reason(tmp_path
     elicit_id = ins.binding.approval_id()
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(_gw_handler)) as client:
-        # Part 1: mother_first=True -> mother offered before auto-reviewer (0 gateway calls).
+        # Part 1: mother_first=True -> auto-reviewer runs first, ask offers to mother.
         auth_task = asyncio.create_task(
             gate.authorize_permission_call(
                 ins,
@@ -1798,7 +2002,8 @@ async def test_mother_pass_to_user_settlement_preserves_reviewer_reason(tmp_path
         )
         await asyncio.wait_for(offer_ready.wait(), timeout=5.0)
         assert len(offered_texts) == 1
-        assert gw_calls == 0
+        assert gw_calls == 1
+        assert "Reads auth token; needs human confirm" in offered_texts[0]
 
         passed = await child_approvals.answer(
             parent_row,
@@ -1858,7 +2063,7 @@ async def test_mother_pass_to_user_settlement_preserves_reviewer_reason(tmp_path
             lambda: orchestration._harness_elicitation_registry.get(direct_eid) is not None,
             timeout_s=5.0,
         )
-        assert gw_calls == 1
+        assert gw_calls == 2
         assert len(offered_texts) == 1
         direct_cards = [
             ev

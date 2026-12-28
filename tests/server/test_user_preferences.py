@@ -32,6 +32,7 @@ from omnigent.server.auth import (
     UnifiedAuthProvider,
 )
 from omnigent.server.child_idle import DEFAULT_CHECKIN_INSTRUCTIONS
+from omnigent.server.peer_reach import PeerReach
 from omnigent.server.routes.sessions.routes_hooks import _approval_timeout_owner
 from omnigent.server.schemas import UserPreferenceNamespace
 from omnigent.server.user_preferences_store import (
@@ -1421,6 +1422,45 @@ async def test_preferences_api_accepts_child_idle_and_project_host_agents(
         assert initialized.json() == envelope
 
 
+@pytest.mark.asyncio
+async def test_preferences_api_holds_reach_selector_writes_until_activation(
+    db_uri: str, runtime_init: None, tmp_path: Path
+) -> None:
+    app = _preferences_app(db_uri, tmp_path)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        headers = {"x-test-user": "reach-rollout@example.com"}
+        initialized = await client.put(
+            "/v1/me/preferences", headers=headers, json={"version": 1, "settings": {}}
+        )
+        assert initialized.status_code == 200, initialized.text
+        blocked = await client.patch(
+            "/v1/me/preferences/session_collab",
+            headers=headers,
+            json={"value": {"childPeerReach": "tree"}},
+        )
+        assert blocked.status_code == 409
+        allowed = await client.patch(
+            "/v1/me/preferences/session_collab",
+            headers=headers,
+            json={"value": {"enabled": False}},
+        )
+        assert allowed.status_code == 200, allowed.text
+
+        app.state.session_peer_reach_ready = True
+        activated = await client.patch(
+            "/v1/me/preferences/session_collab",
+            headers=headers,
+            json={"value": {"childPeerReach": "tree"}},
+        )
+        assert activated.status_code == 200, activated.text
+        assert activated.json()["settings"]["session_collab"] == {
+            "enabled": False,
+            "childPeerReach": "tree",
+        }
+
+
 async def test_checkin_instructions_defaults_validation_and_reset(
     db_uri: str, runtime_init: None, tmp_path: Path
 ) -> None:
@@ -1870,8 +1910,6 @@ def test_read_collab_settings_tolerates_nonfinite_quota_values(value: object) ->
 @pytest.mark.parametrize(
     ("stored_key", "invalid", "attribute"),
     [
-        ("enabled", 1, "enabled"),
-        ("enabled", "yes", "enabled"),
         ("openRateCount", True, "open_rate_count"),
         ("openRateCount", 0, "open_rate_count"),
         ("openRateCount", -1, "open_rate_count"),
@@ -1984,6 +2022,73 @@ def test_store_accepts_session_collab_patch_and_reads_it_back(db_uri: str) -> No
     assert read_collab_settings(store, "collab@example.com") == CollabSettings(
         enabled=False, open_rate_count=10
     )
+
+
+@pytest.mark.parametrize(
+    "invalid", [{"enabled": 1}, {"childPeerReach": None}, {"crossTreeInitiator": "invalid"}]
+)
+def test_collab_rejects_invalid_policy_writes_and_retains_prior(
+    db_uri: str, invalid: dict[str, object]
+) -> None:
+    store = SqlAlchemyUserPreferencesStore(db_uri)
+    owner = "policy@example.test"
+    before = store.patch_namespace(owner, "session_collab", {"childPeerReach": "tree"})
+    with pytest.raises(UserPreferencesValidationError):
+        store.patch_namespace(owner, "session_collab", invalid)
+    assert store.get(owner) == before
+    with pytest.raises(UserPreferencesValidationError):
+        store.initialize(
+            "other@example.test", {"version": 1, "settings": {"session_collab": invalid}}
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid", [{"enabled": 1}, {"childPeerReach": "invalid"}, {"crossTreeInitiator": None}]
+)
+def test_strict_collab_read_rejects_corrupt_policy(invalid: dict[str, object]) -> None:
+    class ShapeStore:
+        def get(self, user_id: str) -> object:
+            return {"settings": {"session_collab": invalid}}
+
+    store = ShapeStore()
+    with pytest.raises(UserPreferencesValidationError):
+        read_collab_settings(store, "policy@example.test", strict=True)  # type: ignore[arg-type]
+    if "enabled" not in invalid:
+        assert read_collab_settings(store, "policy@example.test").reach is None  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("reset", [None, "old-page"])
+def test_legacy_collab_reset_preserves_policy_and_child_idle(db_uri: str, reset: object) -> None:
+    store = SqlAlchemyUserPreferencesStore(db_uri)
+    owner = "policy@example.test"
+    store.patch_namespace(owner, "child_idle", {"enabled": False})
+    store.patch_namespace(
+        owner,
+        "session_collab",
+        {
+            "enabled": False,
+            "childPeerReach": "tree",
+            "crossTreeInitiator": "parent",
+            "childCap": 3,
+        },
+    )
+    store.patch_namespace(owner, "session_collab", {"crossTreeInitiator": "child"})
+    settings = read_collab_settings(store, owner, strict=True)
+    assert settings.reach == PeerReach("tree", "child")
+    result = store.patch_namespace(owner, "session_collab", reset)
+    assert result["settings"]["session_collab"] == {
+        "enabled": False,
+        "childPeerReach": "tree",
+        "crossTreeInitiator": "child",
+    }
+    assert result["settings"]["child_idle"]["enabled"] is False
+    result = store.patch_namespace(
+        owner,
+        "session_collab",
+        {"enabled": True, "childPeerReach": "owner", "crossTreeInitiator": "both"},
+    )
+    assert read_collab_settings(store, owner, strict=True).reach == PeerReach()
+    assert result["settings"]["session_collab"]["enabled"] is True
 
 
 def test_read_keep_warm_settings_defaults_on_missing_store_owner_or_namespace(

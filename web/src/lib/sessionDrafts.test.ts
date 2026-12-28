@@ -1,22 +1,97 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, renderHook } from "@testing-library/react";
+import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { serializeReplyDraft, type StoredReplyDraft } from "./replyDraft";
 
 const key = "omnigent.sessionDrafts";
+const account = vi.hoisted(() => ({ id: "local" as string | null }));
+vi.mock("./identity", () => ({
+  getCurrentUserId: () => account.id,
+  subscribeIdentity: () => () => {},
+}));
+
+async function storedComposerRecord(id: string) {
+  const { browserDraftScope, readBrowserDraft } = await import("./browserDrafts");
+  return readBrowserDraft(browserDraftScope()!, `segment:${id}`);
+}
+
+async function storedComposerDraft(id: string) {
+  return (await storedComposerRecord(id))?.value;
+}
+
+function waitForStoredText(text: string, id = "conversation") {
+  return waitFor(async () => expect(await storedComposerDraft(id)).toMatchObject({ text }));
+}
 
 describe("session drafts", () => {
   beforeEach(() => {
     vi.resetModules();
+    account.id = "local";
     sessionStorage.clear();
+    localStorage.clear();
+    let queue = Promise.resolve();
+    Object.defineProperty(navigator, "locks", {
+      configurable: true,
+      value: {
+        request<T>(_name: string, operation: () => T) {
+          const pending = queue.then(operation);
+          queue = pending.then(
+            () => {},
+            () => {},
+          );
+          return pending;
+        },
+      },
+    });
   });
   afterEach(() => sessionStorage.clear());
+  afterEach(() => localStorage.clear());
   afterEach(cleanup);
+  afterEach(() => {
+    Reflect.deleteProperty(navigator, "locks");
+    vi.restoreAllMocks();
+  });
 
   it("loads legacy string drafts as plain text without inferring cards", async () => {
     const text = "\nintro\n> quote\nlazy continuation\n\n";
     sessionStorage.setItem(key, JSON.stringify({ conversation: text }));
     const { getSessionDraft } = await import("./sessionDrafts");
     expect(getSessionDraft("conversation")).toEqual({ text, files: [] });
+    await waitForStoredText(text);
+  });
+
+  it("keeps a legacy composer draft after opening a new browser session", async () => {
+    const text = "Unsent notes from before the upgrade";
+    sessionStorage.setItem(key, JSON.stringify({ conversation: text }));
+    const { getSessionDraft } = await import("./sessionDrafts");
+    expect(getSessionDraft("conversation")?.text).toBe(text);
+    await waitForStoredText(text);
+
+    sessionStorage.clear();
+    vi.resetModules();
+    const reloaded = await import("./sessionDrafts");
+    expect(reloaded.getSessionDraft("conversation")?.text).toBe(text);
+  });
+
+  it("keeps an unowned legacy draft hidden when a different account first loads the page", async () => {
+    account.id = "viewer-b";
+    const legacy = JSON.stringify({ conversation: "previous browser viewer's draft" });
+    sessionStorage.setItem(key, legacy);
+    const { getSessionDraft } = await import("./sessionDrafts");
+    expect(getSessionDraft("conversation")).toBeUndefined();
+    expect(await storedComposerDraft("conversation")).toBeUndefined();
+    expect(sessionStorage.getItem(key)).toBe(legacy);
+  });
+
+  it("keeps a new composer draft after opening a new browser session", async () => {
+    const text = "Unsent notes from the active session";
+    const { setSessionDraft } = await import("./sessionDrafts");
+    setSessionDraft("conversation", { text, files: [] });
+    await waitForStoredText(text);
+
+    sessionStorage.clear();
+    vi.resetModules();
+    const reloaded = await import("./sessionDrafts");
+    expect(reloaded.getSessionDraft("conversation")?.text).toBe(text);
   });
 
   it.each([false, true])("restores the recalled queue choice %s with its draft", async (choice) => {
@@ -26,6 +101,7 @@ describe("session drafts", () => {
       files: [],
       queuedViewingDismissed: choice,
     });
+    await waitForStoredText("recalled");
 
     vi.resetModules();
     const { getSessionDraft } = await import("./sessionDrafts");
@@ -43,8 +119,11 @@ describe("session drafts", () => {
     const { getSessionDraft, setSessionDraft } = await import("./sessionDrafts");
     setSessionDraft("conversation", { text, replyDraft, files: [file] });
     expect(getSessionDraft("conversation")?.files).toEqual([file]);
-    expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual({
-      conversation: { text, replyDraft },
+    await waitForStoredText(text);
+    expect(await storedComposerDraft("conversation")).toEqual({
+      text,
+      replyDraft,
+      attachments: [{ name: "notes.txt", size: 4, blob_key: null }],
     });
 
     vi.resetModules();
@@ -62,13 +141,15 @@ describe("session drafts", () => {
         { id: "s_alpha", title: "Alpha planning", isSubagent: false, token: "@Alpha planning" },
       ],
     };
-    const { setSessionDraft } = await import("./sessionDrafts");
-    setSessionDraft("conversation", { text, files: [], mentions });
-    const stored = JSON.parse(sessionStorage.getItem(key)!);
-    expect(stored).toEqual({ conversation: { text, mentions } });
-
-    stored.conversation.mentions.sessions.push({ id: 7 });
-    sessionStorage.setItem(key, JSON.stringify(stored));
+    const invalidMentions = { ...mentions, sessions: [...mentions.sessions, { id: 7 }] };
+    sessionStorage.setItem(
+      key,
+      JSON.stringify({ conversation: { text, mentions: invalidMentions } }),
+    );
+    const { getSessionDraft } = await import("./sessionDrafts");
+    expect(getSessionDraft("conversation")).toEqual({ text, files: [], mentions });
+    await waitForStoredText(text);
+    expect(await storedComposerDraft("conversation")).toEqual({ text, mentions, attachments: [] });
     vi.resetModules();
     const reloaded = await import("./sessionDrafts");
     expect(reloaded.getSessionDraft("conversation")).toEqual({ text, files: [], mentions });
@@ -114,6 +195,9 @@ describe("session drafts", () => {
     expect(drafts.hasSessionDraft("conversation")).toBe(true);
     expect(drafts.getSessionDraft("conversation")?.reviewComments).toEqual([comment]);
     drafts.setSessionDraft("conversation", { text: "", files: [] });
+    await waitFor(async () =>
+      expect(await storedComposerRecord("conversation")).toMatchObject({ version: 2 }),
+    );
     vi.resetModules();
     const reloaded = await import("./sessionDrafts");
     expect(reloaded.getSessionDraft("conversation")?.reviewComments).toEqual([comment]);
@@ -122,6 +206,7 @@ describe("session drafts", () => {
       sessions: [],
     };
     reloaded.setSessionDraft("conversation", { text: "Check @file.ts", files: [], mentions });
+    await waitForStoredText("Check @file.ts");
     vi.resetModules();
     const withMentions = await import("./sessionDrafts");
     expect(withMentions.getSessionDraft("conversation")).toEqual({
@@ -130,7 +215,7 @@ describe("session drafts", () => {
       mentions,
       reviewComments: [comment],
     });
-    withMentions.clearSessionDrafts();
+    await withMentions.clearSessionDrafts();
     expect(sessionStorage.getItem(key)).toBeNull();
   });
 
@@ -150,6 +235,8 @@ describe("session drafts", () => {
     expect(getSessionDraft("newer")).toEqual({ text, files: [] });
     expect(getSessionDraft("notText")).toBeUndefined();
     expect(getSessionDraft("nullEntry")).toBeUndefined();
+    await waitForStoredText(text, "invalid");
+    await waitForStoredText(text, "newer");
   });
 
   it.each(["not json", "null", "[]", "42"])("ignores an invalid storage root: %s", async (raw) => {
@@ -161,12 +248,57 @@ describe("session drafts", () => {
   it("keeps plain drafts backwards-compatible and removes empty drafts", async () => {
     const { setSessionDraft, hasSessionDraft } = await import("./sessionDrafts");
     setSessionDraft("conversation", { text: "> typed\ncontinued\n", files: [] });
-    expect(JSON.parse(sessionStorage.getItem(key)!)).toEqual({
-      conversation: "> typed\ncontinued\n",
+    await waitForStoredText("> typed\ncontinued\n");
+    expect(await storedComposerDraft("conversation")).toEqual({
+      text: "> typed\ncontinued\n",
+      attachments: [],
     });
     setSessionDraft("conversation", { text: "", files: [] });
     expect(hasSessionDraft("conversation")).toBe(false);
     expect(sessionStorage.getItem(key)).toBeNull();
+  });
+
+  it("isolates account records on the same browser profile", async () => {
+    const { getSessionDraft, setSessionDraft } = await import("./sessionDrafts");
+    setSessionDraft("conversation", { text: "first account", files: [] });
+    await waitForStoredText("first account");
+    account.id = null;
+    expect(getSessionDraft("conversation")).toBeUndefined();
+    account.id = "other-viewer";
+    expect(getSessionDraft("conversation")).toBeUndefined();
+    setSessionDraft("conversation", { text: "second account", files: [] });
+    await waitForStoredText("second account");
+    account.id = "local";
+    expect(getSessionDraft("conversation")?.text).toBe("first account");
+  });
+
+  it("keeps an unacknowledged send and only clears the submitted revision", async () => {
+    const {
+      acknowledgeSessionDraftSubmission,
+      getSessionDraft,
+      sessionDraftSubmission,
+      setSessionDraft,
+      trackSessionDraftSubmission,
+    } = await import("./sessionDrafts");
+    setSessionDraft("conversation", { text: "submitted", files: [] });
+    trackSessionDraftSubmission("message-one", sessionDraftSubmission("conversation"));
+    expect(getSessionDraft("conversation")?.text).toBe("submitted");
+    setSessionDraft("conversation", { text: "next message", files: [] });
+    await acknowledgeSessionDraftSubmission("message-one");
+    expect(getSessionDraft("conversation")?.text).toBe("next message");
+
+    trackSessionDraftSubmission("message-two", sessionDraftSubmission("conversation"));
+    await acknowledgeSessionDraftSubmission("message-two");
+    expect(getSessionDraft("conversation")).toBeUndefined();
+  });
+
+  it("moves a confirmed edge once and prevents a stale write to its source", async () => {
+    const { carrySessionDraft, getSessionDraft, setSessionDraft } = await import("./sessionDrafts");
+    setSessionDraft("old", { text: "carry", files: [] });
+    await Promise.all([carrySessionDraft("old", "new"), carrySessionDraft("old", "new")]);
+    setSessionDraft("old", { text: "stale", files: [] }, 1);
+    expect(getSessionDraft("old")).toBeUndefined();
+    expect(getSessionDraft("new")?.text).toBe("carry");
   });
 
   it("remembers a draft was written even after it is emptied", async () => {
@@ -178,7 +310,7 @@ describe("session drafts", () => {
     expect(sessionDraftWasWritten("conversation")).toBe(true);
     expect(sessionDraftRevision("conversation")).toBe(2);
     expect(sessionDraftWasWritten("other")).toBe(false);
-    clearSessionDrafts();
+    await clearSessionDrafts();
     expect(sessionDraftWasWritten("conversation")).toBe(false);
     expect(sessionDraftRevision("conversation")).toBe(0);
   });
@@ -269,6 +401,7 @@ describe("session drafts", () => {
       return useSessionDraftIds();
     });
     expect(result.current).toBe("");
+    const enumerate = vi.spyOn(Storage.prototype, "key");
 
     act(() => setSessionDraft("a", { text: "hi", files: [] }));
     expect(result.current).toBe("a");
@@ -280,6 +413,7 @@ describe("session drafts", () => {
 
     act(() => setSessionDraft("a", { text: "", files: [] }));
     expect(result.current).toBe("");
+    expect(enumerate).not.toHaveBeenCalled();
   });
 
   it("returns an empty snapshot without subscribing when disabled", async () => {

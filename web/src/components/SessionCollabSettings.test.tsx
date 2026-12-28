@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 
@@ -9,6 +9,10 @@ import {
 } from "@/lib/hostBadgePreferences";
 import { readHostColorPreferences } from "@/lib/hostColorPreferences";
 import { readSessionCollabPreferences } from "@/lib/sessionCollabPreferences";
+import {
+  initializeUserPreferencesSync,
+  resetUserPreferencesSyncForTests,
+} from "@/lib/userPreferencesSync";
 import { HostColorsSettings, SessionCollabSettings } from "./SessionCollabSettings";
 
 vi.mock("@/hooks/useHosts", () => ({
@@ -35,16 +39,106 @@ const LABELS = [
 function renderSettings() {
   return render(
     <MemoryRouter>
-      <SessionCollabSettings />
+      <SessionCollabSettings reachReady />
     </MemoryRouter>,
   );
 }
 
 beforeEach(() => localStorage.clear());
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  resetUserPreferencesSyncForTests();
+});
+
+async function initCollabSync() {
+  let server: Record<string, unknown> = {};
+  const fetcher = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+    server = { ...server, ...JSON.parse(String(init?.body)).value };
+    return Response.json({ version: 1, settings: { session_collab: server } });
+  });
+  await initializeUserPreferencesSync({ version: 1, settings: {} }, fetcher, "alice");
+}
 
 describe("SessionCollabSettings", () => {
-  it("defaults to sub-agent restrictions and saves all modes independently", () => {
+  it("restores the confirmed selection on rejection and retries the requested change", async () => {
+    const initial = { childPeerReach: "owner", crossTreeInitiator: "both" };
+    const confirmed = { ...initial, childPeerReach: "tree" };
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ detail: "rejected" }, { status: 422 }))
+      .mockResolvedValueOnce(
+        Response.json({ version: 1, settings: { session_collab: confirmed } }),
+      );
+    await initializeUserPreferencesSync(
+      { version: 1, settings: { session_collab: initial } },
+      fetcher,
+      "alice",
+    );
+    renderSettings();
+    const select = screen.getByRole("combobox", { name: "Between child sessions" });
+    fireEvent.change(select, { target: { value: "tree" } });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Save failed.");
+    expect(select).toHaveValue("owner");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(select).toBeEnabled());
+    expect(select).toHaveValue("tree");
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+  });
+  it("shows reach controls without durable-only controls for ordinary messaging", () => {
+    render(
+      <MemoryRouter>
+        <SessionCollabSettings ordinaryOnly reachReady />
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole("combobox", { name: "Between child sessions" })).toHaveValue("owner");
+    expect(
+      screen.getByRole("combobox", { name: "Parent and child sessions in different trees" }),
+    ).toHaveValue("both");
+    expect(screen.queryByLabelText("Relay depth limit")).not.toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Ordinary messages can start conversations. With one-way messaging, you can reply only where replies can be linked to the original message.",
+      ),
+    ).toBeInTheDocument();
+  });
+  it.each([false, undefined])("keeps old controls usable when reach readiness is %s", (ready) => {
+    localStorage.setItem(
+      "omnigent:session-collab",
+      JSON.stringify({ childPeerReach: "tree", crossTreeInitiator: "child" }),
+    );
+    render(
+      <MemoryRouter>
+        <SessionCollabSettings reachReady={ready} />
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole("combobox", { name: "Between child sessions" })).toHaveValue("tree");
+    expect(screen.getByRole("combobox", { name: "Between child sessions" })).toBeDisabled();
+    expect(
+      screen.getByRole("combobox", { name: "Parent and child sessions in different trees" }),
+    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Restore default scope" })).toBeDisabled();
+    expect(
+      screen.getByText("You can change the scope once earlier messages have been processed."),
+    ).toBeVisible();
+    expect(screen.getByRole("switch", { name: "Enable session collaboration" })).toBeEnabled();
+    expect(screen.getByLabelText("Relay depth limit")).toBeEnabled();
+  });
+  it("can still save the existing master switch while reach is unready", async () => {
+    await initCollabSync();
+    render(
+      <MemoryRouter>
+        <SessionCollabSettings reachReady={false} />
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByRole("switch", { name: "Enable session collaboration" }));
+    await waitFor(() => expect(readSessionCollabPreferences().enabled).toBe(false));
+    await waitFor(() =>
+      expect(screen.getByRole("switch", { name: "Enable session collaboration" })).toBeEnabled(),
+    );
+  });
+  it("defaults to sub-agent restrictions and saves all modes independently", async () => {
+    await initCollabSync();
     renderSettings();
     const select = screen.getByRole("combobox", { name: "Session open/unarchive restrictions" });
     expect(select).toHaveValue("subagents");
@@ -58,6 +152,7 @@ describe("SessionCollabSettings", () => {
       expect(readSessionCollabPreferences().sessionRestrictions).toBe(mode);
     }
     fireEvent.click(screen.getByRole("switch", { name: "Enable session collaboration" }));
+    await waitFor(() => expect(readSessionCollabPreferences().enabled).toBe(false));
     expect(select).not.toBeDisabled();
     fireEvent.change(select, { target: { value: "all" } });
     expect(readSessionCollabPreferences().sessionRestrictions).toBe("all");
@@ -71,12 +166,13 @@ describe("SessionCollabSettings", () => {
     }
   });
 
-  it("switching row 0 off disables the rows below", () => {
+  it("switching row 0 off disables the rows below", async () => {
+    await initCollabSync();
     renderSettings();
 
     fireEvent.click(screen.getByRole("switch", { name: "Enable session collaboration" }));
 
-    expect(readSessionCollabPreferences().enabled).toBe(false);
+    await waitFor(() => expect(readSessionCollabPreferences().enabled).toBe(false));
     expect(screen.getByLabelText("Relay depth limit")).toBeDisabled();
     expect(screen.getByLabelText("Rate per session pair")).toBeDisabled();
     expect(screen.getByLabelText("Undelivered message lifetime in minutes")).toBeDisabled();

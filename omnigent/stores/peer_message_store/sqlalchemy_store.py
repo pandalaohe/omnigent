@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import builtins
+from collections.abc import Sequence
+from itertools import batched
 from typing import Any, cast
 
 from sqlalchemy import asc, desc, exists, func, or_, select, update
@@ -23,6 +25,7 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import SessionPeerMessage
 from omnigent.stores.peer_message_store import PeerMessageStore
+from omnigent.util.uuid import parse_uuid
 
 
 class _PeerReceiverMissing(RuntimeError):
@@ -50,6 +53,8 @@ def _record_to_entity(row: SqlSessionPeerMessage) -> SessionPeerMessage:
         updated_at=row.updated_at,
         expires_at=row.expires_at,
         reply_peer_id=row.reply_peer_id,
+        in_reply_to=row.in_reply_to,
+        accepted_at=row.accepted_at,
         replied_at=row.replied_at,
         relay_depth=row.relay_depth,
         not_before=row.not_before,
@@ -175,6 +180,8 @@ class SqlAlchemyPeerMessageStore(PeerMessageStore):
             updated_at=record.updated_at,
             expires_at=record.expires_at,
             reply_peer_id=record.reply_peer_id,
+            in_reply_to=record.in_reply_to,
+            accepted_at=record.accepted_at,
             replied_at=record.replied_at,
             relay_depth=record.relay_depth,
             not_before=record.not_before,
@@ -192,24 +199,45 @@ class SqlAlchemyPeerMessageStore(PeerMessageStore):
         expected_states: tuple[str, ...],
         *,
         exclude_reason_prefix: str | None = None,
+        expected_receiver_id: str | None = None,
+        expected_reason: str | None = None,
     ) -> bool:
         """Move one unblocked pair record to delivering in one transaction."""
         if not expected_states:
             return False
 
         def write(session: Session) -> bool:
-            # Read only the immutable receiver id before acquiring its lock.
+            # Retargeting can change the receiver between this read and the lock.
             receiver_id = session.scalar(
                 select(SqlSessionPeerMessage.receiver_session_id).where(
                     SqlSessionPeerMessage.workspace_id == current_workspace_id(),
                     SqlSessionPeerMessage.id == peer_id,
                 )
             )
-            if receiver_id is None:
+            if receiver_id is None or (
+                expected_receiver_id is not None and receiver_id != expected_receiver_id
+            ):
                 return False
             self._lock_receiver(session, receiver_id)
-            target = session.get(SqlSessionPeerMessage, (current_workspace_id(), peer_id))
-            if target is None or target.state not in expected_states:
+            # A locking read observes the current row even on repeatable-read
+            # backends after the preliminary receiver lookup established a snapshot.
+            target = session.scalar(
+                select(SqlSessionPeerMessage)
+                .where(
+                    SqlSessionPeerMessage.workspace_id == current_workspace_id(),
+                    SqlSessionPeerMessage.id == peer_id,
+                )
+                .with_for_update()
+            )
+            if (
+                target is None
+                or target.receiver_session_id != receiver_id
+                or target.state not in expected_states
+                or (
+                    (expected_receiver_id is not None or expected_reason is not None)
+                    and target.reason != expected_reason
+                )
+            ):
                 return False
             if exclude_reason_prefix is not None and (target.reason or "").startswith(
                 exclude_reason_prefix
@@ -243,7 +271,13 @@ class SqlAlchemyPeerMessageStore(PeerMessageStore):
                     .where(
                         SqlSessionPeerMessage.workspace_id == current_workspace_id(),
                         SqlSessionPeerMessage.id == peer_id,
+                        SqlSessionPeerMessage.receiver_session_id == receiver_id,
                         SqlSessionPeerMessage.state.in_(sorted(expected_states)),
+                        *(
+                            (SqlSessionPeerMessage.reason == expected_reason,)
+                            if expected_receiver_id is not None or expected_reason is not None
+                            else ()
+                        ),
                         *self._reason_not(exclude_reason_prefix),
                     )
                     .values(**values)
@@ -272,6 +306,24 @@ class SqlAlchemyPeerMessageStore(PeerMessageStore):
             if row is None:
                 return None
             return _record_to_entity(row)
+
+    def get_many(self, peer_ids: Sequence[str]) -> dict[str, SessionPeerMessage]:
+        """Return peer messages matching valid UUIDs in bounded batches."""
+        valid = sorted({cid for raw in peer_ids if (cid := parse_uuid(raw)) is not None})
+        if not valid:
+            return {}
+        found: dict[str, SessionPeerMessage] = {}
+        with self._session("select_peer_messages_by_ids") as session:
+            for chunk in batched(valid, 200):
+                rows = session.scalars(
+                    select(SqlSessionPeerMessage).where(
+                        SqlSessionPeerMessage.workspace_id == current_workspace_id(),
+                        SqlSessionPeerMessage.id.in_(chunk),
+                    )
+                ).all()
+                for row in rows:
+                    found[row.id] = _record_to_entity(row)
+        return found
 
     def list_for_session(
         self,
@@ -333,6 +385,8 @@ class SqlAlchemyPeerMessageStore(PeerMessageStore):
         expected_states: tuple[str, ...] | None = None,
         *,
         expected_reason: str | None = None,
+        expected_receiver_id: str | None = None,
+        accepted: bool = False,
         expires_at: int | None = None,
         relay_depth: int | None = None,
         notice: bool = False,
@@ -343,6 +397,10 @@ class SqlAlchemyPeerMessageStore(PeerMessageStore):
         values: dict[str, Any] = {"state": state, "updated_at": now}
         if reason is not None:
             values["reason"] = reason
+        if accepted:
+            if state != "delivered" or not expected_states or not expected_receiver_id:
+                raise ValueError("Acceptance must pin a receiver and prior delivery state")
+            values["accepted_at"] = now
         if expires_at is not None:
             values["expires_at"] = expires_at
         if relay_depth is not None:
@@ -357,13 +415,38 @@ class SqlAlchemyPeerMessageStore(PeerMessageStore):
             )
             if expected_states is not None:
                 stmt = stmt.where(SqlSessionPeerMessage.state.in_(sorted(expected_states)))
-            if expected_reason is not None:
+            if expected_receiver_id is not None:
+                stmt = stmt.where(
+                    SqlSessionPeerMessage.receiver_session_id == expected_receiver_id
+                )
+            if expected_reason is not None or expected_receiver_id is not None:
                 stmt = stmt.where(SqlSessionPeerMessage.reason == expected_reason)
+            if accepted:
+                stmt = stmt.where(SqlSessionPeerMessage.accepted_at.is_(None))
             stmt = stmt.where(*self._reason_not(exclude_reason_prefix))
             result = cast(
                 "CursorResult[Any]",
                 session.execute(stmt.values(**values)),
             )
+            if accepted and result.rowcount:
+                origin = session.scalar(
+                    select(SqlSessionPeerMessage.in_reply_to).where(
+                        SqlSessionPeerMessage.workspace_id == current_workspace_id(),
+                        SqlSessionPeerMessage.id == peer_id,
+                    )
+                )
+                if origin is not None:
+                    session.execute(
+                        update(SqlSessionPeerMessage)
+                        .where(
+                            SqlSessionPeerMessage.workspace_id == current_workspace_id(),
+                            SqlSessionPeerMessage.id == origin,
+                            SqlSessionPeerMessage.state == "delivered",
+                            SqlSessionPeerMessage.accepted_at.is_not(None),
+                            SqlSessionPeerMessage.reply_peer_id.is_(None),
+                        )
+                        .values(reply_peer_id=peer_id, replied_at=now, updated_at=now)
+                    )
             return bool(result.rowcount)
 
         return run_write_transaction(self._session_immediate, "transition_peer_message", write)
@@ -481,28 +564,59 @@ class SqlAlchemyPeerMessageStore(PeerMessageStore):
         states: tuple[str, ...],
     ) -> list[str]:
         """Re-address one receiver's not-yet-delivered records to another."""
+        eligible_states = tuple(sorted(set(states) & {"pending", "queued", "held"}))
+        if not eligible_states or old_receiver_id == new_receiver_id:
+            return []
 
         def write(session: Session) -> list[str]:
-            stmt = select(SqlSessionPeerMessage.id).where(
+            for receiver_id in sorted((old_receiver_id, new_receiver_id)):
+                self._lock_receiver(session, receiver_id)
+            pair_filter = (
                 SqlSessionPeerMessage.workspace_id == current_workspace_id(),
                 SqlSessionPeerMessage.receiver_session_id == old_receiver_id,
-                SqlSessionPeerMessage.state.in_(sorted(states)),
+                SqlSessionPeerMessage.state.in_(eligible_states),
+                *self._reason_not("native_claimed:"),
             )
-            ids = list(session.execute(stmt).scalars().all())
-            if not ids:
-                return []
-            session.execute(
-                update(SqlSessionPeerMessage)
-                .where(
-                    SqlSessionPeerMessage.workspace_id == current_workspace_id(),
-                    SqlSessionPeerMessage.id.in_(ids),
-                )
-                .values(
-                    receiver_session_id=new_receiver_id,
-                    updated_at=now_epoch(),
-                )
-            )
-            return ids
+            senders = session.scalars(
+                select(SqlSessionPeerMessage.sender_session_id).where(*pair_filter).distinct()
+            ).all()
+            moved: list[str] = []
+            for sender_id in sorted(senders):
+                self._fill_legacy_pair_sequence(session, sender_id, old_receiver_id)
+                sequence = self._fill_legacy_pair_sequence(session, sender_id, new_receiver_id)
+                rows = session.scalars(
+                    select(SqlSessionPeerMessage)
+                    .where(*pair_filter, SqlSessionPeerMessage.sender_session_id == sender_id)
+                    .order_by(
+                        asc(SqlSessionPeerMessage.pair_sequence), asc(SqlSessionPeerMessage.id)
+                    )
+                ).all()
+                for row in rows:
+                    sequence += 1
+                    result = cast(
+                        "CursorResult[Any]",
+                        session.execute(
+                            update(SqlSessionPeerMessage)
+                            .where(
+                                *pair_filter,
+                                SqlSessionPeerMessage.id == row.id,
+                                SqlSessionPeerMessage.state == row.state,
+                                SqlSessionPeerMessage.reason.is_(None)
+                                if row.reason is None
+                                else SqlSessionPeerMessage.reason == row.reason,
+                            )
+                            .values(
+                                receiver_session_id=new_receiver_id,
+                                pair_sequence=sequence,
+                                updated_at=now_epoch(),
+                            )
+                        ),
+                    )
+                    if result.rowcount:
+                        moved.append(row.id)
+                    else:
+                        sequence -= 1
+            return moved
 
         return run_write_transaction(self._session_immediate, "retarget_peer_messages", write)
 
@@ -549,6 +663,39 @@ class SqlAlchemyPeerMessageStore(PeerMessageStore):
             if row is None:
                 return None
             return _record_to_entity(row)
+
+    def find_origins(
+        self,
+        sender_ids: tuple[str, ...],
+        receiver_ids: tuple[str, ...],
+        ref: str,
+        created_after: int,
+    ) -> list[SessionPeerMessage]:
+        """Find at most two non-reply origins for a scoped ref or exact id."""
+        if not sender_ids or not receiver_ids:
+            return []
+        matches = [SqlSessionPeerMessage.ref == ref]
+        try:
+            uuid_to_bytes(ref)
+        except ValueError:
+            pass
+        else:
+            matches.append(SqlSessionPeerMessage.id == ref)
+        with self._session("find_peer_origins") as session:
+            rows = session.scalars(
+                select(SqlSessionPeerMessage)
+                .where(
+                    SqlSessionPeerMessage.workspace_id == current_workspace_id(),
+                    SqlSessionPeerMessage.sender_session_id.in_(sorted(sender_ids)),
+                    SqlSessionPeerMessage.receiver_session_id.in_(sorted(receiver_ids)),
+                    SqlSessionPeerMessage.created_at >= created_after,
+                    SqlSessionPeerMessage.in_reply_to.is_(None),
+                    or_(*matches),
+                )
+                .order_by(asc(SqlSessionPeerMessage.created_at), asc(SqlSessionPeerMessage.id))
+                .limit(2)
+            ).all()
+            return [_record_to_entity(row) for row in rows]
 
     def find_replied_by(self, reply_peer_id: str) -> SessionPeerMessage | None:
         """Return the record linked to *reply_peer_id*, or ``None``."""

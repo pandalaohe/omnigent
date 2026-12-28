@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -25,14 +25,14 @@ from sqlalchemy import event
 
 from omnigent.runtime import pending_elicitations
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server import _elicitation_registry
+from omnigent.server import _elicitation_registry, decline_guidance
 from omnigent.server.app import create_app
 from omnigent.server.routes import sessions as sessions_route
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes._sessions.approval_grants import approval_grants
 from omnigent.server.routes.sessions import routes_hooks as hooks_routes
 from omnigent.server.schemas import ElicitationResult
-from omnigent.server.user_preferences_store import ApprovalTimeout
+from omnigent.server.user_preferences_store import ApprovalTimeout, SqlAlchemyUserPreferencesStore
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -61,9 +61,16 @@ class _Deliveries:
         runner_router: Any,
         persist_failure: bool = True,
         card_answer_wake: orchestration._CardAnswerWake | None = None,
+        pending_notice_id: str | None = None,
+        refresh_text: Callable[[], Awaitable[tuple[str | None, bool]]] | None = None,
     ) -> bool:
         if self.hold:
             await asyncio.Event().wait()
+        if refresh_text is not None:
+            refreshed, _visible = await refresh_text()
+            if refreshed is None:
+                return False
+            text = refreshed
         self.calls.append((session_id, text))
         return True
 
@@ -95,7 +102,7 @@ def _wipe_process_memory() -> None:
     approval_grants.clear()
 
 
-def _build_app(db_uri: str, tmp_path: Path) -> FastAPI:
+def _build_app(db_uri: str, tmp_path: Path, **app_options: Any) -> FastAPI:
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
         agent_store=SqlAlchemyAgentStore(db_uri),
@@ -104,13 +111,16 @@ def _build_app(db_uri: str, tmp_path: Path) -> FastAPI:
         artifact_store=artifact_store,
         agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
         comment_store=SqlAlchemyCommentStore(db_uri),
+        **app_options,
     )
 
 
 @contextlib.asynccontextmanager
-async def _serve(db_uri: str, tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
+async def _serve(
+    db_uri: str, tmp_path: Path, **app_options: Any
+) -> AsyncIterator[httpx.AsyncClient]:
     """Run one server process: lifespan start, requests, lifespan stop."""
-    app = _build_app(db_uri, tmp_path)
+    app = _build_app(db_uri, tmp_path, **app_options)
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -194,6 +204,223 @@ async def test_pending_approval_is_answerable_after_restart(
         assert f"[System: approval #{aid} granted: re-run Bash(" in deliveries.calls[-1][1]
         assert await _request_bash(client, session_id, "pnpm vitest") == "allow"
         assert await _pending(client, session_id) == []
+
+
+async def test_detached_verdict_and_dispatch_claim_have_one_store_winner(
+    runtime_init: None, db_uri: str, tmp_path: Path, deliveries: _Deliveries
+) -> None:
+    """Independent store callers cannot replace a verdict or duplicate its claim."""
+    store = SqlAlchemyConversationStore(db_uri)
+    async with _serve(db_uri, tmp_path) as client:
+        session_id = await _new_session(client, "detached-claim")
+        assert await _request_bash(client, session_id, "pnpm vitest") == "deny"
+        (event,) = await _pending(client, session_id)
+        elicitation_id = event["elicitation_id"]
+        proposed = [
+            {"action": "accept", "answer_stamp": 1},
+            {"action": "decline", "answer_stamp": 2},
+        ]
+        outcomes = await asyncio.gather(
+            *(
+                asyncio.to_thread(
+                    store.update_detached_card,
+                    elicitation_id,
+                    expected_state="pending",
+                    unexpired=True,
+                    state="answered",
+                    verdict=verdict,
+                )
+                for verdict in proposed
+            )
+        )
+        assert sum(outcomes) == 1
+        winning_verdict = proposed[outcomes.index(True)]
+        saved = store.get_detached_card(elicitation_id)
+        assert saved is not None and saved.verdict == winning_verdict
+        sibling = replace(
+            saved, elicitation_id="elicit_other_detached", state="pending", verdict=None
+        )
+        store.add_detached_card(sibling)
+        assert not store.update_detached_card(
+            elicitation_id,
+            expected_state="pending",
+            state="answered",
+            verdict={"action": "decline", "answer_stamp": 3},
+            superseded_ids=[sibling.elicitation_id],
+        )
+        assert store.get_detached_card(sibling.elicitation_id) == sibling
+        claims = await asyncio.gather(
+            *(
+                asyncio.to_thread(
+                    store.update_detached_card,
+                    elicitation_id,
+                    expected_state="answered",
+                    expected_verdict=winning_verdict,
+                    state="settled",
+                )
+                for _ in range(2)
+            )
+        )
+        assert sorted(claims) == [False, True]
+
+
+@pytest.mark.parametrize(
+    ("commit_claim", "expected", "guidance_version"),
+    [
+        (True, "dispatch_started", 1),
+        (False, "undelivered", 1),
+        pytest.param(None, "undelivered", 1, id="expired-before-callback-v1"),
+        pytest.param(True, "dispatch_started", 2, id="dispatch-started-v2"),
+        pytest.param(False, "undelivered", 2, id="undelivered-v2"),
+        pytest.param(None, "undelivered", 2, id="expired-before-callback-v2"),
+    ],
+)
+async def test_guidance_claim_write_error_and_blind_inbox_across_restart(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    deliveries: _Deliveries,
+    monkeypatch: pytest.MonkeyPatch,
+    commit_claim: bool | None,
+    expected: str,
+    guidance_version: int,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.runner.routing import RunnerRouter
+    from omnigent.server.approval_card_policy import APPROVAL_CARD_MODE_LABEL_KEY
+    from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
+    from tests.server.helpers import PERMISSION_TIERS_HEADERS
+
+    inbox = SqlAlchemyInboxItemStore(db_uri)
+    store = SqlAlchemyConversationStore(db_uri)
+    app_options = {"inbox_item_store": inbox, "user_inbox": True}
+    original_update = SqlAlchemyConversationStore.update_detached_card
+    send = AsyncMock(return_value="acknowledged")
+    monkeypatch.setattr(orchestration, "_forward_decline_guidance", send)
+    monkeypatch.setattr(
+        RunnerRouter,
+        "runner_has_capability",
+        lambda _router, _runner, capability: capability == decline_guidance.CAP_DECLINE_GUIDANCE,
+    )
+
+    def interrupted_claim(
+        self: SqlAlchemyConversationStore, elicitation_id: str, **fields: Any
+    ) -> bool:
+        state = (fields.get("verdict") or {}).get("decline_guidance", {}).get("state")
+        if commit_claim is None and state == "pending":
+            assert original_update(self, elicitation_id, **fields)
+            assert original_update(self, elicitation_id, expires_at=int(time.time()) - 1)
+            return True
+        if state == "dispatch_started":
+            if commit_claim:
+                assert original_update(self, elicitation_id, **fields)
+            raise RuntimeError("claim confirmation lost")
+        return original_update(self, elicitation_id, **fields)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "update_detached_card", interrupted_claim)
+
+    async with _serve(db_uri, tmp_path, **app_options) as client:
+        agent = await create_test_agent(
+            client,
+            "restart-guidance",
+            executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+        )
+        session_id = await create_session_for_agent(client, agent["id"])
+        assert store.set_runner_id(session_id, "runner_guidance")
+        requested = await client.post(
+            f"/v1/sessions/{session_id}/hooks/codex-elicitation-request",
+            json={
+                "id": 81,
+                "method": "item/commandExecution/requestApproval",
+                "params": {
+                    "threadId": "thread_guide",
+                    "turnId": "turn_guide",
+                    "itemId": "item_guide",
+                    "command": ["pnpm", "vitest"],
+                },
+            },
+        )
+        assert requested.json() == {"decision": "decline"}
+        (card,) = await _pending(client, session_id)
+        elicitation_id = card["elicitation_id"]
+        content = (
+            {
+                "child_feedback": "Check the existing result.",
+                "decline_guidance_version": 1,
+                "request_fingerprint": card["params"]["decline_guidance_fingerprint"],
+            }
+            if guidance_version == 1
+            else {
+                "decline_reason": "Command is wider than needed.",
+                "next_step": "Check the existing result.",
+                "decline_guidance_version": 2,
+                "request_fingerprint": card["params"]["decline_guidance_fingerprint"],
+            }
+        )
+        answer = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            headers=PERMISSION_TIERS_HEADERS,
+            json={
+                "type": "approval",
+                "data": {
+                    "elicitation_id": elicitation_id,
+                    "action": "decline",
+                    "content": content,
+                },
+            },
+        )
+        assert answer.status_code == 202, answer.text
+        await _wait_for(lambda: bool(inbox.list_for_user("local")[0]))
+        recorded = store.get_detached_card(elicitation_id)
+        assert recorded is not None and recorded.verdict is not None
+        assert recorded.verdict["decline_guidance"]["state"] == expected
+        send.assert_not_awaited()
+        status_url = f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/guidance-status"
+        query = {"request_fingerprint": card["params"]["decline_guidance_fingerprint"]}
+        status = await client.get(status_url, params=query)
+        visible_status = "uncertain" if expected == "dispatch_started" else expected
+        assert status.json() == {
+            "status": "unavailable" if commit_claim is None else visible_status
+        }
+        if commit_claim is None:
+            # The callback must finish it in this server process.
+            assert recorded.state == "settled"
+            assert "feedback" not in recorded.verdict["decline_guidance"]
+            assert "decline_reason" not in recorded.verdict["decline_guidance"]
+            assert "next_step" not in recorded.verdict["decline_guidance"]
+            return
+        visible = (await client.get("/v1/inbox/items")).json()["data"][0]
+        assert f"/c/{session_id}" in visible["body_md"]
+        assert not any(
+            f"/c/{session_id}" in item.body_md for item in inbox.list_for_user("local")[0]
+        )
+
+        store.set_labels(session_id, {APPROVAL_CARD_MODE_LABEL_KEY: "blind_all"})
+        hidden = await client.patch(f"/v1/inbox/items/{visible['id']}", json={"status": "read"})
+        assert hidden.status_code == 200
+        assert session_id not in hidden.text and elicitation_id not in hidden.text
+        assert (await client.get(status_url, params=query)).json() == {"status": "unavailable"}
+        if commit_claim:
+            store.update_detached_card(elicitation_id, expires_at=int(time.time()) - 1)
+            unrelated = await _new_session(client, "other-approval")
+            assert await _request_bash(client, unrelated, "pnpm lint") == "deny"
+            assert store.get_detached_card(elicitation_id) is not None
+
+    async with _serve(db_uri, tmp_path, **app_options) as client:
+        hidden = await client.get("/v1/inbox/items")
+        assert hidden.status_code == 200
+        assert (await client.get(status_url, params=query)).json() == {"status": "unavailable"}
+        assert session_id not in hidden.text and elicitation_id not in hidden.text
+        assert "withheld" in hidden.json()["data"][0]["body_md"]
+        agent_view = await client.get(
+            "/v1/inbox/items",
+            headers={ORCHESTRATION_SOURCE_HEADER: session_id},
+        )
+        assert agent_view.json()["data"] == []
+        assert agent_view.json()["unread_count"] == 0
+        send.assert_not_awaited()
 
 
 async def test_parent_handoff_survives_restart_and_cannot_be_taken_back(
@@ -284,7 +511,8 @@ async def test_verdict_in_flight_is_delivered_after_restart(
     runtime_init: None, db_uri: str, tmp_path: Path, deliveries: _Deliveries
 ) -> None:
     """A denial whose delivery had not landed reaches the agent from the next server."""
-    async with _serve(db_uri, tmp_path) as client:
+    preferences = SqlAlchemyUserPreferencesStore(db_uri)
+    async with _serve(db_uri, tmp_path, user_preferences_store=preferences) as client:
         session_id = await _new_session(client, "test-restart-inflight")
         assert await _request_bash(client, session_id, "rm -rf build") == "deny"
         (card,) = await _pending(client, session_id)
@@ -296,7 +524,7 @@ async def test_verdict_in_flight_is_delivered_after_restart(
         assert deliveries.calls == []
 
     deliveries.hold = False
-    async with _serve(db_uri, tmp_path) as client:
+    async with _serve(db_uri, tmp_path, user_preferences_store=preferences) as client:
         await _wait_for(lambda: bool(deliveries.calls))
         aid = card["params"]["approval_ref"]
         assert deliveries.calls == [
@@ -330,10 +558,16 @@ async def test_failed_delivery_window_keeps_verdict_for_runner_recovery(
         runner_router: Any,
         persist_failure: bool = True,
         card_answer_wake: orchestration._CardAnswerWake | None = None,
+        refresh_text: Callable[[], Awaitable[tuple[str | None, bool]]] | None = None,
     ) -> bool:
         attempted.set()
         if not online:
             return False
+        if refresh_text is not None:
+            refreshed, _visible = await refresh_text()
+            if refreshed is None:
+                return False
+            text = refreshed
         delivered.append(text)
         return True
 
@@ -378,19 +612,19 @@ async def test_answered_card_recovers_from_transient_record_read_failure(
     kind: str,
 ) -> None:
     """A failed read after recording the answer must not strand its delivery."""
-    original = SqlAlchemyConversationStore.list_detached_cards
+    original = SqlAlchemyConversationStore.get_detached_card
     failed_reads = 0
 
-    def _fail_first_answered_read(self: SqlAlchemyConversationStore) -> list[Any]:
+    def _fail_first_answered_read(self: SqlAlchemyConversationStore, elicitation_id: str) -> Any:
         nonlocal failed_reads
-        rows = original(self)
-        if failed_reads == 0 and any(row.state == "answered" for row in rows):
+        row = original(self, elicitation_id)
+        if failed_reads == 0 and row is not None and row.state == "answered":
             failed_reads += 1
             raise RuntimeError("temporary database read failure")
-        return rows
+        return row
 
     monkeypatch.setattr(
-        SqlAlchemyConversationStore, "list_detached_cards", _fail_first_answered_read
+        SqlAlchemyConversationStore, "get_detached_card", _fail_first_answered_read
     )
     monkeypatch.setattr(hooks_routes, "_CARD_RETRY_INTERVAL_S", 0.01)
     async with _serve(db_uri, tmp_path) as client:
@@ -662,7 +896,7 @@ async def test_delayed_old_answer_cannot_overwrite_newer_approval(
         # Inline callback store calls make each answer run to its next gate;
         # thread scheduling cannot choose which answer arms first.
         result = write(*args, **kwargs)
-        if source == old_id and write.__name__ == "list_detached_cards" and not old_read.is_set():
+        if source == old_id and write.__name__ == "get_detached_card" and not old_read.is_set():
             old_read.set()
             await release_old.wait()
         return result
@@ -867,7 +1101,9 @@ async def test_answer_order_precedes_ancestor_cleanup(
         await _answer(client, session_id, old_id, "accept")
         await asyncio.wait_for(old_blocked.wait(), 5)
         await _answer(client, session_id, new["elicitation_id"], "accept")
-        await _wait_for(lambda: bool(deliveries.calls))
+        # The old verdict can arrive while its ancestor mirror is blocked.
+        new_aid = new["params"]["approval_ref"]
+        await _wait_for(lambda: any(f"#{new_aid} granted" in text for _, text in deliveries.calls))
         assert await _request_bash(client, session_id, "pnpm build") == "allow"
         release_old.set()
         await asyncio.wait_for(old_finished.wait(), 5)
@@ -910,7 +1146,7 @@ async def test_equal_clocks_preserve_latest_verdict(
         result = await to_thread(write, *args, **kwargs)
         if (
             asyncio.current_task() in answering
-            and write.__name__ == "list_detached_cards"
+            and write.__name__ == "get_detached_card"
             and not old_read.is_set()
         ):
             old_read.set()

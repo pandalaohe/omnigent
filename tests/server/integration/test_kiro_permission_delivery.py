@@ -625,10 +625,13 @@ async def test_kiro_abandoned_wait_cleanup(
         detail_url = f"/v1/sessions/{sid}/elicitations/{eid}"
         detail = (await client.get(detail_url)).json()
         if not survives:
-            assert detail == {
+            expected_detail = {
                 "status": "resolved",
                 "resolution": "confirmed" if ending == "receipt" else "unanswered",
             }
+            if ending != "receipt":
+                expected_detail["reason"] = "unanswered"
+            assert detail == expected_detail
         if ending == "sending":
             payload["native_delivery"] = {
                 "state": "unconfirmed",
@@ -648,10 +651,13 @@ async def test_kiro_abandoned_wait_cleanup(
             )
             if retry is not None:
                 await retry
-            assert (await client.get(detail_url)).json() == {
+            expected_detail = {
                 "status": "resolved",
                 "resolution": "confirmed",
             }
+            if ending == "disconnect":
+                expected_detail["reason"] = "unanswered"
+            assert (await client.get(detail_url)).json() == expected_detail
     finally:
         if retry is not None:
             await client.post(

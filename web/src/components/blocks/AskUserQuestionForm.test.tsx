@@ -1734,7 +1734,8 @@ describe("AskUserQuestionForm — prompt editor", () => {
       askUserQuestionSignature([framework, secret]),
     );
     expect(draft?.currentIndex).toBe(1);
-    expect(draft?.customInputs.secret).toBe("");
+    expect(draft?.customInputs).not.toHaveProperty("secret");
+    expect(JSON.stringify(localStorage)).not.toContain("Use @Fix");
     expect(draft?.sessionMentions).toEqual({});
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(onReject).toHaveBeenCalledOnce();

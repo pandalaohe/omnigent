@@ -7480,6 +7480,12 @@ def test_fork_conversation_drops_instance_scoped_labels(
             "omnigent.codex_native.bypass_sandbox": "1",
             "omnigent.goal_state": "active",
             "omnigent.child_idle_resume": "reserved",
+            "omnigent.checkin_drift": '{"chunks":1}',
+            "omnigent.checkin_drift.0": '{"plan_id":"p1","sent":{}}',
+            "omnigent.timer_waits": '{"chunks":1}',
+            "omnigent.timer_waits.0": '{"t1":{"step":"s1","fire_at":10}}',
+            "omnigent.aq_idem": '{"chunks":1}',
+            "omnigent.aq_idem.0": '{"k1":{"e":"el1","q":"q1","h":"h1","s":null,"ok":1,"at":1}}',
             # The per-session artifact-link secret keys the source's links; the
             # clone must mint its own key rather than inherit them.
             ARTIFACT_LINK_KEY_LABEL: "source-secret",
@@ -7523,6 +7529,53 @@ def test_fork_conversation_drops_instance_scoped_labels(
     )
     assert fork.provider_usage_limits is None, "Fork must not inherit the source's account usage"
     assert fork.session_todos == [], "Fork must not inherit the source's native plan"
+
+
+def test_detached_card_point_and_session_readers(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.stores.conversation_store import DetachedCard
+
+    first = conversation_store.create_conversation(title="card-owner-a")
+    second = conversation_store.create_conversation(title="card-owner-b")
+    card_a = DetachedCard(
+        elicitation_id="elicit_reader_a",
+        session_id=first.id,
+        kind="question",
+        state="pending",
+        mirror=False,
+        params={"mode": "form", "message": "Q?"},
+        payload={"questions": [], "qid": "q1"},
+        grant_key=None,
+        verdict=None,
+        delivery_text=None,
+        created_at=1_760_000_000,
+        expires_at=4_000_000_000,
+    )
+    card_b = DetachedCard(
+        elicitation_id="elicit_reader_b",
+        session_id=second.id,
+        kind="question",
+        state="pending",
+        mirror=False,
+        params={"mode": "form", "message": "Q2?"},
+        payload={"questions": [], "qid": "q2"},
+        grant_key=None,
+        verdict=None,
+        delivery_text=None,
+        created_at=1_760_000_001,
+        expires_at=4_000_000_000,
+    )
+    conversation_store.add_detached_card(card_a)
+    conversation_store.add_detached_card(card_b)
+
+    fetched = conversation_store.get_detached_card("elicit_reader_a")
+    assert fetched is not None and fetched.session_id == first.id
+    assert conversation_store.get_detached_card("elicit_missing") is None
+    assert [
+        c.elicitation_id for c in conversation_store.list_detached_cards_for_session(first.id)
+    ] == ["elicit_reader_a"]
+    assert conversation_store.list_detached_cards_for_session("not-a-uuid") == []
 
 
 def test_fork_extra_labels_rearm_bypass_over_the_always_drop(

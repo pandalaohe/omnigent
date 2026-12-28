@@ -64,8 +64,15 @@ function AnswerPage({
     return item.id && answers && Object.hasOwn(answers, item.id) ? item.id : item.question;
   }
   const key = answerKey(question);
+  // A sibling with its own ID answer still makes a legacy prompt fallback ambiguous.
+  const byPrompt = key !== question.id;
   const ambiguous =
-    open && !fromReceipt && questions.some((other, i) => i !== index && answerKey(other) === key);
+    open &&
+    !fromReceipt &&
+    questions.some(
+      (other, i) =>
+        i !== index && (answerKey(other) === key || (byPrompt && other.question === key)),
+    );
   const value = ambiguous ? undefined : answers?.[fromReceipt ? index : key];
   function move(step: number) {
     setPage(Math.max(0, Math.min(last, index + step)));

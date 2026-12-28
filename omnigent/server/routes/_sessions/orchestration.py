@@ -61,6 +61,7 @@ from omnigent.entities import (
 from omnigent.entities.conversation import (
     FunctionCallData,
     FunctionCallOutputData,
+    PeerInputOrigin,
     TerminalCommandSubmission,
     parse_item_data,
 )
@@ -585,6 +586,8 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SUCCEEDED_BY_LABEL_KEY,
+    ConversationLabelConditionFailed,
     ConversationNotFoundError,
     NameAlreadyExistsError,
     NativeRecoveryItemSkipped,
@@ -664,6 +667,8 @@ def _harness_elicitation_request_fingerprint(params: ElicitationRequestParams) -
                 "approval_policy_degree",
                 "approval_advice_source",
                 "advice_update",
+                "c2_recoverability",
+                "full_command",
             },
         ),
         sort_keys=True,
@@ -688,6 +693,8 @@ class HarnessTimeoutPolicy:
         legacy non-permission prompts).
     :param approval_class: Optional ``"C1".."C5"`` class for hard-lock enforcement.
     :param window_label: Human-readable timeout window label (e.g. ``"1h"``).
+    :param require_human: Replace a retained automatic timeout with denial
+        when a permission check could not verify the current policy.
     """
 
     timeout_s: float
@@ -695,6 +702,7 @@ class HarnessTimeoutPolicy:
     timeout_action: str | None = None
     approval_class: str | None = None
     window_label: str | None = None
+    require_human: bool = False
 
 
 # custom-lint: disable-next=workspace-scoped-cache -- transient per-PolicyResult id handoff
@@ -750,7 +758,14 @@ def _resolve_policy_ask_timeout_and_class(
         user_preferences_store=getattr(app_state, "user_preferences_store", None),
         project_store=getattr(app_state, "project_store", None),
     )
-    decision = resolve_class_decision(policy, approval_class, session_mode=session_mode)
+    decision = resolve_class_decision(
+        policy,
+        approval_class,
+        session_mode=session_mode,
+        params=params.model_dump(mode="json"),
+        tool_name=tool_name,
+        tool_input=tool_input,
+    )
     timeout_s = base_timeout_s if has_explicit_policy_timeout else decision.timeout_s
     return timeout_s, HarnessTimeoutPolicy(
         timeout_s=timeout_s,
@@ -804,15 +819,18 @@ def _harness_timeout_snapshot(
     _prune_harness_elicitation_timeouts()
     existing = _harness_elicitation_timeouts.get(elicitation_id)
     if existing is not None and existing.request_fingerprint == request_fingerprint:
+        if policy.require_human:
+            existing = replace(existing, timeout_action="deny", stop_enabled=False, stop=None)
+            _harness_elicitation_timeouts[elicitation_id] = existing
         return existing
     now = time.time()
     snapshot = _HarnessElicitationTimeoutSnapshot(
         request_fingerprint=request_fingerprint,
         deadline=now + max(0.0, policy.timeout_s),
-        stop_enabled=policy.stop is not None,
-        stop=policy.stop,
+        stop_enabled=not policy.require_human and policy.stop is not None,
+        stop=None if policy.require_human else policy.stop,
         created_at=now,
-        timeout_action=policy.timeout_action or "none",
+        timeout_action="deny" if policy.require_human else (policy.timeout_action or "none"),
         approval_class=policy.approval_class,
         window_label=policy.window_label,
     )
@@ -1166,6 +1184,11 @@ class _CardAnswerWake:
 class _CardDeliveryOptions(TypedDict, total=False):
     image_ids: list[str]
     card_answer_wake: _CardAnswerWake
+    pending_notice_id: str
+
+
+class _CardDeliveryRetryOptions(_CardDeliveryOptions, total=False):
+    refresh_text: Callable[[], Awaitable[tuple[str | None, bool]]]
 
 
 async def _delivery_retry_sleep(seconds: float) -> None:
@@ -1187,6 +1210,8 @@ async def _deliver_with_retry(
     persist_failure: bool = True,
     image_ids: list[str] | None = None,
     card_answer_wake: _CardAnswerWake | None = None,
+    pending_notice_id: str | None = None,
+    refresh_text: Callable[[], Awaitable[tuple[str | None, bool]]] | None = None,
 ) -> bool | None:
     """
     Post one system message, retrying until it lands or the window elapses.
@@ -1206,16 +1231,22 @@ async def _deliver_with_retry(
     :param persist_failure: Whether an exhausted window records a visible
         undelivered-answer notice. Detached cards keep retrying themselves.
     :param card_answer_wake: Shared wake state across retries of one saved answer.
+    :param refresh_text: Returns the current message (if deliverable) and receipt visibility.
     :returns: ``True`` for confirmed delivery, ``False`` for failure, or ``None``
         for an uncertain handoff that must not be replayed.
     """
     options: _CardDeliveryOptions = {}
+    if pending_notice_id is not None:
+        options["pending_notice_id"] = pending_notice_id
     if image_ids:
         options["image_ids"] = image_ids
     if card_answer_wake is not None:
         options["card_answer_wake"] = card_answer_wake
 
+    receipt_visible = True
+
     async def post(target_id: str) -> bool:
+        nonlocal text, receipt_visible
         target_options = options.copy()
         if target_id != session_id and image_ids:
             from omnigent.runtime import get_file_store
@@ -1230,6 +1261,11 @@ async def _deliver_with_retry(
                     for file_id in image_ids
                 ]
             )
+        if refresh_text is not None:
+            refreshed, receipt_visible = await refresh_text()
+            if refreshed is None:
+                return False
+            text = refreshed
         return await _post_system_message(
             target_id,
             text,
@@ -1253,9 +1289,14 @@ async def _deliver_with_retry(
                 )
                 delivered = target is not None and await post(target)
         except _NativeDeliveryUncertain:
-            await _persist_answer_delivery_notice(
-                session_id, text, conversation_store, status="delivery_uncertain"
-            )
+            if refresh_text is not None:
+                refreshed, receipt_visible = await refresh_text()
+                if refreshed is not None:
+                    text = refreshed
+            if receipt_visible:
+                await _persist_answer_delivery_notice(
+                    session_id, text, conversation_store, status="delivery_uncertain"
+                )
             return None
         except Exception:  # noqa: BLE001
             # Broad: a delivery failure must never crash the background
@@ -1284,7 +1325,7 @@ async def _deliver_with_retry(
         session_id,
         extra={"session_id": session_id},
     )
-    if persist_failure:
+    if persist_failure and receipt_visible:
         await _persist_answer_delivery_notice(
             session_id, text, conversation_store, status="undelivered"
         )
@@ -1306,6 +1347,8 @@ async def _publish_and_wait_for_harness_elicitation(
     created_at: float | None = None,
     user_preferences_store: Any | None = None,
     advice_owner_id: str | None = None,
+    wait_outcome: dict[str, str] | None = None,
+    request_fingerprint: str | None = None,
 ) -> ElicitationResult | None:
     """
     Publish one harness-originated elicitation and wait for web verdict.
@@ -1361,8 +1404,12 @@ async def _publish_and_wait_for_harness_elicitation(
         same-named prompts are parked at once.
     :param timeout_policy: Optional configured-timeout behaviour; see
         :class:`HarnessTimeoutPolicy`. ``None`` = historical behaviour.
+    :param request_fingerprint: Identity computed from the original request when
+        the caller enriches the card with a policy-dependent projection.
     :param published: Set once the request is published (ancestor mirrors
         included) or the wait ends without publishing.
+    :param wait_outcome: Optional output for the reason a wait returned
+        without a verdict.
     :returns: Web verdict, or the stop verdict on a timed-out wait that
         stopped the turn; ``None`` on terminal-side resolution, native
         timeout, or disconnect.
@@ -1439,7 +1486,7 @@ async def _publish_and_wait_for_harness_elicitation(
     # ``serverRequest/resolved`` notification. Raced below so the wait
     # ends promptly without relying on the web verdict or on disconnect
     # detection (unreliable behind the Databricks Apps proxy).
-    request_fingerprint = _harness_elicitation_request_fingerprint(params)
+    request_fingerprint = request_fingerprint or _harness_elicitation_request_fingerprint(params)
     timeout_snapshot: _HarnessElicitationTimeoutSnapshot | None = None
     wait_timeout_s = timeout_s
     parked = _ParkedHarnessElicitation(
@@ -1481,14 +1528,29 @@ async def _publish_and_wait_for_harness_elicitation(
         )
         if tombstone is not None:
             # Verdict from the un-parked gap; None = terminal answered (fail-ask).
+            verdict = tombstone.result
             if (
-                getattr(params, "native_delivery", None) is not None
-                and tombstone.result is not None
+                timeout_policy is not None
+                and timeout_policy.require_human
+                and tombstone.timed_out
+                and verdict is not None
+                and verdict.action == "accept"
             ):
+                verdict = ElicitationResult(
+                    action="decline",
+                    content={"reason": "Approval expired without a human answer and was denied."},
+                    _meta={"omnigent_timeout": True, "omnigent_timeout_action": "deny"},
+                )
+                _harness_pre_resolved_elicitations[elicitation_id] = replace(
+                    tombstone, result=verdict
+                )
+            if verdict is None and wait_outcome is not None:
+                wait_outcome["kind"] = "timeout" if tombstone.timed_out else "terminal_resolved"
+            if getattr(params, "native_delivery", None) is not None and verdict is not None:
                 published_request = True
                 settled = True
-                settled_action = tombstone.result.action
-            return approved_verdict(tombstone.result)
+                settled_action = verdict.action
+            return approved_verdict(verdict)
         if timeout_policy is not None:
             # First park for this (id, fingerprint): take the snapshot the
             # whole wait — including a later retry — is governed by.
@@ -1517,7 +1579,12 @@ async def _publish_and_wait_for_harness_elicitation(
                         project_store=getattr(app_state, "project_store", None),
                     )
                     cls_decision = resolve_class_decision(
-                        policy, raw_cls, session_mode=session_mode
+                        policy,
+                        raw_cls,
+                        session_mode=session_mode,
+                        params=params.model_dump(mode="json"),
+                        tool_name=tool_name,
+                        tool_input=tool_input if isinstance(tool_input, Mapping) else None,
                     )
                     plan = prepare_card_advice_for_decision(
                         params,
@@ -1686,14 +1753,15 @@ async def _publish_and_wait_for_harness_elicitation(
                             race_task.get_coro(),
                             elicitation_id,
                         )
-        from omnigent.server.approval_card_policy import HARD_LOCKED_NO_TIMEOUT_APPROVE
+        from omnigent.server.approval_card_policy import effective_timeout_action_for_card
 
-        effective_timeout_action = timeout_policy_action
-        if (
-            effective_timeout_action == "approve"
-            and timeout_approval_class in HARD_LOCKED_NO_TIMEOUT_APPROVE
-        ):
-            effective_timeout_action = "deny"
+        effective_timeout_action = effective_timeout_action_for_card(
+            timeout_policy_action,
+            timeout_approval_class,
+            params.model_dump(mode="json"),
+            tool_name=tool_name,
+            tool_input=tool_input if isinstance(tool_input, Mapping) else None,
+        )
 
         if effective_timeout_action == "approve":
             approve_verdict = ElicitationResult(
@@ -1779,7 +1847,13 @@ async def _publish_and_wait_for_harness_elicitation(
         # resolution, disconnect, or timeout returns None (fail-ask).
         # Checking ``future in done`` (not ``future.done()``) avoids
         # honoring a verdict that lands in the same tick as a disconnect.
-        if future in done and future.exception() is None:
+        disconnected = (
+            disconnect_task is not None
+            and disconnect_task in done
+            and not disconnect_task.cancelled()
+            and disconnect_task.exception() is None
+        )
+        if future in done and not future.cancelled() and future.exception() is None:
             settled = True
             verdict = future.result()
             settled_action = getattr(verdict, "action", None)
@@ -1788,6 +1862,15 @@ async def _publish_and_wait_for_harness_elicitation(
         settled = parked.resolved_elsewhere.is_set()
         if settled:
             _drop_harness_elicitation_timeout(elicitation_id)
+        if wait_outcome is not None:
+            if parked.resolved_elsewhere.is_set():
+                wait_outcome["kind"] = "terminal_resolved"
+            elif disconnected:
+                wait_outcome["kind"] = "disconnected"
+            elif not done:
+                wait_outcome["kind"] = "timeout"
+            else:
+                wait_outcome["kind"] = "error"
         return None
     finally:
         if publication_locked:
@@ -2015,17 +2098,10 @@ def _cancel_relay_elicitation_expiry_timer(session_id: str, elicitation_id: str)
 
 
 def _acp_timeout_approve_content(params: Mapping[str, Any]) -> dict[str, Any] | None:
-    if params.get("phase") != "acp_permission":
-        return None
-    acp_choice = params.get("acp_allow_once")
-    if not isinstance(acp_choice, str) or not acp_choice:
-        schema = params.get("requestedSchema")
-        props = schema.get("properties") if isinstance(schema, dict) else None
-        ans = props.get("answer") if isinstance(props, dict) else None
-        choices = ans.get("enum") if isinstance(ans, dict) else None
-        if isinstance(choices, list) and choices and isinstance(choices[0], str):
-            acp_choice = choices[0]
-    return {"answer": acp_choice} if isinstance(acp_choice, str) and acp_choice else None
+    from omnigent.server.child_approvals import acp_once_choice
+
+    choice = acp_once_choice(params)
+    return {"answer": choice} if choice is not None and params.get("requestedSchema") else None
 
 
 def _schedule_relay_elicitation_expiry_timer(
@@ -2039,7 +2115,7 @@ def _schedule_relay_elicitation_expiry_timer(
     """Arm one idempotent server-side expiry timer for a relayed/MCP permission card."""
     from omnigent.server.approval_card_policy import (
         APPROVAL_MAX_WAIT_SECONDS,
-        HARD_LOCKED_NO_TIMEOUT_APPROVE,
+        effective_timeout_action_for_card,
         format_expiry_window,
     )
 
@@ -2055,12 +2131,10 @@ def _schedule_relay_elicitation_expiry_timer(
         else max(0.01, min(float(APPROVAL_MAX_WAIT_SECONDS), base_timeout))
     )
     window_label = format_expiry_window(base_timeout)
-    effective_action = decision.timeout_action
-    if (
-        effective_action == "approve"
-        and getattr(decision, "approval_class", None) in HARD_LOCKED_NO_TIMEOUT_APPROVE
-    ):
-        effective_action = "deny"
+    effective_action = effective_timeout_action_for_card(
+        decision.timeout_action,
+        getattr(decision, "approval_class", None),
+    )
 
     async def _on_expire() -> None:
         try:
@@ -2070,7 +2144,19 @@ def _schedule_relay_elicitation_expiry_timer(
                 return
             live_params = live[1].get("params")
             params_map = live_params if isinstance(live_params, Mapping) else {}
-            if effective_action == "approve":
+            resolved_action = effective_timeout_action_for_card(
+                effective_action,
+                getattr(decision, "approval_class", None),
+                params_map,
+            )
+            from omnigent.server.child_approvals import acp_once_choice, is_acp_card
+
+            acp_ambiguous_approve = (
+                resolved_action == "approve"
+                and is_acp_card(params_map)
+                and acp_once_choice(params_map) is None
+            )
+            if resolved_action == "approve" and not acp_ambiguous_approve:
                 resolve_data: dict[str, Any] = {
                     "elicitation_id": elicitation_id,
                     "action": "accept",
@@ -2082,11 +2168,16 @@ def _schedule_relay_elicitation_expiry_timer(
                 notice_outcome: Literal["approved", "denied"] = "approved"
             else:
                 deny_reason = (
-                    "Approval reached the 24h maximum wait without an answer and was denied."
-                    if effective_action == "keep_waiting"
+                    "Approval expired without an unambiguous single-use ACP option "
+                    "and was automatically denied."
+                    if acp_ambiguous_approve
                     else (
-                        f"Approval expired without an answer after {window_label} "
-                        "and was automatically denied."
+                        "Approval reached the 24h maximum wait without an answer and was denied."
+                        if resolved_action == "keep_waiting"
+                        else (
+                            f"Approval expired without an answer after {window_label} "
+                            "and was automatically denied."
+                        )
                     )
                 )
                 resolve_data = {
@@ -2095,7 +2186,7 @@ def _schedule_relay_elicitation_expiry_timer(
                     "content": {"reason": deny_reason},
                     "_meta": {
                         "omnigent_timeout": True,
-                        "omnigent_timeout_action": effective_action,
+                        "omnigent_timeout_action": resolved_action,
                     },
                 }
                 notice_outcome = "denied"
@@ -4302,7 +4393,7 @@ def _build_session_response(
         pending_elicitations=(
             pending_elicitation_events
             if pending_elicitation_events is not None
-            else pending_elicitations.snapshot_for(conv.id)
+            else pending_elicitations.original_requests(conv.id)
         ),
         # Replay un-consumed web messages on native-terminal sessions
         # so a client that posted then navigated away / rebound re-
@@ -5661,6 +5752,24 @@ def _validate_question_card_attachments(
                 )
 
 
+def _answer_history_id(session_id: str, elicitation_id: str, params: dict[str, Any]) -> str:
+    """Use the same persisted decision when carrying a question on another replica."""
+    # Reconnecting runners can change the options while reusing the same
+    # workflow request ID. Those changes must not buy a second verdict.
+    fingerprint = (
+        "workflow"
+        if params.get("phase") == "workflow_request_input" and params.get("journal_entry_id")
+        else hashlib.sha256(
+            json.dumps(
+                {key: value for key, value in params.items() if key != "triage"}, sort_keys=True
+            ).encode()
+        ).hexdigest()
+    )
+    return hashlib.sha256(
+        f"elicitation_answer:{session_id}:{elicitation_id}:{fingerprint}".encode()
+    ).hexdigest()[:32]
+
+
 async def _persist_elicitation_answer(
     session_id: str,
     elicitation_id: str,
@@ -5678,7 +5787,7 @@ async def _persist_elicitation_answer(
     from omnigent.runtime.pending_elicitations import redact_for_c4_text
     from omnigent.server.approval_advice import _is_c4_event_params
 
-    is_blind = params.get("approval_blind") is True
+    is_blind = pending_elicitations.is_blind_params(params)
     is_c4 = not is_blind and _is_c4_event_params(params)
     answers: list[dict[str, str]] = []
     used: set[str] = set()
@@ -5749,14 +5858,7 @@ async def _persist_elicitation_answer(
     if actor is not None:
         payload["answered_by"] = actor
     text = "[System: Question answered]\n" + json.dumps(payload, ensure_ascii=False)
-    fingerprint = hashlib.sha256(
-        json.dumps(
-            {key: value for key, value in params.items() if key != "triage"}, sort_keys=True
-        ).encode()
-    ).hexdigest()
-    stable_id = hashlib.sha256(
-        f"elicitation_answer:{session_id}:{elicitation_id}:{fingerprint}".encode()
-    ).hexdigest()[:32]
+    stable_id = _answer_history_id(session_id, elicitation_id, params)
     attachment_ids = _question_card_image_ids(result)
     attachment_blocks = (
         await asyncio.to_thread(
@@ -5789,7 +5891,24 @@ async def _persist_elicitation_answer(
             "journal_entry_id": params["journal_entry_id"],
             "elicitation_id": elicitation_id,
         }
-    persisted = await asyncio.to_thread(conversation_store.append, session_id, [item])
+    if "journal_entry_id" in payload or params.get("async_kind") == "question":
+        # Succession holds the same conversation row lock while it assigns
+        # the successor. Either its first read sees our answer or we refuse it.
+        try:
+            persisted = await asyncio.to_thread(
+                conversation_store.append,
+                session_id,
+                [item],
+                while_label=(SUCCEEDED_BY_LABEL_KEY, None),
+            )
+        except ConversationLabelConditionFailed as exc:
+            raise OmnigentError(
+                "This form expired when the session moved.", code=ErrorCode.CONFLICT
+            ) from exc
+        if not persisted or persisted[0].deduplicated:
+            raise OmnigentError("This form was already answered.", code=ErrorCode.CONFLICT)
+    else:
+        persisted = await asyncio.to_thread(conversation_store.append, session_id, [item])
     if persisted and not persisted[0].deduplicated:
         _publish_external_conversation_item(session_id, persisted[0])
 
@@ -5917,6 +6036,9 @@ async def _resolve_elicitation_with_outcome(
     runner_router: RunnerRouter | None,
     conversation_store: ConversationStore | None = None,
     file_store: FileStore | None = None,
+    *,
+    human_user_id: str | None = None,
+    question_ack: dict[str, str] | None = None,
 ) -> Literal["won", "already_resolved"]:
     """Serialize a card's durable receipt and verdict; unused locks are collected."""
     app_state = _elicitation_resolve_app_state_var.get()
@@ -5925,7 +6047,42 @@ async def _resolve_elicitation_with_outcome(
     key = (session_id, elicitation_id)
     lock = _elicitation_resolution_locks.setdefault(key, asyncio.Lock())
     wait_discussion_ask = False
+    commit = None
     async with lock:
+        entry = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+        resolution = pending_elicitations.resolution_for(session_id, elicitation_id)
+        carried = resolution is not None and resolution.get("reason") == "carried"
+        if (
+            (entry is None or entry[1].get("params", {}).get("async_kind") == "question")
+            and resolution is None
+            and conversation_store is not None
+            and elicitation_id
+        ):
+            from omnigent.server.session_succession import question_was_carried
+
+            def was_carried() -> bool:
+                source = conversation_store.get_conversation(session_id)
+                return source is not None and question_was_carried(
+                    conversation_store, source, elicitation_id
+                )
+
+            carried = await asyncio.to_thread(was_carried)
+        if carried:
+            raise OmnigentError("This question moved to the successor.", code=ErrorCode.CONFLICT)
+        params = entry[1].get("params") if entry is not None else None
+        if question_ack is not None and (
+            not isinstance(params, dict)
+            or (
+                params.get("async_kind") != "question"
+                and not isinstance(params.get("ask_user_question"), dict)
+            )
+            or params.get("target_session_id") not in (None, session_id)
+        ):
+            raise OmnigentError("Question card is no longer pending.", code=ErrorCode.CONFLICT)
+        if question_ack is not None:
+            from omnigent.server.routes.sessions.routes_hooks import question_verdict_commit
+
+            commit = question_verdict_commit(session_id, elicitation_id)
         had_pending_ask = _is_pending_discussion_ask_card(session_id, elicitation_id)
         outcome = await _resolve_elicitation_locked(
             session_id,
@@ -5933,10 +6090,30 @@ async def _resolve_elicitation_with_outcome(
             runner_router,
             conversation_store,
             file_store,
+            human_user_id=human_user_id,
             app_state=app_state,
             actor_user_id=actor_user_id,
         )
+        if question_ack is not None:
+            if outcome != "won":
+                raise OmnigentError("Question card is no longer pending.", code=ErrorCode.CONFLICT)
         wait_discussion_ask = outcome == "won" and had_pending_ask
+    if question_ack is not None:
+        # The park's callback takes the verdict lock before saving the
+        # detached record. Wait outside the lock so an ACK never races it.
+        if commit is not None:
+            try:
+                saved = await asyncio.wait_for(asyncio.shield(commit.saved), timeout=10)
+            except TimeoutError:
+                saved = False
+            if not saved:
+                raise OmnigentError(
+                    "The question answer could not be confirmed as saved.",
+                    code=ErrorCode.INTERNAL_ERROR,
+                )
+        question_ack["interaction_id"] = (
+            commit.interaction_id if commit is not None else elicitation_id
+        )
     if wait_discussion_ask:
         from omnigent.server.discussions.asks import wait_for_discussion_ask_card_settled
 
@@ -5950,11 +6127,76 @@ async def _resolve_elicitation(
     runner_router: RunnerRouter | None,
     conversation_store: ConversationStore | None = None,
     file_store: FileStore | None = None,
+    *,
+    human_user_id: str | None = None,
+    question_ack: dict[str, str] | None = None,
 ) -> None:
     """Serialize a card's durable receipt and verdict; unused locks are collected."""
     await _resolve_elicitation_with_outcome(
-        session_id, data, runner_router, conversation_store, file_store
+        session_id,
+        data,
+        runner_router,
+        conversation_store,
+        file_store,
+        human_user_id=human_user_id,
+        question_ack=question_ack,
     )
+
+
+def _runner_approval_binding(
+    store: ConversationStore | None, session_id: str
+) -> tuple[Any, ...] | None:
+    from omnigent.server.decline_guidance import _active
+
+    row = store.get_conversation(session_id) if store is not None else None
+    if row is None or not row.runner_id or not _active(row):
+        return None
+    return (
+        row.id,
+        row.runner_id,
+        row.host_id,
+        row.cancel_generation,
+        row.parent_conversation_id,
+        row.root_conversation_id,
+        row.workspace,
+        row.worktree,
+        row.agent_id,
+    )
+
+
+async def _deliver_runner_winner(
+    eid: str,
+    record: _PreResolvedHarnessElicitation,
+    store: ConversationStore | None,
+    router: RunnerRouter | None,
+) -> None:
+    """The resolution lock serializes this send with subsequent human retries."""
+    if record.result is None or record.runner_acknowledged or record.runner_binding is None:
+        return
+
+    def still_current() -> bool:
+        return (
+            _harness_pre_resolved_elicitations.get(eid) is record
+            and _runner_approval_binding(store, record.session_id) == record.runner_binding
+            and pending_elicitations.lookup(eid, conversation_id=record.session_id) is None
+            and eid not in _harness_elicitation_registry
+            and eid not in _pending_policy_ask_writes
+            and eid not in _mcp_policy_refusals
+        )
+
+    payload = {"elicitation_id": eid, **record.result.model_dump(exclude_none=True)}
+    acknowledged = await _forward_approval_to_runner(
+        record.session_id,
+        payload,
+        router,
+        still_current=still_current,
+        delivery_id=uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"{record.session_id}:{eid}:{record.created_at}:{record.request_fingerprint}",
+        ).hex,
+    )
+    if acknowledged is True and _harness_pre_resolved_elicitations.get(eid) is record:
+        _harness_pre_resolved_elicitations[eid] = replace(record, runner_acknowledged=True)
 
 
 async def _resolve_elicitation_locked(
@@ -5965,7 +6207,9 @@ async def _resolve_elicitation_locked(
     file_store: FileStore | None = None,
     *,
     answered_by: dict[str, str] | None = None,
+    c2_execution_binding: dict[str, Any] | None = None,
     skip_runner_forward: bool = False,
+    human_user_id: str | None = None,
     app_state: State | None = None,
     actor_user_id: str | None = None,
 ) -> Literal["won", "already_resolved"]:
@@ -6028,17 +6272,13 @@ async def _resolve_elicitation_locked(
     # client — the runner forward still fires so the runner can reject.
     # Attribution can only be supplied by the server's authenticated parent
     # answer path, never by a user's resolve payload or a runner's metadata.
-    meta = dict(data["_meta"]) if isinstance(data.get("_meta"), dict) else {}
-    meta.pop("omnigent_answered_by", None)
-    meta.pop("omnigent_discussion_actor", None)
-    if answered_by is not None:
-        meta["omnigent_answered_by"] = answered_by
-    if actor_user_id is not None:
-        meta["omnigent_discussion_actor"] = actor_user_id
-    if meta:
-        data["_meta"] = meta
-    else:
-        data.pop("_meta", None)
+    from omnigent.server.child_approvals import _mark_narrowed_blind, was_narrowed_blind
+    from omnigent.server.decline_guidance import (
+        CAP_DECLINE_GUIDANCE,
+        commit_decision,
+        parse_guidance,
+    )
+
     elicitation_id = data.get("elicitation_id", "")
     # A timed-out id belongs to a wait the server already ended. Refuse
     # the answer before the live-future and unknown-id branches can
@@ -6066,6 +6306,128 @@ async def _resolve_elicitation_locked(
         ),
         None,
     )
+    current_params = pending_entry.get("params") if pending_entry is not None else None
+    # Replays must not repeat persistence, resolved broadcasts or native/policy delivery.
+    if timed_out_record is not None and timed_out_record.runner_binding is not None:
+        same_request = pending_entry is None
+        if pending_entry is not None and timed_out_record.session_id == session_id:
+            try:
+                same_request = timed_out_record.request_fingerprint == (
+                    _harness_elicitation_request_fingerprint(
+                        ElicitationRequestParams.model_validate(current_params)
+                    )
+                )
+            except ValidationError:
+                same_request = False
+        if same_request:
+            if (
+                timed_out_record.session_id == session_id
+                and answered_by is None
+                and not skip_runner_forward
+                and not (
+                    isinstance(data.get("_meta"), dict) and data["_meta"].get("omnigent_timeout")
+                )
+                and await asyncio.to_thread(
+                    _runner_approval_binding, conversation_store, session_id
+                )
+                == timed_out_record.runner_binding
+            ):
+                if pending_entry is not None:
+                    pending_elicitations.discard_stale(session_id, pending_entry)
+                await _deliver_runner_winner(
+                    elicitation_id, timed_out_record, conversation_store, runner_router
+                )
+            return "already_resolved"
+    runner_record = None
+    runner_binding = (
+        await asyncio.to_thread(_runner_approval_binding, conversation_store, session_id)
+        if isinstance(current_params, dict)
+        and current_params.get("target_session_id") in (None, session_id)
+        and not skip_runner_forward
+        and elicitation_id not in _harness_elicitation_registry
+        and elicitation_id not in _pending_policy_ask_writes
+        and elicitation_id not in _mcp_policy_refusals
+        else None
+    )
+    guidance = await parse_guidance(
+        data,
+        session_id=session_id,
+        params=current_params if isinstance(current_params, dict) else None,
+        store=conversation_store,
+    )
+    meta = dict(data["_meta"]) if isinstance(data.get("_meta"), dict) else {}
+    meta.pop("omnigent_answered_by", None)
+    meta.pop("omnigent_discussion_actor", None)
+    meta.pop("omnigent_c2_execution_binding", None)
+    if (
+        data.get("action") == "decline"
+        and meta.get("omnigent_timeout") is not True
+        and isinstance(elicitation_id, str)
+        and isinstance(current_params, dict)
+        and (
+            pending_elicitations.is_blind_params(current_params)
+            or was_narrowed_blind(session_id, elicitation_id)
+        )
+    ):
+        _mark_narrowed_blind(session_id, elicitation_id)
+        if isinstance(data.get("content"), dict):
+            data["content"] = {
+                key: value
+                for key, value in data["content"].items()
+                if key not in {"reason", "feedback"}
+            }
+        answered_by = None
+    if answered_by is not None:
+        meta["omnigent_answered_by"] = answered_by
+    if actor_user_id is not None:
+        meta["omnigent_discussion_actor"] = actor_user_id
+    if c2_execution_binding is not None:
+        meta["omnigent_c2_execution_binding"] = c2_execution_binding
+    if meta:
+        data["_meta"] = meta
+    else:
+        data.pop("_meta", None)
+    supports_durable_guidance = (
+        isinstance(current_params, dict) and current_params.get(CAP_DECLINE_GUIDANCE) is True
+    )
+    if isinstance(elicitation_id, str) and elicitation_id.startswith("elicit_journal_"):
+        # A replay after restart cannot create a receipt without its wait ID.
+        workflow = pending_entry.get("params") if pending_entry else None
+        if (
+            not isinstance(workflow, dict)
+            or workflow.get("phase") != "workflow_request_input"
+            or not workflow.get("journal_entry_id")
+            or workflow.get("target_session_id") not in (None, session_id)
+            or _harness_elicitation_owners.get(elicitation_id, session_id) != session_id
+            or conversation_store is None
+        ):
+            raise OmnigentError(
+                "This workflow form is no longer pending.", code=ErrorCode.CONFLICT
+            )
+        try:
+            verdict = ElicitationResult.model_validate(
+                {k: v for k, v in data.items() if k != "elicitation_id"}
+            )
+        except ValidationError as exc:
+            raise OmnigentError(
+                "Invalid workflow response.", code=ErrorCode.INVALID_INPUT
+            ) from exc
+        if not verdict.content and not _question_card_image_ids(verdict):
+            # Decide dismissals under the same conversation lock as answers
+            # and succession, without writing a user message or a receipt.
+            try:
+                await asyncio.to_thread(
+                    conversation_store.append,
+                    session_id,
+                    [],
+                    while_label=(SUCCEEDED_BY_LABEL_KEY, None),
+                )
+            except ConversationLabelConditionFailed as exc:
+                raise OmnigentError(
+                    "This workflow form has expired.", code=ErrorCode.CONFLICT
+                ) from exc
+            if verdict.action == "accept":
+                raise OmnigentError("A workflow answer is required.", code=ErrorCode.INVALID_INPUT)
     if answered_by is not None and pending_entry is None:
         return "already_resolved"
     incoming_meta = data.get("_meta")
@@ -6075,12 +6437,6 @@ async def _resolve_elicitation_locked(
         and pending_entry is None
     ):
         return "already_resolved"
-    if isinstance(elicitation_id, str) and elicitation_id:
-        from omnigent.server.approval_advice import cancel_advice_task
-
-        _cancel_relay_elicitation_expiry_timer(session_id, elicitation_id)
-        cancel_advice_task(session_id, elicitation_id)
-
     from omnigent.server.discussions.asks import (
         DISCUSSION_ASK_PHASE,
         is_known_discussion_ask_id,
@@ -6088,6 +6444,13 @@ async def _resolve_elicitation_locked(
     )
 
     pending_params = pending_entry.get("params") if pending_entry is not None else None
+    if isinstance(pending_params, dict) and pending_params.get("async_kind") == "question":
+        from omnigent.server.routes.sessions.routes_hooks import question_verdict_commit
+
+        commit = question_verdict_commit(session_id, elicitation_id)
+        if commit is not None and commit.interaction_id != elicitation_id:
+            # A carried detached card delivers its verdict as normal session input.
+            skip_runner_forward = True
     is_discussion_ask = (
         isinstance(pending_params, dict) and pending_params.get("phase") == DISCUSSION_ASK_PHASE
     ) or (isinstance(elicitation_id, str) and is_known_discussion_ask_id(elicitation_id))
@@ -6110,6 +6473,12 @@ async def _resolve_elicitation_locked(
             }
         )
         reuse_verdict = True
+    if pending_entry is None and isinstance(elicitation_id, str):
+        resolution = pending_elicitations.resolution_for(session_id, elicitation_id)
+        if resolution is not None and resolution.get("action"):
+            # Only the bound runner winner above owns retries. A server waiter
+            # or a detached card must never acquire a second delivery path.
+            return "already_resolved"
     if (
         not reuse_verdict
         and isinstance(data.get("_meta"), dict)
@@ -6140,7 +6509,7 @@ async def _resolve_elicitation_locked(
         content = raw_content if isinstance(raw_content, dict) else {}
         request_params = pending_entry.get("params") if pending_entry is not None else None
         if not isinstance(request_params, dict):
-            if "request_fingerprint" in content:
+            if "request_fingerprint" in content and guidance is None:
                 raise OmnigentError(
                     "This command approval is no longer pending.", code=ErrorCode.INVALID_INPUT
                 )
@@ -6171,7 +6540,7 @@ async def _resolve_elicitation_locked(
             ):
                 raise OmnigentError(
                     "This command approval changed. Refresh it before answering.",
-                    code=ErrorCode.INVALID_INPUT,
+                    code=ErrorCode.CONFLICT if guidance is not None else ErrorCode.INVALID_INPUT,
                 )
     if (
         not reuse_verdict
@@ -6196,8 +6565,48 @@ async def _resolve_elicitation_locked(
             content=data.get("content"),
             app_state=resolved_app_state,
         )
-    if isinstance(elicitation_id, str) and await _resolve_native_delivery(
-        session_id, elicitation_id, data, conversation_store
+    durable_detached = False
+    detached_future = (
+        _harness_elicitation_registry.get(elicitation_id)
+        if isinstance(elicitation_id, str)
+        else None
+    )
+    has_server_waiter = (
+        detached_future is not None
+        and not detached_future.done()
+        and _harness_elicitation_owners.get(elicitation_id) == session_id
+    )
+    if guidance is not None or (supports_durable_guidance and has_server_waiter):
+        if (
+            not isinstance(elicitation_id, str)
+            or not elicitation_id
+            or (pending_entry is not None and not has_server_waiter)
+        ):
+            raise OmnigentError("The approval is no longer current.", code=ErrorCode.CONFLICT)
+        committed = await commit_decision(
+            session_id,
+            elicitation_id,
+            data,
+            current_params if isinstance(current_params, dict) else None,
+            guidance,
+            conversation_store,
+            answered_by,
+            human_user_id,
+        )
+        if committed == "already_resolved":
+            return committed
+        durable_detached = committed == "won"
+    if isinstance(elicitation_id, str) and elicitation_id:
+        from omnigent.server.approval_advice import cancel_advice_task
+        from omnigent.server.c2_recoverability import forget_binding as forget_c2_binding
+
+        _cancel_relay_elicitation_expiry_timer(session_id, elicitation_id)
+        cancel_advice_task(session_id, elicitation_id)
+        forget_c2_binding(session_id, elicitation_id)
+    if (
+        not durable_detached
+        and isinstance(elicitation_id, str)
+        and await _resolve_native_delivery(session_id, elicitation_id, data, conversation_store)
     ):
         from omnigent.server.permission_reviewer import get_default_breaker
 
@@ -6232,7 +6641,13 @@ async def _resolve_elicitation_locked(
             _pending_policy_ask_writes.pop(elicitation_id)
         if approval.legacy_pi_wait is not None:
             approval.legacy_pi_wait[1].set()
-    if conversation_store is not None and pending_entry is not None:
+    if guidance is not None and durable_detached:
+        # The detached record owns the guidance. Consumers of the plain
+        # verdict never receive guidance, private reasons, or new form keys.
+        data.pop("content", None)
+        data.pop("_meta", None)
+        answered_by = None
+    if not durable_detached and conversation_store is not None and pending_entry is not None:
         params = pending_entry.get("params")
         try:
             answer_result = ElicitationResult.model_validate(
@@ -6246,7 +6661,12 @@ async def _resolve_elicitation_locked(
             and params.get("target_session_id") in (None, session_id)
             and _harness_elicitation_owners.get(elicitation_id, session_id) == session_id
         ):
-            _observe_detached_result(elicitation_id, answer_result)
+            fenced_form = (
+                params.get("phase") == "workflow_request_input"
+                or params.get("async_kind") == "question"
+            )
+            if not fenced_form:
+                _observe_detached_result(elicitation_id, answer_result)
             await _persist_elicitation_answer(
                 session_id,
                 elicitation_id,
@@ -6255,6 +6675,8 @@ async def _resolve_elicitation_locked(
                 conversation_store,
                 file_store=file_store,
             )
+            if fenced_form:
+                _observe_detached_result(elicitation_id, answer_result)
     harness_future = _harness_elicitation_registry.get(elicitation_id)
     if harness_future is not None and not harness_future.done():
         # Only the session that owns this elicitation
@@ -6333,7 +6755,12 @@ async def _resolve_elicitation_locked(
                 created_at=time.time(),
                 result=pre_resolved,
                 request_fingerprint=gap_fingerprint,
+                runner_binding=runner_binding
+                if not durable_detached and pending_policy is None
+                else None,
             )
+            if runner_binding is not None:
+                runner_record = _harness_pre_resolved_elicitations[elicitation_id]
             _prune_pre_resolved_harness_elicitations()
     # Wake a currently-parked long-poll via resolved_elsewhere, not only its
     # Future: setting the Future alone races the sever/re-park cycle and the
@@ -6363,8 +6790,13 @@ async def _resolve_elicitation_locked(
             )
     # Runner-side elicitations (policy approvals, scaffold dispatch)
     # resolve when the canonical approval event reaches the runner.
-    if not skip_runner_forward:
-        await _forward_approval_to_runner(session_id, data, runner_router)
+    if not skip_runner_forward and not durable_detached:
+        if runner_record is not None and runner_record.runner_binding is not None:
+            await _deliver_runner_winner(
+                elicitation_id, runner_record, conversation_store, runner_router
+            )
+        elif not reuse_verdict:
+            await _forward_approval_to_runner(session_id, data, runner_router)
     from omnigent.server.permission_reviewer import get_default_breaker
 
     get_default_breaker().card_answered(session_id)
@@ -6567,6 +6999,7 @@ async def _hold_native_ask_gate_impl(
     _spawn_native_approval_popup_forward(
         session_id, elicitation_id, params.message, result.deciding_policy
     )
+    outcome_info: dict[str, str] = {}
     verdict = await _publish_and_wait_for_harness_elicitation(
         request,
         session_id=session_id,
@@ -6577,8 +7010,36 @@ async def _hold_native_ask_gate_impl(
         tool_name=tool_name if isinstance(tool_name, str) else None,
         tool_input=raw_tool_input if isinstance(raw_tool_input, dict) else None,
         timeout_policy=timeout_policy,
+        wait_outcome=outcome_info,
     )
-    if verdict is not None and (verdict.meta or {}).get("omnigent_timeout") is True:
+    if verdict is None:
+        from omnigent.server.decline_guidance import format_blocking_denial_message
+
+        kind = outcome_info.get("kind")
+        if kind == "terminal_resolved":
+            _native_ask_timeout_reasons[id(result)] = (
+                "Approval was resolved externally in the terminal without granting this gate."
+            )
+        elif kind == "timeout":
+            _native_ask_timeout_reasons[id(result)] = format_blocking_denial_message(
+                ElicitationResult(action="decline", _meta={"omnigent_timeout": True}),
+                window_label=(timeout_policy.window_label if timeout_policy is not None else None),
+            )
+        elif kind == "disconnected":
+            _native_ask_timeout_reasons[id(result)] = format_blocking_denial_message(
+                None, disconnected=True
+            )
+        elif kind == "error":
+            _native_ask_timeout_reasons[id(result)] = (
+                "Approval wait failed: delivery error before an answer arrived; "
+                "the operation was denied."
+            )
+        else:
+            _native_ask_timeout_reasons[id(result)] = format_blocking_denial_message(
+                None, disconnected=False
+            )
+        approved = False
+    elif (verdict.meta or {}).get("omnigent_timeout") is True:
         if verdict.action == "accept":
             approved = True
         else:
@@ -6591,14 +7052,31 @@ async def _hold_native_ask_gate_impl(
                 _native_ask_timeout_reasons[id(result)] = timeout_reason
             approved = False
     else:
-        # Explicit user decline → raise so callers can abort the turn rather
+        # Explicit decline → raise so callers can abort the turn rather
         # than feeding a DENY message to the LLM and letting it continue.
-        if verdict is not None and verdict.action == "decline":
+        if verdict.action == "decline":
+            from omnigent.server.child_approvals import was_narrowed_blind
+            from omnigent.server.decline_guidance import format_blocking_denial_message
+
+            blind = pending_elicitations.is_blind_params(
+                {
+                    "approval_blind": params.approval_blind,
+                    "approval_advice": params.approval_advice,
+                }
+            ) or was_narrowed_blind(session_id, elicitation_id)
+            if blind:
+                decline_msg = "Approval was denied. Do not retry this operation."
+            elif (
+                phase == Phase.REQUEST and (verdict.meta or {}).get("omnigent_answered_by") is None
+            ):
+                decline_msg = result.reason or ""
+            else:
+                decline_msg = format_blocking_denial_message(verdict, include_guidance_block=False)
             raise ElicitationDeclinedError(
-                result.reason or "",
+                decline_msg,
                 policy_name=result.deciding_policy,
             )
-        approved = verdict is not None and verdict.action == "accept"
+        approved = verdict.action == "accept"
     if approved:
         # POLICIES.md §7.2: writes accumulated by the ASKing policy
         # land only on approve.
@@ -7294,7 +7772,22 @@ async def _persist_external_conversation_item_unlocked(
             ):
                 item = item.model_copy(
                     update={
-                        "data": item.data.model_copy(update={"web_stable_id": drained.stable_id})
+                        "data": item.data.model_copy(
+                            update={
+                                "web_stable_id": drained.stable_id,
+                                "peer_claim_attempt": (
+                                    (
+                                        drained.delivery_attempt_id
+                                        if drained.agent_received
+                                        else f"waiting:{drained.delivery_attempt_id}"
+                                    )
+                                    if drained.peer_message_id
+                                    and drained.runner_claim_id
+                                    and drained.delivery_attempt_id
+                                    else None
+                                ),
+                            }
+                        )
                     }
                 )
         elif item.created_by is None and created_by is not None:
@@ -7867,14 +8360,11 @@ def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) ->
     stable_id = identity.get("input_stable_id")
     pending_id = identity.get("pending_id")
     delivery_attempt_id = identity.get("delivery_attempt_id")
-    if (
-        event_type == "response.completed"
-        and event.get("input_execution_skipped") is not True
-        and isinstance(stable_id, str)
-    ):
-        from omnigent.server.child_approvals import confirm_offer_notice
+    if event_type == "response.completed" and isinstance(stable_id, str):
+        from omnigent.server.child_approvals import completed_sdk_notice, confirm_offer_notice
 
-        confirm_offer_notice(session_id, stable_id, sdk=True)
+        if completed_sdk_notice(session_id, event) is not None:
+            confirm_offer_notice(session_id, stable_id, sdk=True)
     if stage is None:
         return
     raw_response = event.get("response")
@@ -7887,7 +8377,11 @@ def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) ->
     elif event_type in {"response.cancelled", "response.incomplete"}:
         cause_class = "interrupted_or_lifecycle"
     # A completed delivery turn can report the harness's own handoff evidence.
-    input_received = event_type == "response.completed" and event.get("input_received") is True
+    input_received = (
+        event_type == "response.completed"
+        and event.get("input_received") is True
+        and event.get("input_execution_skipped") is None
+    )
     matched = pending_inputs.mark_lifecycle(
         session_id,
         stable_id if isinstance(stable_id, str) else None,
@@ -8030,16 +8524,15 @@ async def _persist_confirmed_sdk_approval_notice(
     """Persist an SDK approval offer only after its turn completes execution."""
     if conversation_store is None:
         return True
-    if event.get("type") != "response.completed" or event.get("input_execution_skipped") is True:
-        return True
-    stable_id = input_attributes(event).get("input_stable_id")
-    if not isinstance(stable_id, str) or not stable_id:
-        return True
     from omnigent.server.child_approvals import (
         clear_sdk_offer_notice_text,
+        completed_sdk_notice,
         get_sdk_offer_notice_text,
     )
 
+    stable_id = completed_sdk_notice(session_id, event)
+    if stable_id is None:
+        return True
     text = get_sdk_offer_notice_text(session_id, stable_id)
     if text is None:
         return True
@@ -12293,6 +12786,8 @@ async def _forward_native_terminal_message(
     runner_generation: int | None = None,
     resolved_question_content: list[dict[str, Any]] | None = None,
     blind_native_turn: str | None = None,
+    decline_guidance_target: tuple[str, str] | None = None,
+    peer_message_store: PeerMessageStore | None = None,
 ) -> bool:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -12333,8 +12828,17 @@ async def _forward_native_terminal_message(
         agent_revision=agent_revision,
     )
     event["usage_admission"] = usage_admission
+    if decline_guidance_target is not None:
+        thread_id, turn_id = decline_guidance_target
+        event["_decline_guidance_target"] = {"thread_id": thread_id, "turn_id": turn_id}
     if blind_native_turn is not None:
         event["_blind_native_turn"] = blind_native_turn
+    if (
+        harness != "claude-native"
+        and isinstance(event.get("pending_id"), str)
+        and pending_inputs.peer_origin_for(session_id, event["pending_id"]) is not None
+    ):
+        event["_peer_input_claim"] = True
     if harness in ("claude-native", "antigravity-native") and isinstance(
         event.get("pending_id"), str
     ):
@@ -12431,7 +12935,7 @@ async def _forward_native_terminal_message(
             display_name,
             session_id,
             resp.status_code,
-            resp.text[:500],
+            resp.text[:500] if decline_guidance_target is None else "[decision guidance]",
             extra={"session_id": session_id},
         )
     except (httpx.HTTPError, ConnectionError, TimeoutError) as exc:
@@ -12560,15 +13064,133 @@ async def _forward_native_terminal_message(
         ),
     )
     outcome = _extract_delivery_outcome(resp)
+    if (
+        outcome == "steered"
+        and harness == "claude-native"
+        and peer_message_store is not None
+        and isinstance(body.data.get("peer_message_id"), str)
+        and isinstance(event.get("delivery_attempt_id"), str)
+        and resp.json().get("input_received") is True
+    ):
+        from omnigent.server.peer_sweeper import confirm_late_paste
+
+        await asyncio.to_thread(
+            confirm_late_paste,
+            peer_message_store,
+            session_id,
+            body.data["peer_message_id"],
+            event["delivery_attempt_id"],
+        )
     if body.data.get("delivery_mode") == "steer" and outcome != "steered":
         raise SteerRefusedError(
             "steer_unconfirmed",
             f"{display_name} runner did not positively confirm mid-turn steering.",
             status_code=502,
         )
+    if decline_guidance_target is not None:
+        try:
+            receipt = resp.json()
+        except ValueError:
+            receipt = None
+        if not isinstance(receipt, dict) or receipt.get("decline_guidance_ack") != event.get(
+            "stable_id"
+        ):
+            raise _NativeDeliveryUncertain("The original turn did not acknowledge the guidance.")
     if delivery_outcome_out is not None and outcome is not None:
         delivery_outcome_out.append(outcome)
     return supports_claim
+
+
+async def _forward_decline_guidance(
+    conv: Conversation,
+    text: str,
+    *,
+    message_id: str,
+    thread_id: str,
+    turn_id: str,
+    runner_router: RunnerRouter,
+    conversation_store: ConversationStore,
+    recheck: Callable[[], Awaitable[None]],
+) -> Literal["acknowledged", "undelivered", "uncertain"]:
+    """Steer only the original live turn through a capability-aware runner."""
+    if conv.id in _intentional_stop_sessions:
+        return "undelivered"
+    runner = await _get_runner_client(conv.id, runner_router)
+    if runner is None:
+        return "undelivered"
+    _ensure_runner_relay(conv.id, conv.runner_id, runner, conversation_store, conversation=conv)
+    body = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+            "delivery_mode": "steer",
+            "stable_id": message_id,
+            "_runtime_notice": True,
+        },
+    )
+    try:
+        await _forward_native_terminal_message(
+            runner,
+            conv.id,
+            conv,
+            body,
+            input_delivery={"delivery_attempt_id": message_id, "input_stable_id": message_id},
+            before_forward=recheck,
+            decline_guidance_target=(thread_id, turn_id),
+        )
+    except (NativeForwardRejected, OmnigentError):
+        return "undelivered"
+    except SteerRefusedError as exc:
+        return "undelivered" if exc.status_code == 409 else "uncertain"
+    except (_NativeForwardReplyLost, _NativeDeliveryUncertain):
+        return "uncertain"
+    return "acknowledged"
+
+
+async def _read_decline_guidance_progress(
+    conv: Conversation,
+    *,
+    message_id: str,
+    thread_id: str,
+    turn_id: str,
+    runner_router: RunnerRouter,
+    can_probe: Callable[[], Awaitable[bool]],
+) -> Literal["acknowledged", "continued", "blocked"] | None:
+    """Observe native evidence through the already-bound runner, without waking it."""
+    from omnigent.harnesses.codex_native.bridge import CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
+
+    if conv.runner_id is None or conv.id in _intentional_stop_sessions:
+        return None
+    try:
+        runner = await _get_runner_client(
+            conv.id, runner_router, conversation=conv, for_control=True
+        )
+        if runner is None or not await can_probe() or conv.id in _intentional_stop_sessions:
+            return None
+        params = {
+            "message_id": message_id,
+            "thread_id": thread_id,
+            "turn_id": turn_id,
+            "cancel_generation": str(conv.cancel_generation),
+        }
+        if bridge_id := conv.labels.get(CODEX_NATIVE_BRIDGE_ID_LABEL_KEY):
+            params["bridge_id"] = bridge_id
+        response = await runner.get(
+            f"/v1/sessions/{conv.id}/decline-guidance-progress", params=params, timeout=5.0
+        )
+        payload = response.json() if response.status_code == 200 else None
+    except (httpx.HTTPError, OmnigentError, ValueError):
+        return None
+    if isinstance(payload, dict) and conv.id not in _intentional_stop_sessions:
+        status = payload.get("status")
+        if status == "acknowledged":
+            return "acknowledged"
+        if status == "continued":
+            return "continued"
+        if status == "blocked":
+            return "blocked"
+    return None
 
 
 async def _persist_session_event(
@@ -14477,7 +15099,10 @@ async def _dispatch_session_event_to_runner_impl(
     host_registry: HostRegistry | None = None,
     background_titles_enabled: bool = True,
     agent_revision: str | None = None,
+    approval_claim_guard: Callable[[], bool] | None = None,
     startup_input: StartupInputContext | None = None,
+    peer_origin: PeerInputOrigin | None = None,
+    peer_message_store: PeerMessageStore | None = None,
     before_forward: Callable[[], Awaitable[None]] | None = None,
     allow_terminals: bool | None = None,
     resolved_question_content: list[dict[str, Any]] | None = None,
@@ -14878,8 +15503,10 @@ async def _dispatch_session_event_to_runner_impl(
                     created_by=created_by,
                     stable_id=web_stable_id,
                     native_harness=native_harness,
+                    peer_origin=peer_origin,
                     runtime_notice=body.data.get("_runtime_notice") is True,
                     notice_item=body.data.get("runtime_notice") is True,
+                    claim_guard=approval_claim_guard,
                     background_titles_enabled=background_titles_enabled,
                     admission_id=usage_admission["admission_id"] if usage_admission else None,
                     peer_message_id=(
@@ -15148,7 +15775,8 @@ async def _dispatch_session_event_to_runner_impl(
                 delivery_outcome_out=native_delivery_outcomes,
                 runner_generation=ensure_outcome.runner_generation,
                 blind_native_turn=blind_native_turn,
-                **resolved_options,
+                peer_message_store=peer_message_store,
+                resolved_question_content=resolved_options.get("resolved_question_content"),
             )
             forwarded = True
             keep_pending_input = True
@@ -15338,6 +15966,7 @@ async def _dispatch_session_event_to_runner_impl(
                     stable_id=raw_stable_id,
                     native_harness=None,
                     runtime_notice=True,
+                    claim_guard=approval_claim_guard,
                     notice_item=True,
                     background_titles_enabled=background_titles_enabled,
                     admission_id=usage_admission["admission_id"] if usage_admission else None,
@@ -15349,9 +15978,16 @@ async def _dispatch_session_event_to_runner_impl(
                 notice_input_delivery = pending_inputs.delivery_attributes_for(
                     session_id, notice_pending_id
                 )
+                attempt_id = notice_input_delivery.get("delivery_attempt_id")
+                if not isinstance(attempt_id, str):
+                    pending_inputs.resolve(session_id, notice_pending_id)
+                    return _SessionEventDispatchResult(
+                        item_id=None, pending_id=None, forwarded=False
+                    )
                 mark_sdk_offer_notice(
                     session_id,
                     raw_stable_id,
+                    attempt_id=attempt_id,
                     text=_extract_user_text_for_routing(body),
                 )
         try:
@@ -16648,6 +17284,10 @@ async def _relay_runner_stream_once(
                             )
                             if on_stream_ready is not None:
                                 on_stream_ready()
+                            if conversation_store is not None:
+                                from omnigent.server.decline_guidance import on_runner_stream_ready
+
+                                on_runner_stream_ready(session_id, conversation_store)
                         if ready is not None:
                             ready.set()
                         if conversation_store is not None:
@@ -16661,6 +17301,31 @@ async def _relay_runner_stream_once(
                         continue
 
                     _record_native_input_lifecycle(session_id, event)
+                    if (
+                        event.get("type") == "response.completed"
+                        and event.get("input_received") is True
+                        and event.get("input_execution_skipped") is None
+                        and conversation_store is not None
+                    ):
+                        identity = input_attributes(event)
+                        stable_id = identity.get("input_stable_id")
+                        attempt_id = identity.get("delivery_attempt_id")
+                        if (
+                            isinstance(stable_id, str)
+                            and isinstance(attempt_id, str)
+                            and identity.get("pending_id")
+                            == pending_inputs.make_pending_id(session_id, stable_id)
+                        ):
+                            from omnigent.server.peer_sweeper import confirm_late_paste
+
+                            state = auto_rotation_app_state or _get_relay_auto_rotation_app_state(
+                                conversation_store
+                            )
+                            peers = getattr(state, "peer_message_store", None)
+                            if peers is not None:
+                                await asyncio.to_thread(
+                                    confirm_late_paste, peers, session_id, stable_id, attempt_id
+                                )
 
                     # A failure for one queued input under its own response id leaves the
                     # tracked turn (still parked on its prompt) untouched.
@@ -17871,6 +18536,7 @@ async def _relay_runner_stream_once(
                             "approval_mother_first",
                             "approval_policy_degree",
                             "approval_advice_source",
+                            "interaction_id",
                         ):
                             event["params"].pop(server_only_k, None)
                         raw_eid = event.get("elicitation_id")
@@ -17926,6 +18592,7 @@ async def _relay_runner_stream_once(
                                     _event_params: dict[str, Any] = event["params"],
                                     _raw_cls: Any = raw_cls,
                                     _app_state: Any = relay_app_state,
+                                    _raw_tool_input: Any = raw_tool_input,
                                 ) -> tuple[Any, Any, str | None]:
                                     from collections.abc import Mapping as _Mapping
 
@@ -17950,7 +18617,16 @@ async def _relay_runner_stream_once(
                                         )
                                     )
                                     cls_dec = resolve_class_decision(
-                                        policy, _raw_cls, session_mode=session_mode
+                                        policy,
+                                        _raw_cls,
+                                        session_mode=session_mode,
+                                        params=_event_params,
+                                        tool_name=_event_params.get("tool_name")
+                                        if isinstance(_event_params.get("tool_name"), str)
+                                        else None,
+                                        tool_input=_raw_tool_input
+                                        if isinstance(_raw_tool_input, Mapping)
+                                        else None,
                                     )
                                     probe_fields = {
                                         k: v
@@ -18454,7 +19130,14 @@ async def _register_policy_elicitation(
                     user_preferences_store=resolved_prefs_store,
                     project_store=getattr(resolved_app_state, "project_store", None),
                 )
-                cls_decision = resolve_class_decision(policy, raw_cls, session_mode=session_mode)
+                cls_decision = resolve_class_decision(
+                    policy,
+                    raw_cls,
+                    session_mode=session_mode,
+                    params=elicit_params.model_dump(mode="json"),
+                    tool_name=tool_name,
+                    tool_input=tool_input if isinstance(tool_input, Mapping) else None,
+                )
                 prepare_card_advice_for_decision(
                     elicit_params,
                     session_id=session_id,
@@ -19077,7 +19760,9 @@ async def _post_system_message(
     card_answer_wake: _CardAnswerWake | None = None,
     wake_generation: int | None = None,
     approval_notice_id: str | None = None,
+    pending_notice_id: str | None = None,
     hold_for_discussion: bool = False,
+    approval_guard: Callable[[], bool] | None = None,
 ) -> bool:
     """
     Deliver a synthetic ``[System: …]`` user message to a session's runner.
@@ -19132,6 +19817,8 @@ async def _post_system_message(
         return False
     if card_answer_wake is not None and not _can_wake_for_card_answer(conv):
         return False
+    if approval_guard is not None and not await asyncio.to_thread(approval_guard):
+        return False
     if (
         hold_for_discussion
         and card_answer_wake is None
@@ -19153,11 +19840,17 @@ async def _post_system_message(
                 if perm_store is not None
                 else None
             )
+            if approval_guard is not None and not await asyncio.to_thread(approval_guard):
+                return False
+            # Queued notices cannot recheck a later revocation when released.
+            held_text = (
+                text if approval_guard is None else "[System: A session's block status changed.]"
+            )
             held_body = SessionEventInput(
                 type="message",
                 data={
                     "role": "user",
-                    "content": [{"type": "input_text", "text": text}],
+                    "content": [{"type": "input_text", "text": held_text}],
                     "runtime_notice": True,
                     "_runtime_notice": True,
                 },
@@ -19273,6 +19966,9 @@ async def _post_system_message(
         body.data["confirm_delivery"] = True
     elif card_answer_wake is None:
         body.data["_runtime_notice"] = True
+    if pending_notice_id is not None:
+        body.data["stable_id"] = pending_notice_id
+        body.data["_runtime_notice"] = True
     if approval_notice_id is not None:
         body.data["stable_id"] = approval_notice_id
         body.data["_runtime_notice"] = True
@@ -19309,6 +20005,18 @@ async def _post_system_message(
     forward_options: dict[str, Any] = {}
     if card_answer_wake is not None:
         forward_options["before_forward"] = mark_for_forward
+    if approval_guard is not None:
+        # Runner lookup may have yielded across a revocation, move or stop.
+        if not await asyncio.to_thread(approval_guard):
+            return False
+
+        async def recheck_approval() -> None:
+            if not await asyncio.to_thread(approval_guard):
+                raise OmnigentError("Approval delivery withdrawn.", code=ErrorCode.FORBIDDEN)
+
+        forward_options["before_forward"] = recheck_approval
+        if approval_notice_id is not None:
+            forward_options["approval_claim_guard"] = approval_guard
     if resolved_question_content is not None:
         forward_options["resolved_question_content"] = resolved_question_content
     try:
@@ -19368,6 +20076,7 @@ async def _wake_parent_for_blocked_child(
     conversation_store: ConversationStore,
     runner_router: RunnerRouter | None,
     agent_store: AgentStore | None = None,
+    approval_guard: Callable[[], bool] | None = None,
 ) -> bool:
     """
     Deliver a parent-wake notice when a sub-agent blocks on an approval.
@@ -19402,6 +20111,7 @@ async def _wake_parent_for_blocked_child(
         runner_router=runner_router,
         agent_store=agent_store,
         hold_for_discussion=True,
+        approval_guard=approval_guard,
     )
 
 
@@ -19454,7 +20164,9 @@ def configure_subagent_block_notifier(
             """Resolve the peer sender of the child's active foreign turn."""
             return _foreign_turn_sender(conversation_store, peer_message_store, child)
 
-    async def _wake_dispatch(parent_id: str, child: Conversation, notice: str) -> bool:
+    async def _wake_dispatch(
+        parent_id: str, child: Conversation, notice: str, guard: Callable[[], bool]
+    ) -> bool:
         """
         Deliver one wake notice (the notifier's injected dispatch).
 
@@ -19472,6 +20184,7 @@ def configure_subagent_block_notifier(
             conversation_store=conversation_store,
             runner_router=runner_router,
             agent_store=agent_store,
+            approval_guard=guard,
         )
 
     notifier = SubagentBlockNotifier(

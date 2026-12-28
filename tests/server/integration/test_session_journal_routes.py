@@ -2835,3 +2835,696 @@ async def test_journal_linked_sessions_enforce_agent_session_scope(
     assert peer_a in stream_resp.text
     assert peer_b not in stream_resp.text
     assert '{"redacted":true}' in stream_resp.text.replace(" ", "")
+
+
+async def test_step_waits_routes_async_questions_pagination_and_redaction(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from fastapi import Request
+
+    from omnigent.entities import SessionPeerMessage
+    from omnigent.server.routes._sessions.helpers import _redact_stream_journal_event
+    from omnigent.server.session_journal import project_current_run_step_waits
+    from omnigent.stores.peer_message_store.sqlalchemy_store import SqlAlchemyPeerMessageStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+    from omnigent.stores.session_journal_store import SessionJournalStore
+
+    parent_id = _session(db_uri, owner=ALICE, title="parent-waits")
+    peer_id = _session(db_uri, owner=ALICE, title="peer-core")
+    other_owner_id = _session(db_uri, owner=BOB, title="bob-session")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    peer_store = SqlAlchemyPeerMessageStore(db_uri)
+    task_store = SqlAlchemyScheduledTaskStore(db_uri)
+    journal_store = SessionJournalStore(db_uri)
+    app.state.peer_message_store = peer_store
+    app.state.scheduled_task_store = task_store
+
+    # Seed plan before testing async-questions pre-create validation.
+    assert (
+        await client.post(
+            f"/v1/sessions/{parent_id}/journal",
+            json=_write(
+                "plan",
+                {
+                    "name": "Wait attachments",
+                    "steps": [
+                        {"id": "confirm", "name": "Confirm", "depends_on": []},
+                        {"id": "wait-dur", "name": "Durable timer", "depends_on": []},
+                        {"id": "wait-short", "name": "Short timer", "depends_on": []},
+                        {"id": "ask-peer", "name": "Ask peer", "depends_on": []},
+                        {"id": "peer-dead", "name": "Expired peer", "depends_on": []},
+                    ],
+                },
+                "p-waits",
+            ),
+            headers=_runner(parent_id, ALICE),
+        )
+    ).status_code == 200
+
+    # Invalid plan_step returns 400 before creating any detached card.
+    bad_step = await client.post(
+        f"/v1/sessions/{parent_id}/async-questions",
+        json={"questions": [{"question": "Go?"}], "plan_step": "Bad!"},
+        headers=_headers(ALICE),
+    )
+    assert bad_step.status_code == 400
+    unknown_step = await client.post(
+        f"/v1/sessions/{parent_id}/async-questions",
+        json={"questions": [{"question": "Go?"}], "plan_step": "missing"},
+        headers=_headers(ALICE),
+    )
+    assert unknown_step.status_code == 400
+    assert conversations.list_detached_cards_for_session(parent_id) == []
+
+    # First attempt with Idempotency-Key fails append after opening card; retry repairs link.
+    from omnigent.server.routes.sessions import routes_hooks as hooks_module
+
+    real_append = hooks_module.append_user_card_dispatch
+    fail_once = {"flag": True}
+
+    async def flaky_append(*args: Any, **kwargs: Any) -> Any:
+        if fail_once["flag"]:
+            fail_once["flag"] = False
+            raise RuntimeError("transient journal error")
+        return await real_append(*args, **kwargs)
+
+    monkeypatch.setattr(hooks_module, "append_user_card_dispatch", flaky_append)
+    first_card = await client.post(
+        f"/v1/sessions/{parent_id}/async-questions",
+        json={"questions": [{"question": "Deploy?"}], "plan_step": "confirm"},
+        headers={**_headers(ALICE), "Idempotency-Key": "idem-card-1"},
+    )
+    assert first_card.status_code == 200, first_card.text
+    first_body = first_card.json()
+    assert first_body["plan_step_linked"] is False
+    assert "transient journal error" in first_body["plan_step_link_warning"]
+
+    retried_card = await client.post(
+        f"/v1/sessions/{parent_id}/async-questions",
+        json={"questions": [{"question": "Deploy?"}], "plan_step": "confirm"},
+        headers={**_headers(ALICE), "Idempotency-Key": "idem-card-1"},
+    )
+    assert retried_card.status_code == 200, retried_card.text
+    retry_body = retried_card.json()
+    assert retry_body["elicitation_id"] == first_body["elicitation_id"]
+    assert retry_body["qid"] == first_body["qid"]
+    assert retry_body["plan_step_linked"] is True
+    assert len(conversations.list_detached_cards_for_session(parent_id)) == 1
+    card_row = conversations.get_detached_card(first_body["elicitation_id"])
+    assert card_row is not None and card_row.params["journal_step"] == "confirm"
+
+    # Durable timer (live next_run_at) and non-durable timer (settled + expiry boundary).
+    now_s = int(time.time())
+    task_id = uuid.uuid4().hex
+    task = task_store.create(
+        task_id,
+        "timer",
+        "check",
+        "FREQ=MINUTELY;INTERVAL=10",
+        ALICE,
+        uuid.uuid4().hex,
+        "UTC",
+        session_mode="continue",
+        session_id=parent_id,
+        kind="timer",
+        first_run_at=now_s + 900,
+    )
+    dur_dispatch = await client.post(
+        f"/v1/sessions/{parent_id}/journal/dispatches",
+        json={
+            "step": "wait-dur",
+            "wait_kind": "timer",
+            "timer_id": task.id,
+            "fire_at": now_s + 300,
+            "repeat": True,
+            "durable": True,
+            "idempotency_key": "disp-dur",
+        },
+        headers=_runner(parent_id, ALICE),
+    )
+    assert dur_dispatch.status_code == 200, dur_dispatch.text
+
+    short_dispatch = await client.post(
+        f"/v1/sessions/{parent_id}/journal/dispatches",
+        json={
+            "step": "wait-short",
+            "wait_kind": "timer",
+            "timer_id": "timer_short_1",
+            "fire_at": now_s + 60,
+            "repeat": False,
+            "durable": False,
+            "idempotency_key": "disp-short",
+        },
+        headers=_runner(parent_id, ALICE),
+    )
+    assert short_dispatch.status_code == 200, short_dispatch.text
+    short_result = await client.post(
+        f"/v1/sessions/{parent_id}/journal/dispatch-results",
+        json={
+            "step": "wait-short",
+            "wait_kind": "timer",
+            "timer_id": "timer_short_1",
+            "outcome": "fired",
+            "idempotency_key": "res-short",
+        },
+        headers=_runner(parent_id, ALICE),
+    )
+    assert short_result.status_code == 200, short_result.text
+
+    # Peer messages: active, expired, and ownership rejection.
+    msg_active_id = uuid.uuid4().hex
+    msg_dead_id = uuid.uuid4().hex
+    msg_foreign_id = uuid.uuid4().hex
+    peer_store.create(
+        SessionPeerMessage(
+            id=msg_active_id,
+            sender_session_id=parent_id,
+            receiver_session_id=peer_id,
+            ref="ref-active",
+            text="hi",
+            state="queued",
+            created_at=now_s,
+            updated_at=now_s,
+            expires_at=now_s + 3600,
+        )
+    )
+    peer_store.create(
+        SessionPeerMessage(
+            id=msg_dead_id,
+            sender_session_id=parent_id,
+            receiver_session_id=peer_id,
+            ref="ref-dead",
+            text="old",
+            state="expired",
+            created_at=now_s,
+            updated_at=now_s,
+            expires_at=now_s - 10,
+        )
+    )
+    peer_store.create(
+        SessionPeerMessage(
+            id=msg_foreign_id,
+            sender_session_id=other_owner_id,
+            receiver_session_id=peer_id,
+            ref="ref-foreign",
+            text="no",
+            state="queued",
+            created_at=now_s,
+            updated_at=now_s,
+            expires_at=now_s + 3600,
+        )
+    )
+    bad_owner = await client.post(
+        f"/v1/sessions/{parent_id}/journal/dispatches",
+        json={
+            "step": "ask-peer",
+            "wait_kind": "peer_message",
+            "peer_id": msg_foreign_id,
+            "receiver_session_id": peer_id,
+            "idempotency_key": "disp-foreign",
+        },
+        headers=_runner(parent_id, ALICE),
+    )
+    assert bad_owner.status_code == 400
+    assert (
+        await client.post(
+            f"/v1/sessions/{parent_id}/journal/dispatches",
+            json={
+                "step": "ask-peer",
+                "wait_kind": "peer_message",
+                "peer_id": msg_active_id,
+                "receiver_session_id": peer_id,
+                "idempotency_key": "disp-peer-ok",
+            },
+            headers=_runner(parent_id, ALICE),
+        )
+    ).status_code == 200
+    assert (
+        await client.post(
+            f"/v1/sessions/{parent_id}/journal/dispatches",
+            json={
+                "step": "peer-dead",
+                "wait_kind": "peer_message",
+                "peer_id": msg_dead_id,
+                "receiver_session_id": peer_id,
+                "idempotency_key": "disp-peer-dead",
+            },
+            headers=_runner(parent_id, ALICE),
+        )
+    ).status_code == 200
+
+    # Push >100 note entries so all waits fall off page 1 (cursor independence).
+    for idx in range(105):
+        journal_store.append(
+            parent_id,
+            "note",
+            {"body": f"filler {idx}"},
+            idempotency_key=f"filler-{idx}",
+        )
+
+    page = (
+        await client.get(
+            f"/v1/sessions/{parent_id}/journal?order=desc&limit=20",
+            headers=_headers(ALICE),
+        )
+    ).json()
+    waits = page["step_waits"]
+    assert waits["confirm"][0]["active"] is True
+    assert waits["confirm"][0]["elicitation_id"] == first_body["elicitation_id"]
+    assert waits["wait-dur"][0]["active"] is True
+    assert waits["wait-dur"][0]["fire_at"] == task.next_run_at
+    assert waits["wait-short"][0]["active"] is False
+    assert waits["ask-peer"][0]["active"] is True
+    assert waits["ask-peer"][0]["peer_session_id"] == peer_id
+    assert waits["peer-dead"][0]["active"] is False
+    assert waits["peer-dead"][0]["terminal_state"] == "expired"
+    assert peer_id in page["linked_sessions"]
+
+    # After the projection check, delete the card (as answer delivery does) and seed >64
+    # sibling idempotency labels: completed identity persists without eviction or reopening.
+    import hashlib
+
+    conversations.delete_detached_card(first_body["elicitation_id"])
+    conversations.set_labels(
+        parent_id,
+        {
+            f"omnigent.aq_idem.{idx:016x}": json.dumps(
+                {
+                    "e": f"elicit_{idx:032x}",
+                    "q": f"q{idx:06x}",
+                    "h": "0" * 32,
+                    "s": "confirm",
+                    "ok": 1,
+                    "at": now_s + idx,
+                },
+                separators=(",", ":"),
+            )
+            for idx in range(65)
+        },
+    )
+    after_answer_retry = await client.post(
+        f"/v1/sessions/{parent_id}/async-questions",
+        json={"questions": [{"question": "Deploy?"}], "plan_step": "confirm"},
+        headers={**_headers(ALICE), "Idempotency-Key": "idem-card-1"},
+    )
+    assert after_answer_retry.status_code == 200, after_answer_retry.text
+    assert after_answer_retry.json()["elicitation_id"] == first_body["elicitation_id"]
+    assert conversations.get_detached_card(first_body["elicitation_id"]) is None
+    mismatch_card = await client.post(
+        f"/v1/sessions/{parent_id}/async-questions",
+        json={"questions": [{"question": "Different?"}], "plan_step": "confirm"},
+        headers={**_headers(ALICE), "Idempotency-Key": "idem-card-1"},
+    )
+    assert mismatch_card.status_code == 409
+    mismatch_step = await client.post(
+        f"/v1/sessions/{parent_id}/async-questions",
+        json={"questions": [{"question": "Deploy?"}], "plan_step": "wait-dur"},
+        headers={**_headers(ALICE), "Idempotency-Key": "idem-card-1"},
+    )
+    assert mismatch_step.status_code == 409
+
+    # Fresh unconfirmed reservation (ok=0, no card) returns 409 without creating a card;
+    # stale abandoned reservation recovers via CAS takeover and links the step.
+    pending_digest = hashlib.sha256(f"{parent_id}:idem-pending".encode()).hexdigest()
+    pending_hash = hashlib.sha256(
+        json.dumps(
+            {
+                "questions": [
+                    {"question": "Slow?", "header": "", "options": [], "multiSelect": False}
+                ],
+                "context": None,
+                "plan_step": "confirm",
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()[:32]
+    conversations.set_labels(
+        parent_id,
+        {
+            f"omnigent.aq_idem.{pending_digest[:16]}": json.dumps(
+                {
+                    "e": f"elicit_{pending_digest[:32]}",
+                    "q": f"q{pending_digest[:6]}",
+                    "h": pending_hash,
+                    "s": "confirm",
+                    "ok": 0,
+                    "at": int(time.time()),
+                },
+                separators=(",", ":"),
+            )
+        },
+    )
+    in_progress = await client.post(
+        f"/v1/sessions/{parent_id}/async-questions",
+        json={"questions": [{"question": "Slow?"}], "plan_step": "confirm"},
+        headers={**_headers(ALICE), "Idempotency-Key": "idem-pending"},
+    )
+    assert in_progress.status_code == 409
+    assert "still in progress" in in_progress.text
+    assert conversations.get_detached_card(f"elicit_{pending_digest[:32]}") is None
+
+    stale_digest = hashlib.sha256(f"{parent_id}:idem-stale".encode()).hexdigest()
+    stale_hash = hashlib.sha256(
+        json.dumps(
+            {
+                "questions": [
+                    {"question": "Recovered?", "header": "", "options": [], "multiSelect": False}
+                ],
+                "context": None,
+                "plan_step": "confirm",
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()[:32]
+    conversations.set_labels(
+        parent_id,
+        {
+            f"omnigent.aq_idem.{stale_digest[:16]}": json.dumps(
+                {
+                    "e": f"elicit_{stale_digest[:32]}",
+                    "q": f"q{stale_digest[:6]}",
+                    "h": stale_hash,
+                    "s": "confirm",
+                    "ok": 0,
+                    "at": int(time.time()) - 60,
+                },
+                separators=(",", ":"),
+            )
+        },
+    )
+    recovered = await client.post(
+        f"/v1/sessions/{parent_id}/async-questions",
+        json={"questions": [{"question": "Recovered?"}], "plan_step": "confirm"},
+        headers={**_headers(ALICE), "Idempotency-Key": "idem-stale"},
+    )
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["plan_step_linked"] is True
+    assert conversations.get_detached_card(f"elicit_{stale_digest[:32]}") is not None
+
+    # Direct projection checks non-durable timer grace boundary (fire_at + 30).
+    journal_store.append(
+        parent_id,
+        "dispatch",
+        {
+            "wait_kind": "timer",
+            "timer_id": "timer_unsettled",
+            "fire_at": now_s,
+            "repeat": False,
+            "durable": False,
+        },
+        idempotency_key="disp-unsettled",
+        step="wait-short",
+    )
+    at_grace = project_current_run_step_waits(
+        journal_store, conversations, peer_store, task_store, parent_id, now_s + 30
+    )
+    past_grace = project_current_run_step_waits(
+        journal_store, conversations, peer_store, task_store, parent_id, now_s + 31
+    )
+    assert any(w.id == "timer_unsettled" and w.active for w in at_grace["wait-short"])
+    assert any(w.id == "timer_unsettled" and not w.active for w in past_grace["wait-short"])
+
+    # Repeating non-durable timer refresh updates fire_at label in place without new journal rows.
+    rep_first = await client.post(
+        f"/v1/sessions/{parent_id}/journal/dispatches",
+        json={
+            "step": "wait-short",
+            "wait_kind": "timer",
+            "timer_id": "timer_rep_1",
+            "fire_at": now_s + 20,
+            "repeat": True,
+            "durable": False,
+            "idempotency_key": "disp-rep-init",
+        },
+        headers=_runner(parent_id, ALICE),
+    )
+    assert rep_first.status_code == 200, rep_first.text
+    count_before = len(journal_store.current_run_wait_entries(parent_id))
+    rep_tick = await client.post(
+        f"/v1/sessions/{parent_id}/journal/dispatches",
+        json={
+            "step": "wait-short",
+            "wait_kind": "timer",
+            "timer_id": "timer_rep_1",
+            "fire_at": now_s + 80,
+            "repeat": True,
+            "durable": False,
+            "idempotency_key": "disp-rep-init:tick:1",
+        },
+        headers=_runner(parent_id, ALICE),
+    )
+    assert rep_tick.status_code == 200, rep_tick.text
+    assert len(journal_store.current_run_wait_entries(parent_id)) == count_before
+    rep_proj = project_current_run_step_waits(
+        journal_store, conversations, peer_store, task_store, parent_id, now_s + 30
+    )
+    assert any(
+        w.id == "timer_rep_1" and w.active and w.fire_at == now_s + 80
+        for w in rep_proj["wait-short"]
+    )
+    # Out-of-order older deadline never regresses the stored deadline; exact retry is 200;
+    # reusing the refresh idempotency_key with a different fire_at returns 400.
+    rep_older = await client.post(
+        f"/v1/sessions/{parent_id}/journal/dispatches",
+        json={
+            "step": "wait-short",
+            "wait_kind": "timer",
+            "timer_id": "timer_rep_1",
+            "fire_at": now_s + 40,
+            "repeat": True,
+            "durable": False,
+            "idempotency_key": "disp-rep-init:tick:0",
+        },
+        headers=_runner(parent_id, ALICE),
+    )
+    assert rep_older.status_code == 200, rep_older.text
+    rep_replay = await client.post(
+        f"/v1/sessions/{parent_id}/journal/dispatches",
+        json={
+            "step": "wait-short",
+            "wait_kind": "timer",
+            "timer_id": "timer_rep_1",
+            "fire_at": now_s + 80,
+            "repeat": True,
+            "durable": False,
+            "idempotency_key": "disp-rep-init:tick:1",
+        },
+        headers=_runner(parent_id, ALICE),
+    )
+    assert rep_replay.status_code == 200, rep_replay.text
+    rep_mismatch = await client.post(
+        f"/v1/sessions/{parent_id}/journal/dispatches",
+        json={
+            "step": "wait-short",
+            "wait_kind": "timer",
+            "timer_id": "timer_rep_1",
+            "fire_at": now_s + 95,
+            "repeat": True,
+            "durable": False,
+            "idempotency_key": "disp-rep-init:tick:1",
+        },
+        headers=_runner(parent_id, ALICE),
+    )
+    assert rep_mismatch.status_code == 400
+    rep_after = project_current_run_step_waits(
+        journal_store, conversations, peer_store, task_store, parent_id, now_s + 30
+    )
+    assert any(
+        w.id == "timer_rep_1" and w.active and w.fire_at == now_s + 80
+        for w in rep_after["wait-short"]
+    )
+
+    # Reusing the original dispatch idempotency_key with a different valid step returns 400.
+    bad_retry = await client.post(
+        f"/v1/sessions/{parent_id}/journal/dispatches",
+        json={
+            "step": "confirm",
+            "wait_kind": "peer_message",
+            "peer_id": msg_active_id,
+            "receiver_session_id": peer_id,
+            "idempotency_key": "disp-peer-ok",
+        },
+        headers=_runner(parent_id, ALICE),
+    )
+    assert bad_retry.status_code == 400
+    assert "different dispatch entry" in bad_retry.text
+
+    # Bob granted READ on parent only: peer_session_id is redacted in step_waits and SSE stream.
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    perm_store.grant(BOB, parent_id, LEVEL_READ)
+    bob_page = (
+        await client.get(
+            f"/v1/sessions/{parent_id}/journal?order=desc&limit=20",
+            headers=_headers(BOB),
+        )
+    ).json()
+    assert bob_page["step_waits"]["ask-peer"][0]["peer_session_id"] is None
+    assert peer_id not in bob_page["linked_sessions"]
+    fake_req = cast(
+        Request,
+        SimpleNamespace(headers={}, app=SimpleNamespace(state=SimpleNamespace())),
+    )
+    bob_sse = await _redact_stream_journal_event(
+        fake_req,
+        {
+            "type": "session.journal.appended",
+            "conversation_id": parent_id,
+            "entry": {
+                "id": "p" + "0" * 31,
+                "position": 999,
+                "kind": "dispatch",
+                "step": "ask-peer",
+                "content": {
+                    "wait_kind": "peer_message",
+                    "peer_id": msg_active_id,
+                    "receiver_session_id": peer_id,
+                },
+            },
+        },
+        user_id=BOB,
+        permission_store=perm_store,
+        conversation_store=conversations,
+    )
+    assert bob_sse["entry"]["content"] == {"wait_kind": "peer_message", "redacted": True}
+
+    # An old runner tick cannot attach its timer to a replacement step with the same id.
+    snapshot = journal_store.current_run_plan_snapshot(parent_id)
+    assert snapshot is not None
+    steps = snapshot.plan.content["steps"]
+    next(item for item in steps if item["id"] == "wait-short")["goal"] = "New goal"
+    journal_store.append(
+        parent_id,
+        "plan",
+        {"name": "Wait attachments", "steps": steps},
+        idempotency_key="change-goal",
+    )
+    tick = {
+        **json.loads(rep_tick.request.content),
+        "idempotency_key": "dispatch:timer:timer_rep_1:tick:2",
+    }
+    stale_tick = await client.post(
+        f"/v1/sessions/{parent_id}/journal/dispatches",
+        json=tick,
+        headers=_runner(parent_id, ALICE),
+    )
+    assert stale_tick.status_code == 400
+    assert all(
+        item.step != "wait-short" for item in journal_store.current_run_wait_entries(parent_id)
+    )
+    restarted = await client.post(
+        f"/v1/sessions/{parent_id}/journal",
+        json=_write("plan", {"clear": True}, "clear-waits"),
+        headers=_runner(parent_id, ALICE),
+    )
+    assert restarted.status_code == 200
+    journal_store.append(
+        parent_id,
+        "plan",
+        {"name": "New work", "steps": [{"id": "wait-short", "name": "Replacement"}]},
+        idempotency_key="new-work",
+    )
+    stale_tick = await client.post(
+        f"/v1/sessions/{parent_id}/journal/dispatches",
+        json=tick,
+        headers=_runner(parent_id, ALICE),
+    )
+    assert stale_tick.status_code == 400
+    assert journal_store.current_run_wait_entries(parent_id) == []
+
+
+async def test_durable_timer_cancel_settles_plan_step_wait(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    mock_llm: ControllableMockClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runtime import session_stream
+    from omnigent.stores.peer_message_store.sqlalchemy_store import SqlAlchemyPeerMessageStore
+
+    app = _build_app(db_uri, tmp_path, workflows=True, timers=True)
+    for user in (ALICE, BOB):
+        _make_user(db_uri, user)
+    task_store = SqlAlchemyScheduledTaskStore(db_uri)
+    app.state.scheduled_task_store = task_store
+    app.state.peer_message_store = SqlAlchemyPeerMessageStore(db_uri)
+    session_id = _session(db_uri, owner=ALICE, title="timer-cancel-parent")
+    now_s = int(time.time())
+    task = task_store.create(
+        uuid.uuid4().hex,
+        "timer",
+        "check",
+        "FREQ=MINUTELY;INTERVAL=10",
+        ALICE,
+        uuid.uuid4().hex,
+        "UTC",
+        session_mode="continue",
+        session_id=session_id,
+        kind="timer",
+        first_run_at=now_s + 600,
+    )
+    events: list[dict[str, object]] = []
+    real_publish = session_stream.publish
+
+    def capture_publish(cid: str, evt: dict[str, object]) -> None:
+        if cid == session_id:
+            events.append(evt)
+        real_publish(cid, evt)
+
+    monkeypatch.setattr(session_stream, "publish", capture_publish)
+    max_step = "s" * 64
+    async with _serve(app, mock_llm, tmp_path) as client:
+        assert (
+            await client.post(
+                f"/v1/sessions/{session_id}/journal",
+                json=_write(
+                    "plan",
+                    {
+                        "name": "Cancel test",
+                        "steps": [{"id": max_step, "name": "Wait", "depends_on": []}],
+                    },
+                    "p-cancel",
+                ),
+                headers=_runner(session_id, ALICE),
+            )
+        ).status_code == 200
+        assert (
+            await client.post(
+                f"/v1/sessions/{session_id}/journal/dispatches",
+                json={
+                    "step": max_step,
+                    "wait_kind": "timer",
+                    "timer_id": task.id,
+                    "fire_at": now_s + 600,
+                    "repeat": False,
+                    "durable": True,
+                    "idempotency_key": "disp-dur-cancel",
+                },
+                headers=_runner(session_id, ALICE),
+            )
+        ).status_code == 200
+        deleted = await client.delete(
+            f"/v1/sessions/{session_id}/timers/{task.id}",
+            headers=_headers(ALICE),
+        )
+        assert deleted.status_code == 200, deleted.text
+        page = (
+            await client.get(
+                f"/v1/sessions/{session_id}/journal?order=desc&limit=10",
+                headers=_headers(ALICE),
+            )
+        ).json()
+        assert page["step_waits"][max_step][0]["active"] is False
+        assert page["step_waits"][max_step][0]["durable"] is True
+        assert any(
+            evt.get("type") == "session.journal.appended"
+            and isinstance(evt.get("entry"), dict)
+            and evt["entry"].get("kind") == "dispatch_result"
+            for evt in events
+        )

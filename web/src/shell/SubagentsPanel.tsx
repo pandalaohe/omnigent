@@ -86,7 +86,7 @@ import {
   type ChildSessionLike,
 } from "./subagentRailGroups";
 import { childStatus, type AgentActivity } from "./subagentStatus";
-import { StatusAvatar, childStatusTone } from "./ChildStatus";
+import { StatusAvatar } from "./ChildStatus";
 import { AgentCostTag } from "./AgentCostTag";
 import { ReconcileSubagentsButton } from "./ReconcileSubagentsButton";
 import { HeaderConversationMenu } from "./HeaderConversationMenu";
@@ -1228,15 +1228,6 @@ function SubagentRow({
                     ) : null}
                     <AgentCostTag cost={costs?.get(child.id)} />
                     {!mirror && <WarmStatePill state={child.warm_state} />}
-                    <span
-                      data-testid="subagent-status-label"
-                      className={cn(
-                        "ml-auto shrink-0 text-[13px] font-medium leading-tight",
-                        childStatusTone(status.activity),
-                      )}
-                    >
-                      {status.label}
-                    </span>
                   </div>
                   {status.details && (
                     <p

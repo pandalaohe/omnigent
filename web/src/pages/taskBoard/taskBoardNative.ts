@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
 import { resolveWebSocketUrl } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
+import { isBlindApprovalParams } from "@/lib/inbox";
 import { parseEvent } from "@/lib/sse";
 import type { SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
 import { nullsToUndefined, type SessionListWireItem } from "@/lib/sessionListCache";
@@ -168,11 +169,20 @@ function currentPromptEvents(session: BoardSession, snapshot: PromptSnapshot | u
     : undefined;
 }
 
+export function isBlindRawPrompt(raw: Record<string, unknown>): boolean {
+  const rawParams =
+    typeof raw.params === "object" && raw.params !== null
+      ? (raw.params as Record<string, unknown>)
+      : undefined;
+  return isBlindApprovalParams(rawParams);
+}
+
 function hasPromptDetails(session: BoardSession, snapshot: PromptSnapshot | undefined) {
   const visible = new Set(
     currentPromptEvents(session, snapshot)?.flatMap((raw) => {
       const event = parseEvent("response.elicitation_request", raw);
-      return event?.type === "elicitation_request" && event.triage?.state !== "offered"
+      return event?.type === "elicitation_request" &&
+        (event.triage?.state !== "offered" || isBlindRawPrompt(raw))
         ? [event.elicitationId]
         : [];
     }),

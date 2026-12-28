@@ -253,7 +253,19 @@ import { useMentionBrowser } from "@/hooks/useMentionBrowser";
 import { hasMultipleMembers, parseSessionMembers, type SessionMember } from "@/lib/sessionMembers";
 import { AGENT_TEMPLATE_LABEL } from "@/lib/customAgentsApi";
 import { useChildSessions } from "@/hooks/useChildSessions";
-import { getSessionDraft, promoteSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
+import {
+  compactSessionDrafts,
+  getSessionDraft,
+  getSessionDraftState,
+  promoteSessionDraft,
+  restoreSessionDraftConflict,
+  sessionDraftSubmission,
+  setSessionDraft,
+  useSessionDraftState,
+  type SessionDraftSubmission,
+} from "@/lib/sessionDrafts";
+import { useBrowserDraftScope } from "@/lib/browserDrafts";
+import { interfaceText } from "@/lib/interfaceText";
 import { forgetRestoredSend } from "@/lib/unsentSends";
 import { quoteTextStart, settleQuoteLines } from "@/lib/replyDraftDocument";
 import {
@@ -342,7 +354,7 @@ import {
   useSessionLiveness,
 } from "@/hooks/useSessionLiveness";
 import { useMessageDeepLinkChatView } from "@/hooks/useMessageDeepLink";
-import { useComments } from "@/hooks/useComments";
+import { useComments, type Comment } from "@/hooks/useComments";
 import { useMarkConversationSeen } from "@/hooks/useUnseenConversations";
 import {
   SPACE_FULL_SCREEN_PARAM,
@@ -857,6 +869,7 @@ export function ChatPage() {
     viewingEligible?: boolean;
     viewingTagsSessions?: boolean;
     viewingDismissed?: boolean;
+    draftSubmission?: SessionDraftSubmission;
   } | null>(null);
 
   // Replay the queued message once the picker's bind brings the runner
@@ -877,6 +890,7 @@ export function ChatPage() {
       viewingEligible,
       viewingTagsSessions,
       viewingDismissed,
+      draftSubmission,
     } = pendingResumePrompt;
     setPendingResumePrompt(null);
     const delivery = prepareViewingDelivery(
@@ -892,6 +906,7 @@ export function ChatPage() {
       ...(delivery.composerParts ? { composerParts: delivery.composerParts } : {}),
       replyDraft: delivery.replyDraft,
       pinnedConversationId: effectiveConvId,
+      ...(draftSubmission ? { draftSubmission } : {}),
       ...(delivery.viewingBaseDraft ? { viewingBaseDraft: delivery.viewingBaseDraft } : {}),
       ...(viewingEligible !== undefined ? { viewingEligible } : {}),
       ...(viewingTagsSessions ? { viewingTagsSessions: true } : {}),
@@ -1241,6 +1256,7 @@ export function ChatPage() {
       // No server session yet (still creating) — nothing to POST to.
       if (isTempConvId(effectiveConvId)) return;
       const submission = claimPendingViewingSubmission();
+      const draftSubmission = submission?.draftSubmission;
       const baseText = submission ? submission.base.text : text;
       const baseFiles = submission ? submission.base.sendFiles : files;
       const baseReplyDraft = submission ? submission.base.replyDraft : replyDraft;
@@ -1266,6 +1282,7 @@ export function ChatPage() {
           files: baseFiles ?? [],
           ...(baseParts ? { composerParts: baseParts } : {}),
           replyDraft: baseReplyDraft,
+          ...(draftSubmission ? { draftSubmission } : {}),
           ...viewingMeta,
         });
         setResumeDirDialogOpen(true);
@@ -1282,6 +1299,7 @@ export function ChatPage() {
             .getState()
             .enqueueMessage(baseText, baseFiles, baseReplyDraft, effectiveConvId, {
               waitingForHost: true,
+              ...(draftSubmission ? { draftSubmission } : {}),
               ...viewingMeta,
             });
         }
@@ -1331,14 +1349,11 @@ export function ChatPage() {
           holdsInitialDraft(chat),
         )
       ) {
-        chat.enqueueMessage(
-          baseText,
-          baseFiles,
-          baseParts,
-          baseReplyDraft,
-          effectiveConvId,
-          canAdvanceAfterSend ? { ...viewingMeta, drainInStore: true } : viewingMeta,
-        );
+        chat.enqueueMessage(baseText, baseFiles, baseParts, baseReplyDraft, effectiveConvId, {
+          ...viewingMeta,
+          ...(draftSubmission ? { draftSubmission } : {}),
+          ...(canAdvanceAfterSend ? { drainInStore: true } : {}),
+        });
         if (canAdvanceAfterSend && effectiveConvId) {
           dispatchSendAdvance(effectiveConvId, routeVisitRef.current.key);
         }
@@ -1370,6 +1385,7 @@ export function ChatPage() {
         ...(sendParts ? { composerParts: sendParts } : {}),
         replyDraft: sendReplyDraft,
         pinnedConversationId: effectiveConvId,
+        ...(draftSubmission ? { draftSubmission } : {}),
         ...(viewingBaseDraft ? { viewingBaseDraft } : {}),
         ...viewingMeta,
         onConversationCreated: (newId) => {
@@ -2800,6 +2816,7 @@ function buildSkillCommandMap(
 }
 
 const EMPTY_AGENT_COMMANDS: readonly AgentCommandSummary[] = [];
+const NO_SUBMITTED_REVIEW_COMMENTS: Comment[] = [];
 
 /**
  * Merge Omnigent's offered built-in commands with live ACP agent commands and
@@ -3029,15 +3046,22 @@ function ComposerStatusLine({
   const { session } = useSession(sessionId);
   const isCodexSession = sessionHarness === "codex" || sessionHarness === "codex-native";
   const effectiveModel = sessionModelOverride ?? llmModel;
-  const usageSourceKey = usageContextSourceKey({
+  const usageSource = {
     hostId: session?.hostId,
     agentName: boundAgentName,
     harness: sessionHarness,
     model: llmModel,
-  });
+  };
+  const usageSourceKey = usageContextSourceKey(usageSource);
   const stableProviderUsageLimits = useStableProviderUsageLimits({
     preferences: usageContextPreferences,
-    sourceKey: usageSourceKey,
+    sourceKey: isCodexSession
+      ? usageContextSourceKey({
+          ...usageSource,
+          hostId: session?.hostId ?? session?.effectiveHostId,
+          model: effectiveModel,
+        })
+      : usageSourceKey,
     fresh: isCodexSession
       ? providerUsageLimitsFromCodex(codexRateLimits, effectiveModel)
       : sessionProviderUsageLimits,
@@ -3590,7 +3614,10 @@ function ComposerImpl(
     [replaceText],
   );
 
-  const localReviewComments = usePendingLocalReviewContexts(conversationId);
+  const reviewComments = usePendingLocalReviewContexts(conversationId);
+  const [submittedReviewComments, setSubmittedReviewComments] = useState<typeof reviewComments>();
+  const localReviewComments =
+    reviewComments === submittedReviewComments ? NO_SUBMITTED_REVIEW_COMMENTS : reviewComments;
   const queuedMessages = useChatStore((s) => s.queuedMessages);
   const sessionStatus = useChatStore((s) => s.sessionStatus);
   const boundAgentId = useChatStore((s) => s.boundAgentId);
@@ -4187,8 +4214,6 @@ function ComposerImpl(
   const memberMentionEnabled = multiMemberSession;
   const valueRef = useRef(fullText);
   valueRef.current = fullText;
-  const replyDraftRef = useRef(storedReplyDraft);
-  replyDraftRef.current = storedReplyDraft;
   // Guards against React StrictMode double-invoke in development:
   // setup → cleanup → setup runs cleanup before the user has touched
   // the input, which would delete the draft. Only save when the user
@@ -4285,8 +4310,12 @@ function ComposerImpl(
   // lists.
   const attachmentsRef = useRef({ restoreFiles, replaceFiles });
   attachmentsRef.current = { restoreFiles, replaceFiles };
+  const draftScope = useBrowserDraftScope();
+  const savedDraft = useSessionDraftState(conversationId);
+  const appliedDraft = useRef(savedDraft);
+  useEffect(() => compactSessionDrafts(), [draftScope]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const previousConversationId = draftConversationIdRef.current;
     const promoted =
       conversationId &&
@@ -4296,12 +4325,14 @@ function ComposerImpl(
         ? promoteSessionDraft(previousConversationId, conversationId)
         : undefined;
     const restored = promoted ?? (conversationId ? getSessionDraft(conversationId) : undefined);
+    if (conversationId) appliedDraft.current = getSessionDraftState(conversationId);
     const restoredFiles = restored?.files ?? [];
     loadDraft({ text: restored?.text ?? "", ...restored, files: restoredFiles });
     queuedViewingDismissed.current = restored?.queuedViewingDismissed;
     attachmentsRef.current.restoreFiles(restoredFiles);
     restoreTaggedMentionsRef.current(restored?.mentions);
     dirtyRef.current = false;
+    setSubmittedReviewComments(undefined);
     focusedFieldRef.current = false;
     // Publish which conversation the composer's text now belongs to. The
     // failed-send restore below reads value/files through refs, which still
@@ -4314,18 +4345,23 @@ function ComposerImpl(
       tail.focus();
       tail.setSelectionRange(tail.value.length, tail.value.length);
     }
+  }, [conversationId, draftScope, loadDraft]);
 
-    return () => {
-      if (!conversationId || !dirtyRef.current) return;
-      setSessionDraft(conversationId, {
-        text: valueRef.current,
-        files: filesRef.current,
-        replyDraft: replyDraftRef.current,
-        mentions: taggedMentionsRef.current,
-        queuedViewingDismissed: queuedViewingDismissed.current,
-      });
-    };
-  }, [conversationId, replaceText, loadDraft]);
+  useLayoutEffect(() => {
+    if (settledConversationId !== conversationId || appliedDraft.current === savedDraft) return;
+    if (conversationId && getSessionDraftState(conversationId) !== savedDraft) return;
+    const previous = appliedDraft.current;
+    appliedDraft.current = savedDraft;
+    const restored = savedDraft.draft;
+    if (previous.version === savedDraft.version && previous.draft === restored) return;
+    if (previous.version !== savedDraft.version || previous.draft?.text !== restored?.text) {
+      loadDraft({ text: restored?.text ?? "", ...restored, files: restored?.files ?? [] });
+      restoreTaggedMentionsRef.current(restored?.mentions);
+      queuedViewingDismissed.current = restored?.queuedViewingDismissed;
+    }
+    attachmentsRef.current.restoreFiles(restored?.files ?? []);
+    dirtyRef.current = false;
+  }, [conversationId, loadDraft, savedDraft, settledConversationId]);
 
   // A rewind can land here before its response brings the prompt back, and its
   // attachments can follow the text; take each unless the user has started
@@ -4364,17 +4400,33 @@ function ComposerImpl(
 
   // Publish edits as they happen so the open sidebar updates immediately,
   // rather than only learning about a draft when this composer unmounts.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!conversationId || settledConversationId !== conversationId || !dirtyRef.current) return;
-    setSessionDraft(conversationId, {
-      text: fullText,
-      files,
-      replyDraft: storedReplyDraft,
-      // Tagging always edits the text too, so fullText re-runs this effect.
-      mentions: taggedMentionsRef.current,
-      queuedViewingDismissed: queuedViewingDismissed.current,
-    });
-  }, [conversationId, settledConversationId, fullText, files, storedReplyDraft]);
+    setSessionDraft(
+      conversationId,
+      {
+        text: fullText,
+        files,
+        replyDraft: storedReplyDraft,
+        // Tagging always edits the text too, so fullText re-runs this effect.
+        mentions: taggedMentionsRef.current,
+        queuedViewingDismissed: queuedViewingDismissed.current,
+        ...(submittedReviewComments ? { reviewComments: localReviewComments } : {}),
+      },
+      appliedDraft.current.version,
+    );
+    const current = getSessionDraftState(conversationId);
+    if (current.draft?.text === fullText || (fullText === "" && !current.draft))
+      appliedDraft.current = current;
+  }, [
+    conversationId,
+    settledConversationId,
+    fullText,
+    files,
+    storedReplyDraft,
+    localReviewComments,
+    submittedReviewComments,
+  ]);
 
   const terminalPending = useChatStore((s) => s.terminalPending);
   const hostOnline = useSessionHostOnline(composerSessionId ?? undefined);
@@ -6203,12 +6255,14 @@ function ComposerImpl(
       viewingEligible,
       viewingDismissed,
       isCommand,
+      draftSubmission: conversationId ? sessionDraftSubmission(conversationId) : undefined,
     });
     // Sending while a prior response is streaming is fine — the
     // server queues the message and delivers it to the running task
     // (or starts a fresh one once the current drains). Escape still
     // interrupts.
     if (trimmed) appendEntry(fullText, storedReplyDraft);
+    let claimed: boolean;
     try {
       if (queue) {
         onSend(base.text, base.sendFiles, base.replyDraft, base.parts, { queue });
@@ -6216,14 +6270,15 @@ function ComposerImpl(
         sendWithParts(immediate.text, immediate.sendFiles, immediate.replyDraft, immediate.parts);
       }
     } finally {
-      finishPendingViewingSubmission();
+      ({ claimed } = finishPendingViewingSubmission());
     }
     if (goalMessage) refreshGoalAfterActivity();
-    dirtyRef.current = true;
+    dirtyRef.current = !claimed;
     clearComposerAfterSend(resetNativeInputSession);
     resetMentions();
     clearAttachments();
-    if (conversationId) clearLocalReviewContexts(conversationId);
+    if (claimed) setSubmittedReviewComments(reviewComments);
+    else if (conversationId) clearLocalReviewContexts(conversationId);
     setMention(null);
   };
 
@@ -7158,6 +7213,28 @@ function ComposerImpl(
               {/* Rejected-attachment feedback: unsupported type or too large */}
               {attachmentError !== null && (
                 <ComposerFeedbackRow tone="error">{attachmentError}</ComposerFeedbackRow>
+              )}
+              {savedDraft.unavailable && (
+                <ComposerFeedbackRow tone="error">
+                  {interfaceText("draftStorageUnavailable")}
+                </ComposerFeedbackRow>
+              )}
+              {savedDraft.missingFiles.length > 0 && (
+                <ComposerFeedbackRow tone="error">
+                  {interfaceText("draftMissingAttachments", {
+                    files: savedDraft.missingFiles.join(", "),
+                  })}
+                </ComposerFeedbackRow>
+              )}
+              {conversationId && savedDraft.conflicted && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => restoreSessionDraftConflict(conversationId)}
+                >
+                  {interfaceText("draftRestoreOther")}
+                </Button>
               )}
               <ComposerLocalReviewChips comments={localReviewComments} />
               {/* Inline slash-command feedback: errors and /help output. It closes on

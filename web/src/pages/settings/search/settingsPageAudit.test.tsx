@@ -1060,7 +1060,7 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
   {
     section: "approvals",
     scenario: "web › advanced approval policy",
-    ready: [{ row: "approval-timeout" }],
+    ready: [{ row: "approval-timeout" }, "Off · existing approval rules apply"],
     hides: GENERAL_WEB_HIDES,
     setup: () => {
       localStorage.setItem("omnigent:question-card-fold", "true");
@@ -1079,6 +1079,55 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
       "approval-timeout": ["advanced mode"],
       "question-cards": ["questions folded", "approvals folded"],
     },
+    routes: [
+      {
+        url: "/v1/me/parent-approval-preference",
+        body: {
+          version: 2,
+          enabled: false,
+          has_explicit_levels: true,
+          has_explicit_high_risk_categories: false,
+          high_risk_categories: [],
+          available_high_risk_categories: [
+            "destructive_ops",
+            "external_actions",
+            "secrets_credentials",
+            "governance_controls",
+          ],
+          levels: {
+            C1: "hidden",
+            C2: "hidden",
+            C3: "hidden",
+            C4: "hidden",
+            C5: "hidden",
+          },
+          offer_guidance: null,
+          decline_guidance: null,
+          default_offer_guidance: "Default offer guidance.",
+          default_decline_guidance: "Default decline guidance.",
+          guidance_max_chars: 2000,
+          revision: "initial",
+          eligible_classes: [],
+          constraint: "restricted",
+        },
+      },
+    ],
+    inlineActions: [
+      {
+        name: "expanding parent approval delegation",
+        open: async () => {
+          await userEvent.click(screen.getByTestId("parent-level-C1-approve"));
+        },
+        witness: {
+          label:
+            "I understand expanding these classes lets the parent session see redacted facts or decide eligible new child requests in the selected classes.",
+        },
+        states: { "approval-timeout": ["expanding parent delegation"] },
+        close: async () => {
+          await userEvent.click(screen.getByRole("button", { name: "Cancel draft" }));
+        },
+      },
+    ],
   },
   {
     section: "general",
@@ -1495,7 +1544,11 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
         },
       },
     ],
-    ready: [{ row: "nested-agent-destinations" }, { row: "session-archive-retention" }],
+    ready: [
+      { row: "nested-agent-destinations" },
+      { row: "session-archive-retention" },
+      { row: "session-archive-auto" },
+    ],
     hides: { "proactive-agent-workspace": OMNI_ADVISOR_OFF },
     states: { "session-archive-retention": ["not initialized"] },
   },

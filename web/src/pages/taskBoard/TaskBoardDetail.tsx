@@ -25,6 +25,7 @@ import {
 import { showToast } from "@/components/ui/toast";
 import { formatAgeChip, patchNativeTask } from "./taskAttentionApi";
 import { Link } from "@/lib/routing";
+import { BoardWorkBlocks } from "@/shell/WorkBlockList";
 import { boardAttention } from "./boardAttentionData";
 import { useBoardCadence, useBoardPreferences } from "./taskBoardPreferences";
 import type { SourceCache, SourceDisplay } from "./taskBoardSnapshotData";
@@ -1033,6 +1034,15 @@ export function TaskBoardDetail({
         )}
       </div>
       {stateBlock}
+      {inSidePanel && primary?.native && !archived && (
+        <BoardWorkBlocks
+          key={id + primary.native.id}
+          session={primary.native.id}
+          version={String(primary.native.updated_at ?? "")}
+          task={id}
+          fallback={null}
+        />
+      )}
       {inSidePanel && relationsBlock}
       {sessionsBlock}
       {checklistBlock}

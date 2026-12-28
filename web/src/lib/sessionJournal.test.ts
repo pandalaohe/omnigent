@@ -4,25 +4,31 @@ import type * as IdentityModule from "@/lib/identity";
 import { journalEntry, journalPlan as plan } from "@/test/journalFixtures";
 import {
   classifyLinkedSession,
+  COMPLETED_WINDOW_MS,
+  COMPLETED_WINDOW_SECONDS,
   fetchJournalEntryPosition,
   currentPlan,
   failedUpstream,
   finishedTaskCount,
   hasAnyStepLink,
+  hasIncompleteCurrentRunHistory,
   isClearedPlan,
   isPlanComplete,
   isRestart,
   latestStatusText,
   mergeJournalEntries,
   nativeTaskProgress,
+  partitionCompletedByWindow,
   pausedLabel,
   planGraphRevision,
   planName,
   planSteps,
   planTally,
   planWorkflowId,
+  reliableCompletedAtMap,
   resolveStepLinks,
   sessionTaskList,
+  sortProgressChronologically,
   stepProgress,
   stepsWithoutPlan,
   stepStatusLabel,
@@ -992,5 +998,853 @@ describe("motherPlan step links and 5-state derivation", () => {
     });
     expect(nativeList.native).toBe(true);
     expect(nativeList.motherPlan).toBeUndefined();
+  });
+
+  it("ignores outdated status and links when a changed step gets a new wait", () => {
+    const revision = plan(3, ["a"], ["b"]);
+    revision.content.work_since = { a: 3 };
+    const entries = [
+      plan(0, ["a"], ["b"]),
+      journalEntry(1, { kind: "dispatch", step: "a", content: { session_id: "old" } }),
+      status(2, "a", "done"),
+      revision,
+    ];
+    const current = (position: number) =>
+      sessionTaskList(entries, [], false, false, {
+        stepWaits: {
+          a: [{ kind: "user_card", id: "card", elicitation_id: "card", active: true, position }],
+        },
+      }).progress[0];
+    expect(current(1).state).toBe("ready");
+    expect(current(4).state).toBe("needs_input");
+    expect(current(4).linkedSessions).toBeUndefined();
+    expect(current(4).derivedUserCardWait?.elicitationId).toBe("card");
+  });
+
+  it("derives automatic waits with precedence, workflow guard, rollback safety, and live card clear", () => {
+    const now = 1_800_000_000;
+    const steps = planSteps(
+      plan(
+        0,
+        ["card"],
+        ["timer"],
+        ["peer"],
+        ["peer-fail"],
+        ["peer-recovered"],
+        ["done-step"],
+        ["constructor"],
+      ),
+    );
+    const entries = [
+      status(1, "done-step", "done", { content: { status: "done", text: "Shipped" } }),
+      status(5, "peer-fail", "queued", { content: { status: "queued", text: "Retrying later" } }),
+      // Non-session dispatches are ignored by resolveStepLinks (rollback-safe reader).
+      {
+        id: "d-card",
+        position: 2,
+        created_at: now - 10,
+        scheduled_task_run_id: null,
+        step: "card",
+        author: { type: "omnigent" as const },
+        kind: "dispatch" as const,
+        content: { wait_kind: "user_card", elicitation_id: "elicit_1", qid: "q111111" },
+      },
+      {
+        id: "d-peer",
+        position: 3,
+        created_at: now - 10,
+        scheduled_task_run_id: null,
+        step: "peer",
+        author: { type: "omnigent" as const },
+        kind: "dispatch" as const,
+        content: { wait_kind: "peer_message", peer_id: "p1", receiver_session_id: "conv_peer1" },
+      },
+      {
+        id: "d-timer",
+        position: 4,
+        created_at: now - 10,
+        scheduled_task_run_id: null,
+        step: "timer",
+        author: { type: "omnigent" as const },
+        kind: "dispatch" as const,
+        content: {
+          wait_kind: "timer",
+          timer_id: "t1",
+          fire_at: now + 600,
+          repeat: false,
+          durable: true,
+        },
+      },
+    ];
+    expect(resolveStepLinks(entries).size).toBe(0);
+
+    const stepWaits = {
+      card: [
+        {
+          kind: "user_card" as const,
+          id: "elicit_1",
+          active: true,
+          elicitation_id: "elicit_1",
+          qid: "q111111",
+        },
+        { kind: "timer" as const, id: "t-lower", active: true, fire_at: now + 100 },
+      ],
+      timer: [
+        { kind: "timer" as const, id: "t-late", active: true, durable: true, fire_at: now + 1200 },
+        { kind: "timer" as const, id: "t-early", active: true, durable: true, fire_at: now + 300 },
+        {
+          kind: "peer_message" as const,
+          id: "p-on-timer",
+          active: true,
+          peer_session_id: "conv_peer1",
+        },
+      ],
+      peer: [
+        { kind: "peer_message" as const, id: "p1", active: true, peer_session_id: "conv_peer1" },
+      ],
+      "peer-fail": [
+        {
+          kind: "peer_message" as const,
+          id: "p-exp",
+          active: false,
+          position: 4,
+          peer_session_id: "conv_peer1",
+          terminal_state: "expired",
+        },
+      ],
+      "peer-recovered": [
+        {
+          kind: "peer_message" as const,
+          id: "p-old-fail",
+          active: false,
+          peer_session_id: "conv_peer1",
+          terminal_state: "expired",
+        },
+        {
+          kind: "peer_message" as const,
+          id: "p-new-ok",
+          active: false,
+          peer_session_id: "conv_peer1",
+          terminal_state: null,
+        },
+      ],
+      "done-step": [
+        {
+          kind: "user_card" as const,
+          id: "elicit_done",
+          active: true,
+          elicitation_id: "elicit_done",
+          qid: "q999999",
+        },
+      ],
+    };
+    const linked = new Map([
+      [
+        "conv_peer1",
+        { id: "conv_peer1", title: "core", busy: false, pending_elicitations_count: 0 },
+      ],
+    ]);
+
+    const derived = stepProgress(steps, entries, false, false, {
+      motherPlan: true,
+      linkedSessions: linked,
+      stepWaits,
+      nowSeconds: now,
+    });
+    const byId = Object.fromEntries(derived.map((item) => [item.step.id, item]));
+    expect(byId.card.state).toBe("needs_input");
+    expect(byId.card.derivedUserCardWait).toEqual({ elicitationId: "elicit_1", qid: "q111111" });
+    expect(byId.card.derivedReason).toBe("Answer card #q111111");
+    expect(byId.timer.state).toBe("queued");
+    expect(byId.timer.derivedReason).toMatch(/^Queued until \d{2}:\d{2}$/);
+    expect(byId.peer.state).toBe("queued");
+    expect(byId.peer.derivedReason).toBe("Waiting for core reply");
+    expect(byId.peer.peerWaitChips?.[0]?.id).toBe("conv_peer1");
+    // Newer explicit queued status (position 5 > terminal peer position 4) clears error text.
+    expect(byId["peer-fail"].state).toBe("queued");
+    expect(byId["peer-fail"].derivedReason).toBeUndefined();
+    expect(byId["peer-fail"].peerWaitChips ?? []).toHaveLength(0);
+    // Step ID matching an Object.prototype property never reads inherited properties.
+    expect(derived.find((item) => item.step.id === "constructor")?.state).toBe("queued");
+    // Without a newer status, terminal peer failure stays surfaced.
+    const rawFailProgress = stepProgress(planSteps(plan(0, ["peer-fail"])), [], false, false, {
+      motherPlan: true,
+      linkedSessions: linked,
+      stepWaits: {
+        "peer-fail": [
+          {
+            kind: "peer_message",
+            id: "p-exp-only",
+            active: false,
+            position: 4,
+            peer_session_id: "conv_peer1",
+            terminal_state: "expired",
+          },
+        ],
+      },
+      nowSeconds: now,
+    });
+    expect(rawFailProgress[0].derivedReason).toBe("Peer reply failed: expired (core)");
+    // Durable overdue timer (>30s past fire_at) stays queued; non-durable overdue clears.
+    const overdueTimerProgress = stepProgress(
+      planSteps(plan(0, ["dur"], ["mem"])),
+      [],
+      false,
+      false,
+      {
+        motherPlan: true,
+        stepWaits: {
+          dur: [{ kind: "timer", id: "t-dur", active: true, durable: true, fire_at: now - 60 }],
+          mem: [{ kind: "timer", id: "t-mem", active: true, durable: false, fire_at: now - 60 }],
+        },
+        nowSeconds: now,
+      },
+    );
+    expect(overdueTimerProgress[0].derivedReason).toMatch(/^Queued until \d{2}:\d{2}$/);
+    expect(overdueTimerProgress[1].derivedReason).toBe("Waiting for a session");
+    // Latest replied peer clears an older terminal failure.
+    expect(byId["peer-recovered"].derivedReason).toBe("Waiting for a session");
+    // Explicit done always wins over active user card.
+    expect(byId["done-step"].state).toBe("done");
+
+    // Live responded elicitation clears active card wait immediately (falls through to timer).
+    const afterAnswer = stepProgress(steps, entries, false, false, {
+      motherPlan: true,
+      linkedSessions: linked,
+      stepWaits,
+      respondedElicitationIds: new Set(["elicit_1"]),
+      nowSeconds: now,
+    });
+    const cardAfter = afterAnswer.find((item) => item.step.id === "card")!;
+    expect(cardAfter.state).toBe("queued");
+    expect(cardAfter.derivedUserCardWait).toBeUndefined();
+    expect(cardAfter.derivedReason).toMatch(/^Queued until \d{2}:\d{2}$/);
+
+    // Saved workflows ignore automatic step_waits completely.
+    const wfEntries = [{ ...plan(0, ["card"]), workflow_id: "0123456789abcdef0123456789abcdef" }];
+    const wfProgress = stepProgress(planSteps(wfEntries[0]!), wfEntries, false, false, {
+      stepWaits: { card: stepWaits.card },
+      nowSeconds: now,
+    });
+    expect(wfProgress[0].state).toBe("ready");
+    expect(wfProgress[0].derivedUserCardWait).toBeUndefined();
+  });
+});
+
+describe("sortProgressChronologically", () => {
+  it("orders by first started entry without altering live attempt startedAt semantics", () => {
+    const entries: JournalEntry[] = [
+      journalEntry(0, {
+        kind: "plan",
+        created_at: 100,
+        content: {
+          name: "Chronology",
+          version: 1,
+          steps: [
+            { id: "late-start", name: "Late start", goal: null, depends_on: [] },
+            { id: "retried", name: "Retried", goal: null, depends_on: [] },
+            { id: "early-done", name: "Early done", goal: null, depends_on: [] },
+            {
+              id: "dispatched-then-started",
+              name: "Dispatched then started",
+              goal: null,
+              depends_on: [],
+            },
+          ],
+        },
+      }),
+      journalEntry(1, {
+        kind: "dispatch",
+        step: "dispatched-then-started",
+        created_at: 110,
+        content: { session_id: "worker-1" },
+      }),
+      status(2, "early-done", "started", { created_at: 120 }),
+      status(3, "retried", "started", { created_at: 150 }),
+      status(4, "retried", "failed", { created_at: 180 }),
+      status(5, "early-done", "done", { created_at: 500 }),
+      status(6, "dispatched-then-started", "started", { created_at: 200 }),
+      status(7, "late-start", "started", { created_at: 300 }),
+      status(8, "retried", "started", { created_at: 600 }),
+    ];
+    const progress = stepProgress(planSteps(entries[0]!), entries, true);
+    const ordered = sortProgressChronologically(progress, entries);
+    expect(ordered.map((item) => item.step.id)).toEqual([
+      "early-done",
+      "retried",
+      "dispatched-then-started",
+      "late-start",
+    ]);
+    // Live attempt timing stays on the latest attempt's start (600), not the first start (150).
+    expect(ordered.find((item) => item.step.id === "retried")?.startedAt).toBe(600);
+    // Input array is not mutated.
+    expect(progress.map((item) => item.step.id)).toEqual([
+      "late-start",
+      "retried",
+      "early-done",
+      "dispatched-then-started",
+    ]);
+  });
+
+  it("sorts linearly by a single effective timestamp with fallback from first start to earliest step entry to plan inclusion", () => {
+    const entries: JournalEntry[] = [
+      journalEntry(0, {
+        kind: "plan",
+        created_at: 100,
+        content: {
+          name: "Fallback",
+          version: 1,
+          steps: [
+            { id: "plan-v1-a", name: "Plan v1 A", goal: null, depends_on: [] },
+            { id: "entry-late", name: "Entry late", goal: null, depends_on: [] },
+            { id: "started-tie-1", name: "Tie 1", goal: null, depends_on: [] },
+            { id: "entry-early", name: "Entry early", goal: null, depends_on: [] },
+            { id: "started-tie-2", name: "Tie 2", goal: null, depends_on: [] },
+            { id: "plan-v1-b", name: "Plan v1 B", goal: null, depends_on: [] },
+          ],
+        },
+      }),
+      journalEntry(1, {
+        kind: "plan",
+        created_at: 200,
+        content: {
+          name: "Fallback",
+          version: 2,
+          steps: [
+            { id: "plan-v1-a", name: "Plan v1 A", goal: null, depends_on: [] },
+            { id: "entry-late", name: "Entry late", goal: null, depends_on: [] },
+            { id: "started-tie-1", name: "Tie 1", goal: null, depends_on: [] },
+            { id: "entry-early", name: "Entry early", goal: null, depends_on: [] },
+            { id: "started-tie-2", name: "Tie 2", goal: null, depends_on: [] },
+            { id: "plan-v1-b", name: "Plan v1 B", goal: null, depends_on: [] },
+            { id: "plan-v2-only", name: "Plan v2 only", goal: null, depends_on: [] },
+          ],
+        },
+      }),
+      status(2, "started-tie-2", "started", { created_at: 400 }),
+      status(3, "started-tie-1", "started", { created_at: 400 }),
+      status(4, "entry-early", "queued", { created_at: 250 }),
+      journalEntry(5, {
+        kind: "note",
+        step: "entry-late",
+        created_at: 350,
+        content: { body: "Waiting on prerequisite" },
+      }),
+    ];
+    const progress = stepProgress(planSteps(entries[1]!), entries, true);
+    expect(sortProgressChronologically(progress, entries).map((item) => item.step.id)).toEqual([
+      "plan-v1-a",
+      "plan-v1-b",
+      "plan-v2-only",
+      "entry-early",
+      "entry-late",
+      "started-tie-1",
+      "started-tie-2",
+    ]);
+
+    const nativeItems = nativeTaskProgress(
+      [
+        { id: "n-1", content: "First native", status: "in_progress", activeForm: "" },
+        { id: "n-2", content: "Second native", status: "pending", activeForm: "" },
+      ],
+      true,
+    );
+    expect(sortProgressChronologically(nativeItems, []).map((item) => item.step.id)).toEqual([
+      "n-1",
+      "n-2",
+    ]);
+  });
+
+  it("interleaves mixed entry types linearly, keeps cross-type ties in original order, and puts missing times last", () => {
+    const entries: JournalEntry[] = [
+      journalEntry(0, {
+        kind: "plan",
+        created_at: 100,
+        content: {
+          name: "Mixed linear",
+          version: 1,
+          steps: [
+            { id: "plan-v1", name: "Plan v1", goal: null, depends_on: [] },
+            { id: "started-mid", name: "Started mid", goal: null, depends_on: [] },
+            { id: "queued-mid", name: "Queued mid", goal: null, depends_on: [] },
+            { id: "started-tie", name: "Started tie", goal: null, depends_on: [] },
+            { id: "queued-tie", name: "Queued tie", goal: null, depends_on: [] },
+            { id: "started-tie-2", name: "Started tie 2", goal: null, depends_on: [] },
+            { id: "started-late", name: "Started late", goal: null, depends_on: [] },
+          ],
+        },
+      }),
+      journalEntry(1, {
+        kind: "plan",
+        created_at: 200,
+        content: {
+          name: "Mixed linear",
+          version: 2,
+          steps: [
+            { id: "plan-v1", name: "Plan v1", goal: null, depends_on: [] },
+            { id: "plan-tie", name: "Plan tie", goal: null, depends_on: [] },
+          ],
+        },
+      }),
+      journalEntry(2, {
+        kind: "plan",
+        created_at: 250,
+        content: {
+          name: "Mixed linear",
+          version: 3,
+          steps: [{ id: "plan-v3", name: "Plan v3", goal: null, depends_on: [] }],
+        },
+      }),
+      status(3, "started-mid", "started", { created_at: 150 }),
+      status(4, "queued-mid", "queued", { created_at: 180 }),
+      status(5, "started-tie-2", "started", { created_at: 200 }),
+      status(6, "queued-tie", "queued", { created_at: 200 }),
+      status(7, "started-tie", "started", { created_at: 200 }),
+      status(8, "started-late", "started", { created_at: 300 }),
+    ];
+    const progress = stepProgress(
+      [
+        { id: "missing-first", name: "Missing first", goal: null, depends_on: [] },
+        { id: "plan-v1", name: "Plan v1", goal: null, depends_on: [] },
+        { id: "started-mid", name: "Started mid", goal: null, depends_on: [] },
+        { id: "queued-mid", name: "Queued mid", goal: null, depends_on: [] },
+        { id: "missing-mid", name: "Missing mid", goal: null, depends_on: [] },
+        { id: "plan-tie", name: "Plan tie", goal: null, depends_on: [] },
+        { id: "started-tie", name: "Started tie", goal: null, depends_on: [] },
+        { id: "queued-tie", name: "Queued tie", goal: null, depends_on: [] },
+        { id: "started-tie-2", name: "Started tie 2", goal: null, depends_on: [] },
+        { id: "plan-v3", name: "Plan v3", goal: null, depends_on: [] },
+        { id: "started-late", name: "Started late", goal: null, depends_on: [] },
+      ],
+      entries,
+      true,
+    );
+    expect(sortProgressChronologically(progress, entries).map((item) => item.step.id)).toEqual([
+      "plan-v1",
+      "started-mid",
+      "queued-mid",
+      "plan-tie",
+      "started-tie",
+      "queued-tie",
+      "started-tie-2",
+      "plan-v3",
+      "started-late",
+      "missing-first",
+      "missing-mid",
+    ]);
+  });
+
+  it("ignores entries from prior runs after plan_status or cleared plan boundaries", () => {
+    const entries: JournalEntry[] = [
+      journalEntry(0, {
+        kind: "plan",
+        created_at: 10,
+        content: {
+          name: "Old",
+          version: 1,
+          steps: [{ id: "a", name: "A", goal: null, depends_on: [] }],
+        },
+      }),
+      status(1, "a", "started", { created_at: 20 }),
+      journalEntry(2, { kind: "plan_status", created_at: 50, content: { status: "started" } }),
+      journalEntry(3, {
+        kind: "plan",
+        created_at: 100,
+        content: {
+          name: "New",
+          version: 1,
+          steps: [
+            { id: "a", name: "A", goal: null, depends_on: [] },
+            { id: "b", name: "B", goal: null, depends_on: [] },
+          ],
+        },
+      }),
+      status(4, "b", "started", { created_at: 120 }),
+      status(5, "a", "started", { created_at: 150 }),
+    ];
+    const progress = stepProgress(planSteps(entries[3]!), entries, true);
+    expect(sortProgressChronologically(progress, entries).map((item) => item.step.id)).toEqual([
+      "b",
+      "a",
+    ]);
+  });
+
+  it("uses minimum created_at for out-of-order timestamps and scopes to the latest scheduled run", () => {
+    const outOfOrder: JournalEntry[] = [
+      journalEntry(0, {
+        kind: "plan",
+        created_at: 50,
+        content: {
+          name: "Skewed",
+          version: 1,
+          steps: [
+            { id: "a", name: "A", goal: null, depends_on: [] },
+            { id: "b", name: "B", goal: null, depends_on: [] },
+          ],
+        },
+      }),
+      journalEntry(1, { kind: "note", step: "a", created_at: 200, content: { body: "Later" } }),
+      status(2, "b", "queued", { created_at: 150 }),
+      journalEntry(3, { kind: "note", step: "a", created_at: 100, content: { body: "Earlier" } }),
+    ];
+    const skewedProgress = stepProgress(planSteps(outOfOrder[0]!), outOfOrder, true);
+    expect(
+      sortProgressChronologically(skewedProgress, outOfOrder).map((item) => item.step.id),
+    ).toEqual(["a", "b"]);
+
+    // Scheduled run appends onto the existing plan without plan_status or clear.
+    const scheduled: JournalEntry[] = [
+      journalEntry(0, {
+        kind: "plan",
+        created_at: 10,
+        content: {
+          name: "Shared plan",
+          version: 1,
+          steps: [
+            { id: "a", name: "A", goal: null, depends_on: [] },
+            { id: "b", name: "B", goal: null, depends_on: [] },
+          ],
+        },
+      }),
+      status(1, "a", "started", { created_at: 20, scheduled_task_run_id: "run-1" }),
+      status(2, "b", "started", { created_at: 30, scheduled_task_run_id: "run-1" }),
+      status(3, "b", "started", { created_at: 100, scheduled_task_run_id: "run-2" }),
+      status(4, "a", "started", { created_at: 120, scheduled_task_run_id: "run-2" }),
+    ];
+    const scheduledProgress = stepProgress(planSteps(scheduled[0]!), scheduled, true);
+    expect(
+      sortProgressChronologically(scheduledProgress, scheduled).map((item) => item.step.id),
+    ).toEqual(["b", "a"]);
+  });
+
+  it("does not carry prior scheduled-run timestamps into a trailing null-run manual plan", () => {
+    const trailingManualPlan: JournalEntry[] = [
+      journalEntry(0, {
+        kind: "plan",
+        created_at: 100,
+        content: {
+          name: "Shared plan",
+          version: 1,
+          steps: [
+            { id: "a", name: "A", goal: null, depends_on: [] },
+            { id: "b", name: "B", goal: null, depends_on: [] },
+          ],
+        },
+      }),
+      status(1, "a", "started", { created_at: 200, scheduled_task_run_id: "run-1" }),
+      status(2, "b", "started", { created_at: 300, scheduled_task_run_id: "run-1" }),
+      journalEntry(3, {
+        kind: "plan",
+        created_at: 400,
+        content: {
+          name: "Shared plan",
+          version: 2,
+          steps: [
+            { id: "a", name: "A", goal: null, depends_on: [] },
+            { id: "b", name: "B", goal: null, depends_on: [] },
+          ],
+        },
+      }),
+      status(4, "a", "started", { created_at: 500 }),
+      status(5, "b", "started", { created_at: 450 }),
+    ];
+    const progress = stepProgress(planSteps(trailingManualPlan[3]!), trailingManualPlan, true);
+    expect(
+      sortProgressChronologically(progress, trailingManualPlan).map((item) => item.step.id),
+    ).toEqual(["b", "a"]);
+
+    const planOnly: JournalEntry[] = [
+      trailingManualPlan[0]!,
+      status(1, "b", "started", { created_at: 200, scheduled_task_run_id: "run-1" }),
+      status(2, "a", "started", { created_at: 300, scheduled_task_run_id: "run-1" }),
+      trailingManualPlan[3]!,
+    ];
+    const planOnlyProgress = stepProgress(planSteps(planOnly[3]!), planOnly, true);
+    expect(
+      sortProgressChronologically(planOnlyProgress, planOnly).map((item) => item.step.id),
+    ).toEqual(["a", "b"]);
+  });
+});
+
+describe("hasIncompleteCurrentRunHistory", () => {
+  it("reports gaps only while older pages exist and current run is not contiguous", () => {
+    expect(hasIncompleteCurrentRunHistory([], true)).toBe(false);
+    expect(hasIncompleteCurrentRunHistory([status(10, "a", "started")], false)).toBe(false);
+    expect(hasIncompleteCurrentRunHistory([plan(0, ["a"]), status(5, "a", "started")], true)).toBe(
+      true,
+    );
+    expect(
+      hasIncompleteCurrentRunHistory(
+        [plan(0, ["a"]), status(1, "a", "started"), status(2, "a", "done")],
+        true,
+      ),
+    ).toBe(false);
+    expect(
+      hasIncompleteCurrentRunHistory(
+        [
+          journalEntry(10, { kind: "plan_status", content: { status: "started" } }),
+          plan(11, ["a"]),
+          status(12, "a", "started"),
+        ],
+        true,
+      ),
+    ).toBe(false);
+    expect(
+      hasIncompleteCurrentRunHistory(
+        [
+          journalEntry(10, { kind: "plan_status", content: { status: "started" } }),
+          plan(11, ["a"]),
+          status(15, "a", "started"),
+        ],
+        true,
+      ),
+    ).toBe(true);
+  });
+});
+
+describe("reliableCompletedAtMap and partitionCompletedByWindow", () => {
+  const BASE = 1_800_000_000;
+  const WINDOW_S = COMPLETED_WINDOW_SECONDS;
+
+  it("uses exact 48h boundary (strictly older hides, exact boundary stays) and computes nextExpiryAtMs", () => {
+    const entries = [
+      plan(0, ["expired"], ["exact"], ["recent"]),
+      status(1, "expired", "done", { created_at: BASE - WINDOW_S - 1 }),
+      status(2, "exact", "done", { created_at: BASE - WINDOW_S }),
+      status(3, "recent", "done", { created_at: BASE - WINDOW_S + 10 }),
+    ];
+    const progress = stepProgress(planSteps(entries[0]!), entries, false);
+    const map = reliableCompletedAtMap(progress, entries);
+    const part = partitionCompletedByWindow(progress, map, BASE * 1000);
+
+    expect(part.hiddenCompleted.map((item) => item.step.id)).toEqual(["expired"]);
+    expect([...part.hiddenCompletedIds]).toEqual(["expired"]);
+    expect(part.visibleCompleted.map((item) => item.step.id)).toEqual(["exact", "recent"]);
+    expect(part.nextExpiryAtMs).toBe((BASE - WINDOW_S) * 1000 + COMPLETED_WINDOW_MS + 1);
+  });
+
+  it("preserves original completion time across post-completion done edits, notes, dispatches, and replans", () => {
+    const originalDone = BASE - WINDOW_S - 120;
+    const entries = [
+      plan(0, ["step-a"]),
+      status(1, "step-a", "started", { created_at: originalDone - 300 }),
+      status(2, "step-a", "done", { created_at: originalDone }),
+      journalEntry(3, {
+        kind: "note",
+        step: "step-a",
+        created_at: BASE - 60,
+        content: { body: "Follow-up note" },
+      }),
+      journalEntry(4, {
+        kind: "dispatch",
+        step: "step-a",
+        created_at: BASE - 50,
+        content: { session_id: "worker-1" },
+      }),
+      status(5, "step-a", "done", { created_at: BASE - 30 }),
+      journalEntry(6, {
+        kind: "plan",
+        created_at: BASE - 10,
+        content: {
+          name: "Replanned",
+          version: 2,
+          source: "agent",
+          steps: [
+            { id: "step-a", name: "Step A renamed", goal: null, depends_on: [] },
+            { id: "step-b", name: "Step B added", goal: null, depends_on: ["step-a"] },
+          ],
+        },
+      }),
+    ];
+    const progress = stepProgress(planSteps(entries[6]!), entries, false);
+    const map = reliableCompletedAtMap(progress, entries);
+    expect(map.get("step-a")).toBe(originalDone);
+  });
+
+  it("omits reopened steps and restarts completion time when redone via started, queued, failed, or needs_input", () => {
+    const oldDone = BASE - WINDOW_S - 3600;
+    const redoStarted = BASE - 600;
+    const redoQueued = BASE - 500;
+    const redoFailed = BASE - 400;
+    const redoInput = BASE - 300;
+    const entries = [
+      plan(0, ["reopened"], ["via-started"], ["via-queued"], ["via-failed"], ["via-input"]),
+      status(1, "reopened", "done", { created_at: oldDone }),
+      status(2, "reopened", "started", { created_at: BASE - 10 }),
+
+      status(3, "via-started", "done", { created_at: oldDone }),
+      status(4, "via-started", "started", { created_at: redoStarted - 20 }),
+      status(5, "via-started", "done", { created_at: redoStarted }),
+      status(6, "via-started", "done", { created_at: BASE - 10 }),
+
+      status(7, "via-queued", "done", { created_at: oldDone }),
+      status(8, "via-queued", "queued", { created_at: redoQueued - 20 }),
+      status(9, "via-queued", "done", { created_at: redoQueued }),
+
+      status(10, "via-failed", "done", { created_at: oldDone }),
+      status(11, "via-failed", "failed", { created_at: redoFailed - 20 }),
+      status(12, "via-failed", "done", { created_at: redoFailed }),
+
+      status(13, "via-input", "done", { created_at: oldDone }),
+      status(14, "via-input", "needs_input", { created_at: redoInput - 20 }),
+      status(15, "via-input", "done", { created_at: redoInput }),
+    ];
+    const progress = stepProgress(planSteps(entries[0]!), entries, false);
+    const map = reliableCompletedAtMap(progress, entries);
+
+    expect(map.has("reopened")).toBe(false);
+    expect(map.get("via-started")).toBe(redoStarted);
+    expect(map.get("via-queued")).toBe(redoQueued);
+    expect(map.get("via-failed")).toBe(redoFailed);
+    expect(map.get("via-input")).toBe(redoInput);
+  });
+
+  it("isolates current run across plan_status and cleared plans", () => {
+    const entries = [
+      plan(0, ["step-a"]),
+      status(1, "step-a", "done", { created_at: BASE - WINDOW_S - 100 }),
+      journalEntry(2, {
+        kind: "plan_status",
+        created_at: BASE - 200,
+        content: { status: "started" },
+      }),
+      plan(3, ["step-a"]),
+      status(4, "step-a", "done", { created_at: BASE - 100 }),
+      journalEntry(5, {
+        kind: "plan",
+        created_at: BASE - 90,
+        content: { name: "", version: 3, source: "agent", steps: [], cleared: true },
+      }),
+      plan(6, ["step-a"]),
+      status(7, "step-a", "done", { created_at: BASE - 50 }),
+    ];
+    const progress = stepProgress(planSteps(entries[6]!), entries, false);
+    const map = reliableCompletedAtMap(progress, entries);
+    expect(map.get("step-a")).toBe(BASE - 50);
+  });
+
+  it("omits native tasks, carried_from done streaks, and invalid timestamps while honoring non-carried completions", () => {
+    const entries = [
+      plan(
+        0,
+        ["carried-done"],
+        ["carried-then-edited"],
+        ["carried-wait-done"],
+        ["carried-redone"],
+        ["bad-ts"],
+        ["bad-then-edit"],
+      ),
+      status(1, "carried-done", "done", {
+        created_at: BASE - WINDOW_S - 100,
+        content: {
+          status: "done",
+          text: "Copied",
+          carried_from: { session_id: "old", wait_id: "w1" },
+        },
+      }),
+      status(2, "carried-then-edited", "done", {
+        created_at: BASE - WINDOW_S - 100,
+        content: {
+          status: "done",
+          text: "Copied",
+          carried_from: { session_id: "old", wait_id: "w2" },
+        },
+      }),
+      status(3, "carried-then-edited", "done", { created_at: BASE - 100 }),
+      status(4, "carried-wait-done", "needs_input", {
+        created_at: BASE - WINDOW_S - 100,
+        content: {
+          status: "needs_input",
+          text: "Wait",
+          carried_from: { session_id: "old", wait_id: "w3" },
+        },
+      }),
+      status(5, "carried-wait-done", "done", { created_at: BASE - 200 }),
+      status(6, "carried-redone", "done", {
+        created_at: BASE - WINDOW_S - 100,
+        content: {
+          status: "done",
+          text: "Copied",
+          carried_from: { session_id: "old", wait_id: "w4" },
+        },
+      }),
+      status(7, "carried-redone", "started", { created_at: BASE - 180 }),
+      status(8, "carried-redone", "done", { created_at: BASE - 150 }),
+      status(9, "bad-ts", "done", { created_at: 0 }),
+      status(10, "bad-then-edit", "done", { created_at: -5 }),
+      status(11, "bad-then-edit", "done", { created_at: BASE - 50 }),
+      journalEntry(12, {
+        kind: "plan",
+        created_at: BASE,
+        content: {
+          name: "N",
+          version: 2,
+          source: "agent",
+          steps: [{ id: "nan-ts", name: "NaN", goal: null, depends_on: [] }],
+        },
+      }),
+      status(13, "nan-ts", "done", { created_at: Number.NaN }),
+    ];
+    const allSteps = [...planSteps(entries[0]!), ...planSteps(entries[12]!)];
+    const progress = [
+      ...stepProgress(allSteps, entries, false),
+      ...nativeTaskProgress(
+        [{ id: "n1", content: "Native", status: "completed", activeForm: "" }],
+        false,
+      ),
+    ];
+    const map = reliableCompletedAtMap(progress, entries);
+    expect(map.has("carried-done")).toBe(false);
+    expect(map.has("carried-then-edited")).toBe(false);
+    expect(map.get("carried-wait-done")).toBe(BASE - 200);
+    expect(map.get("carried-redone")).toBe(BASE - 150);
+    expect(map.has("bad-ts")).toBe(false);
+    expect(map.has("bad-then-edit")).toBe(false);
+    expect(map.has("nan-ts")).toBe(false);
+    expect(map.has("n1")).toBe(false);
+
+    const part = partitionCompletedByWindow(progress, map, BASE * 1000);
+    expect(part.hiddenCompleted).toEqual([]);
+    expect(part.visibleCompleted.map((item) => item.step.id)).toContain("n1");
+    expect(part.visibleCompleted.map((item) => item.step.id)).toContain("carried-done");
+  });
+
+  it("stops backward traversal at unloaded position gaps when hasOlder is true", () => {
+    const oldDone = BASE - WINDOW_S - 600;
+    const recentEdit = BASE - 60;
+    const entries = [
+      status(1, "gapped", "done", { created_at: oldDone }),
+      status(5, "gapped", "done", { created_at: recentEdit }),
+      status(6, "gapped", "done", { created_at: BASE - 10 }),
+      status(7, "single-old", "done", { created_at: oldDone }),
+    ];
+    const progress = stepProgress(
+      [
+        { id: "gapped", name: "Gapped", goal: null, depends_on: [] },
+        { id: "single-old", name: "Single old", goal: null, depends_on: [] },
+      ],
+      entries,
+      false,
+    );
+
+    expect(reliableCompletedAtMap(progress, entries, false).get("gapped")).toBe(oldDone);
+    const pagedMap = reliableCompletedAtMap(progress, entries, true);
+    expect(pagedMap.get("gapped")).toBe(recentEdit);
+    expect(pagedMap.get("single-old")).toBe(oldDone);
+  });
+
+  it("stops backward traversal at scheduled_task_run_id boundaries without plan_status", () => {
+    const oldDone = BASE - WINDOW_S - 600;
+    const run2Done = BASE - 120;
+    const run2Edit = BASE - 30;
+    const entries = [
+      plan(0, ["step-a"]),
+      status(1, "step-a", "done", { created_at: oldDone, scheduled_task_run_id: "run-1" }),
+      status(2, "step-a", "done", { created_at: run2Done, scheduled_task_run_id: "run-2" }),
+      status(3, "step-a", "done", { created_at: run2Edit, scheduled_task_run_id: "run-2" }),
+    ];
+    const progress = stepProgress(planSteps(entries[0]!), entries, false);
+    const map = reliableCompletedAtMap(progress, entries);
+    expect(map.get("step-a")).toBe(run2Done);
   });
 });

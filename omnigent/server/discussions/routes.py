@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+from omnigent.server.approval_advice import is_agent_http_request
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, AuthProvider
 from omnigent.server.discussions.approvals import snapshot_discussion_pending_approvals
 from omnigent.server.discussions.asks import project_open_ask
@@ -274,6 +275,7 @@ def create_discussions_router(
             user_id=user_id,
             conversation_store=conversation_store,
             permission_store=permission_store,
+            is_agent=is_agent_http_request(request),
         )
         payload = await asyncio.to_thread(
             render_discussion_record_for_viewer,

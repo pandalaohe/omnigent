@@ -22,6 +22,7 @@ import asyncio
 import hashlib
 import json
 import logging
+from collections.abc import Iterator
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -44,6 +45,7 @@ from omnigent.native.native_terminal import url_component
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import pending_elicitations, session_stream
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.child_approvals import can_announce_offer, card_lock
 from omnigent.server.child_cap import CHILD_CAP_LABEL_KEY
 from omnigent.server.handover_notes import handover_stable_id
 from omnigent.server.host_registry import RunnerExitReports
@@ -56,12 +58,18 @@ from omnigent.server.routes._sessions.helpers import (
     _message_text,
     _publish_and_persist_resource_event,
     _publish_child_status_to_parent,
+    _publish_elicitation_request_to_ancestors,
+    _publish_elicitation_resolved,
     _publish_external_conversation_item,
     _publish_session_superseded,
     _session_status_from_cache,
     _signal_harness_elicitation_resolved_by_id,
 )
-from omnigent.server.routes._sessions.orchestration import _post_system_message
+from omnigent.server.routes._sessions.orchestration import (
+    _answer_history_id,
+    _get_relay_auto_rotation_app_state,
+    _post_system_message,
+)
 from omnigent.server.runner_session_init import runner_archive_states_for_conversation
 from omnigent.server.schemas import SessionCreatedEvent
 from omnigent.stores.conversation_store import (
@@ -76,6 +84,7 @@ from omnigent.stores.conversation_store import (
     SUCCEEDS_LABEL_KEY,
     ConversationLabelConditionFailed,
     ConversationStore,
+    DetachedCard,
     LabelGroupChange,
     SessionSuccession,
 )
@@ -577,6 +586,10 @@ class _SuccessionParked(RuntimeError):
     """A lifecycle prerequisite needs an external change before resuming."""
 
 
+class _OpeningSuperseded(Exception):
+    """A different resumer has already prepared a newer snapshot."""
+
+
 @dataclass
 class _RunnerGroup:
     """One runner's client plus the succession sessions it holds."""
@@ -670,6 +683,7 @@ async def advance_succession(
                     receipt = await _phase_close_questions(
                         receipt,
                         conversation_store=conversation_store,
+                        runner_router=runner_router,
                     )
                 elif phase == "cards_closed":
                     receipt = await _phase_archive(
@@ -687,6 +701,8 @@ async def advance_succession(
                     return receipt
             except asyncio.CancelledError:
                 raise
+            except _OpeningSuperseded:
+                return await _read(conversation_store, receipt.id) or receipt
             except _SuccessionParked as exc:
                 if phase == "rekeyed" and receipt.questions is None:
                     receipt = await _advance(
@@ -926,14 +942,26 @@ async def _advance(
 ) -> SessionSuccession:
     """Compare-and-set the receipt to ``phase`` and return the fresh row."""
     fields.setdefault("error", None)
-    await asyncio.to_thread(
+    if receipt.phase == "rekeyed" and phase in {"rekeyed", "opened"}:
+        fields["expected_snapshot"] = receipt
+    updated = await asyncio.to_thread(
         conversation_store.update_succession,
         receipt.id,
         expected_phase=receipt.phase,
         phase=phase,
         **fields,
     )
-    return await _read(conversation_store, receipt.id) or receipt
+    current = await _read(conversation_store, receipt.id)
+    if current is None:
+        raise OmnigentError("Succession receipt no longer exists.", code=ErrorCode.NOT_FOUND)
+    if not updated and current.phase == "rekeyed" and "opening" in fields:
+        # The winning resumer owns this send. A stale preparer must not forward its copy.
+        raise _OpeningSuperseded
+    return current
+
+
+def _opening_id(receipt: SessionSuccession) -> str:
+    return hashlib.sha256(f"succession-wake:{receipt.id}".encode()).hexdigest()[:32]
 
 
 async def _phase_rekey(
@@ -972,6 +1000,9 @@ async def _phase_rekey(
                     "target_session_id": receipt.new_id,
                     "moved_ids": receipt.moved_ids,
                     "archive_states": archive_states,
+                    "opening_id": _opening_id(receipt)
+                    if receipt.new_id in group.session_ids
+                    else None,
                 },
                 timeout=30.0,
             )
@@ -1065,30 +1096,84 @@ async def _phase_open(
     old_conversation = await asyncio.to_thread(conversation_store.get_conversation, receipt.old_id)
     if old_conversation is None:
         raise RuntimeError(f"session {receipt.old_id!r} vanished during succession")
+    if "text" in (receipt.opening or {}):
+        return await _deliver_opening(receipt, conversation_store, runner_router)
 
     questions = (
         receipt.questions if receipt.questions is not None else _open_questions(receipt.old_id)
     )
-    if questions and committed_claude_transfer(old_conversation):
+    opening = receipt.opening or {}
+    if "carry_question_cards" not in opening or receipt.questions is None:
+        fresh = await asyncio.to_thread(conversation_store.get_succession_by_id, receipt.id)
+        if fresh is not None:
+            if fresh.phase != "rekeyed":
+                return fresh
+            receipt = fresh
+            opening = receipt.opening or {}
+            if receipt.questions is not None:
+                questions = receipt.questions
+        if "carry_question_cards" not in opening or receipt.questions is None:
+            app_state = _get_relay_auto_rotation_app_state(conversation_store)
+            carry_flag = opening.get(
+                "carry_question_cards",
+                getattr(app_state, "succession_carry_question_cards", True),
+            )
+            opening = {
+                **opening,
+                "carry_question_cards": carry_flag,
+            }
+            # Pin the setting before writing the opening notice or touching either
+            # card. A failed wake can be retried after the deployment config changes.
+            receipt = await _advance(
+                receipt,
+                "rekeyed",
+                conversation_store=conversation_store,
+                questions=questions,
+                opening=opening,
+            )
+    if receipt.phase != "rekeyed":
+        return receipt
+    if "text" in (receipt.opening or {}):
+        # This caller entered without a frozen opening. The preparer that just
+        # won the write owns the forward, including if we saw it on readback.
+        raise _OpeningSuperseded
+
+    # A different server may have committed the answer just before the move
+    # and still be saving the detached row. The conversation row fence makes
+    # this immutable from rekey onwards, even when that server is offline.
+    if questions:
+
+        def unanswered_questions() -> list[dict[str, Any]]:
+            return [
+                question
+                for question in questions
+                if conversation_store.get_item(
+                    receipt.old_id,
+                    _answer_history_id(
+                        receipt.old_id, question["elicitation_id"], question["params"]
+                    ),
+                )
+                is None
+            ]
+
+        questions = await asyncio.to_thread(unanswered_questions)
+    carry_questions = bool((receipt.opening or {}).get("carry_question_cards", True))
+    saved_answers = set()
+    if questions and (carry_questions or committed_claude_transfer(old_conversation)):
         saved_answers = {
             card.elicitation_id
             for card in await asyncio.to_thread(conversation_store.list_detached_cards)
             if card.session_id == receipt.old_id and card.state in {"answered", "settled"}
         }
-        # Requested Claude transfers send saved answers to the successor.
-        # Ordinary handovers still rely on re-asking the carried questions.
-        opening_questions = [q for q in questions if q.get("elicitation_id") not in saved_answers]
-    else:
-        opening_questions = questions
-    if receipt.questions is None:
-        # The receipt is the only durable copy: the live index entry dies with
-        # the process, and the old card is closed a few phases later.
-        receipt = await _advance(
-            receipt,
-            "rekeyed",
-            conversation_store=conversation_store,
-            questions=questions,
+    opening_questions = [
+        q
+        for q in questions
+        if q["elicitation_id"] not in saved_answers
+        and (
+            not carry_questions
+            or pending_elicitations.resolution_for(receipt.old_id, q["elicitation_id"]) is None
         )
+    ]
 
     dropped: list[dict[str, Any]] = list(receipt.dropped or [])
     if successor is not None:
@@ -1125,9 +1210,13 @@ async def _phase_open(
                 extra={"session_id": receipt.old_id},
             )
     if scheduled_task_store is not None:
-        await asyncio.to_thread(
-            _retarget_scheduled_tasks, receipt, conversation_store, scheduled_task_store
+        receipt = await asyncio.to_thread(
+            _capture_scheduled_task_moves, receipt, conversation_store, scheduled_task_store
         )
+        if receipt.phase != "rekeyed":
+            return receipt
+        if "text" in (receipt.opening or {}):
+            raise _OpeningSuperseded
 
     if old_conversation.labels.get(
         EXTRACTIVE_HANDOVER_REQUESTED_LABEL_KEY
@@ -1141,6 +1230,9 @@ async def _phase_open(
 
     handover = await _handover_text(conversation_store, old_conversation)
     children = await _direct_children(receipt, conversation_store)
+    child_offers = await asyncio.to_thread(
+        _pending_child_approval_offers, receipt, old_conversation, conversation_store
+    )
     child_states: dict[str, str] = {}
     for child in children:
         client = (
@@ -1153,20 +1245,60 @@ async def _phase_open(
             if client is not None
             else "runner offline — send a message to restart it"
         )
+    from omnigent.server.succession_journal import carry_plan
+
+    plan_text, unanswered = await carry_plan(conversation_store, receipt)
+    opening = receipt.opening or {}
+    carry_questions = bool(opening.get("carry_question_cards", carry_questions))
+    carried: list[dict[str, Any]] = opening.get("carried", [])
     text = _opening_text(
         old_id=receipt.old_id,
         handover=handover,
         children=children,
         child_states=child_states,
         questions=opening_questions,
+        carry_questions=carry_questions,
+        child_offers=child_offers,
         dropped=dropped,
+        carried=carried,
+        new_id=receipt.new_id,
         created_at=receipt.created_at,
     )
+    if plan_text:
+        text += "\n\n" + plan_text.rstrip()
     payload: dict[str, Any] = {
+        **opening,
+        "carry_question_cards": carry_questions,
         "text": text,
-        "waking": bool(handover) or bool(opening_questions),
+        "waking": bool(handover or opening_questions or child_offers or plan_text),
+        "child_approval_offers": child_offers,
     }
 
+    if unanswered:
+        payload["unanswered_waits"] = unanswered
+    # Save the entire opening before the first send. A retry must not
+    # rebuild a different body under the same delivery identity.
+    receipt = await _advance(
+        receipt,
+        "rekeyed",
+        conversation_store=conversation_store,
+        questions=questions,
+        opening=payload,
+        dropped=dropped,
+    )
+    if receipt.phase != "rekeyed":
+        return receipt
+    return await _deliver_opening(receipt, conversation_store, runner_router)
+
+
+async def _deliver_opening(
+    receipt: SessionSuccession,
+    conversation_store: ConversationStore,
+    runner_router: RunnerRouter | None,
+) -> SessionSuccession:
+    payload = receipt.opening
+    assert payload is not None
+    text = payload["text"]
     notice = NewConversationItem(
         type="error",
         response_id=generate_task_id(),
@@ -1187,25 +1319,23 @@ async def _phase_open(
     if persisted and not persisted[0].deduplicated:
         _publish_external_conversation_item(receipt.new_id, persisted[0])
     if payload["waking"]:
-        # A crash between this wake and the CAS can repeat it once; the
-        # opening notice itself is deduplicated by its stable id.
+        # The display notice may trim whitespace. Only the frozen payload
+        # names the original input when the opened phase write was lost.
         delivered = await _post_system_message(
             receipt.new_id,
             text,
+            pending_notice_id=_opening_id(receipt),
             conversation_store=conversation_store,
             runner_router=runner_router,
         )
         if not delivered:
-            # The successor must be able to re-ask the carried questions; stay
-            # at ``rekeyed`` so a retry wakes it (the notice stays deduplicated).
+            # Keep the old cards until the opening reaches the successor.
             raise RuntimeError(f"opening wake not delivered to {receipt.new_id!r}")
     return await _advance(
         receipt,
         "opened",
         conversation_store=conversation_store,
-        opening=payload,
         opening_item_id=opening_item_id,
-        dropped=dropped,
     )
 
 
@@ -1269,48 +1399,229 @@ async def _phase_close_questions(
     receipt: SessionSuccession,
     *,
     conversation_store: ConversationStore,
+    runner_router: RunnerRouter | None,
 ) -> SessionSuccession:
-    """``released → cards_closed``: close the old session's stored questions."""
-    for question in receipt.questions or []:
-        elicitation_id = question.get("elicitation_id")
-        if not isinstance(elicitation_id, str) or not elicitation_id:
-            continue
-        try:
-            _signal_harness_elicitation_resolved_by_id(receipt.old_id, elicitation_id)
-        except OmnigentError:
-            # Already gone, or never parked on this replica.
-            continue
-        pending_elicitations.resolve(receipt.old_id, elicitation_id)
-        session_stream.publish(
-            receipt.old_id,
-            {"type": "response.elicitation_resolved", "elicitation_id": elicitation_id},
-            track_pending=False,
-        )
+    receipt = await _transfer_questions(
+        receipt, conversation_store=conversation_store, runner_router=runner_router
+    )
+    from omnigent.server.succession_journal import reconcile_opening
+
+    late = await asyncio.to_thread(reconcile_opening, conversation_store, receipt)
+    for text, notice_id in late:
+        if not await _post_system_message(
+            receipt.new_id,
+            text,
+            pending_notice_id=notice_id,
+            conversation_store=conversation_store,
+            runner_router=runner_router,
+        ):
+            raise RuntimeError("Could not deliver responses received during handover")
     return await _advance(receipt, "cards_closed", conversation_store=conversation_store)
+
+
+async def _transfer_questions(
+    receipt: SessionSuccession,
+    *,
+    conversation_store: ConversationStore,
+    runner_router: RunnerRouter | None,
+) -> SessionSuccession:
+    """Move each outstanding question's ownership under the verdict lock."""
+    from omnigent.server.routes.sessions.routes_hooks import (
+        _DETACHED_CARD_TTL_S,
+        _park_detached_card,
+        detached_question_interaction_id,
+    )
+
+    questions = list(receipt.questions or [])
+    if not (receipt.opening or {}).get("carry_question_cards"):
+        # Old receipts without a setting already told the successor to re-ask.
+        for question in questions:
+            elicitation_id = question.get("elicitation_id")
+            if isinstance(elicitation_id, str) and elicitation_id:
+                async with card_lock(receipt.old_id, elicitation_id):
+                    _signal_harness_elicitation_resolved_by_id(receipt.old_id, elicitation_id)
+                    _publish_elicitation_resolved(receipt.old_id, elicitation_id)
+        return receipt
+    if not questions:
+        return receipt
+    cards = {
+        card.elicitation_id: card
+        for card in await asyncio.to_thread(conversation_store.list_detached_cards)
+        if card.session_id in (receipt.old_id, receipt.new_id)
+    }
+    app_state = _get_relay_auto_rotation_app_state(conversation_store)
+    for index, question in enumerate(questions):
+        elicitation_id = question.get("elicitation_id")
+        params = question.get("params")
+        if (
+            not isinstance(elicitation_id, str)
+            or not elicitation_id
+            or not isinstance(params, dict)
+        ):
+            continue
+        successor_id = (
+            "elicit_"
+            + hashlib.sha256(
+                f"succession-question:{receipt.id}:{elicitation_id}".encode()
+            ).hexdigest()[:32]
+        )
+        async with card_lock(receipt.old_id, elicitation_id):
+            source = cards.get(elicitation_id)
+            target = cards.get(successor_id)
+            if question.get("carried_to") != successor_id:
+                resolution = pending_elicitations.resolution_for(receipt.old_id, elicitation_id)
+                if resolution is not None or (
+                    source is not None
+                    and (source.state != "pending" or source.expires_at <= now_epoch())
+                ):
+                    if target is not None and target.state == "pending":
+                        await asyncio.to_thread(
+                            conversation_store.delete_detached_card, successor_id
+                        )
+                    if (
+                        source is not None
+                        and pending_elicitations.lookup(
+                            elicitation_id, conversation_id=receipt.old_id
+                        )
+                        is not None
+                    ):
+                        _signal_harness_elicitation_resolved_by_id(receipt.old_id, elicitation_id)
+                        _publish_elicitation_resolved(
+                            receipt.old_id,
+                            elicitation_id,
+                            action=(source.verdict or {}).get("action"),
+                            reason="unanswered",
+                        )
+                    continue
+                if target is None:
+                    interaction_id = (
+                        detached_question_interaction_id(source)
+                        if source is not None
+                        else elicitation_id
+                    )
+                    ask = params.get("ask_user_question")
+                    entries = ask.get("questions", []) if isinstance(ask, dict) else []
+                    payload = (
+                        dict(source.payload)
+                        if source is not None
+                        else {
+                            "questions": entries,
+                            "qid": "q" + interaction_id.removeprefix("elicit_")[:6],
+                        }
+                    )
+                    payload["succession_receipt_id"] = receipt.id
+                    target = DetachedCard(
+                        elicitation_id=successor_id,
+                        session_id=receipt.new_id,
+                        kind="question",
+                        state="pending",
+                        mirror=False,
+                        params={**params, "interaction_id": interaction_id},
+                        payload=payload,
+                        grant_key=None,
+                        verdict=None,
+                        delivery_text=None,
+                        created_at=source.created_at if source is not None else now_epoch(),
+                        expires_at=(
+                            source.expires_at
+                            if source is not None
+                            else now_epoch() + int(_DETACHED_CARD_TTL_S)
+                        ),
+                    )
+                    await asyncio.to_thread(conversation_store.add_detached_card, target)
+                # Write the durable destination before publishing. A retry
+                # after the destination was settled must never reopen it.
+                questions[index] = {**question, "carried_to": successor_id}
+                receipt = await _advance(
+                    receipt, "released", conversation_store=conversation_store, questions=questions
+                )
+            if source is not None and source.state == "pending":
+                await asyncio.to_thread(conversation_store.delete_detached_card, elicitation_id)
+            resolution = pending_elicitations.resolution_for(receipt.old_id, elicitation_id)
+            if resolution is None or resolution.get("reason") != "carried":
+                _signal_harness_elicitation_resolved_by_id(receipt.old_id, elicitation_id)
+                _publish_elicitation_resolved(receipt.old_id, elicitation_id, reason="carried")
+        if (
+            target is not None
+            and target.state == "pending"
+            and target.expires_at > now_epoch()
+            and pending_elicitations.lookup(successor_id, conversation_id=receipt.new_id) is None
+        ):
+            published = asyncio.Event()
+            _park_detached_card(
+                target,
+                timeout_s=target.expires_at - now_epoch(),
+                conversation_store=conversation_store,
+                runner_router=runner_router,
+                wake_app_state=app_state,
+                published=published,
+            )
+            await asyncio.wait_for(published.wait(), timeout=2)
+            if (
+                pending_elicitations.lookup(successor_id, conversation_id=receipt.new_id) is None
+                and pending_elicitations.resolution_for(receipt.new_id, successor_id) is None
+            ):
+                raise RuntimeError(f"carried question did not open in {receipt.new_id!r}")
+    return receipt
 
 
 def _retarget_scheduled_tasks(
     receipt: SessionSuccession,
     conversation_store: ConversationStore,
     scheduled_task_store: ScheduledTaskStore,
-) -> None:
+    *,
+    capture: bool = False,
+) -> list[dict[str, Any]] | None:
     from omnigent.server.routes.sessions.routes_peer import resolve_succeeded_by
 
     # Split databases and receipts created before atomic rebinding can lag the AP move.
     target_id = resolve_succeeded_by(conversation_store, receipt.old_id)
     if target_id == receipt.old_id:
-        return
+        return []
     old_owner = conversation_store.get_session_owner_authority(receipt.old_id, owner_only=True)
     new_owner = conversation_store.get_session_owner_authority(target_id, owner_only=True)
     if old_owner != new_owner:
-        return
+        return []
     user_id = old_owner.user_id if old_owner is not None else None
-    scheduled_task_store.retarget_continued_sessions(
-        receipt.old_id,
-        target_id,
-        user_id=None if user_id == RESERVED_USER_LOCAL else user_id,
-        generation=old_owner.generation if old_owner is not None else None,
+    user_id = None if user_id == RESERVED_USER_LOCAL else user_id
+    generation = old_owner.generation if old_owner is not None else None
+    if capture:
+        return scheduled_task_store.capture_continued_task_moves(
+            receipt.id, receipt.old_id, target_id, user_id=user_id, generation=generation
+        )
+    return scheduled_task_store.retarget_continued_sessions(
+        receipt.old_id, target_id, user_id=user_id, generation=generation
     )
+
+
+def _capture_scheduled_task_moves(
+    receipt: SessionSuccession,
+    conversation_store: ConversationStore,
+    scheduled_task_store: ScheduledTaskStore,
+) -> SessionSuccession:
+    opening = receipt.opening or {}
+    if opening.get("tasks_captured"):
+        # Recovery may have stopped after saving the AP receipt but before cleanup.
+        scheduled_task_store.acknowledge_continued_task_moves(receipt.id)
+        return receipt
+    moved = _retarget_scheduled_tasks(
+        receipt, conversation_store, scheduled_task_store, capture=True
+    )
+    if moved is not None:
+        conversation_store.update_succession(
+            receipt.id,
+            expected_phase="rekeyed",
+            expected_snapshot=receipt,
+            opening={
+                **opening,
+                "tasks_captured": True,
+                "carried": [*opening.get("carried", []), *moved],
+            },
+        )
+    current = conversation_store.get_succession_by_id(receipt.id) or receipt
+    if (current.opening or {}).get("tasks_captured"):
+        scheduled_task_store.acknowledge_continued_task_moves(receipt.id)
+    return current
 
 
 async def _phase_archive(
@@ -1381,6 +1692,7 @@ async def _phase_publish_done(
     completed = await _advance(receipt, "done", conversation_store=conversation_store)
     # A viewer can request lineage as soon as it receives the live hint.
     if completed.phase == "done":
+        await asyncio.to_thread(_mirror_moved_child_approvals, receipt, conversation_store)
         _publish_session_superseded(receipt.old_id, receipt.new_id)
     return completed
 
@@ -1568,7 +1880,7 @@ def _open_questions(session_id: str) -> list[dict[str, Any]]:
 
     Only cards whose params carry ``async_kind == "question"`` are carried:
     ordinary approval cards are tied to a running turn, while async questions
-    are the ones a successor must be able to re-ask.
+    can be opened directly on the successor.
 
     :param session_id: Session whose live elicitation index to snapshot.
     :returns: The stored ``response.elicitation_request`` events.
@@ -1576,13 +1888,76 @@ def _open_questions(session_id: str) -> list[dict[str, Any]]:
     questions: list[dict[str, Any]] = []
     for event in pending_elicitations.snapshot_for(session_id):
         params = event.get("params")
-        if not isinstance(params, dict) or params.get("async_kind") != "question":
+        if (
+            not isinstance(params, dict)
+            or params.get("async_kind") != "question"
+            or params.get("target_session_id") not in (None, session_id)
+        ):
             continue
         elicitation_id = event.get("elicitation_id")
         if not isinstance(elicitation_id, str) or not elicitation_id:
             continue
         questions.append(event)
     return questions
+
+
+def question_was_carried(
+    store: ConversationStore, source: Conversation, elicitation_id: str
+) -> bool:
+    """Read the durable close reason for an old question after a restart."""
+    successor_id = source.labels.get(SUCCEEDED_BY_LABEL_KEY)
+    receipt = store.get_succession(source.id, successor_id) if successor_id else None
+    return (
+        receipt is not None
+        and receipt.phase != "void"
+        and any(
+            question.get("elicitation_id") == elicitation_id and question.get("carried_to")
+            for question in receipt.questions or []
+        )
+    )
+
+
+def _moved_child_approvals(receipt: SessionSuccession) -> Iterator[tuple[str, dict[str, Any]]]:
+    from omnigent.server.routes._codex_elicitation import is_session_private_question
+
+    for child_id in receipt.moved_ids:
+        for event in pending_elicitations.snapshot_for(child_id):
+            params = event.get("params")
+            if (
+                isinstance(params, dict)
+                and params.get("target_session_id") in (None, child_id)
+                and not is_session_private_question(params)
+            ):
+                yield child_id, event
+
+
+def _mirror_moved_child_approvals(receipt: SessionSuccession, store: ConversationStore) -> None:
+    for child_id, event in _moved_child_approvals(receipt):
+        _publish_elicitation_request_to_ancestors(store, child_id, event)
+
+
+def _pending_child_approval_offers(
+    receipt: SessionSuccession, old: Conversation, store: ConversationStore
+) -> list[dict[str, str]]:
+    offers: list[dict[str, str]] = []
+    for child_id, event in _moved_child_approvals(receipt):
+        triage = event["params"].get("triage")
+        if not isinstance(triage, dict) or not isinstance(triage.get("offer_id"), str):
+            continue
+        mode, state = triage.get("mode"), triage.get("state")
+        if (
+            isinstance(mode, str)
+            and (mode, state) in {("answer", "offered"), ("note_only", "unanswered")}
+            and can_announce_offer(old, child_id, event, store)
+        ):
+            offers.append(
+                {
+                    "child_session_id": child_id,
+                    "elicitation_id": event["elicitation_id"],
+                    "mode": mode,
+                }
+            )
+    return offers
 
 
 async def _handover_text(
@@ -1804,14 +2179,35 @@ def _moved_timer_text(item: dict[str, Any]) -> str:
     return detail
 
 
+def _carried_item_text(item: dict[str, Any]) -> str:
+    kind = "scheduled task" if item["kind"] == "automation" else item["kind"]
+    details = [f"{kind} {item['id']}: {item['name']!r}"]
+    if item.get("rrule"):
+        details.append(f"{item['rrule']} ({item['timezone']})")
+    if (due_at := item.get("due_at")) is not None:
+        try:
+            due = datetime.fromtimestamp(due_at, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        except (OverflowError, OSError, ValueError):
+            due = f"Unix timestamp {due_at}"
+        details.append(f"due {due}")
+    if item.get("uncertain"):
+        details.append("delivery uncertain")
+    details.append(f"target /c/{item['target']}")
+    return "- " + "; ".join(details)
+
+
 def _opening_text(
     *,
     old_id: str,
+    new_id: str,
     handover: str | None,
     children: list[Conversation],
     child_states: dict[str, str],
     questions: list[dict[str, Any]],
+    carry_questions: bool,
+    child_offers: list[dict[str, str]],
     dropped: list[dict[str, Any]],
+    carried: list[dict[str, Any]],
     created_at: int | None = None,
 ) -> str:
     """Render the successor's opening message (mechanism, plain English)."""
@@ -1830,14 +2226,29 @@ def _opening_text(
         sections.append("\n".join(lines))
     if questions:
         lines = []
-        lines.append("Questions the previous session had open (closed there — ask again):")
+        lines.append(
+            "Questions already open here. Their answers will arrive as usual:"
+            if carry_questions
+            else "Questions the previous session had open (closed there — ask again):"
+        )
         for question in questions:
             lines.append(f"- {_question_text(question)}")
+        sections.append("\n".join(lines))
+    if child_offers:
+        lines = ["Pending child approval offers. Use the original child and elicitation IDs:"]
+        for offer in child_offers:
+            lines.append(
+                f"- {offer['child_session_id']} {offer['elicitation_id']} ({offer['mode']})"
+            )
         sections.append("\n".join(lines))
     moved_timers = [item for item in dropped if item.get("moved") is True]
     if moved_timers:
         lines = ["Timers moved to this session (same schedule; they fire here):"]
-        lines.extend(_moved_timer_text(item) for item in moved_timers)
+        lines.extend(f"{_moved_timer_text(item)}; target /c/{new_id}" for item in moved_timers)
+        sections.append("\n".join(lines))
+    if carried:
+        lines = ["Saved work moved to this session:"]
+        lines.extend(_carried_item_text(item) for item in carried)
         sections.append("\n".join(lines))
     stopped = [item for item in dropped if item.get("moved") is not True]
     if stopped:

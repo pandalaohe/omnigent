@@ -299,6 +299,16 @@ class ScheduledTaskStore(ABC):
         """Return active timers and potentially due reminders targeting one session."""
         ...
 
+    def find_active_duplicate_id(self, _task: ScheduledTask, /) -> str | None:
+        """Find an active task matching a newly created task within its owner's workspace."""
+        return None
+
+    def find_active_timer_by_note(
+        self, _session_id: str, _user_id: str | None, _generation: str | None, _note: str, /
+    ) -> str | None:
+        """Find an active ordinary timer with the exact note in the caller's session."""
+        return None
+
     def list_inbox_failures(
         self,
         *,
@@ -546,12 +556,30 @@ class ScheduledTaskStore(ABC):
         ...
 
     @abstractmethod
-    @abstractmethod
     def retarget_continued_sessions(
         self, old_id: str, new_id: str, *, user_id: str | None, generation: str | None
-    ) -> None:
-        """Move an owner's continuing automations to their successor session."""
+    ) -> builtins.list[dict[str, Any]]:
+        """Move an owner's continuing automations and return the opening-note details."""
         ...
+
+    def capture_continued_task_moves(
+        self,
+        _receipt_id: str,
+        old_id: str,
+        new_id: str,
+        /,
+        *,
+        user_id: str | None,
+        generation: str | None,
+    ) -> builtins.list[dict[str, Any]] | None:
+        """Return the moves for a pending succession, or None if already captured or retired."""
+        return self.retarget_continued_sessions(
+            old_id, new_id, user_id=user_id, generation=generation
+        )
+
+    def acknowledge_continued_task_moves(self, _receipt_id: str, /) -> None:
+        """Discard the move snapshot after the conversation receipt has recorded it."""
+        return
 
     @abstractmethod
     def delete(

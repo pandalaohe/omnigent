@@ -2,9 +2,12 @@
 
 import asyncio
 import json
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
+import pytest
 from fastapi import FastAPI
 from starlette.requests import HTTPConnection
 
@@ -26,6 +29,7 @@ from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AuthProvider,
 )
+from omnigent.server.routes.sessions import routes_core
 from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
 from omnigent.spec import AgentSpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -192,13 +196,18 @@ async def test_checkin_writes_require_existing_session(client: httpx.AsyncClient
     assert (await client.delete(f"{path}/follow-ups/1234abcd")).status_code == 404
 
 
-async def test_checkin_tool_reaches_real_rest(client: httpx.AsyncClient, db_uri: str):
+async def test_checkin_tool_reaches_real_rest(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+):
     store = SqlAlchemyConversationStore(db_uri)
     parent = store.create_conversation()
-    for arguments in (
-        {"action": "set", "min_gap_minutes": 30},
-        {"action": "follow_up_add", "text": "检查后续", "after_minutes": 15},
-    ):
+    monkeypatch.setattr(
+        routes_core,
+        "time",
+        SimpleNamespace(time=lambda: 1_800_000_000.0, monotonic=time.monotonic),
+    )
+
+    async def checkin(**arguments):
         result = json.loads(
             await execute_tool(
                 tool_name="sys_child_checkin",
@@ -209,9 +218,26 @@ async def test_checkin_tool_reaches_real_rest(client: httpx.AsyncClient, db_uri:
             )
         )
         assert "error" not in result, result
+        return result
+
+    await checkin(action="set", min_gap_minutes=30)
+    first = await checkin(action="follow_up_add", text="检查后续", after_minutes=15)
+    duplicate = await checkin(action="follow_up_add", text="检查后续", after_minutes=20)
+    same_due = await checkin(action="follow_up_add", text="检查同刻", after_minutes=15)
+    distinct = await checkin(action="follow_up_add", text="检查发布", after_minutes=30)
+    assert duplicate["possible_duplicate_id"] == first["id"]
+    assert same_due["possible_duplicate_id"] == first["id"]
+    assert "possible_duplicate_id" not in first and "possible_duplicate_id" not in distinct
+    created_ids = {first["id"], duplicate["id"], same_due["id"], distinct["id"]}
+    assert len(created_ids) == 4
     labels = store.get_conversation(parent.id).labels
     assert json.loads(labels[POLICY_KEY]) == {"g": 1800}
-    assert f"{FOLLOWUP_PREFIX}{result['id']}" in labels
+    assert {f"{FOLLOWUP_PREFIX}{item_id}" for item_id in created_ids} <= labels.keys()
+    for matching in (first, duplicate, same_due):
+        await checkin(action="follow_up_remove", id=matching["id"])
+    after_remove = await checkin(action="follow_up_add", text="检查后续", after_minutes=15)
+    assert "possible_duplicate_id" not in after_remove
+    assert f"{FOLLOWUP_PREFIX}{after_remove['id']}" in store.get_conversation(parent.id).labels
 
 
 class _HeaderAuth(AuthProvider):

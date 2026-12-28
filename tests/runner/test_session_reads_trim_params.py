@@ -11,6 +11,7 @@ short message preview.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable, Iterator
 from types import SimpleNamespace
 from typing import Any
@@ -234,6 +235,42 @@ async def test_session_get_info_loads_usage_only_when_asked() -> None:
             },
         )
     ]
+
+
+@pytest.mark.asyncio
+async def test_child_approval_lookup_has_no_snapshot_fallback() -> None:
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(404, json={"private": "details"})
+
+    lookup = {
+        "session_id": "conv_child",
+        "elicitation_id": "elicit_original",
+        "decision_ref": "a" * 32,
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server.test"
+    ) as client:
+        for args in (
+            {**lookup, "session_ids": ["conv_child"]},
+            {**lookup, "include_usage": True},
+            {"session_id": "conv_child", "decision_ref": lookup["decision_ref"]},
+            {**lookup, "elicitation_id": "elicit/other"},
+        ):
+            result = await tool_dispatch._session_get_info_via_rest(args, "conv_parent", client)
+            assert json.loads(result) == {"status": "unavailable"}
+        assert requests == []
+        result = await tool_dispatch._session_get_info_via_rest(lookup, "conv_parent", client)
+        assert json.loads(result) == {"status": "unavailable"}
+    assert len(requests) == 1
+    assert requests[0].method == "GET"
+    assert (
+        requests[0].url.path
+        == "/v1/sessions/conv_parent/child-approvals/conv_child/elicit_original"
+    )
+    assert requests[0].url.params["decision_ref"] == lookup["decision_ref"]
 
 
 def test_session_metadata_params_includes_live_status() -> None:

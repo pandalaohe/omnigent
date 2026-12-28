@@ -2014,7 +2014,7 @@ export function ContextUsageSettings() {
   };
 
   const sessionKey = usageContextSourceKey({
-    hostId: liveHostId ?? "",
+    hostId: session?.hostId ?? session?.effectiveHostId ?? "",
     agentName: liveAgentName ?? "",
     harness: liveHarness ?? "",
     model: liveModel ?? "",

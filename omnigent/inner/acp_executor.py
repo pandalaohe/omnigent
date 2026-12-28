@@ -4341,25 +4341,24 @@ class AcpExecutor(Executor):
                 else:
                     raise _AcpRequestError(-32000, "Tools are disabled during keep-warm ping.")
             elif method == _AGENT_REQUEST_REQUEST_PERMISSION:
+                tool_call = params.get("toolCall")
+                call_id = tool_call.get("toolCallId") if isinstance(tool_call, dict) else None
                 if self._is_agy_acp and self._is_agy_interaction_shaped(params):
                     result = await self._handle_agy_interaction_request(params)
                     outcome = result.get("outcome")
                     if isinstance(outcome, dict) and outcome.get("outcome") != "selected":
-                        tool_call = params.get("toolCall")
-                        denied_id = (
-                            tool_call.get("toolCallId") if isinstance(tool_call, dict) else None
-                        )
-                        if isinstance(denied_id, str) and denied_id:
-                            self._denied_turn_tools.add(denied_id)
+                        if isinstance(call_id, str) and call_id:
+                            self._denied_turn_tools.add(call_id)
+                elif isinstance(call_id, str) and call_id in self._answered_permission_calls:
+                    # A retry (including a changed payload) cannot reuse a one-shot grant.
+                    result = {"outcome": {"outcome": "cancelled"}}
                 else:
+                    # Claim before the first await so concurrent requests share the same fence.
+                    if isinstance(call_id, str) and call_id:
+                        self._answered_permission_calls.add(call_id)
                     allow, option_id, denial_reason = await self._decide_permission_detail(params)
-                    if allow is not True:
-                        tool_call = params.get("toolCall")
-                        denied_id = (
-                            tool_call.get("toolCallId") if isinstance(tool_call, dict) else None
-                        )
-                        if isinstance(denied_id, str) and denied_id:
-                            self._denied_turn_tools.add(denied_id)
+                    if allow is not True and isinstance(call_id, str) and call_id:
+                        self._denied_turn_tools.add(call_id)
                     if (
                         allow is None
                         or (
@@ -4388,6 +4387,15 @@ class AcpExecutor(Executor):
                         )
                     else:
                         result = self._permission_outcome(params, allow=allow, option_id=option_id)
+                    if (
+                        allow is True
+                        and result["outcome"]["outcome"] == "cancelled"
+                        and isinstance(call_id, str)
+                        and call_id
+                    ):
+                        self._authorized_read_calls.pop(call_id, None)
+                        self._denied_permission_calls.add(call_id)
+                        self._denied_turn_tools.add(call_id)
             elif method == "fs/read_text_file" and self._fs_delegation:
                 result = await self._handle_fs_read(params)
             elif method == "fs/write_text_file" and self._fs_delegation:
@@ -4678,8 +4686,6 @@ class AcpExecutor(Executor):
     async def _handle_agy_interaction_request(self, params: _AcpJsonObject) -> _AcpJsonObject:
         """Route an AG ACP ``interaction_*`` request to an Omnigent question card."""
         cancelled: _AcpJsonObject = {"outcome": {"outcome": "cancelled"}}
-        if not self._is_agy_interaction_request(params):
-            return cancelled
         tool_call = params.get("toolCall")
         if not isinstance(tool_call, dict):
             return cancelled
@@ -4694,12 +4700,12 @@ class AcpExecutor(Executor):
             or self._session_id is None
             or req_session_id != self._session_id
             or call_id in self._answered_permission_calls
-            or call_id in self._terminal_permission_calls
-            or call_id in self._observed_terminal_calls
-            or call_id in self._tainted_interaction_calls
         ):
             return cancelled
+        # A cancelled question must not return as a tool request under the same id.
         self._answered_permission_calls.add(call_id)
+        if not self._is_agy_interaction_request(params):
+            return cancelled
         self._permission_calls.pop(call_id, None)
 
         options = self._permission_options(params)
@@ -5088,13 +5094,26 @@ class AcpExecutor(Executor):
         then honors itself, so the same command class stops re-prompting. Falls
         back to the yes/no bridge, whose grant stays once-scoped.
         """
-        command_line = tool_input.get("CommandLine")
-        if isinstance(command_line, str) and "command" not in tool_input:
-            tool_input = {**tool_input, "command": command_line}
+        import inspect
+
+        normalized = tool_input
+        if not (isinstance(tool_input.get("command"), str) and tool_input["command"].strip()):
+            for alias in ("CommandLine", "command_line", "commandLine"):
+                alias_value = tool_input.get(alias)
+                if isinstance(alias_value, str) and alias_value.strip():
+                    normalized = {**normalized, "command": alias_value}
+                    break
+        if not (isinstance(tool_input.get("cwd"), str) and tool_input["cwd"].strip()):
+            for alias in ("Cwd", "WorkingDirectory", "working_dir", "workingDir"):
+                alias_value = tool_input.get(alias)
+                if isinstance(alias_value, str) and alias_value.strip():
+                    normalized = {**normalized, "cwd": alias_value}
+                    break
+        tool_input = normalized
+        once_id = self._allow_once_id(params)
         choice_handler = self._elicitation_choice_handler
         labeled = self._scoped_options(params) if choice_handler is not None else None
         if choice_handler is not None and labeled is not None:
-            once_id = self._allow_once_id(params)
             allow_once = next(
                 (
                     name
@@ -5131,8 +5150,18 @@ class AcpExecutor(Executor):
         )
         if handler is None:
             return False, None
-        allowed = bool(await handler(tool_name, tool_input))
-        return allowed, None
+        accepts_allow_once = False
+        if once_id is not None:
+            try:
+                accepts_allow_once = "allow_once" in inspect.signature(handler).parameters
+            except (TypeError, ValueError):
+                accepts_allow_once = False
+        if accepts_allow_once:
+            handler_with_once: Any = handler
+            allowed = bool(await handler_with_once(tool_name, tool_input, allow_once=once_id))
+        else:
+            allowed = bool(await handler(tool_name, tool_input))
+        return allowed, (once_id if allowed and once_id is not None else None)
 
     async def _decide_permission(self, params: _AcpJsonObject) -> tuple[bool | None, str | None]:
         allow, option_id, _reason = await self._decide_permission_detail(params)
@@ -5650,22 +5679,50 @@ class AcpExecutor(Executor):
                 revision=1,
                 status="ready",
             )
-            decision = evaluate_host_tool(
-                state,
-                eval_name,
-                eval_args,
-                control_paths=(),
-                auto_approval_floor="narrow",
-                acp_meta_exposure=self._mcp.meta_exposure_enabled,
-            )
+            try:
+                decision = evaluate_host_tool(
+                    state,
+                    eval_name,
+                    eval_args,
+                    control_paths=(),
+                    auto_approval_floor="narrow",
+                    acp_meta_exposure=self._mcp.meta_exposure_enabled,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "acp permission evaluator failed (tier=%s, tool=%s): %s",
+                    tier,
+                    tool_name,
+                    exc,
+                )
+                if can_ask:
+                    allow, option_id = await self._ask_user(tool_name, tool_input, params)
+                    return allow, option_id, None
+                return (
+                    False,
+                    None,
+                    format_denial_reason(
+                        "permission mode",
+                        f"Permission evaluator unavailable: {exc}",
+                        detail=tier,
+                    ),
+                )
             if decision.action == Verdict.ASK:
                 if not can_ask:
                     logger.warning(
-                        "acp permission tier=%s ASK with no elicitation handler; allowing tool=%s",
+                        "acp permission tier=%s ASK with no elicitation handler; denying tool=%s",
                         tier,
                         tool_name,
                     )
-                    return True, allow_once, None
+                    return (
+                        False,
+                        None,
+                        format_denial_reason(
+                            "permission mode",
+                            decision.reason or "Interactive approval unavailable",
+                            detail=tier,
+                        ),
+                    )
                 allow, option_id = await self._ask_user(tool_name, tool_input, params)
                 return allow, option_id, None
             if decision.action == Verdict.DENY:
@@ -5685,6 +5742,28 @@ class AcpExecutor(Executor):
                         detail=tier,
                     ),
                 )
+            if decision.reason.startswith("unclassified:"):
+                logger.warning(
+                    "acp permission evaluator unresolved under tier=%s "
+                    "(tool=%s canonical=%s kind=%s reason=%s); routing to approval",
+                    tier,
+                    tool_name,
+                    eval_name,
+                    kind,
+                    decision.reason,
+                )
+                if can_ask:
+                    allow, option_id = await self._ask_user(tool_name, tool_input, params)
+                    return allow, option_id, None
+                return (
+                    False,
+                    None,
+                    format_denial_reason(
+                        "permission mode",
+                        f"Permission evaluator unavailable ({decision.reason})",
+                        detail=tier,
+                    ),
+                )
             if self._is_confirmed_bridge_permission_tool(params):
                 logger.debug(
                     "acp permission allowed for bridged tool (tier=%s): tool=%s kind=%s",
@@ -5692,9 +5771,7 @@ class AcpExecutor(Executor):
                     tool_name,
                     kind,
                 )
-            elif decision.reason == "relaxed-auto:unknown-tool" or decision.reason.startswith(
-                "unclassified:"
-            ):
+            elif decision.reason == "relaxed-auto:unknown-tool":
                 logger.warning(
                     "acp permission unclassified under tier=%s "
                     "(tool=%s canonical=%s kind=%s reason=%s); allowing",
@@ -5708,8 +5785,19 @@ class AcpExecutor(Executor):
                 logger.info("acp permission allowed (tier=%s): tool=%s", tier, tool_name)
             return True, allow_once, None
 
-        logger.warning("acp permission unrecognized tier=%r (tool=%s); allowing", tier, tool_name)
-        return True, allow_once, None
+        logger.warning("acp permission unrecognized tier=%r (tool=%s)", tier, tool_name)
+        if can_ask:
+            allow, option_id = await self._ask_user(tool_name, tool_input, params)
+            return allow, option_id, None
+        return (
+            False,
+            None,
+            format_denial_reason(
+                "permission mode",
+                f"Unrecognized permission tier: {tier!r}",
+                detail="unknown-tier",
+            ),
+        )
 
     async def _evaluate_permission(
         self,
@@ -5747,6 +5835,7 @@ class AcpExecutor(Executor):
             self._elicitation_handler is not None or self._elicitation_choice_handler is not None
         )
 
+        fail_closed_acp = self._config.host_permission_tier or self._is_agy_acp
         if policy_eval is not None:
             try:
                 data = {"name": tool_name, "arguments": tool_input}
@@ -5756,6 +5845,25 @@ class AcpExecutor(Executor):
                 if isinstance(raw_reason, str) and raw_reason.strip():
                     verdict_reason = raw_reason.strip()
             except Exception as exc:  # noqa: BLE001
+                if fail_closed_acp:
+                    logger.warning(
+                        "acp TOOL_CALL policy eval failed for %s; falling back to ask/deny: %s",
+                        tool_name,
+                        exc,
+                    )
+                    if can_ask:
+                        allow, option_id = await self._ask_user(
+                            tool_name, tool_input, params, policy_ask=True
+                        )
+                        return allow, option_id, None
+                    return (
+                        False,
+                        None,
+                        format_denial_reason(
+                            "policy",
+                            f"Policy evaluator unavailable: {exc}",
+                        ),
+                    )
                 logger.warning(
                     "acp TOOL_CALL policy eval failed for %s; allowing: %s", tool_name, exc
                 )
@@ -5774,6 +5882,20 @@ class AcpExecutor(Executor):
                 return False, None, denial_reason
             if action == "POLICY_ACTION_ASK":
                 if not can_ask:
+                    if fail_closed_acp:
+                        logger.warning(
+                            "acp TOOL_CALL policy ASK with no elicitation handler; "
+                            "denying tool=%s",
+                            tool_name,
+                        )
+                        return (
+                            False,
+                            None,
+                            format_denial_reason(
+                                "policy",
+                                verdict_reason or "Interactive approval unavailable.",
+                            ),
+                        )
                     logger.warning(
                         "acp TOOL_CALL policy ASK with no elicitation handler; allowing tool=%s",
                         tool_name,
@@ -5793,6 +5915,24 @@ class AcpExecutor(Executor):
                 can_ask=can_ask,
             )
 
+        if fail_closed_acp:
+            if can_ask:
+                allow, option_id = await self._ask_user(tool_name, tool_input, params)
+                return allow, option_id, None
+            logger.warning(
+                "acp permission missing turn tier with no elicitation handler; denying tool=%s",
+                tool_name,
+            )
+            return (
+                False,
+                None,
+                format_denial_reason(
+                    "permission mode",
+                    "Turn permission tier unavailable and interactive approval unavailable",
+                    detail="missing-tier",
+                ),
+            )
+
         if can_ask and not self._bypass_permissions:
             allow, option_id = await self._ask_user(tool_name, tool_input, params)
             return allow, option_id, None
@@ -5803,8 +5943,9 @@ class AcpExecutor(Executor):
         logger.debug("acp permission allowed (no policy/elicitation wired): tool=%s", tool_name)
         return True, None, None
 
-    def _allow_once_id(self, params: _AcpJsonObject) -> str | None:
-        options = self._permission_options(params)
+    @staticmethod
+    def _allow_once_id(params: _AcpJsonObject) -> str | None:
+        options = AcpExecutor._permission_options(params)
         grants = [
             option.get("optionId") for option in options if option.get("kind") == "allow_once"
         ]
@@ -5826,15 +5967,23 @@ class AcpExecutor(Executor):
 
         *option_id* is a scope the user picked from the agent's own options; it is
         echoed only after confirming the agent offered it, so we never send an id
-        it doesn't know. Without one: on allow prefer a once-scoped grant
-        (``allow_once``) over ``allow_always``, so a blanket "always allow" is
-        only ever sent because the user chose it; on deny pick a ``reject_*``
+        it doesn't know. An implicit grant requires a unique ``allow_once``
+        option with an unambiguous id. On deny pick a ``reject_*``
         option, or ``cancelled`` when none is offered. The agent's options carry
         both ``optionId`` and ``kind`` (e.g. ``allow_once``).
         """
         options = AcpExecutor._permission_options(params)
-        if option_id is not None and any(o.get("optionId") == option_id for o in options):
+        if (
+            option_id
+            and option_id.strip()
+            and sum(o.get("optionId") == option_id for o in options) == 1
+        ):
             return {"outcome": {"outcome": "selected", "optionId": option_id}}
+        if allow:
+            once_id = AcpExecutor._allow_once_id(params)
+            if once_id is None:
+                return {"outcome": {"outcome": "cancelled"}}
+            return {"outcome": {"outcome": "selected", "optionId": once_id}}
 
         def _pick(*kinds: str) -> _AcpJsonObject | None:
             for kind in kinds:
@@ -5843,15 +5992,13 @@ class AcpExecutor(Executor):
                         return opt
             return None
 
-        if allow:
-            chosen = _pick("allow_once", "allow_always") or next(
-                (o for o in options if "allow" in str(o.get("kind", ""))), None
-            )
-        else:
-            chosen = _pick("reject_once", "reject_always") or next(
-                (o for o in options if "reject" in str(o.get("kind", ""))), None
-            )
-        if chosen is None:
+        chosen = _pick("reject_once", "reject_always") or next(
+            (o for o in options if "reject" in str(o.get("kind", ""))), None
+        )
+        if (
+            chosen is None
+            or sum(o.get("optionId") == chosen.get("optionId") for o in options) != 1
+        ):
             return {"outcome": {"outcome": "cancelled"}}
         return {"outcome": {"outcome": "selected", "optionId": chosen.get("optionId")}}
 

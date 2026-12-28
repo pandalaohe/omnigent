@@ -80,6 +80,24 @@ export interface ElicitResult {
   action: "accept" | "decline" | "cancel";
   content?: Record<string, unknown>;
   _meta?: Record<string, unknown>;
+  revision?: number;
+}
+
+export type ElicitationResolveResponse = PostEventResponse & {
+  interactionId?: string;
+  revision?: number;
+};
+
+export async function getElicitationStatus(sessionId: string, elicitationId: string) {
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/elicitations/${encodeURIComponent(elicitationId)}`,
+  );
+  return readJsonOrThrow<{
+    status: "pending" | "resolved";
+    approval_action?: "accept" | "decline" | "cancel";
+    reason?: "carried" | "timed_out" | "unanswered";
+    answered_by?: { session_id: string; title: string; reason?: string };
+  }>(res);
 }
 
 /** Response body of `POST /v1/sessions/{id}/events` (202 Accepted). */
@@ -2501,7 +2519,7 @@ export async function approve(
   sessionId: string,
   elicitationId: string,
   result: ElicitResult,
-): Promise<PostEventResponse> {
+): Promise<ElicitationResolveResponse> {
   const res = await authenticatedFetch(
     `/v1/sessions/${encodeURIComponent(sessionId)}/elicitations/` +
       `${encodeURIComponent(elicitationId)}/resolve`,
@@ -2511,11 +2529,65 @@ export async function approve(
       body: JSON.stringify(result),
     },
   );
-  const response = postEventResponseFromWire(
-    await readJsonOrThrow<{ queued: boolean; item_id?: string }>(res),
-  );
+  const body = await readJsonOrThrow<{
+    queued: boolean;
+    item_id?: string;
+    interaction_id?: string;
+    revision?: number;
+  }>(res);
   notifyRecentSessionsTouched();
-  return response;
+  return {
+    ...postEventResponseFromWire(body),
+    ...(typeof body.interaction_id === "string" ? { interactionId: body.interaction_id } : {}),
+    ...(typeof body.revision === "number" ? { revision: body.revision } : {}),
+  };
+}
+
+export type DeclineGuidanceStatus =
+  | "pending"
+  | "acknowledged"
+  | "uncertain"
+  | "undelivered"
+  | "continued"
+  | "blocked"
+  | "unavailable";
+
+export async function getDeclineGuidanceStatus(
+  sessionId: string,
+  elicitationId: string,
+  fingerprint: string,
+  signal: AbortSignal,
+): Promise<DeclineGuidanceStatus | null> {
+  const isResourceId = (id: string) => /^[A-Za-z0-9_-]{1,128}$/.test(id);
+  if (
+    !isResourceId(sessionId) ||
+    !isResourceId(elicitationId) ||
+    !fingerprint.trim() ||
+    fingerprint.length > 128
+  ) {
+    return null;
+  }
+  const query = new URLSearchParams({ request_fingerprint: fingerprint });
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/elicitations/` +
+      `${encodeURIComponent(elicitationId)}/guidance-status?${query}`,
+    { method: "GET", signal },
+  );
+  if (res.status >= 500) throw new Error("Guidance status request failed");
+  if (!res.ok) return null;
+  const body = (await res.json()) as { status?: unknown } | null;
+  switch (body?.status) {
+    case "pending":
+    case "acknowledged":
+    case "uncertain":
+    case "undelivered":
+    case "continued":
+    case "blocked":
+    case "unavailable":
+      return body.status;
+    default:
+      return null;
+  }
 }
 
 export async function patchSessionApprovalCardMode(

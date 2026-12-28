@@ -36,11 +36,14 @@
 
 import type { NativePermissionDelivery } from "@/lib/nativePermissionDelivery";
 import {
+  Fragment,
   type ComponentProps,
   type ReactNode,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
+  useState,
   useSyncExternalStore,
 } from "react";
 import { QueryClientContext, type QueryClient } from "@tanstack/react-query";
@@ -68,6 +71,7 @@ import {
   ShieldAlertIcon,
   SquareIcon,
   TerminalIcon,
+  TriangleAlertIcon,
   XIcon,
 } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -89,6 +93,12 @@ import {
 import { hostShortLabel, useHostAlias } from "@/hooks/useHostAliases";
 import type { Host } from "@/hooks/useHosts";
 import { useSession } from "@/hooks/useSession";
+import {
+  foldCommandText,
+  isTruncatedJsonPreview,
+  parseApprovalCommandReview,
+  type ApprovalCommandReview,
+} from "@/lib/approvalCommand";
 import { BRAIN_HARNESS_LABELS } from "@/lib/agentLabels";
 import {
   type AskUserQuestionPayload,
@@ -98,11 +108,15 @@ import {
 import { askUserQuestionSignature } from "@/lib/askUserQuestionDrafts";
 import { splitSentSessionMentions } from "@/lib/composerMentions";
 import { isNativePolicyName, nativeCodingAgentForPolicyName } from "@/lib/nativeCodingAgents";
+import { isEditorLevel } from "@/lib/permissionsApi";
 import { formatPreview } from "@/lib/previewFormat";
 import type { RenderItem } from "@/lib/renderItems";
 import { Link, useLocation } from "@/lib/routing";
 import { WORKFLOW_QUESTION_PHASE } from "@/lib/sessionJournal";
+import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { sessionNavigationSearch } from "@/lib/sessionNavigation";
+import { ApiError, getSessionSlim } from "@/lib/sessionsApi";
+import { parseEvent } from "@/lib/sse";
 import type {
   AgyPermission,
   ApprovalAdvice,
@@ -124,11 +138,26 @@ import {
   ConversationScopeContext,
   useScopedConversationId,
 } from "@/components/chat/conversationScope";
-import { AskUserQuestionForm, type AskUserQuestionAnswers } from "./AskUserQuestionForm";
+import {
+  AskUserQuestionForm,
+  type AskUserQuestionAnswers,
+  type QuestionSubmission,
+} from "./AskUserQuestionForm";
 import { AnsweredQuestionCard } from "./AnsweredQuestionCard";
 import { CollapsibleCardBody } from "./CollapsibleCardBody";
+import {
+  DeclineGuidance,
+  DeclineGuidanceOutcome,
+  type DeclineGuidanceReadback,
+  useDeclineGuidanceAttempt,
+} from "./DeclineGuidance";
 import { ElicitationMessage } from "./ElicitationMessage";
-import { MOBILE_CHOICE_CLASS, MOBILE_CHOICE_LIST_CLASS } from "./mobileChoiceClasses";
+import {
+  MOBILE_APPROVAL_CHOICE_CLASS,
+  MOBILE_APPROVAL_TARGET_CLASS,
+  MOBILE_CHOICE_CLASS,
+  MOBILE_CHOICE_LIST_CLASS,
+} from "./mobileChoiceClasses";
 import {
   type ElicitationAnswers,
   ElicitationSchemaForm,
@@ -350,7 +379,58 @@ export type SubmitApprovalFn = (
   action: "accept" | "decline" | "cancel",
   content?: Record<string, unknown>,
   meta?: Record<string, unknown>,
+  submission?: QuestionSubmission,
 ) => void | boolean | Promise<void | boolean>;
+
+async function isPendingGuidanceRequest(
+  sessionId: string,
+  elicitationId: string,
+  fingerprint: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  let session: Session;
+  try {
+    session = await getSessionSlim(sessionId, { signal });
+  } catch (error) {
+    if (error instanceof ApiError && [401, 403, 404].includes(error.status)) return false;
+    throw error;
+  }
+  if (
+    signal.aborted ||
+    session.id !== sessionId ||
+    session.archived ||
+    !isEditorLevel(session.permissionLevel) ||
+    readOnlyReasonForSessionLabels(session, null) !== null ||
+    !Array.isArray(session.pendingElicitations)
+  ) {
+    return false;
+  }
+  const [raw, duplicate] = session.pendingElicitations.filter(
+    (entry) => entry?.elicitation_id === elicitationId,
+  );
+  if (!raw || duplicate) return false;
+  const pending = parseEvent("response.elicitation_request", raw);
+  if (
+    pending?.type !== "elicitation_request" ||
+    pending.declineGuidanceFingerprint !== fingerprint ||
+    pending.triage?.state === "offered"
+  ) {
+    return false;
+  }
+  const params = raw.params as Record<string, unknown>;
+  const expiry = params.approval_expiry;
+  const expiresAt = pending.approvalExpiry?.expiresAt;
+  return (
+    (params.target_session_id == null || params.target_session_id === sessionId) &&
+    (params.approval_blind == null || params.approval_blind === false) &&
+    params.native_delivery == null &&
+    (expiry == null ||
+      (pending.approvalExpiry !== undefined &&
+        (expiresAt == null
+          ? !Object.hasOwn(expiry as object, "expires_at")
+          : Number.isFinite(expiresAt) && expiresAt * 1000 > Date.now())))
+  );
+}
 
 /** Sub-agent session behind a prompt mirrored into an ancestor's view. */
 export interface SubagentRequester {
@@ -396,6 +476,10 @@ function FileEditApproval({
 // The narrow (touch) layout has no hover tooltip, so the label wraps there to show
 // the whole rule; the wide layout keeps one line and relies on the tooltip.
 const WRAP_IN_NARROW_LAYOUT_CLASS = "mobile-app:overflow-visible mobile-app:whitespace-normal";
+const APPROVAL_ACTIONS_CLASS = cn(
+  "flex flex-wrap gap-2 pt-1 mobile-app:gap-1",
+  MOBILE_CHOICE_LIST_CLASS,
+);
 
 // One-line "commands starting with <prefix>" button: a long prefix shrinks first
 // and ends in an ellipsis; the full prefix stays in the title and accessible name.
@@ -418,7 +502,7 @@ function CommandPrefixButton({
       variant="outline"
       aria-label={name}
       {...buttonProps}
-      className={cn("max-w-full", MOBILE_CHOICE_CLASS, buttonProps.className)}
+      className={cn("max-w-full", MOBILE_APPROVAL_CHOICE_CLASS, buttonProps.className)}
     >
       <CheckIcon className="mr-1 size-3.5 shrink-0" />
       <span className="flex min-w-0 items-baseline gap-1 mobile-app:flex-wrap">
@@ -461,6 +545,136 @@ function SubagentRequesterLine({ sessionId, ancestorSessionId }: SubagentRequest
   );
 }
 
+/** Render a shell command distinguishing folded complete text from incomplete/missing input. */
+export function CommandReviewBlock({
+  review,
+  resetKey,
+}: {
+  review: ApprovalCommandReview;
+  resetKey: string;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => {
+    setExpanded(false);
+  }, [resetKey]);
+
+  const folded = useMemo(
+    () => (review.status === "complete" ? foldCommandText(review.command) : null),
+    [review.command, review.status],
+  );
+
+  return (
+    <div className="flex flex-col gap-2 text-sm">
+      {review.status === "complete" && folded !== null && (
+        <>
+          {folded.folded && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span
+                data-testid={
+                  expanded ? "approval-card-command-expanded" : "approval-card-command-folded"
+                }
+                className="text-xs text-muted-foreground"
+              >
+                {interfaceText(
+                  expanded ? "approvalCommandExpandedSummary" : "approvalCommandFoldedSummary",
+                  { lines: folded.lineCount, chars: folded.charCount },
+                )}
+              </span>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                data-testid="approval-card-command-toggle"
+                aria-expanded={expanded}
+                onClick={() => setExpanded((prev) => !prev)}
+                componentId="approval.command_toggle"
+              >
+                {interfaceText(expanded ? "approvalCommandCollapse" : "approvalCommandExpand")}
+              </Button>
+            </div>
+          )}
+          <pre
+            data-testid="approval-card-command"
+            className={cn(
+              "overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words",
+              folded.folded && expanded ? "max-h-[60vh]" : folded.folded ? "max-h-40" : "max-h-64",
+            )}
+          >
+            {folded.folded && !expanded ? folded.preview : review.command}
+          </pre>
+        </>
+      )}
+      {review.status === "incomplete" && (
+        <>
+          <p
+            role="note"
+            data-testid="approval-card-command-incomplete"
+            className="flex items-start gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-800 dark:text-amber-300"
+          >
+            <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+            <span>{interfaceText("approvalCommandIncompleteNotice")}</span>
+          </p>
+          {review.command && (
+            <pre
+              data-testid="approval-card-command"
+              className="max-h-64 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words"
+            >
+              {review.command}
+            </pre>
+          )}
+          {review.rawPreview && (
+            <pre
+              data-testid="approval-card-request-text"
+              className="max-h-64 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words"
+            >
+              {review.rawPreview}
+            </pre>
+          )}
+        </>
+      )}
+      {review.status === "missing" && (
+        <>
+          <p
+            role="note"
+            data-testid="approval-card-command-missing"
+            className="flex items-start gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-800 dark:text-amber-300"
+          >
+            <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+            <span>{interfaceText("approvalCommandMissingNotice")}</span>
+          </p>
+          {review.rawPreview && (
+            <pre
+              data-testid="approval-card-request-text"
+              className="max-h-64 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words"
+            >
+              {review.rawPreview}
+            </pre>
+          )}
+        </>
+      )}
+      {review.sandboxDisabled && (
+        <p
+          role="note"
+          data-testid="approval-card-sandbox-disabled"
+          className="text-xs font-medium text-destructive"
+        >
+          {interfaceText("approvalCommandSandboxDisabled")}
+        </p>
+      )}
+      {review.fields.length > 0 && (
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
+          {review.fields.map((field) => (
+            <Fragment key={field.name}>
+              <dt className="font-mono text-muted-foreground">{field.name}</dt>
+              <dd className="min-w-0 break-all">{field.value}</dd>
+            </Fragment>
+          ))}
+        </dl>
+      )}
+    </div>
+  );
+}
+
 interface ApprovalCardProps {
   discussionSeat?: { letter: string; title: string };
   triage?: ApprovalTriage;
@@ -470,11 +684,16 @@ interface ApprovalCardProps {
   approvalExpiry?: ApprovalExpiryStamp | null;
   createdAtS?: number;
   approvalBlind?: boolean;
+  declineGuidanceFingerprint?: string;
+  declineGuidanceStructured?: boolean;
+  guidanceReadOnly?: boolean;
+  guidanceReadback?: DeclineGuidanceReadback;
   terminalAccess?: TerminalAccessRequest | null;
   /** Shown in the open chat, where Esc declines it; not its copy in Inbox. */
   inChat?: boolean;
   nativeDelivery?: NativePermissionDelivery;
   elicitationId: string;
+  interactionId?: string;
   message: string;
   phase: string;
   policyName: string;
@@ -491,7 +710,7 @@ interface ApprovalCardProps {
     answeredBy?: ApprovalAnswerer;
     action: "accept" | "decline" | "cancel" | "auto_resolved";
     /** Why an `auto_resolved` card has no verdict; see `ElicitationBlock`. */
-    reason?: "unanswered" | "timed_out";
+    reason?: "unanswered" | "timed_out" | "carried";
     content?: Record<string, unknown>;
     _meta?: Record<string, unknown>;
   } | null;
@@ -572,6 +791,8 @@ interface ApprovalCardProps {
    * hides the interrupt control: the session it popped in keeps going.
    */
   asyncKind?: "question" | "approval" | null;
+  /** Space mirrors share the child's draft but cannot add files to it. */
+  allowNewQuestionFiles?: boolean;
   /** Free markdown shown above an async question form. */
   context?: string | null;
   /** Short id of a deferred approval card, shown in its pill. */
@@ -582,6 +803,8 @@ interface ApprovalCardProps {
   toolName?: string | null;
   /** Working directory the gated action would run in, when known. */
   cwd?: string | null;
+  /** Structured shell command review metadata (complete vs incomplete/missing). */
+  commandReview?: ApprovalCommandReview | null;
   /**
    * Verdict submitter override. Defaults to `chatStore.submitApproval`
    * (the in-chat path: optimistic block flip + resolve POST + rollback).
@@ -710,10 +933,15 @@ export function ApprovalCard({
   approvalExpiry,
   createdAtS,
   approvalBlind = false,
+  declineGuidanceFingerprint,
+  declineGuidanceStructured = false,
+  guidanceReadOnly = false,
+  guidanceReadback,
   terminalAccess,
   inChat = false,
   nativeDelivery,
   elicitationId,
+  interactionId,
   message,
   phase,
   policyName,
@@ -733,11 +961,15 @@ export function ApprovalCard({
   rememberScope,
   codexPersistModes = EMPTY_CODEX_PERSIST_MODES,
   asyncKind,
+  allowNewQuestionFiles,
   context,
   approvalRef,
   targetSessionId,
   cardSessionId,
   source,
+  toolName,
+  cwd,
+  commandReview,
   agyPermission,
   onSubmit,
   requester,
@@ -776,23 +1008,47 @@ export function ApprovalCard({
   const isHostRestart = isHostRestartPolicyName(policyName);
   const browserApprovalBlocked =
     (isTerminalAccess || isHostRestart) && isSingleUserWithoutBrowserApproval(serverInfo);
-  // Only the prompt that ⌘↵ and Esc act on names them on its buttons.
-  const hotkeyTarget = useApprovesOnHotkey(
-    elicitationId,
-    status === "pending" && !browserApprovalBlocked,
-    codexCommand?.requestFingerprint ?? undefined,
-  );
-  useApprovalPromptOnScreen(
-    elicitationId,
-    inChat && status === "pending",
-    codexCommand?.requestFingerprint ?? undefined,
-  );
-  const approveKeys = hotkeyTarget ? APPROVE_KEYS : undefined;
-  const declineKeys = hotkeyTarget && inChat ? DECLINE_KEYS : undefined;
   // In a side-chat pane this resolves to the child id, so the verdict targets
   // the child's elicitation rather than the main conversation's. null (the main
   // transcript) leaves submitApproval on its active-conversation default.
   const scopedConversationId = useContext(ConversationScopeContext);
+  const chatSessionId = useScopedConversationId();
+  const visibleSessionId = inChat ? chatSessionId : cardSessionId;
+  const guidanceTargetId = targetSessionId ?? cardSessionId ?? visibleSessionId;
+  const queryClient = useContext(QueryClientContext);
+  const subscribeGuidanceAccess = useCallback(
+    (onChange: () => void) =>
+      declineGuidanceFingerprint && queryClient
+        ? queryClient.getQueryCache().subscribe(onChange)
+        : () => {},
+    [declineGuidanceFingerprint, queryClient],
+  );
+  const cachedGuidanceReadOnly = useCallback(
+    () =>
+      [visibleSessionId, guidanceTargetId].some((id) => {
+        const session = id ? queryClient?.getQueryData<Session>(["session", id]) : undefined;
+        return (
+          session !== undefined &&
+          (!isEditorLevel(session.permissionLevel) ||
+            readOnlyReasonForSessionLabels(session, null) !== null)
+        );
+      }),
+    [guidanceTargetId, queryClient, visibleSessionId],
+  );
+  const guidanceSessionReadOnly = useSyncExternalStore(
+    subscribeGuidanceAccess,
+    cachedGuidanceReadOnly,
+    cachedGuidanceReadOnly,
+  );
+  const guidanceDeadline = approvalExpiry?.expiresAt ? approvalExpiry.expiresAt * 1000 : null;
+  const [expiredDeadline, setExpiredDeadline] = useState<number | null>(null);
+  useEffect(() => {
+    if (!declineGuidanceFingerprint || guidanceDeadline === null) return;
+    const remaining = guidanceDeadline - Date.now();
+    if (remaining <= 0) return;
+    const timer = window.setTimeout(() => setExpiredDeadline(guidanceDeadline), remaining);
+    return () => window.clearTimeout(timer);
+  }, [declineGuidanceFingerprint, guidanceDeadline]);
   // Mirrored child cards carry a source stamp; show it only when the card
   // is actually a mirror (targetSessionId set), never on a top-level card.
   const showSource = Boolean(!discussionSeat && targetSessionId && source);
@@ -801,8 +1057,18 @@ export function ApprovalCard({
   const sourceAncestorId = requester?.ancestorSessionId ?? scopedConversationId ?? null;
   const submitVerdict: SubmitApprovalFn =
     onSubmit ??
-    ((id, action, content, meta) => {
+    ((id, action, content, meta, submission) => {
       const store = useChatStore.getState();
+      if (submission) {
+        return store.submitApproval(
+          id,
+          action,
+          content,
+          meta,
+          scopedConversationId ?? cardSessionId,
+          submission,
+        );
+      }
       // Keep the exact call shape for the main chat (no scope); pass the child
       // id only when scoped so a side-chat verdict targets the child.
       if (scopedConversationId) {
@@ -827,19 +1093,20 @@ export function ApprovalCard({
         }
       : undefined;
   const submit: SubmitApprovalFn = (...args) => {
+    if (guidanceAttempt) return false;
     const fingerprint = codexCommand?.requestFingerprint;
     if (!nativeDelivery && !fingerprint) return submitVerdict(...args);
     const [id, action, content, meta] = args;
     const requestContent = fingerprint ? { ...content, request_fingerprint: fingerprint } : content;
     if (nativeDelivery) {
-      submitVerdict(id, action, requestContent, {
+      return submitVerdict(id, action, requestContent, {
         ...meta,
         native_delivery_attempt: nativeDelivery.attempt,
       });
     } else if (meta !== undefined) {
-      submitVerdict(id, action, requestContent, meta);
+      return submitVerdict(id, action, requestContent, meta);
     } else {
-      submitVerdict(id, action, requestContent);
+      return submitVerdict(id, action, requestContent);
     }
   };
   const submitBinary = (action: "accept" | "decline") => {
@@ -851,13 +1118,19 @@ export function ApprovalCard({
   const submitSchemaAnswers = (content: ElicitationAnswers) => {
     submit(elicitationId, "accept", content);
   };
-  const submitAnswers = (answers: AskUserQuestionAnswers, meta?: Record<string, unknown>) => {
+  const submitAnswers = (
+    answers: AskUserQuestionAnswers,
+    meta?: Record<string, unknown>,
+    submission?: QuestionSubmission,
+  ) => {
     // ``content`` is MCP's ``ElicitResult.content``: a flat
     // ``{[field]: scalar | string[]}`` map, where each AskUserQuestion
     // question text is one "field". Wrapping in a nested ``answers``
     // object would fail server-side schema validation (content values
     // must be str / int / float / bool / list[str] / null).
-    return submit(elicitationId, "accept", answers, meta);
+    return submission
+      ? submit(elicitationId, "accept", answers, meta, submission)
+      : submit(elicitationId, "accept", answers, meta);
   };
   const submitExecPolicyAmendment = () => {
     submit(elicitationId, "accept", { remember: true });
@@ -938,6 +1211,173 @@ export function ApprovalCard({
   // external MCP server, etc.) — show a link. Our own /approve/...
   // paths are handled inline with approve/reject buttons.
   const isExternalUrl = typeof url === "string" && url.length > 0 && !url.startsWith("/approve/");
+  const supportsDeclineGuidance =
+    asyncKind === "approval" &&
+    !askUserQuestion &&
+    !isAskUserQuestion &&
+    !exitPlanMode &&
+    !isExitPlanMode &&
+    !isMultiChoice &&
+    !isSchemaForm &&
+    !isExternalUrl &&
+    !nativeDelivery &&
+    !browserApprovalBlocked &&
+    !isTerminalAccess &&
+    !isHostRestart &&
+    !approvalBlind &&
+    !guidanceReadOnly &&
+    !guidanceSessionReadOnly &&
+    triage?.state !== "offered" &&
+    (guidanceDeadline === null ||
+      (guidanceDeadline !== expiredDeadline && guidanceDeadline > Date.now()));
+  const canOfferDeclineGuidance = supportsDeclineGuidance && status === "pending";
+  const guidanceBinding =
+    inChat &&
+    supportsDeclineGuidance &&
+    visibleSessionId &&
+    guidanceTargetId &&
+    declineGuidanceFingerprint &&
+    (status === "pending" ||
+      ((response?.action === "decline" || response?.action === "auto_resolved") &&
+        response.reason !== "timed_out" &&
+        response.reason !== "unanswered"))
+      ? JSON.stringify([
+          visibleSessionId,
+          guidanceTargetId,
+          elicitationId,
+          declineGuidanceFingerprint,
+        ])
+      : null;
+  const {
+    attempt: guidanceAttempt,
+    submit: submitGuidance,
+    isCurrent: isCurrentGuidanceAttempt,
+    clearAttempt,
+  } = useDeclineGuidanceAttempt(guidanceBinding);
+  // Only the prompt that ⌘↵ and Esc act on names them on its buttons.
+  const hotkeyTarget = useApprovesOnHotkey(
+    elicitationId,
+    status === "pending" && !browserApprovalBlocked && !guidanceAttempt,
+    codexCommand?.requestFingerprint ?? undefined,
+  );
+  useApprovalPromptOnScreen(
+    elicitationId,
+    inChat && status === "pending" && !guidanceAttempt,
+    codexCommand?.requestFingerprint ?? undefined,
+  );
+  const approveKeys = hotkeyTarget ? APPROVE_KEYS : undefined;
+  const declineKeys = hotkeyTarget && inChat ? DECLINE_KEYS : undefined;
+  const chatReadback =
+    guidanceBinding && guidanceAttempt && guidanceAttempt.state !== "submitting"
+      ? {
+          isCurrent: () =>
+            isCurrentGuidanceAttempt(guidanceAttempt) &&
+            (scopedConversationId !== null ||
+              useChatStore.getState().conversationId === visibleSessionId),
+          restorePending:
+            guidanceAttempt.state === "ambiguous"
+              ? () => {
+                  clearAttempt(guidanceAttempt);
+                  return true;
+                }
+              : undefined,
+        }
+      : undefined;
+  const readback = chatReadback ?? guidanceReadback;
+  const spaceGuidanceSubmitting = guidanceReadback?.state === "submitting";
+  const guidanceReadbackUnavailable =
+    guidanceReadback && (!supportsDeclineGuidance || !guidanceReadback.isCurrent());
+  const guidanceIsCurrent = () =>
+    Boolean(
+      readback?.isCurrent() &&
+      !document.hidden &&
+      !cachedGuidanceReadOnly() &&
+      (guidanceDeadline === null || guidanceDeadline > Date.now()),
+    );
+  const guidanceOutcome = guidanceReadbackUnavailable ? null : spaceGuidanceSubmitting ? (
+    guidanceReadback?.keepEditor ? null : (
+      <p role="status">{interfaceText("declineGuidanceSubmitting")}</p>
+    )
+  ) : supportsDeclineGuidance && readback && guidanceTargetId && declineGuidanceFingerprint ? (
+    <DeclineGuidanceOutcome
+      key={JSON.stringify([
+        visibleSessionId,
+        guidanceTargetId,
+        elicitationId,
+        declineGuidanceFingerprint,
+        status,
+      ])}
+      sessionId={guidanceTargetId}
+      elicitationId={elicitationId}
+      fingerprint={declineGuidanceFingerprint}
+      isCurrent={guidanceIsCurrent}
+      awaitingConfirmation={guidanceReadback ? guidanceReadback.state === "ambiguous" : undefined}
+      restorePending={
+        status === "pending" && readback.restorePending
+          ? async (signal) => {
+              const stillPending = await isPendingGuidanceRequest(
+                guidanceTargetId,
+                elicitationId,
+                declineGuidanceFingerprint,
+                signal,
+              );
+              return Boolean(
+                stillPending &&
+                !signal.aborted &&
+                guidanceIsCurrent() &&
+                readback.restorePending?.(),
+              );
+            }
+          : undefined
+      }
+    />
+  ) : null;
+  const declineGuidanceControl =
+    canOfferDeclineGuidance &&
+    declineGuidanceFingerprint &&
+    guidanceTargetId &&
+    !guidanceOutcome ? (
+      <DeclineGuidance
+        key={JSON.stringify([
+          visibleSessionId,
+          elicitationId,
+          guidanceTargetId,
+          declineGuidanceFingerprint,
+        ])}
+        structured={Boolean(declineGuidanceStructured)}
+        target={{
+          id: guidanceTargetId,
+          label: source?.sessionId === guidanceTargetId ? source.label : undefined,
+        }}
+        onDecline={(guidance) =>
+          cachedGuidanceReadOnly() || (guidanceDeadline !== null && guidanceDeadline <= Date.now())
+            ? false
+            : submitGuidance(() =>
+                submitVerdict(
+                  elicitationId,
+                  "decline",
+                  declineGuidanceStructured
+                    ? {
+                        decline_reason: guidance.reason,
+                        next_step: guidance.nextStep,
+                        decline_guidance_version: 2,
+                        request_fingerprint: declineGuidanceFingerprint,
+                      }
+                    : {
+                        child_feedback: guidance.preview,
+                        decline_guidance_version: 1,
+                        request_fingerprint: declineGuidanceFingerprint,
+                      },
+                ),
+              )
+        }
+      />
+    ) : null;
+  const declineGuidanceNotice = canOfferDeclineGuidance && !declineGuidanceControl && (
+    <p className="basis-full text-xs text-muted-foreground">
+      {interfaceText("declineGuidanceUnavailable")}
+    </p>
+  );
   // What the header's "· <tag>" slot shows. Native bridges stamp a synthetic
   // `policy_name` (provenance, not a policy anyone wrote), so name the product
   // that asked — and show nothing when the stamp names no vendor. A real policy
@@ -970,6 +1410,31 @@ export function ApprovalCard({
     () => (fileEdit ? getFileEditDiff(fileEdit.toolName, fileEdit.toolInput) : null),
     [fileEdit],
   );
+  const effectiveCommandReview = useMemo(
+    () =>
+      commandReview ??
+      parseApprovalCommandReview({
+        phase,
+        toolName,
+        contentPreview,
+        askUserQuestion,
+        exitPlanMode,
+        fileEdit,
+        terminalAccess,
+        requestedSchema,
+      }),
+    [
+      commandReview,
+      phase,
+      toolName,
+      contentPreview,
+      askUserQuestion,
+      exitPlanMode,
+      fileEdit,
+      terminalAccess,
+      requestedSchema,
+    ],
+  );
   // Hide the raw JSON preview for AskUserQuestion (the form already
   // renders the questions + options structurally) and for option-
   // button mode (the buttons render the choices). Codex command
@@ -981,9 +1446,11 @@ export function ApprovalCard({
     isMultiChoice ||
     isSchemaForm ||
     isCodexCommandApproval ||
+    effectiveCommandReview !== null ||
     fileEditDiff !== null
       ? ""
       : formatPreview(contentPreview);
+  const previewIncomplete = Boolean(formattedPreview) && isTruncatedJsonPreview(contentPreview);
   const execPolicyAmendment =
     codexCommand?.execPolicyAmendment && codexCommand.execPolicyAmendment.length > 0
       ? codexCommand.execPolicyAmendment
@@ -1026,11 +1493,11 @@ export function ApprovalCard({
       : `Won't ask again for any ${rememberScope.tool} call for the rest of this session`
     : undefined;
   const binaryButtons = (
-    <div className={cn("flex flex-wrap gap-2 pt-1", MOBILE_CHOICE_LIST_CLASS)}>
+    <fieldset disabled={spaceGuidanceSubmitting} className={cn("min-w-0", APPROVAL_ACTIONS_CLASS)}>
       <KeyboardShortcutTooltip label="Approve" keys={approveKeys}>
         <Button
           size="sm"
-          className={MOBILE_CHOICE_CLASS}
+          className={MOBILE_APPROVAL_CHOICE_CLASS}
           onClick={() => submitBinary("accept")}
           componentId="approval.approve"
         >
@@ -1063,7 +1530,7 @@ export function ApprovalCard({
         <Button
           size="sm"
           variant="outline"
-          className={MOBILE_CHOICE_CLASS}
+          className={MOBILE_APPROVAL_CHOICE_CLASS}
           onClick={() => submitPersist("session")}
           componentId="approval.approve_session"
         >
@@ -1077,7 +1544,7 @@ export function ApprovalCard({
         <Button
           size="sm"
           variant="outline"
-          className={MOBILE_CHOICE_CLASS}
+          className={MOBILE_APPROVAL_CHOICE_CLASS}
           onClick={() => submitPersist("always")}
           componentId="approval.approve_always"
         >
@@ -1089,7 +1556,7 @@ export function ApprovalCard({
         <Button
           size="sm"
           variant="outline"
-          className={cn("h-auto min-h-8 whitespace-normal text-left", MOBILE_CHOICE_CLASS)}
+          className={cn("h-auto min-h-8 whitespace-normal text-left", MOBILE_APPROVAL_CHOICE_CLASS)}
           onClick={() => submit(elicitationId, "accept", { allow_directories: true })}
           componentId="approval.approve_directories"
         >
@@ -1101,7 +1568,7 @@ export function ApprovalCard({
         <Button
           size="sm"
           variant="outline"
-          className={MOBILE_CHOICE_CLASS}
+          className={MOBILE_APPROVAL_CHOICE_CLASS}
           onClick={submitAutoMode}
           title="Approve this request and let Claude review future tool permissions automatically for this session"
           componentId="approval.approve_auto_mode"
@@ -1116,7 +1583,7 @@ export function ApprovalCard({
         <Button
           size="sm"
           variant="outline"
-          className={MOBILE_CHOICE_CLASS}
+          className={MOBILE_APPROVAL_CHOICE_CLASS}
           onClick={submitAllowAllEdits}
           componentId="approval.approve_allow_edits"
         >
@@ -1130,7 +1597,7 @@ export function ApprovalCard({
           variant="outline"
           className={cn(
             "h-auto min-h-8 py-1.5 max-w-full whitespace-normal wrap-anywhere text-left",
-            MOBILE_CHOICE_CLASS,
+            MOBILE_APPROVAL_CHOICE_CLASS,
           )}
           onClick={submitRemember}
           title={rememberTitle}
@@ -1145,7 +1612,7 @@ export function ApprovalCard({
         <Button
           size="sm"
           variant="outline"
-          className={cn(MOBILE_CHOICE_CLASS, "mobile-app:mt-2")}
+          className={MOBILE_APPROVAL_CHOICE_CLASS}
           onClick={() => submitBinary("decline")}
           componentId="approval.reject"
         >
@@ -1153,10 +1620,13 @@ export function ApprovalCard({
           Reject
         </Button>
       </KeyboardShortcutTooltip>
+      {declineGuidanceControl}
+      {declineGuidanceNotice}
       {abortTurn && (
         <Button
           size="sm"
           variant="outline"
+          className={MOBILE_APPROVAL_TARGET_CLASS}
           onClick={abortTurn}
           componentId="approval.abort"
           aria-label="Reject & interrupt"
@@ -1167,17 +1637,18 @@ export function ApprovalCard({
           <span className="sm:hidden">Interrupt</span>
         </Button>
       )}
-    </div>
+    </fieldset>
   );
   const codexCommandButtons = (
-    <div
-      className={cn("flex flex-wrap items-center gap-2 pt-1", MOBILE_CHOICE_LIST_CLASS)}
+    <fieldset
+      disabled={spaceGuidanceSubmitting}
+      className={cn("min-w-0 items-center", APPROVAL_ACTIONS_CLASS)}
       data-testid="codex-command-actions"
     >
       <KeyboardShortcutTooltip label="Approve" keys={approveKeys}>
         <Button
           size="sm"
-          className={MOBILE_CHOICE_CLASS}
+          className={MOBILE_APPROVAL_CHOICE_CLASS}
           onClick={() => submitBinary("accept")}
           componentId="approval.approve_command"
         >
@@ -1198,14 +1669,16 @@ export function ApprovalCard({
         <Button
           size="sm"
           variant="outline"
-          className={cn(MOBILE_CHOICE_CLASS, "mobile-app:mt-2")}
+          className={MOBILE_APPROVAL_CHOICE_CLASS}
           onClick={() => submitBinary("decline")}
         >
           <XIcon className="mr-1 size-3.5" />
           Reject
         </Button>
       </KeyboardShortcutTooltip>
-    </div>
+      {declineGuidanceControl}
+      {declineGuidanceNotice}
+    </fieldset>
   );
 
   const requesterLine = requester ? <SubagentRequesterLine {...requester} /> : null;
@@ -1230,7 +1703,8 @@ export function ApprovalCard({
     agyPermission?.alwaysAllowPattern
       ? "Always allow saves a rule for this Omnigent session. New sessions have separate rules."
       : null,
-    formattedPreview,
+    effectiveCommandReview !== null ? effectiveCommandReview.command : formattedPreview,
+    effectiveCommandReview !== null && cwd ? `cwd: ${cwd}` : null,
     fileEdit ? JSON.stringify(fileEdit.toolInput, null, 2) : null,
     hasPermissionDirectories ? permissionDirectories?.join("\n") : null,
   );
@@ -1239,6 +1713,8 @@ export function ApprovalCard({
     Boolean(terminalAccess) ||
     Boolean(agyPermission?.actionDescription) ||
     Boolean(agyPermission?.alwaysAllowPattern) ||
+    effectiveCommandReview !== null ||
+    Boolean(cwd) ||
     Boolean(formattedPreview) ||
     Boolean(fileEditDiff && fileEdit) ||
     Boolean(directoryScope);
@@ -1333,9 +1809,10 @@ export function ApprovalCard({
     // A timed-out prompt leaves no card: the turn was stopped, the
     // block stays in the store, and the persisted notice line stands
     // in for what the card would have said.
-    if (response.reason === "timed_out") return null;
+    if (response.reason === "timed_out" && !targetSessionId) return null;
     const autoResolved = response.action === "auto_resolved";
-    const promptExpired = autoResolved && response.reason === "unanswered";
+    const promptExpired =
+      autoResolved && (response.reason === "unanswered" || response.reason === "timed_out");
     const accepted = response.action === "accept";
     if (
       inChat &&
@@ -1396,7 +1873,10 @@ export function ApprovalCard({
 
     let icon = <XIcon className="size-4 text-destructive" />;
     let label = isExitPlanMode ? "Plan rejected" : "Rejected";
-    if (promptExpired) {
+    if (response.reason === "carried") {
+      icon = <InfoIcon className="size-4 text-muted-foreground" />;
+      label = interfaceText("questionCarried");
+    } else if (promptExpired) {
       // The server cleared the prompt because the hook stopped waiting
       // before anyone answered (a severed poll never re-parked, the ask
       // timed out). Nothing was decided, so say so and tell the user how
@@ -1639,6 +2119,7 @@ export function ApprovalCard({
             )}
           </AlertDescription>
         )}
+        {guidanceOutcome}
       </Alert>
     );
   }
@@ -1983,21 +2464,27 @@ export function ApprovalCard({
           <AskUserQuestionForm
             key={`${elicitationId}:${askQuestionsKey}`}
             elicitationId={elicitationId}
+            interactionId={interactionId}
             questions={askPayload.questions}
             onSubmit={submitAnswers}
-            onReject={() => submitBinary("decline")}
+            onReject={(submission) =>
+              submission
+                ? submit(elicitationId, "decline", undefined, undefined, submission)
+                : submitBinary("decline")
+            }
             context={context ?? askPayload.context}
             onAbort={abortTurn}
             asyncTarget={
               asyncKind === "question"
                 ? {
                     sessionId:
-                      cardSessionId ??
                       targetSessionId ??
+                      cardSessionId ??
                       scopedConversationId ??
                       useChatStore.getState().conversationId ??
                       "",
                     cardId: elicitationId,
+                    allowNewFiles: allowNewQuestionFiles,
                   }
                 : undefined
             }
@@ -2022,9 +2509,17 @@ export function ApprovalCard({
                 {codexCommand.reason && (
                   <span className="text-foreground">{codexCommand.reason}</span>
                 )}
-                <pre className="max-h-64 max-w-full min-w-0 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap wrap-anywhere">
-                  {codexCommand.command}
-                </pre>
+                <CommandReviewBlock
+                  resetKey={`${elicitationId}:${codexCommand.command ?? ""}`}
+                  review={{
+                    command: codexCommand.command ?? "",
+                    status:
+                      codexCommand.command && codexCommand.command.trim() ? "complete" : "missing",
+                    fields: [],
+                    sandboxDisabled: false,
+                    requestTruncated: false,
+                  }}
+                />
                 {codexCommand.cwd && (
                   <span className="min-w-0 text-sm wrap-anywhere">
                     cwd:{" "}
@@ -2035,7 +2530,7 @@ export function ApprovalCard({
                 )}
               </div>
             </CollapsibleCardBody>
-            {codexCommandButtons}
+            {guidanceOutcome ?? (guidanceReadbackUnavailable ? null : codexCommandButtons)}
           </>
         ) : (
           <>
@@ -2089,10 +2584,45 @@ export function ApprovalCard({
                       separate rules.
                     </span>
                   )}
-                  {formattedPreview && (
-                    <pre className="max-h-64 max-w-full min-w-0 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words wrap-anywhere">
-                      {formattedPreview}
-                    </pre>
+                  {effectiveCommandReview !== null ? (
+                    <>
+                      <CommandReviewBlock
+                        resetKey={`${elicitationId}:${effectiveCommandReview.status}:${effectiveCommandReview.command}`}
+                        review={effectiveCommandReview}
+                      />
+                      {cwd && (
+                        <span
+                          className="min-w-0 text-sm wrap-anywhere"
+                          data-testid="approval-card-cwd"
+                        >
+                          <span className="text-muted-foreground">cwd: </span>
+                          <code className="rounded bg-muted px-1 py-0.5 font-mono break-all wrap-anywhere">
+                            {cwd}
+                          </code>
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    formattedPreview && (
+                      <>
+                        {previewIncomplete && (
+                          <p
+                            role="note"
+                            data-testid="approval-card-preview-incomplete"
+                            className="flex items-start gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-800 dark:text-amber-300"
+                          >
+                            <TriangleAlertIcon
+                              className="mt-0.5 size-3.5 shrink-0"
+                              aria-hidden="true"
+                            />
+                            <span>{interfaceText("approvalPreviewIncompleteNotice")}</span>
+                          </p>
+                        )}
+                        <pre className="max-h-64 max-w-full min-w-0 overflow-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words wrap-anywhere">
+                          {formattedPreview}
+                        </pre>
+                      </>
+                    )
                   )}
                   {fileEditDiff && fileEdit && (
                     <FileEditApproval diff={fileEditDiff} toolInput={fileEdit.toolInput} />
@@ -2155,7 +2685,7 @@ export function ApprovalCard({
                 ))}
               </div>
             ) : (
-              binaryButtons
+              (guidanceOutcome ?? (guidanceReadbackUnavailable ? null : binaryButtons))
             )}
           </>
         )}
@@ -2208,6 +2738,8 @@ export function ElicitationCard({
     <ApprovalCard
       inChat
       elicitationId={item.elicitationId}
+      interactionId={item.interactionId}
+      cardSessionId={conversationId ?? undefined}
       triage={item.triage}
       reviewerReason={item.reviewerReason}
       approvalClass={item.approvalClass}
@@ -2215,6 +2747,8 @@ export function ElicitationCard({
       approvalExpiry={item.approvalExpiry}
       createdAtS={item.createdAtS}
       approvalBlind={item.approvalBlind}
+      declineGuidanceFingerprint={item.declineGuidanceFingerprint}
+      declineGuidanceStructured={item.declineGuidanceStructured}
       targetSessionId={item.targetSessionId}
       nativeDelivery={item.nativeDelivery}
       message={item.message}
@@ -2242,6 +2776,7 @@ export function ElicitationCard({
       source={item.source}
       toolName={item.toolName}
       cwd={item.cwd}
+      commandReview={item.commandReview}
       agyPermission={item.agyPermission}
       onSubmit={onSubmit}
       requester={requester}

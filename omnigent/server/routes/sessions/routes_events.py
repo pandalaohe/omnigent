@@ -47,6 +47,7 @@ from omnigent.entities import (
 )
 from omnigent.entities.conversation import (
     MessageData,
+    PeerInputOrigin,
     parse_item_data,
 )
 from omnigent.entities.subagent_retry import (
@@ -170,6 +171,15 @@ from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerEx
 from omnigent.server.native_subagent_watchdog import (
     NativeSubagentWatchdog,
     disarm_native_subagent_watchdogs,
+)
+from omnigent.server.peer_input import (
+    bind_peer_input,
+    confirmed_dispatch,
+    defer_input,
+    legacy_discussion_input,
+    require_input_reach,
+    resume_input,
+    settle_input,
 )
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
@@ -3023,11 +3033,62 @@ def register_events_routes(
             )
         start_fire_stage("input_validation", session_id=session_id)
         peer_message = body.type == "session_message"
+        peer_origin: PeerInputOrigin | None = (
+            request.peer_origin
+            if isinstance(request, StartupInputContext)
+            else getattr(request.state, "peer_origin", None)
+            if isinstance(request, Request)
+            else None
+        )
+        replay = peer_origin is not None
+        queued_peer = (
+            request.peer_producer
+            if isinstance(request, StartupInputContext)
+            else isinstance(request, Request) and getattr(request.state, "peer_producer", False)
+        )
+        if (
+            queued_peer
+            and peer_origin is None
+            and getattr(request.app.state, "session_peer_reach_ready", False)
+        ):
+            raise OmnigentError("Missing peer input source", code=ErrorCode.FORBIDDEN)
+        if peer_origin is not None and isinstance(request, (Request, StartupInputContext)):
+            replay_id = (
+                request.input_id
+                if isinstance(request, StartupInputContext)
+                else request.state.discussion_release["input_id"]
+            )
+            await asyncio.to_thread(
+                resume_input, peer_message_store, session_id, peer_origin, replay_id, body.data
+            )
+            trusted_peer = peer_origin.peer_id is not None
+        elif trusted_peer and isinstance(body.data.get("peer_message_id"), str):
+            peer_id = body.data["peer_message_id"]
+            release = (
+                getattr(request.state, "discussion_release", None)
+                if isinstance(request, Request)
+                else None
+            )
+            if not (
+                release
+                and not getattr(request.app.state, "session_peer_reach_ready", False)
+                and await asyncio.to_thread(
+                    legacy_discussion_input,
+                    peer_message_store,
+                    session_id,
+                    peer_id,
+                    release["input_id"],
+                )
+            ):
+                peer_origin = await asyncio.to_thread(
+                    bind_peer_input, peer_message_store, session_id, peer_id
+                )
         # A person writing to the session, not an agent, workflow or runner.
         human_input = (
             isinstance(request, Request)
             and not getattr(request.state, "runtime_notice", False)
             and not peer_message
+            and peer_origin is None
             and body.workflow_run_id is None
             and not request.headers.get(ORCHESTRATION_SOURCE_HEADER)
             and not request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
@@ -3096,7 +3157,7 @@ def register_events_routes(
             trusted_peer and ORCHESTRATION_SOURCE_HEADER in request.headers
         )
         if peer_message:
-            await asyncio.to_thread(
+            source = await asyncio.to_thread(
                 require_orchestration_source,
                 cast(Request, request),
                 user_id,
@@ -3104,6 +3165,37 @@ def register_events_routes(
                 permission_store,
                 target_id=session_id,
             )
+            if peer_origin is None:
+                peer_origin = PeerInputOrigin(source_id=source.id, orchestration_user=user_id)
+
+        async def check_reach() -> None:
+            if peer_origin is None:
+                return
+            try:
+                await asyncio.to_thread(
+                    require_input_reach,
+                    peer_origin,
+                    session_id,
+                    request.app.state,
+                    conversation_store,
+                    permission_store,
+                    peer_message_store,
+                )
+            except OmnigentError:
+                if replay:
+                    await asyncio.to_thread(
+                        settle_input,
+                        peer_message_store,
+                        session_id,
+                        peer_origin,
+                        refusal="peer_input_refused",
+                    )
+                raise
+
+        if peer_origin is not None and (
+            peer_origin.peer_id or not conv.labels.get(SUCCEEDED_BY_LABEL_KEY)
+        ):
+            await check_reach()
         if body.type == _MCP_APP_MESSAGE_TYPE:
             if conv.archived or conv.labels.get(SUCCEEDED_BY_LABEL_KEY):
                 raise OmnigentError("The MCP App's session has ended", code=ErrorCode.CONFLICT)
@@ -3341,6 +3433,8 @@ def register_events_routes(
                         ),
                         ("delivering",),
                         expected_reason=record.reason,
+                        expected_receiver_id=session_id,
+                        accepted=outcome == "accepted",
                     )
                     receipt_accepted = bool(moved and outcome == "accepted")
                 if receipt_accepted and record is not None:
@@ -3725,6 +3819,8 @@ def register_events_routes(
                     await validate_saved_selection(
                         cast("Request", request), conv, conv.model_override
                     )
+                if isinstance(request, Request) and peer_origin is not None:
+                    request.state.peer_origin = peer_origin
                 held_ack = await asyncio.to_thread(
                     hold_event_for_discussion,
                     discussion_store=discussion_store,
@@ -3737,6 +3833,14 @@ def register_events_routes(
                     created_by=created_by,
                 )
                 if held_ack is not None:
+                    if peer_origin is not None:
+                        await asyncio.to_thread(
+                            defer_input,
+                            peer_message_store,
+                            session_id,
+                            peer_origin,
+                            held_ack["held_id"],
+                        )
                     return held_ack
         if input_timing is not None:
             input_timing("focus_checked")
@@ -3780,6 +3884,7 @@ def register_events_routes(
                             while_label=(hold_label, hold_value),
                             runtime_notice=_server_notice(request),
                             notice_markers=True,
+                            peer_origin=peer_origin,
                         )
                     except ConversationLabelConditionFailed:
                         refreshed = await asyncio.to_thread(
@@ -3791,6 +3896,10 @@ def register_events_routes(
                         if start_allowed(conv):
                             break
                     else:
+                        if peer_origin is not None:
+                            await asyncio.to_thread(
+                                defer_input, peer_message_store, session_id, peer_origin, saved.id
+                            )
                         return {
                             "queued": True,
                             "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
@@ -3912,10 +4021,16 @@ def register_events_routes(
                 held_runner_id=current.runner_id,
                 runtime_notice=_server_notice(request),
                 notice_markers=True,
+                peer_origin=peer_origin,
             )
+            if peer_origin is not None:
+                await asyncio.to_thread(
+                    defer_input, peer_message_store, session_id, peer_origin, saved.id
+                )
             await startup.deliver_pending(request.app, session_id, current)
             return {
                 "queued": True,
+                "startup_held": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
             }
 
@@ -4731,7 +4846,12 @@ def register_events_routes(
             # The dedicated URL endpoint (``.../elicitations/{eid}/
             # resolve``) routes through the same helper.
             await _resolve_elicitation(
-                session_id, body.data, runner_router, conversation_store, file_store
+                session_id,
+                body.data,
+                runner_router,
+                conversation_store,
+                file_store,
+                human_user_id=user_id,
             )
             # Apply any policy writes deferred by the relay tool-call ASK gate
             # (e.g. a cost-budget checkpoint) now that the verdict is in.
@@ -7619,6 +7739,7 @@ def register_events_routes(
                 permission_store,
                 target_id=session_id,
             )
+        await check_reach()
         start_fire_stage("prompt_prepare", session_id=session_id)
         pending_background_title = prepare_background_session_title(
             coordinator=background_title_coordinator,
@@ -7740,6 +7861,11 @@ def register_events_routes(
             has_mcp_servers=_has_mcp_servers,
             created_by=created_by,
             native_shell_authorized=native_shell_authorized,
+            **(
+                {"peer_origin": peer_origin, "peer_message_store": peer_message_store}
+                if peer_origin is not None
+                else {}
+            ),
             runner_router=runner_router,
             native_terminal_ready=native_terminal_ready,
             blind_native_turn=(
@@ -7815,6 +7941,14 @@ def register_events_routes(
         if dispatch.rejected is not None:
             assert dispatch.item_id is not None  # the consumed message
             return {**response, **_rejected_reply(dispatch.item_id, dispatch.rejected)}
+        if (
+            replay
+            and peer_origin is not None
+            and peer_origin.peer_id
+            and confirmed_dispatch(response)
+            and not await asyncio.to_thread(_is_native_terminal_session, conv)
+        ):
+            await asyncio.to_thread(settle_input, peer_message_store, session_id, peer_origin)
         return response
 
     async def _post_event_impl(
@@ -7981,15 +8115,75 @@ def register_events_routes(
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None or not _has_bound_runner_authority(request, conv):
             raise HTTPException(403, "Bound receiver authority required")
-        claimed = pending_inputs.claim_runner_input(
-            session_id, pending_id, claim_id, expected_attempt_id=attempt_id
+        claimed = await asyncio.to_thread(
+            pending_inputs.claim_runner_input,
+            session_id,
+            pending_id,
+            claim_id,
+            expected_attempt_id=attempt_id,
         )
         peer_id = pending_inputs.peer_message_id_for(session_id, pending_id) if claimed else None
+        if claimed and peer_id is None:
+            ordinary_origin = pending_inputs.peer_origin_for(session_id, pending_id)
+            if ordinary_origin is not None:
+                try:
+                    await asyncio.to_thread(
+                        require_input_reach,
+                        ordinary_origin,
+                        session_id,
+                        request.app.state,
+                        conversation_store,
+                        permission_store,
+                        peer_message_store,
+                    )
+                except OmnigentError:
+                    pending_inputs.unclaim_runner_input(session_id, pending_id, claim_id)
+                    return {"claimed": False}
         if peer_id is None or peer_message_store is None:
             return {"claimed": claimed}
         from omnigent.server.peer_sweeper import mark_peer_copy_claimed
 
         try:
+            current = await asyncio.to_thread(peer_message_store.get, peer_id)
+            if current is not None and not (current.reason or "").startswith("native_claimed:"):
+                try:
+                    origin = await asyncio.to_thread(
+                        bind_peer_input, peer_message_store, session_id, peer_id
+                    )
+                except OmnigentError as exc:
+                    if exc.code != ErrorCode.FORBIDDEN:
+                        raise
+                    # A reverted or retargeted copy no longer owns this attempt.
+                    pending_inputs.unclaim_runner_input(session_id, pending_id, claim_id)
+                    return {"claimed": False}
+                try:
+                    await asyncio.to_thread(
+                        require_input_reach,
+                        origin,
+                        session_id,
+                        request.app.state,
+                        conversation_store,
+                        permission_store,
+                        peer_message_store,
+                    )
+                except OmnigentError:
+                    await asyncio.to_thread(
+                        settle_input,
+                        peer_message_store,
+                        session_id,
+                        origin,
+                        refusal="peer_input_refused",
+                    )
+                    pending_inputs.unclaim_runner_input(session_id, pending_id, claim_id)
+                    return {"claimed": False}
+                from omnigent.server.routes.sessions.routes_peer import _native_attempt_id
+
+                if _native_attempt_id(current.reason) is not None:
+                    stamped = pending_inputs.peer_origin_for(session_id, pending_id)
+                    if stamped is not None and stamped.attempt_reason == current.reason:
+                        return {"claimed": True}
+                    pending_inputs.unclaim_runner_input(session_id, pending_id, claim_id)
+                    return {"claimed": False}
             # A peer copy may paste only once its record durably says so; a
             # claimed record is never resent.
             marked = await asyncio.to_thread(

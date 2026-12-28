@@ -386,11 +386,12 @@ async def test_concurrent_answers_resolve_with_the_durably_saved_winner(
                 return result
         return await original_thread(operation, *args, **kwargs)
 
-    async def observe_second(target: str, data: dict[str, Any], *args: Any) -> None:
+    async def observe_second(target: str, data: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
         if data.get("content") == {"answer": "B"}:
             second_started.set()
-        await original_resolve(target, data, *args)
+        result = await original_resolve(target, data, *args, **kwargs)
         accepted.append(data["content"])
+        return result
 
     monkeypatch.setattr(orchestration.asyncio, "to_thread", pause_first_append)
     monkeypatch.setattr(routes_elicitations, "_resolve_elicitation", observe_second)

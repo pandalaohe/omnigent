@@ -51,7 +51,7 @@ from omnigent.sdk_peer_delivery import (
     sdk_attempt,
     sdk_attempt_reason,
 )
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, RESERVED_USER_LOCAL
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.child_reply_wait import (
     REPLY_WAIT_SECONDS_HEADER,
     note_reply_wait_poll,
@@ -59,6 +59,7 @@ from omnigent.server.child_reply_wait import (
 )
 from omnigent.server.child_session_recovery import is_parent_owned_subagent
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
+from omnigent.server.peer_reach import evaluate_peer_send
 from omnigent.server.routes._auth_helpers import (
     get_session_owner_id,
 )
@@ -87,7 +88,6 @@ from omnigent.server.routes._sessions.orchestration import (
     _native_terminal_runtime,
 )
 from omnigent.server.schemas import SessionEventInput
-from omnigent.server.user_preferences_store import read_collab_settings
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.conversation_store import (
     PROJECT_LABEL_KEY,
@@ -264,53 +264,6 @@ def format_peer_envelope(
     return (
         f"[Peer message from session {sender_session_id} msg={peer_id} "
         f'"{title}" ({origin}) ref={ref}]\n\n{text}'
-    )
-
-
-def is_reply_to_own(
-    peer_message_store: PeerMessageStore | None,
-    app_state: Any,
-    *,
-    refusing_session_id: str,
-    replier_session_id: str,
-    correlation_id: str | None,
-    refusing_owner: str | None,
-    now: int,
-) -> bool:
-    """Whether *replier_session_id* is answering a thread the refuser started.
-
-    A session that refuses inbound messages still receives answers on
-    threads it started: an explicit ``correlation_id`` counts only when a
-    record exists with the refuser as sender, the replier as receiver, the
-    correlation as its ref or record id, and ``created_at`` within the
-    refusing owner's ``undelivered_ttl_s``. The no-correlation fallback
-    (a random ref) never exempts, and reply state is not consulted —
-    several answers on one thread are legitimate.
-
-    :param peer_message_store: Durable record store, or ``None``.
-    :param app_state: FastAPI app state carrying
-        ``user_preferences_store`` (may be absent/``None``).
-    :param refusing_session_id: The session that refuses inbound messages.
-    :param replier_session_id: The session trying to send a reply.
-    :param correlation_id: The reply's explicit correlation, or ``None``.
-    :param refusing_owner: The refusing session's owner, for the ttl.
-    :param now: Unix epoch seconds of the send.
-    :returns: ``True`` when the send is a reply to the refuser's own
-        thread, else ``False``.
-    """
-    if peer_message_store is None or not correlation_id:
-        return False
-    settings = read_collab_settings(
-        getattr(app_state, "user_preferences_store", None), refusing_owner
-    )
-    return (
-        peer_message_store.find_sent(
-            refusing_session_id,
-            replier_session_id,
-            correlation_id,
-            now - settings.undelivered_ttl_s,
-        )
-        is not None
     )
 
 
@@ -523,7 +476,7 @@ def peer_thread_origin_is_receiver(
 
     The thread key is the record's explicit ``correlation_id``; else the ref
     of the receiver→sender record linked to this record by ``reply_peer_id``
-    (the link :func:`_mark_reply_locked` wrote at admission, found by an
+    (the first confirmed answer, found by an
     exact lookup on that id); else the record opens its own thread and the
     answer is ``False``. The origin is the earliest record in either
     direction whose ``ref`` or ``id`` equals the key, found with an exact
@@ -800,6 +753,7 @@ class PeerSend(Protocol):
         receiver_id: str,
         text: str,
         correlation_id: str | None,
+        in_reply_to: str | None = None,
         wait_seconds: int = 0,
         delivery: Literal["queue", "steer"] | None = None,
         peer_id: str | None = None,
@@ -863,6 +817,7 @@ class _PeerDeliveryRequest(BaseModel):
     sender_session_id: str = Field(min_length=1)
     text: str = Field(min_length=1, max_length=SESSION_MESSAGE_MAX_CHARS)
     correlation_id: str | None = Field(default=None, min_length=1, max_length=64)
+    in_reply_to: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     wait_seconds: int = Field(default=0, ge=0)
     delivery: Literal["queue", "steer"] | None = None
 
@@ -992,6 +947,10 @@ def effective_owner_id(
 
 
 def _public_peer_reason(record: SessionPeerMessage) -> str | None:
+    if record.reason == "unconfirmed":
+        return None
+    if (record.reason or "").startswith("deferred:"):
+        return "pending_input"
     sdk = sdk_attempt(record.reason)
     if sdk is not None:
         return (
@@ -1022,6 +981,8 @@ def _record_to_dict(record: SessionPeerMessage) -> dict[str, Any]:
         "state": record.state,
         "reason": _public_peer_reason(record),
         "reply_peer_id": record.reply_peer_id,
+        "in_reply_to": record.in_reply_to,
+        "accepted_at": record.accepted_at,
         "replied_at": record.replied_at,
         "created_at": record.created_at,
         "updated_at": record.updated_at,
@@ -1288,16 +1249,42 @@ def register_peer_routes(
             if peer_message_store is not None
             else None
         )
-        if attempt_id is None and (
+        if (
             record is None
             or record.state != "delivering"
+            or record.receiver_session_id != receiver.id
+            or record.sender_session_id != sender.id
             or _native_claimed(record.reason)
-            or (expected_reason is not None and record.reason != expected_reason)
+            or record.reason != expected_reason
         ):
             # An earlier copy may have been claimed during the readiness or
             # terminal lookup. Leave its record to the receipt and reconciliation.
             return "uncertain", "not_ready"
-        sdk_delivery = bool(record is not None and sdk_attempt(record.reason))
+        current_sender = await asyncio.to_thread(conversation_store.get_conversation, sender.id)
+        current_receiver = await asyncio.to_thread(
+            conversation_store.get_conversation, receiver.id
+        )
+        if (
+            current_sender is None
+            or current_receiver is None
+            or current_receiver.archived
+            or is_session_closed(current_receiver.labels, current_receiver.title)
+        ):
+            return "rejected", "closed"
+        check, _ = await asyncio.to_thread(
+            evaluate_peer_send,
+            current_sender,
+            current_receiver,
+            conversation_store,
+            permission_store,
+            getattr(app_state, "user_preferences_store", None),
+            peer_message_store,
+            now=now_epoch(),
+            in_reply_to=record.in_reply_to,
+        )
+        if check.refusal:
+            return "rejected", f"authorization_refused:{check.refusal}"
+        sdk_delivery = bool(sdk_attempt(record.reason))
         try:
             delivery = await deliver_impl(
                 request,
@@ -1317,7 +1304,7 @@ def register_peer_routes(
                             if sdk_delivery and attempt_id is not None
                             else {}
                         ),
-                        **({"stable_id": attempt_id} if attempt_id is not None else {}),
+                        "stable_id": attempt_id or peer_id,
                         **({"delivery_mode": delivery_mode} if delivery_mode is not None else {}),
                     },
                 ),
@@ -1353,12 +1340,9 @@ def register_peer_routes(
         if isinstance(delivery, dict) and delivery.get("denied") is True:
             return "rejected", f"policy_denied:{delivery.get('reason') or 'Denied'}"
         if isinstance(delivery, dict) and delivery.get("delivery_outcome") == "held_discussion":
-            held_id = delivery.get("held_id")
-            return "delivered", (
-                f"held_discussion:{held_id}"
-                if isinstance(held_id, str) and held_id
-                else "held_discussion"
-            )
+            return "uncertain", "held_discussion"
+        if isinstance(delivery, dict) and delivery.get("startup_held"):
+            return "uncertain", "pending_input"
         if isinstance(delivery, dict) and delivery.get("forwarded") is False:
             return "rejected", "not_forwarded"
         if (
@@ -1385,7 +1369,12 @@ def register_peer_routes(
             # native terminal accepts it later; the durable record settles
             # from the terminal-originated transcript mirror.
             return "uncertain", "awaiting_native_receipt"
-        return "delivered", None
+        from omnigent.server.peer_input import confirmed_dispatch
+
+        if not native_receiver and isinstance(delivery, dict) and confirmed_dispatch(delivery):
+            return "delivered", None
+        # Legacy queued acknowledgements retain their disposition, but cannot prove a reply.
+        return "delivered", "unconfirmed"
 
     @router.post(
         "/sessions/{receiver_id}/peer-messages",
@@ -1453,6 +1442,7 @@ def register_peer_routes(
             receiver_id=receiver_id,
             text=body.text,
             correlation_id=body.correlation_id,
+            in_reply_to=body.in_reply_to,
             wait_seconds=body.wait_seconds,
             delivery=body.delivery,
             request=request,
@@ -1464,6 +1454,7 @@ def register_peer_routes(
         receiver_id: str,
         text: str,
         correlation_id: str | None,
+        in_reply_to: str | None = None,
         wait_seconds: int = 0,
         delivery: Literal["queue", "steer"] | None = None,
         peer_id: str | None = None,
@@ -1481,6 +1472,7 @@ def register_peer_routes(
             sender_session_id=sender.id,
             text=text,
             correlation_id=correlation_id,
+            in_reply_to=in_reply_to,
             wait_seconds=wait_seconds,
             delivery=delivery,
         )
@@ -1568,29 +1560,28 @@ def register_peer_routes(
         receiver = await asyncio.to_thread(conversation_store.get_conversation, receiver_id)
         if receiver is None:
             raise _session_not_found()
-        sender_owner: str | None = None
-        receiver_owner: str | None = None
-        if permission_store is not None:
-            sender_owner = await asyncio.to_thread(
-                effective_owner_id, sender, conversation_store, permission_store
-            )
-            receiver_owner = await asyncio.to_thread(
-                effective_owner_id, receiver, conversation_store, permission_store
-            )
-            if sender_owner is None or receiver_owner is None or sender_owner != receiver_owner:
-                return {
-                    "disposition": "refused",
-                    "reason": "not_same_owner",
-                    "peer_id": None,
-                    "ref": body.correlation_id or "",
-                }
-        owner = sender_owner if permission_store is not None else RESERVED_USER_LOCAL
-        prefs_store = (
-            getattr(app_state, "user_preferences_store", None) if app_state is not None else None
+        decision, cfg = await asyncio.to_thread(
+            evaluate_peer_send,
+            sender,
+            receiver,
+            conversation_store,
+            permission_store,
+            getattr(app_state, "user_preferences_store", None),
+            peer_message_store,
+            now=now_epoch(),
+            correlation_id=body.correlation_id,
+            in_reply_to=body.in_reply_to,
         )
-        cfg = await asyncio.to_thread(
-            read_collab_settings, prefs_store, owner or RESERVED_USER_LOCAL
-        )
+        if decision.refusal:
+            return {
+                "disposition": "refused",
+                "reason": decision.refusal,
+                "peer_id": None,
+                "ref": body.correlation_id or "",
+            }
+        assert cfg is not None
+        if body.in_reply_to and body.correlation_id is None:
+            body.correlation_id = body.in_reply_to
         if cfg.session_restrictions == "all" and receiver.archived:
             from omnigent.server.session_collab import ARCHIVED_SESSION_DISABLED_MESSAGE
 
@@ -1598,14 +1589,6 @@ def register_peer_routes(
         # A pending record never outlives the owner's undelivered-message
         # lifetime: an explicit wait_seconds is capped by it.
         effective_wait = min(body.wait_seconds, cfg.undelivered_ttl_s)
-        if not cfg.enabled:
-            return {
-                "disposition": "refused",
-                "reason": "collab_disabled",
-                "peer_id": None,
-                "ref": body.correlation_id or "",
-                "receiver": _receiver_summary(receiver, runner_online=None),
-            }
         sdk_pi_child = (
             receiver.kind == "sub_agent"
             and not is_parent_owned_subagent(receiver)
@@ -1626,25 +1609,6 @@ def register_peer_routes(
             return {
                 "disposition": "refused",
                 "reason": "side_chat",
-                "peer_id": None,
-                "ref": body.correlation_id or "",
-                "receiver": _receiver_summary(receiver, runner_online=None),
-            }
-        if (receiver.labels or {}).get(_PEER_INBOUND_LABEL) == _PEER_INBOUND_REFUSE and not (
-            await asyncio.to_thread(
-                is_reply_to_own,
-                peer_message_store,
-                app_state,
-                refusing_session_id=receiver_id,
-                replier_session_id=sender_id,
-                correlation_id=body.correlation_id,
-                refusing_owner=receiver_owner or RESERVED_USER_LOCAL,
-                now=now_epoch(),
-            )
-        ):
-            return {
-                "disposition": "refused",
-                "reason": "receiver_refuses",
                 "peer_id": None,
                 "ref": body.correlation_id or "",
                 "receiver": _receiver_summary(receiver, runner_online=None),
@@ -1685,6 +1649,7 @@ def register_peer_routes(
         async def _create_peer_record(payload: SessionPeerMessage) -> SessionPeerMessage:
             # Narrowed once at function entry; a nested closure loses it.
             assert peer_message_store is not None
+            payload.in_reply_to = decision.origin_id
             created = await asyncio.to_thread(peer_message_store.create, payload)
             _PEER_ADMISSION.note_record(
                 sender_id, receiver_id, body.correlation_id, body.text, created.id
@@ -1694,7 +1659,7 @@ def register_peer_routes(
         async def _queued_response_for_record(
             queued: SessionPeerMessage, runner_online: bool | None
         ) -> dict[str, Any]:
-            reply_to = await _mark_reply_locked(queued, body.correlation_id)
+            reply_to = decision.origin_id
             queued_response: dict[str, Any] = {
                 "disposition": "queued",
                 "reason": _public_peer_reason(queued),
@@ -1802,7 +1767,7 @@ def register_peer_routes(
                         expires_at=deferred_until or now + cfg.undelivered_ttl_s,
                     ),
                 )
-                reply_to = await _mark_reply_locked(record, body.correlation_id)
+                reply_to = decision.origin_id
                 response: dict[str, Any] = {
                     "disposition": "held",
                     "reason": "relay_limit",
@@ -1849,7 +1814,7 @@ def register_peer_routes(
                         expires_at=deferred_until or now + cfg.undelivered_ttl_s,
                     ),
                 )
-                reply_to = await _mark_reply_locked(record, body.correlation_id)
+                reply_to = decision.origin_id
                 response: dict[str, Any] = {
                     "disposition": "held",
                     "reason": None,
@@ -1892,7 +1857,7 @@ def register_peer_routes(
                                 expires_at=pending_expiry,
                             ),
                         )
-                        reply_to = await _mark_reply_locked(record, body.correlation_id)
+                        reply_to = decision.origin_id
                         response = {
                             "disposition": "pending",
                             "reason": reason,
@@ -1995,7 +1960,12 @@ def register_peer_routes(
             record = delivering
             attempt_reason = record.reason
             if not await asyncio.to_thread(
-                peer_message_store.claim_oldest, record.id, attempt_reason, ("queued",)
+                peer_message_store.claim_oldest,
+                record.id,
+                attempt_reason,
+                ("queued",),
+                expected_receiver_id=receiver_id,
+                expected_reason=attempt_reason,
             ):
                 if body.delivery == "steer":
                     await asyncio.to_thread(
@@ -2004,6 +1974,8 @@ def register_peer_routes(
                         "failed",
                         "older_messages_queued",
                         ("queued",),
+                        expected_receiver_id=receiver_id,
+                        expected_reason=attempt_reason,
                     )
                     return _refused_steer_response("older_messages_queued")
                 if body.delivery == "queue":
@@ -2013,6 +1985,8 @@ def register_peer_routes(
                         "queued",
                         _PEER_QUEUE_NEXT_TURN_REASON,
                         ("queued",),
+                        expected_receiver_id=receiver_id,
+                        expected_reason=attempt_reason,
                     )
                 return await _queued_response_for_record(record, runner_online)
             record.state = "delivering"
@@ -2067,6 +2041,7 @@ def register_peer_routes(
                     else _native_attempt_id(record.reason)
                 ),
                 acting_user_id=acting_user_id,
+                expected_reason=attempt_reason,
                 require_init_success=require_init_success,
                 delivery_mode=body.delivery,
             )
@@ -2141,13 +2116,16 @@ def register_peer_routes(
                 stored_state,
                 reason,
                 ("delivering",),
+                expected_receiver_id=receiver_id,
+                expected_reason=attempt_reason,
+                accepted=stored_state == "delivered" and reason is None,
             )
             if stored_state == "failed":
                 terminal_verdict = f"failed:{reason}"
                 return _terminal_response(
                     terminal_verdict, record, body.correlation_id, receiver, runner_online
                 )
-            reply_to = await _mark_reply_locked(record, body.correlation_id)
+            reply_to = decision.origin_id
             response = {
                 "disposition": "delivered",
                 "reason": None,
@@ -2193,56 +2171,14 @@ def register_peer_routes(
             "receiver": _receiver_summary(receiver, runner_online=runner_online),
         }
 
-    async def _mark_reply_locked(
-        record: SessionPeerMessage,
-        correlation_id: str | None,
-    ) -> str | None:
-        """Link the newest unreplied opposite-direction record, if any.
-
-        Runs under the sender's admission lock; the reply mark itself is a
-        single conditional store write. Matching prefers the explicit
-        ``correlation_id`` and falls back to the newest unreplied record,
-        the documented heuristic for correlation-less replies.
-        """
-        if peer_message_store is None:
-            return None
-        if correlation_id is not None:
-            candidates = await asyncio.to_thread(
-                peer_message_store.list_for_session,
-                record.sender_session_id,
-                ("pending", "queued", "held", "delivering", "delivered"),
-                50,
-            )
-            for candidate in candidates:
-                if (
-                    candidate.sender_session_id == record.receiver_session_id
-                    and (candidate.ref == correlation_id or candidate.id == correlation_id)
-                    and candidate.replied_at is None
-                ):
-                    await asyncio.to_thread(
-                        peer_message_store.mark_replied,
-                        candidate.id,
-                        record.id,
-                        now_epoch(),
-                    )
-                    return candidate.id
-            return None
-        other = await asyncio.to_thread(
-            peer_message_store.find_unreplied,
-            record.receiver_session_id,
-            record.sender_session_id,
-        )
-        if other is None:
-            return None
-        await asyncio.to_thread(peer_message_store.mark_replied, other.id, record.id, now_epoch())
-        return other.id
-
     @router.get(
         "/peer-messages/{peer_id}",
         include_in_schema=False,
         response_model=None,
     )
-    async def get_peer_message(request: Request, peer_id: str) -> dict[str, Any]:
+    async def get_peer_message(
+        request: Request, peer_id: str, wait_for_reply: bool = False
+    ) -> dict[str, Any]:
         """Return one peer-message record with its disposition."""
         if not flags.enabled(Feature.SESSION_PEER_MESSAGING):
             raise OmnigentError("Peer message not found", code=ErrorCode.NOT_FOUND)
@@ -2257,6 +2193,44 @@ def register_peer_routes(
         sender = await asyncio.to_thread(
             conversation_store.get_conversation, record.sender_session_id
         )
+
+        async def response(*, runner: bool = False) -> dict[str, Any]:
+            result = _record_to_dict(record)
+            if not wait_for_reply:
+                return result
+            from omnigent.server.peer_reach import visible_reply
+
+            result["reply_peer_id"] = result["replied_at"] = None
+            if record.reply_peer_id and sender is not None:
+                answer = await asyncio.to_thread(
+                    visible_reply,
+                    record,
+                    conversation_store,
+                    permission_store,
+                    getattr(app_state, "user_preferences_store", None),
+                    peer_message_store,
+                    now_epoch(),
+                )
+                if answer is not None and runner:
+                    # A former sender's runner cannot read its successor's messages.
+                    if answer.receiver_session_id != sender.id:
+                        return result
+                elif answer is not None and permission_store is not None:
+                    for endpoint in (answer.sender_session_id, answer.receiver_session_id):
+                        try:
+                            await _require_access_and_level(
+                                user_id, endpoint, LEVEL_READ, permission_store, conversation_store
+                            )
+                        except OmnigentError:
+                            return result
+                if answer is not None:
+                    result.update(
+                        reply_peer_id=answer.id,
+                        replied_at=record.replied_at,
+                        confirmed_reply={"peer_id": answer.id, "text": answer.text},
+                    )
+            return result
+
         if sender is not None and _runner_authorized_for_sender(
             request, sender, runner_tunnel_tokens
         ):
@@ -2275,10 +2249,10 @@ def register_peer_routes(
                         exc_info=True,
                         extra={"session_id": sender.id, "peer_id": peer_id},
                     )
-            return _record_to_dict(record)
+            return await response(runner=True)
         user_id = _get_user_id(request, auth_provider)
         if permission_store is None:
-            return _record_to_dict(record)
+            return await response()
         if sender is None:
             raise OmnigentError("Peer message not found", code=ErrorCode.NOT_FOUND)
         try:
@@ -2301,13 +2275,13 @@ def register_peer_routes(
             except OmnigentError:
                 pass
             else:
-                return _record_to_dict(record)
+                return await response()
             if receiver_exc.code in (ErrorCode.UNAUTHORIZED, ErrorCode.FORBIDDEN):
                 raise receiver_exc
             raise OmnigentError(
                 "Peer message not found", code=ErrorCode.NOT_FOUND
             ) from receiver_exc
-        return _record_to_dict(record)
+        return await response()
 
     @router.get(
         "/sessions/{session_id}/peer-messages",
@@ -2389,6 +2363,8 @@ def register_peer_routes(
                 "pending",
                 release_reason,
                 ("held",),
+                expected_receiver_id=session_id,
+                expected_reason=record.reason,
                 relay_depth=0,
                 exclude_reason_prefix=_NATIVE_CLAIMED_REASON_PREFIX,
             )
@@ -2412,6 +2388,8 @@ def register_peer_routes(
             "refused_by_user",
             None,
             ("held", "pending", "queued"),
+            expected_receiver_id=session_id,
+            expected_reason=record.reason,
             notice=True,
         )
         if not moved:

@@ -125,16 +125,34 @@ describe("API calls", () => {
     expect(result.unreadCountCapped).toBe(false);
   });
 
-  it("decodes system notices with no posting session or agent", async () => {
+  it("decodes the current body of a system notice with no posting session or agent", async () => {
+    const body = "The original turn acknowledged the guidance. Task progress is unconfirmed.";
     mockFetch.mockResolvedValue(
       response({
-        data: [{ ...wire, origin: "system", source_session_id: null, agent_id: null }],
+        data: [
+          {
+            ...wire,
+            body_md: body,
+            origin: "system",
+            source_session_id: null,
+            agent_id: null,
+            links: [],
+            actions: [],
+          },
+        ],
         next_cursor: null,
         unread_count: 1,
       }),
     );
     const result = await listSuggestions(null);
-    expect(result.data[0]).toMatchObject({ origin: "system", sourceSessionId: null, agentId: "" });
+    expect(result.data[0]).toMatchObject({
+      bodyMd: body,
+      origin: "system",
+      sourceSessionId: null,
+      agentId: "",
+      links: [],
+      actions: [],
+    });
   });
 
   it.each([

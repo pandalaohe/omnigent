@@ -32,6 +32,7 @@ export interface ChildIdlePreferences {
   agents: Record<string, ChildFreezePreferences>;
   quotaReportToMother: boolean;
   quotaMaxWaitHours: number;
+  driftStaleHours?: number;
 }
 
 export const CHILD_IDLE_DEFAULTS: ChildIdlePreferences = {
@@ -89,6 +90,12 @@ function normalize(value: unknown): ChildIdlePreferences {
     agents,
     quotaReportToMother: raw.quotaReportToMother !== false,
     quotaMaxWaitHours: number(raw.quotaMaxWaitHours, 12, 1, 168),
+    ...(typeof raw.driftStaleHours === "number" &&
+    Number.isInteger(raw.driftStaleHours) &&
+    raw.driftStaleHours >= 1 &&
+    raw.driftStaleHours <= 72
+      ? { driftStaleHours: raw.driftStaleHours }
+      : {}),
   };
 }
 

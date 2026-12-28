@@ -110,6 +110,9 @@ class _PreResolvedHarnessElicitation:
     result: ElicitationResult | None = None
     request_fingerprint: str | None = None
     timed_out: bool = False
+    # Only ordinary runner-owned requests can retry forwarding their saved verdict.
+    runner_binding: tuple[Any, ...] | None = None
+    runner_acknowledged: bool = False
 
 
 @dataclass(frozen=True)

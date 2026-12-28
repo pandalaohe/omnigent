@@ -2037,3 +2037,160 @@ def test_dropped_unfinished_steps_survive_idempotent_retry_and_run_boundaries(
         DroppedPlanStep(id="a", name="A", status="not_started"),
         DroppedPlanStep(id="b", name="B", status="not_started"),
     )
+
+
+def test_current_run_waits_snapshot_and_active_plan_discovery(
+    journal: SessionJournalStore, conversations: SqlAlchemyConversationStore
+) -> None:
+    empty = conversations.create_conversation(title="no-journal")
+    cleared = conversations.create_conversation(title="cleared")
+    active = conversations.create_conversation(title="active")
+    peer_id = "e" * 32
+    receiver_id = "f" * 32
+
+    run_1 = "1" * 32
+    journal.append(
+        active.id,
+        "plan",
+        _plan("a", "b"),
+        idempotency_key="act-plan",
+        scheduled_task_run_id=run_1,
+    )
+    journal.append(
+        active.id,
+        "dispatch",
+        {
+            "wait_kind": "timer",
+            "timer_id": "t_old",
+            "fire_at": 10,
+            "repeat": False,
+            "durable": False,
+        },
+        idempotency_key="old-timer",
+        step="a",
+        scheduled_task_run_id=run_1,
+    )
+    # New scheduled run boundary isolates older waits from the current run projection.
+    journal.append(
+        active.id,
+        "plan",
+        _plan("a", "b"),
+        idempotency_key="act-plan-run2",
+        scheduled_task_run_id=RUN,
+    )
+    journal.append(
+        active.id,
+        "dispatch",
+        {"wait_kind": "peer_message", "peer_id": peer_id, "receiver_session_id": receiver_id},
+        idempotency_key="peer-wait",
+        step="a",
+        scheduled_task_run_id=RUN,
+    )
+    journal.append(
+        active.id,
+        "dispatch",
+        {
+            "wait_kind": "timer",
+            "timer_id": "t_cur",
+            "fire_at": 500,
+            "repeat": False,
+            "durable": False,
+        },
+        idempotency_key="cur-timer",
+        step="b",
+        scheduled_task_run_id=RUN,
+    )
+    journal.append(
+        active.id,
+        "dispatch_result",
+        {"wait_kind": "timer", "timer_id": "t_cur", "outcome": "fired"},
+        idempotency_key="cur-timer-fired",
+        step="b",
+        scheduled_task_run_id=RUN,
+    )
+    with pytest.raises(InvalidJournalEntryError, match="dispatch_result requires a step"):
+        journal.append(
+            active.id,
+            "dispatch_result",
+            {"wait_kind": "timer", "timer_id": "t_bad", "outcome": "fired"},
+            idempotency_key="bad-no-step",
+        )
+    # Strict idempotency rejects mismatched dispatch / dispatch_result payloads or steps.
+    with pytest.raises(InvalidJournalEntryError, match="different dispatch entry"):
+        journal.append(
+            active.id,
+            "dispatch",
+            {"wait_kind": "peer_message", "peer_id": peer_id, "receiver_session_id": "a" * 32},
+            idempotency_key="peer-wait",
+            step="a",
+            scheduled_task_run_id=RUN,
+        )
+    with pytest.raises(InvalidJournalEntryError, match="different dispatch entry"):
+        journal.append(
+            active.id,
+            "dispatch",
+            {"wait_kind": "peer_message", "peer_id": peer_id, "receiver_session_id": receiver_id},
+            idempotency_key="peer-wait",
+            step="b",
+            scheduled_task_run_id=RUN,
+        )
+    with pytest.raises(InvalidJournalEntryError, match="different dispatch_result entry"):
+        journal.append(
+            active.id,
+            "dispatch_result",
+            {"wait_kind": "timer", "timer_id": "t_cur", "outcome": "cancelled"},
+            idempotency_key="cur-timer-fired",
+            step="b",
+            scheduled_task_run_id=RUN,
+        )
+    # _dispatches_after ignores non-session wait dispatches when carrying manual links.
+    journal.append(
+        active.id,
+        "status",
+        {"status": "started", "linked_sessions": [receiver_id]},
+        idempotency_key="manual-a",
+        step="a",
+        scheduled_task_run_id=RUN,
+    )
+    journal.append(
+        active.id,
+        "dispatch",
+        {"wait_kind": "user_card", "elicitation_id": "elicit_1", "qid": "q111111"},
+        idempotency_key="card-a",
+        step="a",
+        scheduled_task_run_id=RUN,
+    )
+    carried = journal.append(
+        active.id,
+        "status",
+        {"status": "queued", "text": "waiting"},
+        idempotency_key="manual-a-2",
+        step="a",
+        scheduled_task_run_id=RUN,
+    )
+    assert carried.entry.content["linked_sessions"] == [receiver_id]
+
+    journal.append(cleared.id, "plan", _plan("x"), idempotency_key="clr-plan")
+    journal.append(cleared.id, "plan", {"clear": True}, idempotency_key="clr-clear")
+
+    heads = journal.list_journal_head_conversation_ids()
+    assert active.id in heads
+    assert cleared.id in heads
+    assert empty.id not in heads
+    assert journal.list_active_plan_conversation_ids(
+        candidate_ids=[active.id, cleared.id, empty.id, "not-a-uuid"]
+    ) == [active.id]
+
+    assert journal.current_run_plan_snapshot(cleared.id) is None
+    snap = journal.current_run_plan_snapshot(active.id)
+    assert snap is not None
+    assert snap.plan.scheduled_task_run_id == RUN
+    assert snap.latest_statuses["a"].content["status"] == "queued"
+    assert [e.id for e in snap.wait_entries] == [
+        e.id for e in journal.current_run_wait_entries(active.id)
+    ]
+    assert all(e.content.get("timer_id") != "t_old" for e in snap.wait_entries)
+    assert any(
+        e.kind == "dispatch_result" and e.content.get("timer_id") == "t_cur"
+        for e in snap.wait_entries
+    )

@@ -3393,6 +3393,237 @@ async def test_adapter_failed_steer_preserves_external_turn(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target", "receipt", "error", "methods"),
+    [
+        ("turn_original", "turn_original", None, ["turn/steer"]),
+        ("turn_original", "reply_lost", None, ["turn/steer", "thread/read"]),
+        ("turn_original", "turn_wrong_receipt", "codex_delivery_unconfirmed", ["turn/steer"]),
+        ("turn_replaced", "turn_original", "approval_turn_changed", []),
+    ],
+)
+async def test_guidance_steers_only_the_requested_codex_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    target: str,
+    receipt: str,
+    error: str | None,
+    methods: list[str],
+) -> None:
+    message_id = "7" * 32
+
+    class _GuidanceClient(_FakeCodexNativeClient):
+        requests: list[tuple[str, dict[str, Any]]] = []
+
+        async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            if method == "turn/steer":
+                self.requests.append((method, params))
+                assert params["expectedTurnId"] == "turn_original"
+                assert params["clientUserMessageId"] == message_id
+                if receipt == "reply_lost":
+                    raise TimeoutError()
+                return {"result": {"turnId": receipt}}
+            if method == "thread/read":
+                self.requests.append((method, params))
+                return {
+                    "result": {
+                        "thread": {
+                            "id": params["threadId"],
+                            "turns": [
+                                {
+                                    "id": "turn_original",
+                                    "items": [
+                                        {
+                                            "type": "userMessage",
+                                            "clientId": message_id,
+                                            "id": "item",
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    }
+                }
+            return await super().request(method, params)
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient",
+        _GuidanceClient,
+    )
+    _seed_bridge(tmp_path, active_turn_id="turn_original")
+    executor = CodexNativeExecutor(bridge_dir=tmp_path)
+    with input_delivery_scope({"delivery_attempt_id": message_id}):
+        events = [
+            event
+            async for event in executor.run_turn(
+                [
+                    {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Check the result."}],
+                    }
+                ],
+                [],
+                "",
+                ExecutorConfig(
+                    extra={"delivery_mode": "steer", "expected_native_turn_id": target}
+                ),
+            )
+        ]
+    if error is None:
+        assert isinstance(events[-1], TurnComplete) and events[-1].input_received
+    else:
+        assert isinstance(events[-1], ExecutorError) and events[-1].code == error
+    assert [method for method, _ in _GuidanceClient.requests] == methods
+    state = read_bridge_state(tmp_path)
+    assert state is not None and state.active_turn_id == "turn_original"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "expected"),
+    [
+        ("successful_file_change", "continued"),
+        ("agent", "continued"),
+        ("unifiedExecStartup", "continued"),
+        ("unifiedExecInteraction", "acknowledged"),
+        ("userShell", "acknowledged"),
+        ("unknownCommandSource", "acknowledged"),
+        ("missingCommandSource", "acknowledged"),
+        ("plugin_command", "acknowledged"),
+        ("unsuccessful_command", "acknowledged"),
+        ("invalid_command_time", "acknowledged"),
+        ("command_started_at_receipt", "acknowledged"),
+        ("started_before_guidance", "acknowledged"),
+        ("superseding_input", "acknowledged"),
+        ("input_arriving_between_reads", "acknowledged"),
+        ("other_turn_item", None),
+        ("unmatched_receipt", None),
+        ("duplicate_receipt", None),
+        ("receipt_without_times", "acknowledged"),
+        ("stale_turn", "acknowledged"),
+        ("failed_after_guidance", "blocked"),
+        ("failure_without_code", "acknowledged"),
+        ("completion_only", "acknowledged"),
+        ("interrupted", "acknowledged"),
+        ("parent_status_tool", "acknowledged"),
+    ],
+)
+async def test_codex_guidance_status_requires_bounded_original_input_evidence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scenario: str, expected: str | None
+) -> None:
+    message_id = "7" * 32
+    _seed_bridge(tmp_path, active_turn_id="turn_original")
+    original_bridge = read_bridge_state(tmp_path)
+    receipt = {
+        "turnId": "turn_original",
+        "item": {"id": "guidance", "type": "userMessage", "clientId": message_id},
+        "startedAtMs": 1000,
+        "completedAtMs": 1100,
+    }
+    work = {
+        "turnId": "turn_original",
+        "item": {"id": "file_edit", "type": "fileChange", "status": "completed", "changes": [{}]},
+        "startedAtMs": 1200,
+        "completedAtMs": 1300,
+    }
+    turn: dict[str, Any] = {"id": "turn_original", "status": "completed", "completedAt": 2}
+    items = [work, receipt]
+    if scenario == "started_before_guidance":
+        work["startedAtMs"] = 1050
+    elif scenario == "superseding_input":
+        items.insert(0, {**receipt, "item": {"id": "followup", "type": "userMessage"}})
+    elif scenario == "other_turn_item":
+        work["turnId"] = "turn_other"
+    elif scenario == "unmatched_receipt":
+        receipt["item"] = {"id": "guidance", "type": "userMessage", "clientId": "other"}
+    elif scenario == "duplicate_receipt":
+        items.append({**receipt, "item": {**receipt["item"], "id": "duplicate"}})
+    elif scenario == "receipt_without_times":
+        receipt["completedAtMs"] = None
+    elif scenario == "stale_turn":
+        turn["id"] = "turn_other"
+    elif scenario in {
+        "failed_after_guidance",
+        "failure_without_code",
+        "input_arriving_between_reads",
+    }:
+        error = {"message": "private failure detail"}
+        if scenario != "failure_without_code":
+            error["codexErrorInfo"] = "contextWindowExceeded"
+        turn.update(status="failed", error=error)
+    elif scenario == "completion_only":
+        items = [receipt]
+    elif scenario == "interrupted":
+        turn.update(status="interrupted", error={"codexErrorInfo": "other"})
+    elif scenario == "parent_status_tool":
+        work["item"] = {
+            "id": "status_tool",
+            "type": "mcpToolCall",
+            "tool": "sys_session_get_info",
+            "status": "completed",
+        }
+    elif scenario != "successful_file_change":
+        command = {
+            "id": "command",
+            "type": "commandExecution",
+            "status": "completed",
+            "source": scenario,
+            "exitCode": 0,
+        }
+        if scenario == "missingCommandSource":
+            command.pop("source")
+        if scenario in {
+            "plugin_command",
+            "unsuccessful_command",
+            "invalid_command_time",
+            "command_started_at_receipt",
+        }:
+            command["source"] = "unifiedExecStartup"
+        if scenario == "plugin_command":
+            command["pluginId"] = "example-plugin"
+        elif scenario == "unsuccessful_command":
+            command["exitCode"] = 1
+        elif scenario == "invalid_command_time":
+            work["completedAtMs"] = 1199
+        elif scenario == "command_started_at_receipt":
+            work["startedAtMs"] = receipt["completedAtMs"]
+        work["item"] = command
+
+    class _GuidanceReadClient(_FakeCodexNativeClient):
+        created: list[tuple[Path | None, str | None, str]] = []
+
+        async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+            assert params["threadId"] == "thread_123"
+            if method == "thread/items/list":
+                assert params["turnId"] == "turn_original"
+                assert params["limit"] == 40
+                assert params["sortDirection"] == "desc"
+                assert params["deferOutput"] == {"commandExecution": True, "mcpToolCall": True}
+                return {"result": {"data": items}}
+            assert method == "thread/turns/list"
+            assert params["limit"] == 1
+            assert params["itemsView"] == "notLoaded"
+            if scenario == "input_arriving_between_reads":
+                items.insert(0, {**receipt, "item": {"id": "followup", "type": "userMessage"}})
+            return {"result": {"data": [turn]}}
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient", _GuidanceReadClient
+    )
+    assert (
+        await codex_native_executor.read_codex_decline_guidance_progress(
+            tmp_path,
+            session_id="conv_123",
+            thread_id="thread_123",
+            turn_id="turn_original",
+            message_id=message_id,
+        )
+        == expected
+    )
+    assert read_bridge_state(tmp_path) == original_bridge
+
+
+@pytest.mark.asyncio
 async def test_adapter_cancelled_steer_still_interrupts_active_turn(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

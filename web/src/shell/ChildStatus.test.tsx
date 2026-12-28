@@ -65,7 +65,7 @@ describe("childStatusText", () => {
     ]);
   });
 
-  it("uses concise Chinese fallback copy for unverified, disconnected, and waiting", () => {
+  it("distinguishes waiting from unverified in Chinese even without the status label", () => {
     expect(childStatusText("waiting", "zh-CN", { test: "waiting" }).details).toBe("等测试结果");
     expect(childStatusText("unverified", "zh-CN")).toEqual({
       label: "状态待确认",
@@ -74,7 +74,7 @@ describe("childStatusText", () => {
     expect(childStatusText("disconnected", "zh-CN").label).toBe("已断开");
     expect(childStatusText("waiting", "zh-CN")).toEqual({
       label: "等待中",
-      details: "原因待确认",
+      details: "正在等待，原因待确认",
     });
   });
 

@@ -62,7 +62,7 @@ _BLOCK_WAKE_ESCALATION_DELAY_S = 120.0
 # Injected delivery: post ``notice`` to the parent and wake it. Returns True when
 # the wake was confirmed delivered, False when it could not be (no runner bound /
 # caught transport error) so the notifier can release the debounce and retry.
-WakeDispatch = Callable[[str, "Conversation", str], Awaitable[bool]]
+WakeDispatch = Callable[[str, "Conversation", str, Callable[[], bool]], Awaitable[bool]]
 
 
 class _WakeOutcome(enum.Enum):
@@ -101,6 +101,43 @@ async def _escalation_sleep(seconds: float) -> None:
     :returns: None.
     """
     await asyncio.sleep(seconds)
+
+
+def eligible_recipient(store: ConversationStore, child: Conversation, recipient_id: str) -> bool:
+    """Recheck both endpoints, including the active peer's owner, at delivery time."""
+    from omnigent.server.decline_guidance import _active
+    from omnigent.server.routes._sessions.common import get_server_auth_provider
+    from omnigent.server.routes._sessions.orchestration import _get_relay_auto_rotation_app_state
+    from omnigent.server.routes.sessions.routes_peer import effective_owner_id
+
+    recipient = store.get_conversation(recipient_id)
+    live_child = store.get_conversation(child.id)
+    if (
+        recipient is None
+        or recipient.id == child.id
+        or live_child is None
+        or not _active(recipient)
+        or not _active(live_child)
+        or live_child.parent_conversation_id != child.parent_conversation_id
+        or live_child.cancel_generation != child.cancel_generation
+        or live_child.runner_id != child.runner_id
+    ):
+        return False
+    state = _get_relay_auto_rotation_app_state(store)
+    permissions = getattr(state, "permission_store", None)
+    if permissions is None:
+        return get_server_auth_provider() is None
+    owner = effective_owner_id(live_child, store, permissions)
+    return bool(owner and owner == effective_owner_id(recipient, store, permissions))
+
+
+def _restricted(event: dict[str, Any]) -> bool:
+    from omnigent.server.approval_advice import _is_c4_event_params
+
+    params = event.get("params")
+    return isinstance(params, dict) and (
+        pending_elicitations.is_blind_params(params) or _is_c4_event_params(params)
+    )
 
 
 class SubagentBlockNotifier:
@@ -320,9 +357,6 @@ class SubagentBlockNotifier:
             if arm is None:
                 return
         await _escalation_sleep(_BLOCK_WAKE_ESCALATION_DELAY_S)
-        current = pending_elicitations.lookup(elicitation_id, conversation_id=conversation_id)
-        if current is not None and current[1].get("params", {}).get("triage") is not None:
-            return
         with self._lock:
             if self._notified.get(key) is not arm:
                 return  # answered within the grace — the parent never needs to know
@@ -348,11 +382,49 @@ class SubagentBlockNotifier:
             if sender_id:
                 recipient_id = sender_id
                 to_sender = True
-        # Formatting resolves the child's source through the server stores,
-        # so keep that work off the event loop.
-        notice = await asyncio.to_thread(
-            _format_block_notice, child, event, sender_recipient=to_sender
-        )
+        from omnigent.server.child_approvals import was_narrowed_blind
+
+        restricted = _restricted(event)
+        original = event.get("params") or {}
+        blind = pending_elicitations.is_blind_params(original)
+
+        def prepare(*, resolved: bool = False, action: str | None = None) -> str | None:
+            nonlocal restricted, blind
+            if not eligible_recipient(self._conversation_store, child, recipient_id):
+                return None
+            if to_sender and self._foreign_turn_sender is not None:
+                fresh = self._conversation_store.get_conversation(conversation_id)
+                if fresh is None or self._foreign_turn_sender(fresh) != recipient_id:
+                    return None
+            current = pending_elicitations.lookup(elicitation_id, conversation_id=conversation_id)
+            blind = blind or was_narrowed_blind(conversation_id, elicitation_id)
+            if blind:
+                return None
+            if resolved:
+                if current is not None:
+                    return None
+                return _format_resolution_notice(
+                    child, action, sender_recipient=to_sender, hidden=restricted
+                )
+            if current is None:
+                return None
+            live_event = current[1]
+            params = live_event.get("params") or {}
+            if (
+                params.get("triage") is not None
+                or params.get("is_blocking") is False
+                or params.get("async_kind") in ("approval", "question")
+                or params.get("target_session_id") not in (None, conversation_id)
+            ):
+                return None
+            blind = pending_elicitations.is_blind_params(params)
+            if blind:
+                return None
+            restricted = restricted or _restricted(live_event)
+            if restricted:
+                live_event = {"params": {"approval_blind": True}}
+            return _format_block_notice(child, live_event, sender_recipient=to_sender)
+
         # Register the resolve signal before dispatching so a resolve that
         # lands while the wake is in flight is never missed; the arm check
         # and registration share one critical section, so a resolve landing
@@ -364,15 +436,13 @@ class SubagentBlockNotifier:
             self._resolution_signals[key] = signal
         try:
             outcome = await self._deliver_with_retry(
-                recipient_id, child, notice, armed_id=(key, arm)
+                recipient_id, child, prepare, armed_id=(key, arm)
             )
-            if outcome is _WakeOutcome.FAILED:
+            if outcome is not _WakeOutcome.DELIVERED:
                 # Release the arm so a later publish of this id can retry.
                 with self._lock:
                     if self._notified.get(key) is arm:
                         self._notified.pop(key)
-                return
-            if outcome is _WakeOutcome.MOOT:
                 return
             await signal.wait()
             with self._lock:
@@ -386,7 +456,7 @@ class SubagentBlockNotifier:
             await self._deliver_with_retry(
                 recipient_id,
                 child,
-                _format_resolution_notice(child, verdict, sender_recipient=to_sender),
+                lambda: prepare(resolved=True, action=verdict),
                 armed_id=None,
             )
         finally:
@@ -400,7 +470,7 @@ class SubagentBlockNotifier:
         self,
         recipient_id: str,
         child: Conversation,
-        notice: str,
+        prepare: Callable[[], str | None],
         *,
         armed_id: tuple[tuple[str, str], object] | None,
     ) -> _WakeOutcome:
@@ -421,7 +491,7 @@ class SubagentBlockNotifier:
         :param recipient_id: Session id to wake — the parent, or the verified
             foreign sender of the blocked child's active turn.
         :param child: The blocked child :class:`Conversation`.
-        :param notice: Pre-formatted ``[System: …]`` notice text.
+        :param prepare: Recheck the live recipient and render a fresh notice on every attempt.
         :param armed_id: Conversation/elicitation key and request arm gating dispatch, or
             ``None`` to dispatch unconditionally.
         :returns: The :class:`_WakeOutcome` of the delivery.
@@ -435,7 +505,16 @@ class SubagentBlockNotifier:
                         # slot is already clear; nothing (stale) to wake.
                         return _WakeOutcome.MOOT
             try:
-                if await self._wake_dispatch(recipient_id, child, notice):
+                notice = await asyncio.to_thread(prepare)
+                if notice is None:
+                    return _WakeOutcome.MOOT
+                if armed_id is not None:
+                    with self._lock:
+                        if self._notified.get(armed_id[0]) is not armed_id[1]:
+                            return _WakeOutcome.MOOT
+                if await self._wake_dispatch(
+                    recipient_id, child, notice, lambda expected=notice: prepare() == expected
+                ):
                     return _WakeOutcome.DELIVERED
             except Exception:
                 # Broad: injected dispatch error types are unknown; don't crash the publish path.
@@ -486,26 +565,26 @@ def _format_block_notice(
         surface the situation to the human and do not wait silently. It
         cannot continue until the request is resolved.]"``.
     """
+    if sender_recipient:
+        return "[System: The session handling your peer message is blocked.]"
+
     from omnigent.server.routes._sessions.helpers import elicitation_source
 
     params = event.get("params")
     param_dict = params if isinstance(params, dict) else {}
-    label = _source_label(elicitation_source(child, param_dict))
-    if param_dict.get("approval_blind") is True:
+    is_blind = _restricted(event)
+    source = elicitation_source(child, {} if is_blind else param_dict)
+    if is_blind:
+        source.pop("cwd", None)
+    label = _source_label(source)
+    if is_blind:
         return (
-            f"[System: {'session' if sender_recipient else 'sub-agent'} {label} is blocked "
+            f"[System: sub-agent {label} is blocked "
             "awaiting user-only approval (details hidden from agents). "
             "Do not wait silently; surface the situation to the user.]"
         )
     action = _block_reason(event)
     detail = f": {action}" if action else ""
-    if sender_recipient:
-        return (
-            f"[System: session {label}, which is handling your peer message, is "
-            f"blocked awaiting human approval{detail}. The human sees its approval "
-            "prompt in its own chat — do not wait silently. It cannot continue "
-            "until the request is resolved.]"
-        )
     return (
         f"[System: sub-agent {label} is blocked awaiting human approval{detail}. "
         "Its approval prompt is mirrored into this conversation but has gone "
@@ -542,7 +621,11 @@ def _source_label(source: dict[str, str]) -> str:
 
 
 def _format_resolution_notice(
-    child: Conversation, action: str | None, *, sender_recipient: bool = False
+    child: Conversation,
+    action: str | None,
+    *,
+    sender_recipient: bool = False,
+    hidden: bool = False,
 ) -> str:
     """
     Build the follow-up notice sent after a woken block resolves.
@@ -568,13 +651,11 @@ def _format_resolution_notice(
         resolved (action: decline — NOT approved) and it is
         continuing. …]"``.
     """
-    label = _child_label(child)
     if sender_recipient:
-        return (
-            f"[System: session {label}, which is handling your peer message, has "
-            f"had its pending approval resolved {_verdict_clause(action)} and it is "
-            "continuing. No action is needed on the earlier block notice.]"
-        )
+        return "[System: The session handling your peer message is no longer blocked.]"
+    if hidden:
+        return "[System: The earlier hidden block has cleared.]"
+    label = _child_label(child)
     return (
         f"[System: sub-agent {label}'s pending approval has been resolved "
         f"{_verdict_clause(action)} and it is continuing. No action is needed "

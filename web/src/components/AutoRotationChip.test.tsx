@@ -10,10 +10,10 @@ import type { AutoRotationStatus } from "@/lib/autoRotationApi";
 import {
   SESSION_COLLAB_DEFAULTS,
   SESSION_COLLAB_STORAGE_KEY,
-  USER_PREFERENCES_DIRTY_STORAGE_KEY,
   writeSessionCollabPreferences,
 } from "@/lib/sessionCollabPreferences";
 import {
+  COLLAB_DIRTY_KEY,
   initializeUserPreferencesSync,
   queueUserPreferencePatch,
   resetUserPreferencesSyncForTests,
@@ -464,16 +464,17 @@ describe("AutoRotationChip", () => {
     await screen.findByRole("button", { name: "Auto-rotation: Off" });
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    // Another tab queues a PATCH through the sync layer (storing {"__default__:alice":["session_collab"]})
-    // and writes SESSION_COLLAB_STORAGE_KEY.
+    // Another tab queues a PATCH without exposing it to a legacy tab.
     const updated = {
       ...SESSION_COLLAB_DEFAULTS,
       autoRotationEnabled: true,
       autoRotationCompactions: 7,
     };
     queueUserPreferencePatch("session_collab", updated);
-    const dirtyRaw = localStorage.getItem(USER_PREFERENCES_DIRTY_STORAGE_KEY);
-    expect(JSON.parse(dirtyRaw ?? "{}")).toEqual({ "__default__:alice": ["session_collab"] });
+    const dirtyRaw = localStorage.getItem(COLLAB_DIRTY_KEY);
+    expect(
+      JSON.parse(dirtyRaw ?? "{}")["__default__:alice"].session_collab.collabOperations,
+    ).toHaveLength(1);
 
     const updatedRaw = JSON.stringify(updated);
     localStorage.setItem(SESSION_COLLAB_STORAGE_KEY, updatedRaw);
@@ -501,12 +502,12 @@ describe("AutoRotationChip", () => {
     });
 
     // Other tab's PATCH is acknowledged and clears the dirty flag.
-    localStorage.removeItem(USER_PREFERENCES_DIRTY_STORAGE_KEY);
+    localStorage.removeItem(COLLAB_DIRTY_KEY);
     act(() => {
       fireEvent(
         window,
         new StorageEvent("storage", {
-          key: USER_PREFERENCES_DIRTY_STORAGE_KEY,
+          key: COLLAB_DIRTY_KEY,
           oldValue: dirtyRaw,
           newValue: null,
         }),

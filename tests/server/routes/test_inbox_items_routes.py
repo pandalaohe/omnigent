@@ -1049,6 +1049,54 @@ async def test_list_and_resolve(client: httpx.AsyncClient, stores: SimpleNamespa
     assert (late_read["status"], late_read["resolution"]) == ("dismissed", "not_now")
 
 
+async def test_agent_inbox_pages_and_counts_before_hidden_guidance(
+    client: httpx.AsyncClient, stores: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from itertools import count
+
+    from tests._helpers.statements import recorded_statements
+
+    clock = count(1000)
+    monkeypatch.setattr(
+        "omnigent.stores.inbox_item_store.sqlalchemy_store.now_epoch", clock.__next__
+    )
+    headers = _from(_session(stores))
+    first_post = await client.post("/v1/inbox/items", json=_body(topic="older"), headers=headers)
+    assert first_post.status_code == 200
+    older = first_post.json()["item"]
+    ordinary = stores.inbox.create_system(
+        "local", title="Reminder", body_md="Check the result.", dedupe_key="system:ordinary"
+    )
+    for index in range(20):
+        stores.inbox.create_system(
+            "local",
+            title="Approval declined",
+            body_md="Check the current guidance status.",
+            dedupe_key=f"decline-guidance:elicit_fixture_{index}:pending",
+        )
+    last_post = await client.post("/v1/inbox/items", json=_body(topic="newer"), headers=headers)
+    assert last_post.status_code == 200
+    newer = last_post.json()["item"]
+
+    with recorded_statements(stores.inbox.storage_location) as statements:
+        listed = await client.get("/v1/inbox/items", params={"limit": 1}, headers=headers)
+    assert listed.status_code == 200
+    first = listed.json()
+    assert [item["id"] for item in first["data"]] == [newer["id"]]
+    assert first["next_cursor"] == f"{newer['created_at']}:{newer['id']}"
+    assert (first["unread_count"], first["unread_count_capped"]) == (3, False)
+    assert sum("FROM inbox_items" in statement for statement in statements) == 2
+
+    remaining = await client.get(
+        "/v1/inbox/items",
+        params={"limit": 2, "after": first["next_cursor"]},
+        headers=headers,
+    )
+    assert [item["id"] for item in remaining.json()["data"]] == [ordinary.id, older["id"]]
+    assert remaining.json()["next_cursor"] is None
+    assert (await client.get("/v1/inbox/items")).json()["unread_count"] == 23
+
+
 async def test_mark_read_marks_every_unread_item_and_reports_the_total(
     client: httpx.AsyncClient, stores: SimpleNamespace
 ) -> None:

@@ -680,6 +680,34 @@ def _server_version() -> str:
     return VERSION
 
 
+def peer_reach_activation_ready(
+    *,
+    deployment_opt_in: bool,
+    all_replicas_verified: bool,
+    legacy_inventory_complete: bool,
+    unresolved_legacy: int = 0,
+) -> bool:
+    """Return whether the peer-reach rollout has explicit fail-closed proof.
+
+    The caller supplies evidence gathered by deployment tooling. This helper
+    performs no inventory or live probing; activation stays off until the
+    operator opts in after every replica is verified and legacy work is settled.
+    """
+    return (
+        deployment_opt_in
+        and all_replicas_verified
+        and legacy_inventory_complete
+        and unresolved_legacy == 0
+    )
+
+
+def peer_reach_write_allowed(value: Any, *, ready: bool) -> bool:
+    """Return whether a preference patch may introduce reach selectors."""
+    return ready or not (
+        isinstance(value, dict) and {"childPeerReach", "crossTreeInitiator"}.intersection(value)
+    )
+
+
 def _register_web_mimetypes() -> None:
     """Pin Content-Type for web UI assets regardless of the OS MIME registry.
 
@@ -2585,6 +2613,7 @@ def create_app(
         load_server_config,
         read_only_code_hosts,
         session_title_instructions,
+        succession_carry_question_cards,
     )
 
     resolved_server_config = load_server_config() if server_config is None else server_config
@@ -3010,6 +3039,25 @@ def create_app(
         :param app_inst: The FastAPI app, used to attach
             per-AP state via ``app_inst.state.*``.
         """
+        # Inventory once before accepting requests; no request-path scanning.
+        rollout = resolved_server_config.get("session_peer_reach")
+        if isinstance(rollout, dict) and rollout.get("enabled") is True:
+            from omnigent.server.peer_rollout import legacy_queues_empty
+
+            discussion = getattr(app_inst.state, "discussion_store", None)
+            queues_empty = await asyncio.to_thread(
+                legacy_queues_empty,
+                getattr(conversation_store, "_conv_engine", None),
+                getattr(discussion, "_engine", None),
+            )
+            app_inst.state.session_peer_reach_ready = peer_reach_activation_ready(
+                deployment_opt_in=True,
+                all_replicas_verified=(
+                    rollout.get("all_replicas_verified") is True
+                    and rollout.get("legacy_runner_queues_drained") is True
+                ),
+                legacy_inventory_complete=queues_empty,
+            )
         # Bump AnyIO default thread limiter from 40 → 200; every
         # ``asyncio.to_thread`` and FastAPI sync route grabs one.
         from anyio import to_thread as _to_thread
@@ -4072,6 +4120,8 @@ def create_app(
 
     app.add_middleware(UsageTelemetryMiddleware, telemetry=usage_telemetry)
     app.state.telemetry_enabled_at_start = resolved_boot_telemetry
+    # Startup inventory must succeed before this can become true.
+    app.state.session_peer_reach_ready = False
     if resolved_boot_telemetry:
         telemetry.instrument_fastapi_app(app)
     # Expose the registry on app.state so integration tests and
@@ -5247,7 +5297,7 @@ def create_app(
             error_impact=ErrorImpact.BENIGN.value,
             error_phase=ErrorPhase.REQUEST.value,
         )
-        if "/mcp-registry/admin" in request.url.path:
+        if "/mcp-registry/admin" in request.url.path or "/child-approvals/" in request.url.path:
             safe_errors = [
                 {
                     "loc": err.get("loc"),
@@ -6051,6 +6101,11 @@ def create_app(
         # Resolve the gate per request with the same resolver used by route enforcement.
         current_harness_install_enabled = harness_install_enabled(app.state.harness_install)
         frontend_features = app.state.feature_flags.frontend_dict()
+        # An independent first task can use orchestration even when follow-ups are disabled.
+        frontend_features["session_peer_reach"] = app.state.feature_flags.enabled(
+            Feature.SESSION_ORCHESTRATION
+        )
+        frontend_features["session_peer_reach_ready"] = app.state.session_peer_reach_ready
         frontend_features[Feature.HARNESS_INSTALL.value] = current_harness_install_enabled
         from omnigent.server.routes.blind_secret import blind_credentials_available
 
@@ -6431,6 +6486,17 @@ def create_app(
                 detail=invalid_detail,
             ) from exc
 
+    def _guard_peer_reach_preference_write(value: Any, *, namespace: str) -> None:
+        """Keep reach editing fail-closed until rollout evidence opts in."""
+        if namespace != "session_collab" or peer_reach_write_allowed(
+            value, ready=app.state.session_peer_reach_ready
+        ):
+            return
+        raise StarletteHTTPException(
+            status_code=409,
+            detail="Session reach settings are unavailable during rollout",
+        )
+
     _preference_write_hits: dict[str, list[float]] = {}
     _preference_last_rate_cleanup = 0.0
 
@@ -6535,6 +6601,9 @@ def create_app(
         _check_preference_write_rate(owner)
         body = await _read_preferences_body(request, UserPreferencesEnvelope)
         assert isinstance(body, UserPreferencesEnvelope)
+        _guard_peer_reach_preference_write(
+            body.settings.get("session_collab"), namespace="session_collab"
+        )
         attention_actor = None
         if "attention" in body.settings:
             from omnigent.server.routes.task_attention import get_attention_actor
@@ -6601,6 +6670,7 @@ def create_app(
             invalid_detail="Invalid preference update",
         )
         assert isinstance(body, UserPreferenceNamespacePatchRequest)
+        _guard_peer_reach_preference_write(body.value, namespace=str(namespace))
         attention_actor = None
         on_attention_change = None
         if namespace == "attention":
@@ -6834,6 +6904,18 @@ def create_app(
         tags=["keep_warm"],
     )
 
+    from omnigent.server.routes.parent_approval_preference import (
+        create_parent_approval_preference_router,
+    )
+
+    app.include_router(
+        create_parent_approval_preference_router(
+            user_preferences_store, auth_provider, conversation_store=conversation_store
+        ),
+        prefix="/v1",
+        include_in_schema=False,
+    )
+
     @app.post(
         "/v1/me/preferences/worktree_archive/migrate",
         dependencies=[Depends(require_json_content_type)],
@@ -6917,6 +6999,9 @@ def create_app(
         configure_relay_auto_rotation,
     )
 
+    app.state.succession_carry_question_cards = succession_carry_question_cards(
+        resolved_server_config
+    )
     configure_relay_auto_rotation(conversation_store, app.state)
     from omnigent.server.mcp_policy_adapter import McpPolicyAdapter
     from omnigent.server.routes.mcp_gateway import create_mcp_gateway_router
@@ -7084,6 +7169,8 @@ def create_app(
             conversation_store,
             auth_provider=auth_provider,
             permission_store=permission_store,
+            peer_message_store=peer_message_store,
+            scheduled_task_store=scheduled_task_store,
         ),
         prefix="/v1",
         tags=["session_journal"],

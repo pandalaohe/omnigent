@@ -30,7 +30,7 @@ import contextlib
 import json
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -40,7 +40,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harnesses.codex_native.elicitation import codex_elicitation_id
 from omnigent.native.elicitation_reattach import (
     HELD_POLL_READ_TIMEOUT_S,
@@ -60,7 +60,7 @@ from omnigent.server.routes import sessions as sessions_route
 from omnigent.server.routes._sessions.approval_grants import approval_grants
 from omnigent.server.routes._sessions.orchestration import _CardAnswerWake
 from omnigent.server.routes.sessions import routes_hooks as hooks_routes
-from omnigent.server.user_preferences_store import ApprovalTimeout
+from omnigent.server.user_preferences_store import ApprovalTimeout, SqlAlchemyUserPreferencesStore
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -341,7 +341,13 @@ class _DeliveryRecorder:
         runner_router: Any,
         persist_failure: bool = True,
         card_answer_wake: _CardAnswerWake | None = None,
+        refresh_text: Callable[[], Awaitable[tuple[str | None, bool]]] | None = None,
     ) -> bool:
+        if refresh_text is not None:
+            refreshed, _visible = await refresh_text()
+            if refreshed is None:
+                return False
+            text = refreshed
         self.calls.append((session_id, text))
         return True
 
@@ -3299,6 +3305,78 @@ async def test_timeout_snapshot_resets_for_a_different_request_fingerprint() -> 
     assert second.deadline > first.deadline
 
 
+@pytest.mark.parametrize("case", ["timeout", "human-accept", "retained-timeout"])
+async def test_unverified_policy_repark_keeps_deadline_without_auto_approval(
+    app: FastAPI, client: httpx.AsyncClient, case: str
+) -> None:
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+
+    agent = await create_test_agent(client, "test-human-only-repark")
+    session_id = await _create_session(client, agent["id"])
+    elicitation_id = _REATTACH_ELICITATION_ID
+    params = ElicitationRequestParams(
+        mode="form",
+        message="Confirm this operation.",
+        phase="permission_tier",
+        approval_class={"code": "C1"},
+        approval_blind=True,
+    )
+    fingerprint = orchestration._harness_elicitation_request_fingerprint(params)
+    previous = orchestration._harness_timeout_snapshot(
+        elicitation_id,
+        fingerprint,
+        orchestration.HarnessTimeoutPolicy(
+            timeout_s=300 if case == "human-accept" else 0,
+            timeout_action="approve",
+            approval_class="C1",
+        ),
+    )
+    if case == "retained-timeout":
+        orchestration._write_timed_out_harness_elicitation(
+            session_id,
+            elicitation_id,
+            fingerprint,
+            ElicitationResult(
+                action="accept",
+                _meta={"omnigent_timeout": True, "omnigent_timeout_approved": True},
+            ),
+        )
+    published = asyncio.Event()
+    task = asyncio.create_task(
+        orchestration._publish_and_wait_for_harness_elicitation(
+            None,
+            session_id=session_id,
+            elicitation_id=elicitation_id,
+            params=params,
+            timeout_s=300,
+            conversation_store=app.state.conversation_store,
+            timeout_policy=orchestration.HarnessTimeoutPolicy(
+                timeout_s=300, approval_class="C1", require_human=True
+            ),
+            published=published,
+        )
+    )
+    try:
+        if case == "human-accept":
+            await asyncio.wait_for(published.wait(), timeout=budget(5.0))
+            assert _harness_elicitation_timeouts[elicitation_id].deadline == previous.deadline
+            response = await _post_approval(client, session_id, elicitation_id, "accept")
+            assert response.status_code == 202, response.text
+        result = await asyncio.wait_for(task, timeout=budget(5.0))
+        assert result is not None
+        assert result.action == ("accept" if case == "human-accept" else "decline")
+        assert not (result.meta or {}).get("omnigent_timeout_approved")
+        if case == "retained-timeout":
+            assert _harness_pre_resolved_elicitations[elicitation_id].result == result
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        _harness_elicitation_timeouts.pop(elicitation_id, None)
+        _harness_pre_resolved_elicitations.pop(elicitation_id, None)
+
+
 async def test_timed_out_replay_stays_refused_and_never_republishes(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -3637,7 +3715,13 @@ async def test_codex_mcp_elicitation_hook_accept_round_trip(
             "message": "Pick a date",
             "requestedSchema": {
                 "type": "object",
-                "properties": {"date": {"type": "string"}},
+                "properties": {
+                    "date": {"type": "string"},
+                    "child_feedback": {"type": "string"},
+                    "decline_reason": {"type": "string"},
+                    "next_step": {"type": "string"},
+                    "decline_guidance_version": {"type": "integer"},
+                },
             },
         },
     }
@@ -3659,12 +3743,19 @@ async def test_codex_mcp_elicitation_hook_accept_round_trip(
     assert params["codex_method"] == "mcpServer/elicitation/request"
     assert params["codex_request_id"] == 7
 
+    content = {
+        "date": "tomorrow",
+        "child_feedback": "Morning is fine.",
+        "decline_reason": "Afternoon conflict.",
+        "next_step": "Book the morning slot.",
+        "decline_guidance_version": 2,
+    }
     verdict = await _post_approval(
         client,
         session_id,
         event["elicitation_id"],
         "accept",
-        content={"date": "tomorrow"},
+        content=content,
     )
     assert verdict.status_code == 202, verdict.text
 
@@ -3672,7 +3763,7 @@ async def test_codex_mcp_elicitation_hook_accept_round_trip(
     assert resp.status_code == 200, resp.text
     assert resp.json() == {
         "action": "accept",
-        "content": {"date": "tomorrow"},
+        "content": content,
         "_meta": None,
     }
 
@@ -6172,6 +6263,7 @@ async def test_antigravity_elicitation_hook_rejects_non_dict_body(
 )
 async def test_deferred_bash_approval_returns_at_once_and_mirrors(
     client: httpx.AsyncClient,
+    app: FastAPI,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     policy_unavailable: bool,
@@ -6183,6 +6275,9 @@ async def test_deferred_bash_approval_returns_at_once_and_mirrors(
     ``approval_ref`` on its own and the parent stream; it is not stamped
     ``interruptible``.
     """
+    monkeypatch.setattr(
+        app.state, "user_preferences_store", SqlAlchemyUserPreferencesStore(db_uri)
+    )
     await _enable_async_approvals(monkeypatch)
     delivered = _DeliveryRecorder()
     monkeypatch.setattr(hooks_routes, "_deliver_with_retry", delivered)
@@ -6423,12 +6518,17 @@ async def test_deferred_changed_command_prompts_again(
 
 async def test_deferred_decline_posts_feedback_without_grant(
     client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     S8: a decline with feedback posts the denial text carrying the
     feedback and stores no grant, so the same call re-prompts.
     """
+    monkeypatch.setattr(
+        app.state, "user_preferences_store", SqlAlchemyUserPreferencesStore(db_uri)
+    )
     await _enable_async_approvals(monkeypatch)
     delivered = _DeliveryRecorder()
     monkeypatch.setattr(hooks_routes, "_deliver_with_retry", delivered)
@@ -6748,6 +6848,517 @@ async def test_codex_answer_stops_inflight_pending_notice(
         await _wait_until(lambda: bool(delivered))
         assert len(delivered) == 1
         assert "granted: re-run" in delivered[0]
+    finally:
+        await collector.stop()
+
+
+@pytest.mark.parametrize(
+    ("acknowledge", "via_parent"),
+    [
+        pytest.param(True, False, id="human"),
+        pytest.param(False, False, id="ambiguous"),
+        pytest.param(True, True, id="parent"),
+        pytest.param(False, True, id="parent-ambiguous"),
+    ],
+)
+async def test_deferred_codex_guidance_requires_matching_ack_and_never_resends(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+    acknowledge: bool,
+    via_parent: bool,
+) -> None:
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.runner.routing import RunnerRouter
+    from omnigent.runner.tool_dispatch import execute_tool
+    from omnigent.server import decline_guidance
+    from omnigent.server.approval_card_policy import APPROVAL_CARD_MODE_LABEL_KEY
+    from omnigent.server.child_approvals import APPROVAL_KIND
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.standing_approval import StandingApprovalService
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+
+    await _enable_async_approvals(monkeypatch)
+    monkeypatch.setattr(
+        app.state, "user_preferences_store", SqlAlchemyUserPreferencesStore(db_uri)
+    )
+    monkeypatch.setattr(hooks_routes, "_deliver_with_retry", _DeliveryRecorder())
+    monkeypatch.setattr(
+        RunnerRouter,
+        "runner_has_capability",
+        lambda self, runner_id, capability: capability == decline_guidance.CAP_DECLINE_GUIDANCE,
+    )
+    monkeypatch.setattr(orchestration, "_ensure_runner_relay", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orchestration, "_post_system_message", AsyncMock(return_value=True))
+    sent: list[dict[str, Any]] = []
+    progress_reads: list[httpx.Request] = []
+    progress = "unavailable"
+    before_progress: asyncio.Event | None = None
+    release_progress = asyncio.Event()
+    release_delivery = asyncio.Event()
+    if not via_parent:
+        release_delivery.set()
+    original_deliver = decline_guidance.deliver
+
+    async def deferred_delivery(*args: Any) -> None:
+        await release_delivery.wait()
+        await original_deliver(*args)
+
+    monkeypatch.setattr(decline_guidance, "deliver", deferred_delivery)
+
+    async def receive(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            assert request.url.path == f"/v1/sessions/{session_id}/decline-guidance-progress"
+            assert request.url.params["thread_id"] == "thread_deferred"
+            assert request.url.params["turn_id"] == "turn_deferred"
+            assert request.url.params["message_id"] == sent[0]["stable_id"]
+            progress_reads.append(request)
+            if before_progress is not None:
+                before_progress.set()
+                await release_progress.wait()
+            return httpx.Response(200, json={"status": progress, "extra": "private"})
+        assert request.method == "POST"
+        event = json.loads(request.content)
+        sent.append(event)
+        return httpx.Response(
+            202,
+            json={
+                "delivery_outcome": "steered",
+                "decline_guidance_ack": event["stable_id"] if acknowledge else "other-message",
+            },
+        )
+
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(
+        client,
+        "test-codex-guidance",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+    )
+    parent_id: str | None = None
+    if via_parent:
+        monkeypatch.setattr(RunnerRouter, "runner_is_online", lambda _router, _runner_id: True)
+        parent_id = await _create_session(client, agent["id"])
+        parent = store.get_conversation(parent_id)
+        assert parent is not None
+        StandingApprovalService(store).change(parent, "grant", [APPROVAL_KIND], "approval:fixture")
+        parent_runner_id = token_bound_runner_id("fixture-binding")
+        assert store.set_runner_id(parent_id, parent_runner_id)
+        child = await client.post(
+            "/v1/sessions", json={"agent_id": agent["id"], "parent_session_id": parent_id}
+        )
+        assert child.status_code == 201
+        session_id = child.json()["id"]
+        child_session = store.get_conversation(session_id)
+        assert child_session is not None and child_session.runner_id == parent_runner_id
+    else:
+        session_id = await _create_session(client, agent["id"])
+        assert store.set_runner_id(session_id, "runner_guidance")
+    collector = await start_session_stream_collector(session_id)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(receive), base_url="http://runner.test"
+        ) as runner:
+            monkeypatch.setattr(
+                orchestration, "_get_runner_client", AsyncMock(return_value=runner)
+            )
+            url = f"/v1/sessions/{session_id}/hooks/codex-elicitation-request"
+            payload = _codex_command_payload(71, ["pnpm", "vitest"])
+            response = await client.post(url, json=payload)
+            assert response.json() == {"decision": "decline"}
+            event = await _next_elicitation(collector)
+            params = event["params"]
+            assert params[decline_guidance.CAP_DECLINE_GUIDANCE] is True
+            assert params[decline_guidance.CAP_DECLINE_GUIDANCE_STRUCTURED] is True
+            elicitation_id = event["elicitation_id"]
+            fingerprint = params["decline_guidance_fingerprint"]
+            decline_reason = " Too broad.\r\n "
+            next_step = " Check the existing test result instead. "
+            content = {
+                "decline_reason": decline_reason,
+                "next_step": next_step,
+                "decline_guidance_version": 2,
+                "request_fingerprint": fingerprint,
+            }
+            invalid = await _post_approval(
+                client, session_id, elicitation_id, "accept", content=content
+            )
+            assert invalid.status_code == 400
+            pem_fence = "-" * 5
+            pem_label = " ".join(("PRIVATE", "KEY"))
+            for bad_content in (
+                {
+                    "decline_reason": "Only reason.",
+                    "decline_guidance_version": 2,
+                    "request_fingerprint": fingerprint,
+                },
+                {
+                    "decline_reason": "   ",
+                    "next_step": "Use summary.",
+                    "decline_guidance_version": 2,
+                    "request_fingerprint": fingerprint,
+                },
+                {
+                    "child_feedback": "Mixed",
+                    "decline_reason": "Too broad.",
+                    "next_step": "Use summary.",
+                    "decline_guidance_version": 2,
+                    "request_fingerprint": fingerprint,
+                },
+                {
+                    "decline_reason": f"{pem_fence}BEGIN {pem_label}{pem_fence}",
+                    "next_step": f"{pem_fence}END {pem_label}{pem_fence}",
+                    "decline_guidance_version": 2,
+                    "request_fingerprint": fingerprint,
+                },
+            ):
+                bad = await _post_approval(
+                    client, session_id, elicitation_id, "decline", content=bad_content
+                )
+                assert bad.status_code == 400, (bad_content, bad.text)
+            pending = store.get_detached_card(elicitation_id)
+            assert pending is not None and pending.state == "pending"
+            assert sent == []
+            if acknowledge and not via_parent:
+
+                def unreadable_policy(*_args: Any) -> None:
+                    raise RuntimeError("policy read failed")
+
+                with monkeypatch.context() as policy_failure:
+                    policy_failure.setattr(
+                        SqlAlchemyUserPreferencesStore, "get", unreadable_policy
+                    )
+                    refused = await _post_approval(
+                        client, session_id, elicitation_id, "decline", content=content
+                    )
+                    assert refused.status_code == 409
+                pending = store.get_detached_card(elicitation_id)
+                assert pending is not None and pending.state == "pending"
+                assert sent == []
+
+                def unwritten_decision(*_args: Any, **_kwargs: Any) -> bool:
+                    raise RuntimeError("decision write failed")
+
+                with monkeypatch.context() as storage_failure:
+                    storage_failure.setattr(
+                        SqlAlchemyConversationStore, "update_detached_card", unwritten_decision
+                    )
+                    refused = await _post_approval(
+                        client, session_id, elicitation_id, "decline", content=content
+                    )
+                    assert refused.status_code == 503
+                    assert refused.json()["error"]["code"] == "approval_not_submitted"
+                pending = store.get_detached_card(elicitation_id)
+                assert pending is not None and pending.state == "pending"
+                assert sent == []
+            if via_parent:
+                assert params["triage"]["state"] == "offered"
+                routed = await _post_approval(
+                    client, session_id, elicitation_id, "decline", content=content
+                )
+                assert routed.status_code == 409
+
+                async def answer_as_parent(
+                    *, reason: str = "Internal decision record", **override: Any
+                ) -> httpx.Response:
+                    body = {
+                        "decision": "decline",
+                        "reason": reason,
+                        "decline_reason": content["decline_reason"],
+                        "next_step": content["next_step"],
+                        **override,
+                    }
+                    return await client.post(
+                        f"/v1/sessions/{parent_id}/child-approvals/{session_id}/{elicitation_id}",
+                        headers={RUNNER_TUNNEL_TOKEN_HEADER: "fixture-binding"},
+                        json=body,
+                    )
+
+                short_copy = await answer_as_parent(reason="nope", decline_reason="nope")
+                assert short_copy.status_code == 400
+                store.set_labels(session_id, {APPROVAL_CARD_MODE_LABEL_KEY: "advise_only"})
+                refused = await answer_as_parent()
+                assert refused.status_code == 409
+                pending = store.get_detached_card(elicitation_id)
+                assert pending is not None and pending.state == "pending"
+                assert sent == []
+                store.set_labels(session_id, {APPROVAL_CARD_MODE_LABEL_KEY: "inherit"})
+                answer = await answer_as_parent()
+                assert answer.status_code == 200, answer.text
+                decision_ref = answer.json()["decision_ref"]
+                assert answer.json() == {
+                    "status": "answered",
+                    "guidance": "pending",
+                    "decision_ref": decision_ref,
+                }
+                assert len(decision_ref) == 32
+                assert (await answer_as_parent()).json() == {"status": "already_resolved"}
+                shifted_parent = await answer_as_parent(
+                    decline_reason="Too broad.\nNext step: Check",
+                    next_step="the existing test result instead.",
+                )
+                assert shifted_parent.status_code == 200
+                assert shifted_parent.json() == {"status": "already_resolved"}
+                saved_card = store.get_detached_card(elicitation_id)
+                assert saved_card is not None
+                with pytest.raises(OmnigentError) as conflict_exc:
+                    await decline_guidance.commit_decision(
+                        session_id,
+                        elicitation_id,
+                        {
+                            "elicitation_id": elicitation_id,
+                            "action": "decline",
+                            "content": {
+                                "decline_reason": "Too broad.\nNext step: Check",
+                                "next_step": "the existing test result instead.",
+                                "decline_guidance_version": 2,
+                                "request_fingerprint": fingerprint,
+                            },
+                        },
+                        params,
+                        decline_guidance.DeclineGuidance(
+                            "Reason: Too broad.\n"
+                            "Next step: Check the existing test result instead.",
+                            fingerprint,
+                            decline_reason="Too broad.\nNext step: Check",
+                            next_step="the existing test result instead.",
+                        ),
+                        store,
+                        {"session_id": parent_id, "title": "parent", "reason": "Audit"},
+                    )
+                assert conflict_exc.value.code == ErrorCode.CONFLICT
+
+                async def parent_read(**overrides: str) -> dict[str, str]:
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app),
+                        base_url=client.base_url,
+                        headers={RUNNER_TUNNEL_TOKEN_HEADER: "fixture-binding"},
+                    ) as parent_client:
+                        output = await execute_tool(
+                            tool_name="sys_session_get_info",
+                            arguments=json.dumps(
+                                {
+                                    "session_id": session_id,
+                                    "elicitation_id": elicitation_id,
+                                    "decision_ref": decision_ref,
+                                    **overrides,
+                                }
+                            ),
+                            conversation_id=parent_id,
+                            server_client=parent_client,
+                        )
+                    return json.loads(output)
+
+                assert await parent_read() == {"status": "pending"}
+                assert await parent_read(session_id="conv_unknown") == {"status": "unavailable"}
+                assert await parent_read(decision_ref="0" * 32) == {"status": "unavailable"}
+                assert progress_reads == []
+                release_delivery.set()
+            else:
+                shifted_human = {
+                    "decline_reason": "Too broad.\nNext step: Check",
+                    "next_step": "the existing test result instead.",
+                    "decline_guidance_version": 2,
+                    "request_fingerprint": fingerprint,
+                }
+                attempts = await asyncio.gather(
+                    _post_approval(client, session_id, elicitation_id, "decline", content=content),
+                    _post_approval(client, session_id, elicitation_id, "decline", content=content),
+                )
+                assert [attempt.status_code for attempt in attempts] == [202, 202]
+                shifted_reply = await _post_approval(
+                    client, session_id, elicitation_id, "decline", content=shifted_human
+                )
+                assert shifted_reply.status_code == 409
+            await _wait_until(
+                lambda: (
+                    (row := store.get_detached_card(elicitation_id)) is not None
+                    and row.verdict is not None
+                    and row.verdict["decline_guidance"]["state"]
+                    == ("acknowledged" if acknowledge else "uncertain")
+                )
+            )
+            assert len(sent) == 1
+            delivered = sent[0]
+            assert delivered["delivery_mode"] == "steer"
+            assert delivered["_decline_guidance_target"] == {
+                "thread_id": "thread_deferred",
+                "turn_id": "turn_deferred",
+            }
+            notice = delivered["content"][0]["text"]
+            assert "pnpm vitest" not in notice
+            assert "run the suite" not in notice
+            assert "Internal decision record" not in notice
+            delivered_payload = json.loads(notice.split("\n", 1)[1])
+            assert delivered_payload["decline_reason"] == "Too broad."
+            assert delivered_payload["next_step"] == "Check the existing test result instead."
+            assert delivered_payload["guidance"] == (
+                "Reason: Too broad.\nNext step: Check the existing test result instead."
+            )
+            current = store.get_detached_card(elicitation_id)
+            assert current is not None
+            terminal_intent = current.verdict["decline_guidance"]
+            assert "feedback" not in terminal_intent
+            assert "decline_reason" not in terminal_intent and "next_step" not in terminal_intent
+            await decline_guidance.deliver(current, store, hooks_routes.get_server_runner_router())
+            assert len(sent) == 1
+            assert (await client.post(url, json=payload)).json() == {"decision": "decline"}
+            human_url = f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/guidance-status"
+            human_query = {"request_fingerprint": content["request_fingerprint"]}
+            human_read = await client.get(human_url, params=human_query)
+            assert human_read.headers["Cache-Control"] == "no-store"
+            delivery_status = "acknowledged" if acknowledge else "uncertain"
+            assert human_read.json() == {"status": delivery_status}
+            checks_while_visible = len(progress_reads)
+            wrong_ref = await client.get(human_url, params={"request_fingerprint": "other"})
+            assert wrong_ref.json() == {"status": "unavailable"}
+            hidden = await client.get(
+                human_url,
+                params=human_query,
+                headers={RUNNER_TUNNEL_TOKEN_HEADER: "fixture-binding"},
+            )
+            assert hidden.json() == {"status": "unavailable"}
+            assert len(progress_reads) == checks_while_visible
+            if via_parent:
+                assert await parent_read() == {"status": delivery_status}
+                progress = "acknowledged"
+                assert await parent_read() == {"status": "acknowledged"}
+                progress = "blocked"
+                assert await parent_read() == {"status": "blocked", "reason": "turn_failed"}
+                progress = "continued"
+                assert await parent_read() == {"status": "continued"}
+                assert store.get_detached_card(elicitation_id) == current
+
+                before_progress = asyncio.Event()
+                in_flight = asyncio.create_task(parent_read())
+                try:
+                    await asyncio.wait_for(before_progress.wait(), timeout=3)
+                    store.set_labels(session_id, {APPROVAL_CARD_MODE_LABEL_KEY: "blind_all"})
+                finally:
+                    release_progress.set()
+                assert await in_flight == {"status": "unavailable"}
+                checks_while_visible = len(progress_reads)
+                assert await parent_read() == {"status": "unavailable"}
+                assert (await client.get(human_url, params=human_query)).json() == {
+                    "status": "unavailable"
+                }
+                store.set_labels(session_id, {APPROVAL_CARD_MODE_LABEL_KEY: "inherit"})
+                parent = store.get_conversation(parent_id)
+                assert parent is not None
+                StandingApprovalService(store).change(
+                    parent, "revoke", [APPROVAL_KIND], "approval:fixture-revocation"
+                )
+                assert await parent_read() == {"status": "unavailable"}
+                assert len(progress_reads) == checks_while_visible
+                assert store.get_detached_card(elicitation_id) == current
+                assert len(sent) == 1
+    finally:
+        release_delivery.set()
+        await collector.stop()
+
+
+async def test_deferred_codex_legacy_v1_and_plain_decline_remain_supported(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    from omnigent.runner.routing import RunnerRouter
+    from omnigent.server import decline_guidance
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+
+    await _enable_async_approvals(monkeypatch)
+    monkeypatch.setattr(
+        app.state, "user_preferences_store", SqlAlchemyUserPreferencesStore(db_uri)
+    )
+    monkeypatch.setattr(hooks_routes, "_deliver_with_retry", _DeliveryRecorder())
+    monkeypatch.setattr(
+        RunnerRouter,
+        "runner_has_capability",
+        lambda self, runner_id, capability: capability == decline_guidance.CAP_DECLINE_GUIDANCE,
+    )
+    monkeypatch.setattr(orchestration, "_ensure_runner_relay", lambda *args, **kwargs: None)
+    monkeypatch.setattr(orchestration, "_post_system_message", AsyncMock(return_value=True))
+    sent: list[dict[str, Any]] = []
+
+    async def receive(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sent.append(body)
+        return httpx.Response(
+            202,
+            json={
+                "delivery_outcome": "steered",
+                "decline_guidance_ack": body["stable_id"],
+            },
+        )
+
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(
+        client,
+        "deferred-legacy-decline",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+    )
+    session_id = await _create_session(client, agent["id"])
+    assert store.set_runner_id(session_id, "runner_legacy_guidance")
+    collector = await start_session_stream_collector(session_id)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(receive), base_url="http://runner.test"
+        ) as runner:
+            monkeypatch.setattr(
+                orchestration, "_get_runner_client", AsyncMock(return_value=runner)
+            )
+            url = f"/v1/sessions/{session_id}/hooks/codex-elicitation-request"
+            v1_hook = await client.post(url, json=_codex_command_payload(81, ["pnpm", "lint"]))
+            assert v1_hook.json() == {"decision": "decline"}
+            v1_event = await _next_elicitation(collector)
+            v1_eid = v1_event["elicitation_id"]
+            v1_reply = await _post_approval(
+                client,
+                session_id,
+                v1_eid,
+                "decline",
+                content={
+                    "child_feedback": "Check lint summary instead.",
+                    "decline_guidance_version": 1,
+                    "request_fingerprint": v1_event["params"]["decline_guidance_fingerprint"],
+                },
+            )
+            assert v1_reply.status_code == 202
+            await _wait_until(
+                lambda: (
+                    (row := store.get_detached_card(v1_eid)) is not None
+                    and row.verdict is not None
+                    and row.verdict["decline_guidance"]["state"] == "acknowledged"
+                )
+            )
+            assert len(sent) == 1
+            v1_payload = json.loads(sent[0]["content"][0]["text"].split("\n", 1)[1])
+            assert set(v1_payload) == {
+                "child_session_id",
+                "turn_id",
+                "elicitation_id",
+                "guidance",
+            }
+            assert v1_payload["guidance"] == "Check lint summary instead."
+
+            plain_hook = await client.post(url, json=_codex_command_payload(82, ["pnpm", "fmt"]))
+            assert plain_hook.json() == {"decision": "decline"}
+            plain_event = await _next_elicitation(collector)
+            plain_reply = await _post_approval(
+                client,
+                session_id,
+                plain_event["elicitation_id"],
+                "decline",
+                content={
+                    "request_fingerprint": plain_event["params"]["approval_request_fingerprint"]
+                },
+            )
+            assert plain_reply.status_code == 202
+            plain_eid = plain_event["elicitation_id"]
+            await _wait_until(lambda: store.get_detached_card(plain_eid) is None)
+            assert len(sent) == 1
     finally:
         await collector.stop()
 

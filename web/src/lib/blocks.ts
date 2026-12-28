@@ -1,3 +1,4 @@
+import type { ApprovalCommandReview } from "./approvalCommand";
 import type { SentViewingSource } from "./activeViewingTarget";
 import type { AssistantMessagePhase, TerminalCommandSubmission } from "./conversationItems";
 import type { ComposerDraftPart } from "./composerContent";
@@ -748,6 +749,7 @@ export interface ElicitationBlock {
   type: "elicitation";
   ctx: BlockContext;
   elicitationId: string;
+  interactionId?: string;
   /** False when the agent keeps working while the card waits, e.g. a Codex async question. */
   isBlocking?: false;
   /**
@@ -798,7 +800,7 @@ export interface ElicitationBlock {
      * `"timed_out"` means the deadline stopped the turn, so the card
      * renders nothing and the persisted notice speaks instead.
      */
-    reason?: "unanswered" | "timed_out";
+    reason?: "unanswered" | "timed_out" | "carried";
     content?: Record<string, unknown>;
     _meta?: Record<string, unknown>;
   } | null;
@@ -881,6 +883,8 @@ export interface ElicitationBlock {
   toolName?: string | null;
   /** Working directory the gated action would run in, when known. */
   cwd?: string | null;
+  /** Structured shell command review metadata (complete vs incomplete/missing). */
+  commandReview?: ApprovalCommandReview | null;
   /**
    * Agy-native permission prompts only: the action description and
    * advertised always-allow persist pattern agy's own prompt shows, so
@@ -892,6 +896,8 @@ export interface ElicitationBlock {
   approvalExpiry?: ApprovalExpiryStamp | null;
   createdAtS?: number;
   approvalBlind?: boolean;
+  declineGuidanceFingerprint?: string;
+  declineGuidanceStructured?: boolean;
 }
 
 /** Union of all block types. */

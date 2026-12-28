@@ -59,7 +59,7 @@ import type {
   ToolGroup,
   UserMessageBlock,
 } from "@/lib/blocks";
-import { userInputElicitationKey } from "@/lib/askUserQuestion";
+import { askUserQuestionPayloadOf, userInputElicitationKey } from "@/lib/askUserQuestion";
 import {
   isTerminalCommandInput,
   itemIdsShownBy,
@@ -69,7 +69,13 @@ import {
   slashCommandEchoItemId,
   structuredErrorFields,
 } from "@/lib/blocks";
-import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
+import {
+  askUserQuestionSignature,
+  captureQuestionDraftAck,
+  clearAskUserQuestionDraft,
+} from "@/lib/askUserQuestionDrafts";
+import { browserDraftScope } from "@/lib/browserDrafts";
+import { resolveLineage } from "@/lib/sessionLineage";
 import { BlockStream } from "@/lib/blockStream";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import {
@@ -100,6 +106,7 @@ import {
 import {
   ApiError,
   approve as approveElicitation,
+  getElicitationStatus,
   bindOnlyOnlineRunner,
   createSession,
   dismissPendingInput,
@@ -171,11 +178,15 @@ import {
 } from "@/lib/sessionListCache";
 import { recordOptimisticTitle } from "@/lib/optimisticTitles";
 import {
+  acknowledgeSessionDraftSubmission,
+  forgetSessionDraftSubmission,
   getSessionDraft,
   sessionDraftRevision,
   sessionDraftWasWritten,
   setSessionDraft,
+  trackSessionDraftSubmission,
   type SessionDraft,
+  type SessionDraftSubmission,
 } from "@/lib/sessionDrafts";
 import {
   forgetRestoredSend,
@@ -335,6 +346,8 @@ export interface SendOptions {
   /** Exact visual composer order. Omitted by legacy text/files callers. */
   composerParts?: ComposerDraftPart[];
   stableId?: string;
+  /** Browser-local revision to clear when this input is acknowledged. */
+  draftSubmission?: SessionDraftSubmission;
   /** A deliberate resend of a native input whose delivery remains unknown. */
   nativeResend?: true;
   reusePendingTempId?: string;
@@ -1611,6 +1624,7 @@ export interface ChatActions {
           viewingTagsSessions?: boolean;
           viewingDismissed?: boolean;
           drainInStore?: boolean;
+          draftSubmission?: SessionDraftSubmission;
         },
     opts?: {
       waitingForHost?: boolean;
@@ -1618,6 +1632,7 @@ export interface ChatActions {
       viewingTagsSessions?: boolean;
       viewingDismissed?: boolean;
       drainInStore?: boolean;
+      draftSubmission?: SessionDraftSubmission;
     },
   ) => void;
   /** Let a conversation's messages held for an offline host flush again. */
@@ -1703,6 +1718,12 @@ export interface ChatActions {
     // the active conversation; a side-chat approval card passes its child id so
     // the verdict resolves the CHILD's elicitation, not the main conversation's.
     conversationId?: string,
+    question?: {
+      revision: number;
+      acknowledgeDraft?: ReturnType<typeof captureQuestionDraftAck>;
+      retarget?: (sessionId: string) => Promise<Record<string, unknown> | undefined>;
+    },
+    carriedAck?: ReturnType<typeof captureQuestionDraftAck>,
   ) => Promise<boolean>;
   /**
    * Set the effort of *sessionId*, or of the active session when omitted.
@@ -3089,6 +3110,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         replyDraft: delivery.replyDraft,
         ...(delivery.viewingBaseDraft ? { viewingBaseDraft: delivery.viewingBaseDraft } : {}),
         ...viewingMeta,
+        draftSubmission: opts?.draftSubmission,
         pinnedConversationId: conversationId,
       });
       return;
@@ -3106,6 +3128,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       return;
     }
     const stableId = nativeResend ? restored.stableId : randomUUID().replace(/-/g, "");
+    trackSessionDraftSubmission(stableId, opts?.draftSubmission);
     const offScreen = targetId !== undefined && targetId !== get().conversationId;
     if (!restored?.nativeDelivery) {
       forgetRestoredSend(conversationId);
@@ -3152,6 +3175,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
 
   dequeueMessage: (queueId) => {
     const queued = get().queuedMessages.find((message) => message.queueId === queueId);
+    if (queued?.stableId) forgetSessionDraftSubmission(queued.stableId);
     if (queued?.nativeResend && queued.stableId) {
       forgetUnsentSend(queued.conversationId, queued.stableId);
       if (peekRestoredSend(queued.conversationId)?.stableId === queued.stableId)
@@ -3528,6 +3552,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           },
         });
         if (postDeliveredInput(result)) {
+          void acknowledgeSessionDraftSubmission(stableId);
           void addressInsertedComments(
             conversationId,
             delivery.text,
@@ -3964,6 +3989,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         return false;
       }
       if (resendWait?.refused) stableId = randomUUID().replace(/-/g, "");
+      trackSessionDraftSubmission(stableId, opts?.draftSubmission);
       // A manually restored unanswered send may reuse its id while the earlier
       // POST is still open. Begin tracking only after that earlier send releases it.
       inFlightSends.set(stableId, false);
@@ -4229,6 +4255,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // bubble. Settle local state from the POST response instead of
       // depending on the live stream being connected.
       const accepted = postDeliveredInput(postResult);
+      if (accepted || inFlightSends.get(stableId) === true)
+        void acknowledgeSessionDraftSubmission(stableId);
       if ((accepted || inFlightSends.get(stableId) === true) && !opts?.external) {
         void addressInsertedComments(sessionId, text, uploadFiles, queryClient);
       }
@@ -5072,7 +5100,15 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     }
   },
 
-  submitApproval: async (elicitationId, action, content, meta, conversationId) => {
+  submitApproval: async (
+    elicitationId,
+    action,
+    content,
+    meta,
+    conversationId,
+    question,
+    carriedAck,
+  ) => {
     // Operate on the passed conversation (a side-chat child) or the active one.
     // A side-chat pane renders the same approval card but its elicitation lives
     // in the CHILD's entry, so reading/writing the active conversation's blocks
@@ -5085,15 +5121,64 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     const originalBlock = scopedState.blocks.find(
       (b): b is ElicitationBlock => b.type === "elicitation" && b.elicitationId === elicitationId,
     );
+    const targetSessionId = originalBlock?.targetSessionId ?? sessionId;
+    if (originalBlock?.targetSessionId && originalBlock.status !== "pending") return false;
+    const flightKey = verdictKey(sessionId, elicitationId, originalBlock);
+    const scope = browserDraftScope();
+    const interactionId = originalBlock?.interactionId ?? elicitationId;
+    const acknowledgeDraft =
+      carriedAck ??
+      question?.acknowledgeDraft ??
+      captureQuestionDraftAck(interactionId, question?.revision, scope);
+    const asyncQuestion = originalBlock?.asyncKind === "question";
+    const carried = async () => {
+      const successor = await waitForCarriedQuestion(sessionId, originalBlock!, scope);
+      if (!successor || JSON.stringify(scope) !== JSON.stringify(browserDraftScope())) return false;
+      try {
+        const nextMeta = question?.retarget ? await question.retarget(successor.sessionId) : meta;
+        if (JSON.stringify(scope) !== JSON.stringify(browserDraftScope())) return false;
+        return get().submitApproval(
+          successor.block.elicitationId,
+          action,
+          content,
+          nextMeta,
+          successor.sessionId,
+          question,
+          acknowledgeDraft,
+        );
+      } catch {
+        return false;
+      }
+    };
+    if (asyncQuestion && originalBlock.status === "responded") {
+      if (originalBlock.response?.reason === "carried") return carried();
+      if (originalBlock.response?.action !== "auto_resolved") return false;
+      const latest = await getElicitationStatus(sessionId, elicitationId).catch(() => undefined);
+      return latest?.reason === "carried" && carried();
+    }
+    if (
+      (asyncQuestion || originalBlock?.targetSessionId) &&
+      elicitationVerdictsInFlight.has(flightKey)
+    ) {
+      return false;
+    }
     const displayedFingerprint = originalBlock?.codexCommand?.requestFingerprint ?? undefined;
     const submittedFingerprint = content?.request_fingerprint;
-    if (displayedFingerprint !== undefined && submittedFingerprint !== displayedFingerprint)
+    const guidedDecline =
+      action === "decline" &&
+      (content?.decline_guidance_version === 1 || content?.decline_guidance_version === 2);
+    if (
+      !guidedDecline &&
+      displayedFingerprint !== undefined &&
+      submittedFingerprint !== displayedFingerprint
+    )
       return false;
     const fingerprint =
       typeof submittedFingerprint === "string" ? submittedFingerprint : displayedFingerprint;
     const matchesRequest = (b: AnyBlock): b is ElicitationBlock =>
       b.type === "elicitation" &&
       b.elicitationId === elicitationId &&
+      verdictKey(sessionId, elicitationId, b) === flightKey &&
       (b.codexCommand?.requestFingerprint ?? undefined) === fingerprint;
     if (
       originalBlock?.nativeDelivery &&
@@ -5102,10 +5187,69 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       return false;
     if (
       originalBlock?.journalEntryId &&
-      (originalBlock.status !== "pending" || elicitationVerdictsInFlight.has(elicitationId))
+      (originalBlock.status !== "pending" || elicitationVerdictsInFlight.has(flightKey))
     )
       return false;
-    const targetSessionId = elicitationTargetSession(elicitationId, conversationId) ?? sessionId;
+    if (originalBlock?.declineGuidanceFingerprint && elicitationVerdictsInFlight.has(flightKey))
+      return false;
+    const reconcileGuidance = () => {
+      void reconcilePendingElicitations(sessionId);
+      if (originalBlock?.targetSessionId) {
+        void getElicitationStatus(targetSessionId, elicitationId)
+          .then((status) => {
+            if (
+              status.status === "resolved" &&
+              setterForState(sessionId)?.blocks.includes(originalBlock)
+            )
+              updateChildElicitationMirrors(
+                targetSessionId,
+                elicitationId,
+                childResolution(status),
+              );
+          })
+          .catch(() => undefined);
+      }
+    };
+    if (guidedDecline) {
+      if (
+        originalBlock?.status !== "pending" ||
+        originalBlock.asyncKind !== "approval" ||
+        originalBlock.nativeDelivery ||
+        originalBlock.approvalBlind ||
+        originalBlock.triage?.state === "offered" ||
+        !originalBlock.declineGuidanceFingerprint ||
+        submittedFingerprint !== originalBlock.declineGuidanceFingerprint
+      )
+        return false;
+
+      // The HTTP response cannot distinguish the canonical verdict from a replay.
+      // Keep the card pending and leave the guidance in the editor and request body.
+      const verdict = { action } as const;
+      elicitationVerdictsInFlight.set(flightKey, verdict);
+      bumpElicitationVerdictRevision(sessionId, elicitationId);
+      try {
+        await approveElicitation(targetSessionId, elicitationId, {
+          action,
+          content,
+          ...(meta === undefined ? {} : { _meta: meta }),
+        });
+      } catch (error) {
+        if (
+          error instanceof ApiError &&
+          (error.code === "approval_not_submitted" || [400, 401, 403, 422].includes(error.status))
+        )
+          return false;
+        reconcileGuidance();
+        throw error;
+      } finally {
+        if (elicitationVerdictsInFlight.get(flightKey) === verdict) {
+          elicitationVerdictsInFlight.delete(flightKey);
+          elicitationRechecksAfterVerdict.delete(flightKey);
+        }
+      }
+      reconcileGuidance();
+      return true;
+    }
     // Optimistically flip the matching elicitation block to
     // "responded" so the buttons disappear immediately. No server
     // event confirms the approval — the agent just resumes (or
@@ -5120,10 +5264,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       ...(content === undefined ? {} : { content }),
       ...(meta === undefined ? {} : { _meta: meta }),
     };
-    const asyncQuestion = setterForState(sessionId)?.blocks.some(
-      (b) =>
-        b.type === "elicitation" && b.elicitationId === elicitationId && b.asyncKind === "question",
-    );
     const markResponded = () =>
       write((s) => ({
         blocks: s.blocks.map((b) =>
@@ -5142,7 +5282,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             : b,
         ),
       }));
-    } else if (!asyncQuestion && !originalBlock?.journalEntryId) markResponded();
+    } else if (!asyncQuestion && !originalBlock?.journalEntryId && !originalBlock?.targetSessionId)
+      markResponded();
     // Sidebar counts drop now, before the server confirms the verdict.
     const holdToken = beginLocalElicitationResolution(
       elicitationId,
@@ -5161,37 +5302,73 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       phase: "complete",
       status: action === "accept" ? "success" : action === "decline" ? "failure" : "cancelled",
     });
-    elicitationVerdictsInFlight.set(elicitationId, responseValue);
+    elicitationVerdictsInFlight.set(flightKey, responseValue);
     bumpElicitationVerdictRevision(sessionId, elicitationId);
     try {
-      await approveElicitation(targetSessionId, elicitationId, {
+      const ack = await approveElicitation(targetSessionId, elicitationId, {
         action,
         ...(content === undefined ? {} : { content }),
         ...(meta === undefined ? {} : { _meta: meta }),
+        ...(question ? { revision: question.revision } : {}),
       });
       const replacement = setterForState(sessionId)?.blocks.some(
         (b) => b.type === "elicitation" && b.elicitationId === elicitationId && !matchesRequest(b),
       );
-      if (replacement || elicitationVerdictsInFlight.get(elicitationId) !== responseValue) {
+      if (replacement || elicitationVerdictsInFlight.get(flightKey) !== responseValue) {
         cancelLocalElicitationResolution(elicitationId, holdToken);
         return true;
       }
       // A duplicate submission may have lost to a different verdict. Only the
       // canonical resolution and its persisted receipt can settle a workflow wait.
       if (asyncQuestion && !originalBlock?.journalEntryId) markResponded();
+      if (
+        originalBlock?.targetSessionId &&
+        !originalBlock.nativeDelivery &&
+        !originalBlock.journalEntryId
+      ) {
+        const canonical = await getElicitationStatus(targetSessionId, elicitationId).catch(
+          () => undefined,
+        );
+        if (canonical?.status === "resolved")
+          updateChildElicitationMirrors(targetSessionId, elicitationId, childResolution(canonical));
+      }
       acknowledgeLocalElicitationResolution(elicitationId, holdToken);
-      clearAskUserQuestionDraft(elicitationId);
-      if (elicitationRechecksAfterVerdict.delete(elicitationId)) {
+      await acknowledgeDraft(ack);
+      if (elicitationRechecksAfterVerdict.delete(flightKey)) {
         void recheckAnsweredElicitation(sessionId, elicitationId);
       }
       return true;
     } catch (error) {
       cancelLocalElicitationResolution(elicitationId, holdToken);
-      if (elicitationVerdictsInFlight.get(elicitationId) !== responseValue) return false;
+      if (elicitationVerdictsInFlight.get(flightKey) !== responseValue) return false;
+      if (asyncQuestion && error instanceof ApiError && error.status === 409) {
+        const live = setterForState(sessionId)?.blocks.find(matchesRequest);
+        const settled =
+          live?.response?.reason === "carried"
+            ? live.response
+            : await getElicitationStatus(targetSessionId, elicitationId).catch(() => undefined);
+        if (settled?.reason === "carried") {
+          write((s) => ({
+            blocks: s.blocks.map((b) =>
+              matchesRequest(b)
+                ? {
+                    ...b,
+                    status: "responded",
+                    response: { action: "auto_resolved", reason: "carried" },
+                  }
+                : b,
+            ),
+          }));
+          return carried();
+        }
+      }
       // The prompt timed out before this verdict arrived and the server
       // refused it. Keep the block responded as timed out so the card
       // hides instead of re-offering a retry that can never succeed.
       if (error instanceof ApiError && error.code === "elicitation_timed_out") {
+        if (JSON.stringify(scope) === JSON.stringify(browserDraftScope())) {
+          await clearAskUserQuestionDraft(interactionId, undefined, undefined, scope);
+        }
         write((s) => ({
           blocks: s.blocks.map((b) =>
             matchesRequest(b)
@@ -5227,9 +5404,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       }));
       return false;
     } finally {
-      if (elicitationVerdictsInFlight.get(elicitationId) === responseValue) {
-        elicitationVerdictsInFlight.delete(elicitationId);
-        elicitationRechecksAfterVerdict.delete(elicitationId);
+      if (elicitationVerdictsInFlight.get(flightKey) === responseValue) {
+        elicitationVerdictsInFlight.delete(flightKey);
+        elicitationRechecksAfterVerdict.delete(flightKey);
       }
     }
   },
@@ -7096,6 +7273,7 @@ async function reconcilePendingElicitations(id: string): Promise<void> {
       .filter((x): x is string => x !== null),
   );
   const pendingCards = pendingElicitationBlocksFromSnapshot(session);
+  reconcileMissingChildElicitations(cardsBeforeFetch.values(), stillPending);
   setterFor(id)((s) => {
     let changed = false;
     const blocks = s.blocks.map((b) => {
@@ -7105,7 +7283,10 @@ async function reconcilePendingElicitations(id: string): Promise<void> {
             card.type === "elicitation" && card.elicitationId === b.elicitationId,
         );
         if (incoming && !b.nativeDelivery && cardsBeforeFetch.get(b.elicitationId) === b) {
-          if (isChangedCodexRequest(b, incoming)) {
+          if (
+            b.targetSessionId !== incoming.targetSessionId ||
+            isChangedCodexRequest(b, incoming)
+          ) {
             changed = true;
             return { ...incoming, ctx: b.ctx, status: "pending" as const, response: null };
           }
@@ -7118,6 +7299,7 @@ async function reconcilePendingElicitations(id: string): Promise<void> {
       if (
         b.type === "elicitation" &&
         b.status === "pending" &&
+        (!b.targetSessionId || cardsBeforeFetch.get(b.elicitationId) === b) &&
         !stillPending.has(b.elicitationId)
       ) {
         changed = true;
@@ -8526,11 +8708,7 @@ function reconcileElicitationBlocks(
   preGapCards: Map<string, ElicitationBlock>,
   conversationId: string,
 ): AnyBlock[] | null {
-  const pendingNow = new Set(
-    snapshotPending
-      .filter((b): b is ElicitationBlock => b.type === "elicitation")
-      .map((b) => b.elicitationId),
-  );
+  const pendingNow = pendingElicitationIds(snapshotPending);
   let changed = false;
   const renderedIds = new Set<string>();
   const patched = blocks.map((b) => {
@@ -8544,7 +8722,8 @@ function reconcileElicitationBlocks(
       currentDelivery !== undefined &&
       !b.nativeDelivery &&
       preGapCards.get(b.elicitationId) === b &&
-      isChangedCodexRequest(b, currentDelivery)
+      (b.targetSessionId !== currentDelivery.targetSessionId ||
+        isChangedCodexRequest(b, currentDelivery))
     ) {
       // A reused id now carries a different Codex command request.
       changed = true;
@@ -8570,6 +8749,7 @@ function reconcileElicitationBlocks(
     }
     if (
       b.status === "pending" &&
+      (!b.targetSessionId || preGapCards.get(b.elicitationId) === b) &&
       preGapPendingIds.has(b.elicitationId) &&
       !pendingNow.has(b.elicitationId)
     ) {
@@ -8583,7 +8763,7 @@ function reconcileElicitationBlocks(
     }
     if (
       currentDelivery !== undefined &&
-      isRevivableElicitation(b) &&
+      isRevivableElicitation(b, conversationId) &&
       preGapRevivable.get(b.elicitationId) ===
         elicitationVerdictRevision(conversationId, b.elicitationId)
     ) {
@@ -8633,31 +8813,163 @@ function reconcileElicitationBlocks(
  * @param historyBlocks - Blocks translated from persisted items.
  * @returns `liveBlocks` without the copies history now carries.
  */
-/**
- * The session an elicitation's verdict and interrupt both belong to.
- *
- * A sub-agent's question is mirrored into its parent's chat, so the block
- * the user clicks lives in the parent's entry while the question — and the
- * turn waiting on it — belong to the child, named by `targetSessionId`.
- * Answering the parent would leave the child blocked, and interrupting the
- * parent would cut an unrelated turn, so both paths resolve through here.
- *
- * @param elicitationId - The card's elicitation id.
- * @param conversationId - Conversation whose blocks hold the card, or
- *   `undefined` for the active one.
- * @returns The target session, or `null` when no such card is rendered.
- */
-function elicitationTargetSession(
+function waitForCarriedQuestion(
+  sourceSessionId: string,
+  source: ElicitationBlock,
+  scope: ReturnType<typeof browserDraftScope>,
+): Promise<{ sessionId: string; block: ElicitationBlock } | undefined> {
+  const interactionId = source.interactionId ?? source.elicitationId;
+  const questions = askUserQuestionPayloadOf(source);
+  if (!questions) return Promise.resolve(undefined);
+  const signature = askUserQuestionSignature(questions.questions);
+  return new Promise((resolve) => {
+    const controller = new AbortController();
+    let authorizedTip: string | undefined;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const finish = (value?: { sessionId: string; block: ElicitationBlock }) => {
+      controller.abort();
+      clearTimeout(timeout);
+      clearTimeout(retry);
+      unsubscribe();
+      unsubscribeIdentity();
+      resolve(value);
+    };
+    const findSuccessor = (id: string) => {
+      if (JSON.stringify(scope) !== JSON.stringify(browserDraftScope())) {
+        finish();
+        return;
+      }
+      if (controller.signal.aborted || id !== authorizedTip) return;
+      const block = setterForState(id)?.blocks.find(
+        (item): item is ElicitationBlock =>
+          item.type === "elicitation" &&
+          item.asyncKind === "question" &&
+          item.interactionId === interactionId &&
+          item.elicitationId !== source.elicitationId &&
+          (item.targetSessionId == null || item.targetSessionId === id) &&
+          (item.status === "pending" || item.response?.reason !== "carried"),
+      );
+      if (!block) return;
+      const payload = askUserQuestionPayloadOf(block);
+      if (
+        block.status === "pending" &&
+        payload &&
+        askUserQuestionSignature(payload.questions) === signature
+      ) {
+        finish({ sessionId: id, block });
+      } else {
+        finish();
+      }
+    };
+    const refreshLineage = async () => {
+      // Wait through the close-before-open interval. The lineage endpoint only
+      // reveals edges the signed-in viewer can traverse once committed.
+      authorizedTip = undefined;
+      try {
+        const lineage = await resolveLineage(sourceSessionId, controller.signal);
+        if (controller.signal.aborted) return;
+        const tip = lineage.segments[0];
+        if (lineage.boundary === null && tip && tip.id !== sourceSessionId) {
+          authorizedTip = tip.id;
+          findSuccessor(tip.id);
+        }
+      } catch {
+        // The deadline also covers a request that never settles.
+      }
+      if (!controller.signal.aborted) retry = setTimeout(() => void refreshLineage(), 500);
+    };
+    const unsubscribe = conversationRegistry.subscribe(findSuccessor);
+    const unsubscribeIdentity = subscribeIdentity(() => {
+      if (JSON.stringify(scope) !== JSON.stringify(browserDraftScope())) finish();
+    });
+    const timeout = setTimeout(() => finish(), 10_000);
+    void refreshLineage();
+  });
+}
+
+function childResolution(
+  status: Awaited<ReturnType<typeof getElicitationStatus>>,
+): NonNullable<ElicitationBlock["response"]> {
+  const actor = status.answered_by;
+  return {
+    action: status.approval_action ?? "auto_resolved",
+    ...(status.reason ? { reason: status.reason } : {}),
+    ...(actor
+      ? {
+          answeredBy: {
+            sessionId: actor.session_id,
+            title: actor.title,
+            reason: actor.reason ?? "",
+          },
+        }
+      : {}),
+  };
+}
+
+function updateChildElicitationMirrors(
+  targetSessionId: string,
   elicitationId: string,
-  conversationId: string | undefined,
-): string | null {
-  const state = conversationId
-    ? (setterForState(conversationId) ?? useChatStore.getState())
-    : useChatStore.getState();
-  const block = state.blocks.find(
-    (b): b is ElicitationBlock => b.type === "elicitation" && b.elicitationId === elicitationId,
+  response: NonNullable<ElicitationBlock["response"]>,
+): void {
+  for (const entry of conversationRegistry.all()) {
+    entry.setState((state) => {
+      let changed = false;
+      const blocks = state.blocks.map((block) => {
+        if (
+          block.type !== "elicitation" ||
+          block.elicitationId !== elicitationId ||
+          (block.targetSessionId ?? entry.id) !== targetSessionId ||
+          block.nativeDeliveryResolved
+        )
+          return block;
+        if (
+          block.status === "responded" &&
+          block.response?.action !== "auto_resolved" &&
+          response.action === "auto_resolved"
+        )
+          return block;
+        changed = true;
+        return {
+          ...block,
+          status: "responded" as const,
+          response,
+          ...(block.nativeDelivery
+            ? { nativeDeliveryResolved: response.reason !== "unanswered" }
+            : {}),
+        };
+      });
+      return changed ? { blocks } : {};
+    });
+  }
+}
+
+const childElicitationReads = new Set<string>();
+
+function reconcileMissingChildElicitations(
+  before: Iterable<ElicitationBlock>,
+  stillPending: Set<string>,
+): void {
+  for (const card of before) {
+    const childId = card.targetSessionId;
+    if (!childId || card.status !== "pending" || stillPending.has(card.elicitationId)) continue;
+    const key = JSON.stringify([childId, card.elicitationId]);
+    if (childElicitationReads.has(key)) continue;
+    childElicitationReads.add(key);
+    void getElicitationStatus(childId, card.elicitationId)
+      .then((status) => {
+        if (status.status === "resolved") {
+          updateChildElicitationMirrors(childId, card.elicitationId, childResolution(status));
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => childElicitationReads.delete(key));
+  }
+}
+
+function pendingElicitationIds(blocks: AnyBlock[]): Set<string> {
+  return new Set(
+    blocks.flatMap((block) => (block.type === "elicitation" ? [block.elicitationId] : [])),
   );
-  return block?.targetSessionId ?? null;
 }
 
 function withoutRebuiltUserInputCards(
@@ -8832,7 +9144,7 @@ function captureElicitationIdsByStatus(
     if (b.type !== "elicitation") continue;
     cards.set(b.elicitationId, b);
     if (b.status === "pending") pending.add(b.elicitationId);
-    else if (isRevivableElicitation(b)) {
+    else if (isRevivableElicitation(b, conversationId)) {
       revivable.set(b.elicitationId, elicitationVerdictRevision(conversationId, b.elicitationId));
     }
   }
@@ -8941,6 +9253,10 @@ async function rehydrateWindowOnReconnect(
   snapshotNativeMessageIds.forEach((messageId) => ignoredNativeMessageIds.add(messageId));
   const freshBlocks = itemsToBlocks(fresh.items);
   const snapshotPending = pendingElicitationBlocksFromSnapshot(session);
+  reconcileMissingChildElicitations(
+    preGapElicitations.cards.values(),
+    pendingElicitationIds(snapshotPending),
+  );
   const freshItemIds = committedSendIdsOf(fresh.items);
   const deliveryProof = confirmedWebSendIds(settlementItems);
   for (const stableId of deliveryProof) {
@@ -9216,6 +9532,10 @@ async function reconcileOnReconnect(
   const overlap = items.findLastIndex((item) => preGapIds.has(item.id));
   const settlementBlocks = itemsToBlocks(items.slice(overlap + 1));
   const snapshotPending = pendingElicitationBlocksFromSnapshot(session);
+  reconcileMissingChildElicitations(
+    preGapElicitations.cards.values(),
+    pendingElicitationIds(snapshotPending),
+  );
   const snapshotItemIds = committedSendIdsOf(items);
   const deliveryProof = confirmedWebSendIds(items);
   for (const stableId of deliveryProof) recordInFlightNativeDelivery(id, stableId);
@@ -10319,7 +10639,11 @@ export function isStaleCompletedResponse(s: { activeResponse: ActiveResponse | n
   );
 }
 
-/** Latest verdict POST for an elicitation ID, until that request returns. */
+/** Mirrors share the child's submission, never another child's or a later delivery attempt. */
+function verdictKey(sessionId: string, id: string, block?: ElicitationBlock): string {
+  return JSON.stringify([block?.targetSessionId ?? sessionId, id, block?.nativeDelivery?.attempt]);
+}
+
 const elicitationVerdictsInFlight = new Map<string, ElicitationBlock["response"]>();
 
 /**
@@ -10334,11 +10658,11 @@ const elicitationVerdictsInFlight = new Map<string, ElicitationBlock["response"]
  * POST is in flight, the evidence may predate the verdict. Native-delivery
  * cards follow their own delivery state.
  */
-function isRevivableElicitation(block: ElicitationBlock): boolean {
+function isRevivableElicitation(block: ElicitationBlock, conversationId: string): boolean {
   if (block.status !== "responded" || block.nativeDelivery) return false;
   return (
     block.response?.action === "auto_resolved" ||
-    !elicitationVerdictsInFlight.has(block.elicitationId)
+    !elicitationVerdictsInFlight.has(verdictKey(conversationId, block.elicitationId, block))
   );
 }
 
@@ -10388,8 +10712,9 @@ function queueAnsweredElicitationRechecks(
   for (const b of blocks) {
     if (b.type !== "elicitation" || b.status !== "responded" || b.nativeDelivery) continue;
     if (b.response?.action === "auto_resolved" || !listed.has(b.elicitationId)) continue;
-    if (elicitationVerdictsInFlight.has(b.elicitationId)) {
-      elicitationRechecksAfterVerdict.add(b.elicitationId);
+    const key = verdictKey(conversationId, b.elicitationId, b);
+    if (elicitationVerdictsInFlight.has(key)) {
+      elicitationRechecksAfterVerdict.add(key);
     } else {
       void recheckAnsweredElicitation(conversationId, b.elicitationId);
     }
@@ -10414,7 +10739,13 @@ async function recheckAnsweredElicitation(
   const current = pendingElicitationBlocksFromSnapshot(session).find(
     (b): b is ElicitationBlock => b.type === "elicitation" && b.elicitationId === elicitationId,
   );
-  if (current) revivePendingElicitationBlock(setterFor(conversationId), elicitationId, current);
+  if (current)
+    revivePendingElicitationBlock(
+      setterFor(conversationId),
+      conversationId,
+      elicitationId,
+      current,
+    );
 }
 
 /**
@@ -10451,6 +10782,8 @@ function hasApprovalMetadataRefresh(
     JSON.stringify(existing.approvalExpiry ?? null) !==
       JSON.stringify(incoming.approvalExpiry ?? null) ||
     existing.approvalBlind !== incoming.approvalBlind ||
+    existing.declineGuidanceFingerprint !== incoming.declineGuidanceFingerprint ||
+    existing.declineGuidanceStructured !== incoming.declineGuidanceStructured ||
     existing.reviewerReason !== incoming.reviewerReason
   );
 }
@@ -10517,12 +10850,19 @@ function mergePendingElicitationUpdate(
     approvalAdvice: incoming.approvalAdvice ?? target.approvalAdvice,
     approvalExpiry: incoming.approvalExpiry ?? target.approvalExpiry,
     approvalBlind: incoming.approvalBlind ?? target.approvalBlind,
+    declineGuidanceFingerprint: incomingBlind
+      ? undefined
+      : (incoming.declineGuidanceFingerprint ?? target.declineGuidanceFingerprint),
+    declineGuidanceStructured: incomingBlind
+      ? undefined
+      : (incoming.declineGuidanceStructured ?? target.declineGuidanceStructured),
     triage: incomingBlind ? undefined : (incoming.triage ?? target.triage),
   };
 }
 
 function revivePendingElicitationBlock(
   set: Setter,
+  conversationId: string,
   elicitationId: string,
   incoming: ElicitationBlock,
 ): void {
@@ -10551,7 +10891,9 @@ function revivePendingElicitationBlock(
         incoming.approvalAdvice ||
         incoming.approvalClass ||
         incoming.approvalExpiry ||
-        incoming.approvalBlind !== undefined)
+        incoming.approvalBlind !== undefined ||
+        incoming.declineGuidanceFingerprint !== target.declineGuidanceFingerprint ||
+        incoming.declineGuidanceStructured !== target.declineGuidanceStructured)
     ) {
       const updated = mergePendingElicitationUpdate(target, incoming);
       return { blocks: [...s.blocks.slice(0, idx), updated, ...s.blocks.slice(idx + 1)] };
@@ -10561,7 +10903,7 @@ function revivePendingElicitationBlock(
       const updated = { ...incoming, ctx: target.ctx };
       return { blocks: [...s.blocks.slice(0, idx), updated, ...s.blocks.slice(idx + 1)] };
     }
-    if (!isRevivableElicitation(target)) return {};
+    if (!isRevivableElicitation(target, conversationId)) return {};
     // Rebuilt from the incoming request: a recurring id can carry a different
     // request, and the reopened card must show what an answer would approve.
     const updated: ElicitationBlock = {
@@ -10861,6 +11203,8 @@ export async function pumpStreamEvents(
                 block.approvalClass ||
                 block.approvalExpiry ||
                 block.approvalBlind !== undefined ||
+                block.declineGuidanceFingerprint !== target.declineGuidanceFingerprint ||
+                block.declineGuidanceStructured !== target.declineGuidanceStructured ||
                 block.codexCommand?.requestFingerprint ||
                 target.codexCommand?.requestFingerprint)
             ) {
@@ -10871,8 +11215,9 @@ export async function pumpStreamEvents(
         }
         if (get().blocks.some((b) => b.type === "elicitation" && b.elicitationId === eid)) {
           // Ignored while its verdict POST is in flight; re-check once it returns.
-          if (elicitationVerdictsInFlight.has(eid)) elicitationRechecksAfterVerdict.add(eid);
-          revivePendingElicitationBlock(set, eid, block);
+          const key = verdictKey(id, eid, block);
+          if (elicitationVerdictsInFlight.has(key)) elicitationRechecksAfterVerdict.add(key);
+          revivePendingElicitationBlock(set, id, eid, block);
           continue;
         }
       }
@@ -14085,8 +14430,11 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           : undefined;
       if (confirmedUserMessage) {
         recordInFlightNativeDelivery(sourceConversationId, event.itemId);
+        void acknowledgeSessionDraftSubmission(event.itemId);
         if (alias) recordInFlightNativeDelivery(sourceConversationId, alias);
+        if (alias) void acknowledgeSessionDraftSubmission(alias);
         if (clearedSendId) recordInFlightNativeDelivery(sourceConversationId, clearedSendId);
+        if (clearedSendId) void acknowledgeSessionDraftSubmission(clearedSendId);
         // A receipt can beat the identity probe that would recreate its pending card.
         if (sourceConversationId) {
           forgetUnsentSend(sourceConversationId, event.itemId);
@@ -14650,8 +14998,14 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // elsewhere".
       return;
     case "elicitation_resolved":
-      // Without a verdict the card can reopen if the prompt re-parks, so keep its draft.
-      if (event.action) clearAskUserQuestionDraft(event.elicitationId);
+      if (event.targetSessionId) {
+        updateChildElicitationMirrors(event.targetSessionId, event.elicitationId, {
+          action: event.action ?? "auto_resolved",
+          ...(event.reason ? { reason: event.reason } : {}),
+          ...(event.answeredBy ? { answeredBy: event.answeredBy } : {}),
+        });
+        return;
+      }
       // Match by id, not first-pending — the `pending` guard keeps
       // a user-delivered verdict from being overwritten by a later
       // duplicate-resolve.
@@ -14665,6 +15019,18 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         );
         if (matchIdx === -1) return {};
         const target = s.blocks[matchIdx] as ElicitationBlock;
+        if (
+          event.reason === "timed_out" ||
+          event.reason === "unanswered" ||
+          event.action === "cancel" ||
+          (event.action &&
+            target.asyncKind !== "question" &&
+            !elicitationVerdictsInFlight.has(
+              verdictKey(sourceConversationId ?? "", event.elicitationId, target),
+            ))
+        ) {
+          void clearAskUserQuestionDraft(target.interactionId ?? event.elicitationId);
+        }
         const updated: ElicitationBlock = {
           ...target,
           status: "responded",

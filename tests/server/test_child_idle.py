@@ -2109,6 +2109,9 @@ async def test_broken_ancestor_lineage_does_not_abort_healthy_or_followup_parent
 async def test_parent_async_cards_do_not_hold_checkins_but_blocking_approvals_do(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # This test writes a cross-replica count explicitly. A previous app's
+    # background writer must not overwrite it with the local snapshot size.
+    monkeypatch.setattr(pending_elicitations, "_count_persist_hook", None)
     pending_elicitations.reset_for_tests()
     store = SqlAlchemyConversationStore(db_uri)
     parent = store.create_conversation(title="parent", runner_id="runner-a")
@@ -3719,3 +3722,223 @@ async def test_unreadable_child_card_index_blocks_wait_delivery(
     monkeypatch.setattr(child_idle_module, "snapshot_for", broken_snapshot)
     await harness.sweeper._tick()
     assert harness.calls == []
+
+
+async def test_plan_drift_childless_archived_stale_suppression_and_dedupe(
+    harness: _Harness,
+) -> None:
+    from omnigent.server.child_idle import CHECKIN_DRIFT_KEY
+    from omnigent.server.user_preferences_store import parse_child_idle_settings
+    from omnigent.stores.conversation_store import DetachedCard
+    from omnigent.stores.session_journal_store import SessionJournalStore
+
+    with pytest.raises(UserPreferencesValidationError, match="driftStaleHours"):
+        parse_child_idle_settings({"driftStaleHours": 0})
+    with pytest.raises(UserPreferencesValidationError, match="driftStaleHours"):
+        parse_child_idle_settings({"driftStaleHours": 73})
+    assert parse_child_idle_settings({"driftStaleHours": 6}).drift_stale_hours == 6
+    assert parse_child_idle_settings({}).drift_stale_hours == 4
+
+    harness.settings(
+        enabled=True, minGapSeconds=0, driftStaleHours=4, freezeDefault={"enabled": False}
+    )
+    # Build card expiry and sweep time from one controlled clock aligned with DB created_at.
+    base_now = int(time.time())
+    harness.now = base_now
+    parent = harness.store.create_conversation(title="drift-mother")
+    harness.owned.add(parent.id)
+    archived_child = harness.store.create_conversation(
+        title="done-child", parent_conversation_id=parent.id, kind="sub_agent"
+    )
+    harness.store.update_conversation(archived_child.id, archived=True)
+    waiting_child = harness.store.create_conversation(
+        title="waiting-child", parent_conversation_id=parent.id, kind="sub_agent"
+    )
+    harness.store.set_session_live_status(waiting_child.id, "idle")
+    harness.store.set_labels(
+        waiting_child.id,
+        {
+            CHILD_IDLE_LABEL: json.dumps(
+                {"t": None, "i": base_now - 5000, "q": 0, "n": 0, "s": "idle", "a": "", "c": 0}
+            ),
+        },
+    )
+    _set_wait(harness, waiting_child, _wait_spec(waiting_child, wait_id="w-drift", kind="manual"))
+
+    journal = SessionJournalStore(harness.store.storage_location)
+    journal.append(
+        parent.id,
+        "plan",
+        {
+            "name": "Drift check",
+            "steps": [
+                {"id": "arch-step", "name": "Archived child step", "depends_on": []},
+                {"id": "wait-step", "name": "Declared wait child", "depends_on": []},
+                {"id": "card-step", "name": "Active card step", "depends_on": []},
+                {"id": "stale-step", "name": "Unlinked stale step", "depends_on": []},
+            ],
+        },
+        idempotency_key="drift-plan",
+    )
+    journal.append(
+        parent.id,
+        "dispatch",
+        {"session_id": archived_child.id},
+        idempotency_key="disp-arch",
+        step="arch-step",
+    )
+    journal.append(
+        parent.id,
+        "dispatch",
+        {"session_id": waiting_child.id},
+        idempotency_key="disp-wait",
+        step="wait-step",
+    )
+    journal.append(
+        parent.id,
+        "dispatch",
+        {"wait_kind": "user_card", "elicitation_id": "elicit_drift", "qid": "qd1111"},
+        idempotency_key="disp-card",
+        step="card-step",
+    )
+    harness.store.add_detached_card(
+        DetachedCard(
+            elicitation_id="elicit_drift",
+            session_id=parent.id,
+            kind="question",
+            state="pending",
+            mirror=False,
+            params={"mode": "form", "message": "Q?"},
+            payload={"questions": [], "qid": "qd1111"},
+            grant_key=None,
+            verdict=None,
+            delivery_text=None,
+            created_at=base_now - 10,
+            expires_at=base_now + 6 * 3600,
+        )
+    )
+    harness.now = base_now + 5 * 3600
+
+    await harness.sweeper._tick()
+    assert len(harness.calls) == 1
+    _target, body = harness.calls[0]
+    assert "Plan drift:" in body
+    assert '"step_id": "arch-step"' in body
+    assert '"kind": "linked_child_settled"' in body
+    assert '"step_id": "stale-step"' in body
+    assert '"kind": "unlinked_stale"' in body
+    assert "wait-step" not in body
+    assert "card-step" not in body
+    stored_parent = harness.store.get_conversation(parent.id)
+    assert stored_parent is not None and CHECKIN_DRIFT_KEY in stored_parent.labels
+
+    # Reordering leaves both the settled child and the stale step on the same inputs.
+    snapshot = journal.current_run_plan_snapshot(parent.id)
+    assert snapshot is not None
+    journal.append(
+        parent.id,
+        "plan",
+        {"name": "Reordered", "steps": list(reversed(snapshot.plan.content["steps"]))},
+        idempotency_key="drift-reorder",
+    )
+    # Re-ticking within drift_stale_hours suppresses duplicates.
+    harness.now += 600
+    await harness.sweeper._tick()
+    drift_calls = [(pid, text) for pid, text in harness.calls if "Plan drift:" in text]
+    assert len(drift_calls) == 1
+
+    # A new status entry changes the anchor for stale-step and emits once more.
+    journal.append(
+        parent.id,
+        "status",
+        {"status": "queued", "text": "Still waiting"},
+        idempotency_key="stale-anchor-2",
+        step="stale-step",
+    )
+    harness.now = max(harness.now, int(time.time()) + 5 * 3600)
+    await harness.sweeper._tick()
+    drift_calls = [(pid, text) for pid, text in harness.calls if "Plan drift:" in text]
+    assert len(drift_calls) == 2
+    assert '"step_id": "stale-step"' in drift_calls[1][1]
+    assert '"step_id": "arch-step"' not in drift_calls[1][1]
+
+
+async def test_childless_parent_drift_and_mid_sweep_revalidation(
+    harness: _Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Childless parents surface drift, and mid-sweep child activity cancels stale alerts."""
+    from omnigent.server.child_idle import CHILD_IDLE_LABEL
+    from omnigent.stores.session_journal_store import SessionJournalStore
+
+    base_now = int(time.time())
+    harness.now = base_now
+    harness.settings(
+        enabled=True, minGapSeconds=0, driftStaleHours=4, freezeDefault={"enabled": False}
+    )
+
+    # Childless parent with an active plan and a stale step past drift_stale_hours.
+    solo = harness.store.create_conversation(title="solo-mother")
+    harness.owned.add(solo.id)
+    journal = SessionJournalStore(harness.store.storage_location)
+    journal.append(
+        solo.id,
+        "plan",
+        {"name": "Solo plan", "steps": [{"id": "solo-stale", "name": "Solo", "depends_on": []}]},
+        idempotency_key="solo-plan",
+    )
+    harness.now = base_now + 5 * 3600
+    await harness.sweeper._tick()
+    assert len(harness.calls) == 1
+    assert solo.id == harness.calls[0][0]
+    assert "Plan drift:" in harness.calls[0][1]
+    assert '"step_id": "solo-stale"' in harness.calls[0][1]
+
+    # Mid-sweep revalidation: child turns active right before delivery, cancelling false drift.
+    harness.calls.clear()
+    harness.owned.discard(solo.id)
+    parent2 = harness.store.create_conversation(title="race-mother")
+    harness.owned.add(parent2.id)
+    child2 = harness.store.create_conversation(
+        title="race-child", parent_conversation_id=parent2.id, kind="sub_agent"
+    )
+    harness.store.set_session_live_status(child2.id, "idle")
+    harness.store.set_labels(
+        child2.id,
+        {
+            CHILD_IDLE_LABEL: json.dumps(
+                {"t": None, "i": base_now - 10, "q": 0, "n": 0, "s": "idle", "a": "", "c": 0}
+            )
+        },
+    )
+    journal.append(
+        parent2.id,
+        "plan",
+        {"name": "Race plan", "steps": [{"id": "race-step", "name": "Race", "depends_on": []}]},
+        idempotency_key="race-plan",
+    )
+    journal.append(
+        parent2.id,
+        "dispatch",
+        {"session_id": child2.id},
+        idempotency_key="race-disp",
+        step="race-step",
+    )
+    real_collect = child_idle_module.collect_plan_drift
+    collect_calls = {"count": 0}
+
+    def wrapped_collect(*args: Any, **kwargs: Any) -> Any:
+        res = real_collect(*args, **kwargs)
+        if len(args) > 4 and getattr(args[4], "id", None) == parent2.id:
+            collect_calls["count"] += 1
+            if collect_calls["count"] == 1:
+                harness.store.set_session_live_status(child2.id, "running")
+        return res
+
+    monkeypatch.setattr(child_idle_module, "collect_plan_drift", wrapped_collect)
+    await harness.sweeper._tick()
+    assert collect_calls["count"] == 2
+    assert all(
+        "Plan drift:" not in body and "race-step" not in body
+        for pid, body in harness.calls
+        if pid == parent2.id
+    )

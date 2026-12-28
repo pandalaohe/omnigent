@@ -331,6 +331,33 @@ def test_unread_count_is_bounded(store: SqlAlchemyInboxItemStore) -> None:
     assert store.count_unread("alice", limit=2) == 2
 
 
+def test_guidance_filter_applies_before_pagination_and_unread_limit(
+    store: SqlAlchemyInboxItemStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ticking_clock(monkeypatch)
+    older = store.create(_new(dedupe_key="v1:older"))
+    ordinary = store.create_system(
+        "alice", title="Reminder", body_md="Check the result.", dedupe_key="system:ordinary"
+    )
+    for index in range(20):
+        store.create_system(
+            "alice",
+            title="Approval declined",
+            body_md="Guidance status is available in the Inbox.",
+            dedupe_key=f"decline-guidance:elicit_fixture_{index}:pending",
+        )
+    newer = store.create(_new(dedupe_key="v1:newer"))
+    store.update(ordinary.id, "alice", status="read", now=10)
+    first, cursor = store.list_for_user("alice", limit=1, include_decline_guidance=False)
+    assert [item.id for item in first] == [newer.id]
+    assert cursor == (newer.created_at, newer.id)
+    rest, end = store.list_for_user("alice", after=cursor, limit=2, include_decline_guidance=False)
+    assert [item.id for item in rest] == [ordinary.id, older.id]
+    assert end is None
+    assert store.count_unread("alice", limit=3, include_decline_guidance=False) == 2
+    assert store.count_unread("alice", limit=100) == 22
+
+
 def _status(store: SqlAlchemyInboxItemStore, item_id: str, user_id: str = "alice") -> str:
     item = store.get(item_id, user_id)
     assert item is not None

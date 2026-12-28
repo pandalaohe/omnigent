@@ -651,17 +651,66 @@ function isPendingElicitation(item: RenderItem): item is ElicitationItem {
   return item.kind === "elicitation" && item.status === "pending";
 }
 
+function mirrorKey(item: ElicitationItem): string | undefined {
+  return item.targetSessionId
+    ? JSON.stringify([item.targetSessionId, item.elicitationId])
+    : undefined;
+}
+
+/** Use the verdict from any copy of a mirrored child approval in the transcript. */
+export function projectChildApprovalVerdicts(bubbles: Bubble[]): Bubble[] {
+  const settled = new Map<string, ElicitationItem>();
+  for (const bubble of bubbles) {
+    if (bubble.kind !== "assistant") continue;
+    for (const item of bubble.items) {
+      if (item.kind !== "elicitation" || item.status !== "responded" || !item.response) continue;
+      const key = mirrorKey(item);
+      if (key && (item.response.action !== "auto_resolved" || !settled.has(key)))
+        settled.set(key, item);
+    }
+  }
+  if (!settled.size) return bubbles;
+  let changed = false;
+  const result = bubbles.map((bubble) => {
+    if (bubble.kind !== "assistant") return bubble;
+    let changedItems = false;
+    const items = bubble.items.map((item) => {
+      if (item.kind !== "elicitation") return item;
+      const final = settled.get(mirrorKey(item) ?? "");
+      if (
+        !final ||
+        final === item ||
+        (item.status === "responded" && item.response?.action !== "auto_resolved")
+      )
+        return item;
+      changedItems = true;
+      return { ...item, status: final.status, response: final.response };
+    });
+    if (!changedItems) return bubble;
+    changed = true;
+    return { ...bubble, items };
+  });
+  return changed ? result : bubbles;
+}
+
 // Pending elicitation cards float to the bottom of the chat. Collect them in
 // document order — oldest first, so the newest sits last, closest to composer.
 export function collectPendingElicitations(bubbles: Bubble[]): ElicitationItem[] {
   const pending: ElicitationItem[] = [];
-  for (const bubble of bubbles) {
+  const mirrors = new Set<string>();
+  for (let index = bubbles.length - 1; index >= 0; index -= 1) {
+    const bubble = bubbles[index]!;
     if (bubble.kind !== "assistant") continue;
-    for (const item of bubble.items) {
-      if (isPendingElicitation(item)) pending.push(item);
+    for (let itemIndex = bubble.items.length - 1; itemIndex >= 0; itemIndex -= 1) {
+      const item = bubble.items[itemIndex]!;
+      if (!isPendingElicitation(item)) continue;
+      const key = mirrorKey(item);
+      if (key && mirrors.has(key)) continue;
+      if (key) mirrors.add(key);
+      pending.push(item);
     }
   }
-  return pending;
+  return pending.reverse();
 }
 
 // Keyboard input drives the newest pending AskUserQuestion. A newer one still

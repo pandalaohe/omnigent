@@ -515,3 +515,114 @@ async def test_session_approval_card_mode_route_blocks_runner_and_exposes_metada
             assert body["approval_blind"] is False
     finally:
         pending_elicitations.resolve(conv.id, "elicit_1")
+
+
+def test_classifier_c4_prefixed_env_credential_uri_printenv_and_benign_c1() -> None:
+    # Build synthetic secret values at runtime so no secret literals appear in source.
+    fake_tok = "tok" + "_val_" + "9876543210"
+    fake_pw = "pw" + "_val_" + "abcdef"
+    assert (
+        classify_approval_class({"tool_name": "Bash", "command": f"MY_API_KEY={fake_tok} run"})
+        == "C4"
+    )
+    assert (
+        classify_approval_class({"tool_name": "Bash", "command": f"DB_PASSWORD={fake_pw} migrate"})
+        == "C4"
+    )
+    assert (
+        classify_approval_class(
+            {"tool_name": "Bash", "command": f"curl postgres://app:{fake_pw}@db.example.invalid/x"}
+        )
+        == "C4"
+    )
+    assert (
+        classify_approval_class({"tool_name": "Bash", "command": "printenv SECRET_TOKEN"}) == "C4"
+    )
+    assert classify_approval_class({"tool_name": "Bash", "command": "printenv"}) == "C4"
+    assert classify_approval_class({"tool_name": "Bash", "command": "printenv -0"}) == "C4"
+    assert classify_approval_class({"tool_name": "Bash", "command": "env -0"}) == "C4"
+    assert classify_approval_class({"tool_name": "Bash", "command": "env --null"}) == "C4"
+    assert classify_approval_class({"tool_name": "Bash", "command": "env -i"}) == "C4"
+    assert classify_approval_class({"tool_name": "Bash", "command": "env -- FOO=bar"}) == "C4"
+    assert classify_approval_class({"tool_name": "Bash", "command": "env -uFOO"}) == "C4"
+    assert classify_approval_class({"tool_name": "Bash", "command": "env -iu FOO"}) == "C4"
+    assert classify_approval_class({"tool_name": "Bash", "command": "env -S 'FOO=1'"}) == "C4"
+    assert (
+        classify_approval_class(
+            {"tool_name": "Bash", "command": f"ssh://ops:{fake_pw}@host.example.invalid"}
+        )
+        == "C4"
+    )
+    assert classify_approval_class({"tool_name": "Bash", "command": "cat .env"}) == "C4"
+    # Benign metadata commands stay C1.
+    assert (
+        classify_approval_class(
+            {"tool_name": "Bash", "command": "env NODE_ENV=production npm test"}
+        )
+        == "C1"
+    )
+    assert classify_approval_class({"tool_name": "Bash", "command": "env -S 'npm test'"}) == "C1"
+    assert classify_approval_class({"tool_name": "Bash", "command": "env -- npm test"}) == "C1"
+    assert (
+        classify_approval_class({"tool_name": "Bash", "command": "NODE_ENV=production npm test"})
+        == "C1"
+    )
+    assert classify_approval_class({"tool_name": "Bash", "command": "python --version"}) == "C1"
+    assert classify_approval_class({"tool_name": "Bash", "command": "git status"}) == "C1"
+
+
+def test_c4_redaction_scrubs_credential_uri() -> None:
+    from omnigent.runtime.pending_elicitations import redact_for_c4_text
+
+    fake_pw = "pw" + "_secret_" + "xyz"
+    scrubbed = redact_for_c4_text(f"connect postgres://reader:{fake_pw}@db.example.invalid/app")
+    assert fake_pw not in scrubbed
+    assert "postgres://reader:[REDACTED]@db.example.invalid/app" in scrubbed
+    ssh_scrubbed = redact_for_c4_text(f"ssh://ops:{fake_pw}@host.example.invalid/repo")
+    assert fake_pw not in ssh_scrubbed
+    assert "ssh://ops:[REDACTED]@host.example.invalid/repo" in ssh_scrubbed
+
+
+def test_c5_owner_only_and_delegable_project_governance_partition() -> None:
+    from omnigent.server.approval_card_policy import (
+        DELEGABLE_PROJECT_GOVERNANCE_TOOLS,
+        OWNER_ONLY_GOVERNANCE_TOOLS,
+        USER_ONLY_TOOLS,
+    )
+
+    assert OWNER_ONLY_GOVERNANCE_TOOLS | DELEGABLE_PROJECT_GOVERNANCE_TOOLS == USER_ONLY_TOOLS
+    assert OWNER_ONLY_GOVERNANCE_TOOLS.isdisjoint(DELEGABLE_PROJECT_GOVERNANCE_TOOLS)
+    assert "sys_scheduled_task_create" in DELEGABLE_PROJECT_GOVERNANCE_TOOLS
+    for owner_tool in (
+        "sys_standing_approval",
+        "sys_add_policy",
+        "sys_host_restart",
+        "sys_instruction_layer_update",
+        "sys_update_project_settings",
+    ):
+        assert owner_tool in OWNER_ONLY_GOVERNANCE_TOOLS
+
+
+def test_extract_paths_supports_target_file_and_absolute_path() -> None:
+    assert (
+        classify_approval_class(
+            {
+                "phase": "acp_permission",
+                "policy_name": "acp_permission",
+                "tool_name": "write_to_file",
+                "tool_input": {"TargetFile": "/etc/tmp-review/review.md"},
+            }
+        )
+        == "C2"
+    )
+    assert (
+        classify_approval_class(
+            {
+                "phase": "acp_permission",
+                "policy_name": "acp_permission",
+                "tool_name": "view_file",
+                "tool_input": {"AbsolutePath": "/opt/work/project/.env"},
+            }
+        )
+        == "C4"
+    )

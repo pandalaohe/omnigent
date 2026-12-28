@@ -23,7 +23,9 @@ import {
   ClockIcon,
   CornerDownRightIcon,
   EllipsisIcon,
+  LayoutListIcon,
   ListChecksIcon,
+  ListOrderedIcon,
   Loader2Icon,
   MessageCircleQuestionMarkIcon,
   PlayIcon,
@@ -69,12 +71,17 @@ import {
 import {
   currentRunEntries,
   failedUpstream,
+  hasIncompleteCurrentRunHistory,
+  isClearedPlan,
   isPlanComplete,
   isRestart,
+  partitionCompletedByWindow,
   planGraphRevision,
   planName,
   planTally,
   planWorkflowId,
+  reliableCompletedAtMap,
+  sortProgressChronologically,
   statusOf,
   stepStatusLabel,
   textOf,
@@ -94,10 +101,16 @@ import { readTaskActivity, taskMarkerId, taskMarkerTarget } from "@/lib/taskActi
 import { cn } from "@/lib/utils";
 import type { TaskAction } from "@/lib/workflow";
 import { PlanRunButton } from "@/shell/PlanRunButton";
+import { WorkBlockList } from "@/shell/WorkBlockList";
+import { workLayout } from "@/lib/workBlocks";
 import { useSessionTasksActions } from "@/store/sessionTasksActions";
 
 /** About a second of frames for a requested task's row to appear before giving up. */
 const TASK_TO_SHOW_FRAMES = 60;
+/** Cap on older journal pages fetched automatically when viewing full chronology. */
+const MAX_CHRONOLOGY_OLDER_PAGES = 20;
+/** Cap single expiry timeout below 32-bit timer overflow while staying bounded and wake-synced. */
+const MAX_EXPIRY_TIMER_MS = 24 * 60 * 60 * 1000;
 
 const NO_ENTRIES: JournalEntry[] = [];
 
@@ -404,6 +417,14 @@ function stepDetail(
       return STATE_LABELS.running;
     }
     case "needs_input": {
+      if (item.derivedUserCardWait) {
+        return (
+          <>
+            <span className="font-medium text-brand-accent">{WAITING_FOR_YOU}</span>
+            {` · ${item.derivedReason ?? (item.derivedUserCardWait.qid ? `Answer card #${item.derivedUserCardWait.qid}` : "Answer card")}`}
+          </>
+        );
+      }
       if (item.derivedChildWait) {
         return (
           <>
@@ -779,6 +800,7 @@ const ROW_ICON_BUTTON =
 
 function StepRow({
   item,
+  displayNumber,
   wait,
   motherPlan,
   last,
@@ -793,6 +815,7 @@ function StepRow({
   nativeMarkerIds,
 }: {
   item: StepProgress;
+  displayNumber?: string;
   wait?: TaskWait;
   motherPlan?: boolean;
   last: boolean;
@@ -819,14 +842,27 @@ function StepRow({
   const waiting = item.state === "waiting";
   const emphasized =
     item.state === "running" || item.state === "needs_input" || item.state === "failed";
-  const childWaitTarget = item.derivedChildWait?.sessionId ?? null;
-  // A click goes to the waiting child session, else to the task's marker in the chat.
+  const cardWaitTarget = item.derivedUserCardWait?.elicitationId ?? null;
+  const childWaitTarget = cardWaitTarget ? null : (item.derivedChildWait?.sessionId ?? null);
+  // A click jumps to an open user card, else the waiting child session, else the chat marker.
   const target = wait?.target ?? taskMarkerTarget(item);
-  const markerId = childWaitTarget
-    ? null
-    : item.native && target && !nativeMarkerIds.has(target)
+  const markerId =
+    cardWaitTarget ??
+    (childWaitTarget || wait?.original
       ? null
-      : target;
+      : item.native && target && !nativeMarkerIds.has(target)
+        ? null
+        : target);
+  const mergedChips = useMemo(() => {
+    const seen = new Set<string>();
+    const combined: LinkedSessionChip[] = [];
+    for (const chip of [...(item.linkedSessions ?? []), ...(item.peerWaitChips ?? [])]) {
+      if (seen.has(chip.id)) continue;
+      seen.add(chip.id);
+      combined.push(chip);
+    }
+    return combined;
+  }, [item.linkedSessions, item.peerWaitChips]);
   // The agent's own tasks have no history to open.
   const hasHistory = !item.native;
   const tint = flash
@@ -861,6 +897,11 @@ function StepRow({
             emphasized && "font-medium",
           )}
         >
+          {displayNumber && (
+            <span className="mr-1.5 text-xs tabular-nums text-muted-foreground">
+              {displayNumber}
+            </span>
+          )}
           {item.step.name}
         </span>
         {detail && (
@@ -954,16 +995,25 @@ function StepRow({
           </Button>
         </div>
       )}
+      {wait?.original && (
+        <Link className="pl-[38px] text-sm text-link underline" to={wait.original}>
+          View original instruction
+        </Link>
+      )}
       {wait && !reviewing && (
         <div className="flex flex-wrap items-center gap-2 pl-[38px] text-sm">
-          {wait.report && !motherPlan && (
+          {wait.report && (!motherPlan || wait.original) && (
             <Button
               variant="outline"
               size="sm"
               disabled={wait.receipt === "sending"}
               onClick={() => void wait.report?.()}
             >
-              {wait.receipt === "sending" ? "Sending…" : "I've handled this"}
+              {wait.receipt === "sending"
+                ? "Sending…"
+                : wait.retryNotification
+                  ? "Retry notification"
+                  : "I've handled this"}
             </Button>
           )}
           {wait.receipt === "failed" && (
@@ -984,8 +1034,8 @@ function StepRow({
           )}
         </div>
       )}
-      {item.linkedSessions && item.linkedSessions.length > 0 && (
-        <LinkedSessionChips chips={item.linkedSessions} onOpenSession={onOpenSession} />
+      {mergedChips.length > 0 && (
+        <LinkedSessionChips chips={mergedChips} onOpenSession={onOpenSession} />
       )}
       {open && (
         <div className="pr-2 pl-[38px]">
@@ -1449,6 +1499,9 @@ function TasksHeader({
   onStop,
   stopping = false,
   onOpenGraph,
+  showAll = false,
+  onToggleAllView,
+  hiddenCompletedCount = 0,
 }: {
   reviewing: number;
   plan: JournalEntry | null;
@@ -1471,6 +1524,12 @@ function TasksHeader({
   stopping?: boolean;
   /** Opens the plan on its graph; absent without a plan, which says what waits on what. */
   onOpenGraph?: () => void;
+  /** Whether the list shows all rows chronologically without grouping or pinning. */
+  showAll?: boolean;
+  /** Switches between grouped view and chronological all view; absent when not applicable. */
+  onToggleAllView?: () => void;
+  /** Completed tasks older than the 48h grouped window that remain hidden in grouped view. */
+  hiddenCompletedCount?: number;
 }) {
   const tally = planTally(progress);
   tally.needs_input -= reviewing;
@@ -1622,9 +1681,19 @@ function TasksHeader({
               mobileTitle,
             )}
           {short ? (
-            <span className={cn("font-medium", TASK_COUNT_COLOR)} data-testid="tasks-summary">
-              {short}
-            </span>
+            <>
+              <span className={cn("font-medium", TASK_COUNT_COLOR)} data-testid="tasks-summary">
+                {short}
+              </span>
+              {hiddenCompletedCount > 0 && (
+                <span
+                  className="text-sm text-muted-foreground"
+                  data-testid="tasks-completed-window-note"
+                >
+                  · <span>{`${hiddenCompletedCount} completed >48h hidden`}</span>
+                </span>
+              )}
+            </>
           ) : (
             <>
               <span className="font-medium" data-testid="tasks-summary">
@@ -1640,6 +1709,14 @@ function TasksHeader({
                   </span>
                 </span>
               ))}
+              {hiddenCompletedCount > 0 && (
+                <span
+                  className="text-sm text-muted-foreground"
+                  data-testid="tasks-completed-window-note"
+                >
+                  · <span>{`${hiddenCompletedCount} completed >48h hidden`}</span>
+                </span>
+              )}
               {paused && (
                 <span className="text-sm text-muted-foreground" data-testid="tasks-paused">
                   · <span className="font-medium text-foreground">{paused}</span>
@@ -1648,6 +1725,27 @@ function TasksHeader({
             </>
           )}
           <TasksLegend motherPlan={motherPlan} />
+          {onToggleAllView && (
+            <button
+              type="button"
+              onClick={onToggleAllView}
+              data-testid="tasks-view-toggle"
+              data-view={showAll ? "all" : "grouped"}
+              className={cn(
+                "ml-auto inline-flex shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-md border px-2 py-0.5 text-xs font-medium leading-5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
+                showAll
+                  ? "border-foreground/20 bg-foreground/[0.08] text-foreground hover:bg-foreground/[0.12]"
+                  : "border-border/80 bg-background/60 text-muted-foreground hover:bg-foreground/[0.06] hover:text-foreground",
+              )}
+            >
+              {showAll ? (
+                <LayoutListIcon aria-hidden className="size-3.5 shrink-0" />
+              ) : (
+                <ListOrderedIcon aria-hidden className="size-3.5 shrink-0" />
+              )}
+              <span>{showAll ? "Group by status" : "Show all tasks"}</span>
+            </button>
+          )}
         </div>
       </div>
       <ProgressStrip
@@ -1662,7 +1760,9 @@ function TasksHeader({
 }
 
 function isPinnedStep(item: StepProgress, waits: ReadonlyMap<string, TaskWait>): boolean {
-  return waits.has(item.step.id) || Boolean(item.derivedChildWait);
+  return (
+    waits.has(item.step.id) || Boolean(item.derivedChildWait) || Boolean(item.derivedUserCardWait)
+  );
 }
 
 function isFoldedQueuedStep(item: StepProgress, waits: ReadonlyMap<string, TaskWait>): boolean {
@@ -1670,10 +1770,17 @@ function isFoldedQueuedStep(item: StepProgress, waits: ReadonlyMap<string, TaskW
 }
 
 function TaskList({
+  active,
+  plan,
+  session,
+  selected,
   progress,
   waits,
   motherPlan,
   fold,
+  showAll,
+  hiddenCompletedIds,
+  onShowAll,
   expanded,
   onToggle,
   queuedExpanded,
@@ -1686,10 +1793,17 @@ function TaskList({
   menuActionFor,
   nativeMarkerIds,
 }: {
+  active: boolean;
+  plan: JournalEntry | null;
+  session: string;
+  selected: string | null;
   progress: readonly StepProgress[];
   waits: Map<string, TaskWait>;
   motherPlan: boolean;
-  fold: "none" | "inline" | "end";
+  fold: "none" | "section" | "end";
+  showAll: boolean;
+  hiddenCompletedIds: ReadonlySet<string>;
+  onShowAll?: () => void;
   expanded: boolean;
   onToggle: () => void;
   queuedExpanded: boolean;
@@ -1707,20 +1821,29 @@ function TaskList({
   const done = new Set(
     progress.filter((item) => item.state === "done").map((item) => item.step.id),
   );
+  const chronological = useMemo(
+    () => (showAll ? sortProgressChronologically(progress, entries) : progress),
+    [showAll, progress, entries],
+  );
   const pinned = progress.filter((item) => isPinnedStep(item, waits));
   const queued = progress.filter((item) => isFoldedQueuedStep(item, waits));
+  const completed = progress.filter(
+    (item) =>
+      !isPinnedStep(item, waits) && item.state === "done" && !hiddenCompletedIds.has(item.step.id),
+  );
   const others = progress.filter(
     (item) =>
       !isPinnedStep(item, waits) &&
       item.state !== "queued" &&
-      (item.state !== "done" || fold === "none" || (expanded && fold === "inline")),
+      (item.state !== "done" || (fold === "none" && !hiddenCompletedIds.has(item.step.id))),
   );
   const visible = [...pinned, ...others];
-  const rows = (items: readonly StepProgress[]) =>
+  const rows = (items: readonly StepProgress[], labels?: Map<string, string>) =>
     items.map((item, index) => (
       <StepRow
         key={item.step.id}
         item={item}
+        displayNumber={labels?.get(item.step.id)}
         wait={waits.get(item.step.id)}
         motherPlan={motherPlan}
         last={index === items.length - 1}
@@ -1737,6 +1860,66 @@ function TaskList({
         failedNames={blocked.get(item.step.id)?.map((id) => names.get(id) ?? id)}
       />
     ));
+  const groupedPlan = plan && workLayout(plan).length > 0 ? plan : null;
+  if (showAll || groupedPlan) {
+    return (
+      <>
+        {groupedPlan && (
+          <WorkBlockList
+            key={JSON.stringify([session, groupedPlan.id])}
+            enabled={active}
+            hidden={showAll}
+            plan={groupedPlan}
+            session={session}
+            selected={showAll ? null : (selected ?? flashStep)}
+            version={
+              groupedPlan.id +
+              ":" +
+              (entries.findLast((entry) => entry.kind === "status")?.id ?? "")
+            }
+            progress={progress}
+            renderRows={rows}
+          />
+        )}
+        {showAll && (
+          <section aria-label="Tasks" data-view="all">
+            <ol className="flex flex-col">{rows(chronological)}</ol>
+          </section>
+        )}
+      </>
+    );
+  }
+  if (
+    visible.length === 0 &&
+    queued.length === 0 &&
+    completed.length === 0 &&
+    hiddenCompletedIds.size > 0
+  ) {
+    return (
+      <section aria-label="Tasks" data-view="grouped">
+        <div
+          className="flex flex-col items-start gap-2 rounded-lg bg-muted/40 px-3 py-3 text-sm text-muted-foreground"
+          data-testid="tasks-grouped-older-only"
+        >
+          <p>
+            {hiddenCompletedIds.size === 1
+              ? "The completed task is older than 48h."
+              : `All ${hiddenCompletedIds.size} completed tasks are older than 48h.`}
+          </p>
+          {onShowAll && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={onShowAll}
+              data-testid="tasks-grouped-show-all"
+            >
+              <span>Show all tasks</span>
+            </Button>
+          )}
+        </div>
+      </section>
+    );
+  }
   const listItems: ReactNode[] = [
     ...rows(visible),
     ...(queued.length > 0
@@ -1759,29 +1942,33 @@ function TaskList({
         ]
       : []),
     ...(queued.length > 0 && queuedExpanded ? rows(queued) : []),
-    ...(fold !== "none" && done.size > 0
+    ...(fold !== "none" && completed.length > 0
       ? [
           <li key="__done-toggle__" role="presentation" className="list-none">
             <button
               type="button"
               aria-expanded={expanded}
               onClick={onToggle}
-              className="my-1 flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-sm font-medium text-muted-foreground hover:bg-muted"
+              data-testid="tasks-completed-toggle"
+              className="my-1 flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-sm font-medium text-muted-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
             >
-              <ChevronRightIcon aria-hidden className={cn("size-4", expanded && "rotate-90")} />
+              <ChevronRightIcon
+                aria-hidden
+                className={cn("size-4 transition-transform", expanded && "rotate-90")}
+              />
               {fold === "end"
-                ? `Completed (${done.size})`
+                ? `Completed (${completed.length})`
                 : expanded
-                  ? `Hide completed (${done.size})`
-                  : `Show completed (${done.size})`}
+                  ? `Hide completed (${completed.length})`
+                  : `Show completed (${completed.length})`}
             </button>
           </li>,
         ]
       : []),
-    ...(expanded && fold === "end" ? rows(progress.filter((item) => item.state === "done")) : []),
+    ...(expanded && fold !== "none" ? rows(completed) : []),
   ];
   return (
-    <section aria-label="Tasks">
+    <section aria-label="Tasks" data-view="grouped">
       <ol className="flex flex-col">{listItems}</ol>
     </section>
   );
@@ -1813,34 +2000,107 @@ export function TasksPanel({
    */
   renderWorkflowRuns?: (workflowId: string) => ReactNode;
 }) {
-  const tasks = useSessionTasks(conversationId, active);
+  const tasks = useSessionTasks(conversationId, active, "panel");
   const { journal, plan, progress } = tasks;
   const sendReceipt = useSessionTasksActions((state) => state.sendReceipt[conversationId]);
   const { waits } = useTaskWaits(conversationId, tasks, sendReceipt);
-  const fold = !plan || progress.length <= 8 ? "none" : progress.length > 50 ? "end" : "inline";
-  const boundary = journal.entries.findLast(
-    (entry) => entry.kind === "plan_status" || entry.content.cleared === true,
+  const fold: "none" | "section" | "end" =
+    !plan || progress.length <= 8 ? "none" : progress.length > 50 ? "end" : "section";
+  const boundaryIndex = journal.entries.findLastIndex(
+    (entry) => entry.kind === "plan_status" || isClearedPlan(entry),
   );
-  const group = JSON.stringify([
-    conversationId,
-    boundary?.id,
-    plan?.scheduled_task_run_id,
-    fold,
-    active,
-  ]);
-  const [expandedGroup, setExpandedGroup] = useState<string | null>(null);
-  if (expandedGroup !== null && expandedGroup !== group) setExpandedGroup(null);
-  const expanded = expandedGroup === group;
-  const queuedGroup = JSON.stringify([
-    conversationId,
-    boundary?.id,
-    plan?.scheduled_task_run_id,
-    active,
-  ]);
+  const boundary = boundaryIndex >= 0 ? journal.entries[boundaryIndex] : undefined;
+  const runEntries =
+    boundaryIndex >= 0 ? journal.entries.slice(boundaryIndex + 1) : journal.entries;
+  const activeRunEntry = runEntries.at(-1);
+  const activeRunId = activeRunEntry?.scheduled_task_run_id ?? null;
+  const viewScope = JSON.stringify([conversationId, active]);
+  const boundaryId = boundary?.id ?? null;
+  const maxPosition = journal.entries.reduce((max, entry) => Math.max(max, entry.position), -1);
+  const tailId = journal.entries.at(-1)?.id ?? null;
+  const seenView = useRef<{
+    scope: string;
+    maxPosition: number;
+    tailId: string | null;
+    boundaryId: string | null;
+    activeRunId: string | null;
+    viewGroup: string;
+  } | null>(null);
+  const seen = seenView.current;
+  let viewGroup: string;
+  const seenTailPresent =
+    seen?.tailId != null && journal.entries.some((entry) => entry.id === seen.tailId);
+  if (seen === null || seen.scope !== viewScope || !seenTailPresent) {
+    viewGroup = JSON.stringify([viewScope, boundaryId, activeRunId]);
+  } else {
+    const boundaryAppended =
+      boundaryId !== seen.boundaryId && (boundary?.position ?? -1) > seen.maxPosition;
+    const activeRunAppended =
+      activeRunId !== seen.activeRunId && (activeRunEntry?.position ?? -1) > seen.maxPosition;
+    if (boundaryAppended || activeRunAppended) {
+      viewGroup = JSON.stringify([viewScope, boundaryId, activeRunId]);
+    } else {
+      viewGroup = seen.viewGroup;
+    }
+  }
+  seenView.current = {
+    scope: viewScope,
+    maxPosition:
+      seen?.scope === viewScope && seenTailPresent
+        ? Math.max(seen.maxPosition, maxPosition)
+        : maxPosition,
+    tailId,
+    boundaryId,
+    activeRunId,
+    viewGroup,
+  };
   const [expandedQueuedGroup, setExpandedQueuedGroup] = useState<string | null>(null);
-  if (expandedQueuedGroup !== null && expandedQueuedGroup !== queuedGroup)
+  if (expandedQueuedGroup !== null && expandedQueuedGroup !== viewGroup)
     setExpandedQueuedGroup(null);
-  const queuedExpanded = expandedQueuedGroup === queuedGroup;
+  const queuedExpanded = expandedQueuedGroup === viewGroup;
+  const [allViewGroup, setAllViewGroup] = useState<string | null>(null);
+  if (allViewGroup !== null && allViewGroup !== viewGroup) setAllViewGroup(null);
+  const [windowNowMs, setWindowNowMs] = useState(() => Date.now());
+  const entries = tasks.journalSupported ? journal.entries : NO_ENTRIES;
+  // WorkBlockList owns its window and reveal state. Its ungrouped rows stay visible.
+  const hasWorkGroups = workLayout(plan).length > 0;
+  const completedAtByStep = useMemo(
+    () =>
+      hasWorkGroups
+        ? new Map<string, number>()
+        : reliableCompletedAtMap(progress, entries, journal.hasOlder),
+    [hasWorkGroups, progress, entries, journal.hasOlder],
+  );
+  const groupedCompleted = useMemo(
+    () => progress.filter((item) => !isPinnedStep(item, waits) && item.state === "done"),
+    [progress, waits],
+  );
+  const completedWindow = useMemo(
+    () => partitionCompletedByWindow(groupedCompleted, completedAtByStep, windowNowMs),
+    [groupedCompleted, completedAtByStep, windowNowMs],
+  );
+  const { hiddenCompletedIds, nextExpiryAtMs } = completedWindow;
+  const hiddenCompletedCount = completedWindow.hiddenCompleted.length;
+  const canShowAllView =
+    (!tasks.native &&
+      (progress.length > 1 || progress.some((item) => isFoldedQueuedStep(item, waits)))) ||
+    hiddenCompletedCount > 0;
+  const showAll = canShowAllView && allViewGroup === viewGroup;
+  const chronologyLoadRef = useRef<{
+    scope: string;
+    count: number;
+    cursor?: string | null;
+  } | null>(null);
+  const incompleteHistory = showAll && hasIncompleteCurrentRunHistory(entries, journal.hasOlder);
+  // Preserve the user's Completed fold choice across live size-band transitions while in All view.
+  const [expandedState, setExpandedState] = useState<{ scope: string; fold: string } | null>(null);
+  if (expandedState !== null && expandedState.scope !== viewGroup) {
+    setExpandedState(null);
+  } else if (expandedState !== null && expandedState.fold !== fold) {
+    setExpandedState(showAll ? { scope: viewGroup, fold } : null);
+  }
+  const expanded =
+    expandedState !== null && expandedState.scope === viewGroup && expandedState.fold === fold;
   const startWorkflow = useSessionTasksActions((state) => state.startWorkflow[conversationId]);
   const saveWorkflow = useSessionTasksActions((state) => state.saveWorkflow[conversationId]);
   const taskAction = useSessionTasksActions((state) => state.taskAction[conversationId]);
@@ -1849,12 +2109,87 @@ export function TasksPanel({
   // A run that is already stopping offers no Stop, so its stop message isn't sent twice.
   const stopActiveWork = tasks.sessionWorking && !stopping ? stopWork : undefined;
   const continuePlan = useSessionTasksActions((state) => state.continuePlan[conversationId]);
-  const entries = tasks.journalSupported ? journal.entries : NO_ENTRIES;
   const workflowId = planWorkflowId(entries);
   const names = new Map(progress.map((item) => [item.step.id, item.step.name]));
   const empty = progress.length === 0;
   const showPlan = !tasks.loading && !journal.error && progress.length > 0;
   const planComplete = plan !== null && isPlanComplete(progress, planGraphRevision(entries));
+  useEffect(() => {
+    if (!active || showAll) return;
+    if (nextExpiryAtMs === null && hiddenCompletedCount === 0) return;
+
+    let timer: number | null = null;
+    const clearTimer = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const refreshIfNeeded = (now: number): boolean => {
+      if (
+        (nextExpiryAtMs !== null && now >= nextExpiryAtMs) ||
+        (hiddenCompletedCount > 0 && now < windowNowMs)
+      ) {
+        setWindowNowMs(now);
+        return true;
+      }
+      return false;
+    };
+    const armTimer = (now: number) => {
+      clearTimer();
+      if (nextExpiryAtMs === null) return;
+      const delay = Math.min(Math.max(1, nextExpiryAtMs - now), MAX_EXPIRY_TIMER_MS);
+      timer = window.setTimeout(() => {
+        timer = null;
+        const current = Date.now();
+        if (!refreshIfNeeded(current)) armTimer(current);
+      }, delay);
+    };
+
+    const initialNow = Date.now();
+    if (refreshIfNeeded(initialNow)) return;
+    armTimer(initialNow);
+
+    const onWake = () => {
+      const now = Date.now();
+      if (!refreshIfNeeded(now)) armTimer(now);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") onWake();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("focus", onWake);
+    window.addEventListener("pageshow", onWake);
+    window.addEventListener("online", onWake);
+    return () => {
+      clearTimer();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", onWake);
+      window.removeEventListener("pageshow", onWake);
+      window.removeEventListener("online", onWake);
+    };
+  }, [active, showAll, nextExpiryAtMs, hiddenCompletedCount, windowNowMs]);
+  useEffect(() => {
+    if (!incompleteHistory) {
+      chronologyLoadRef.current = null;
+      return;
+    }
+    if (!active || !showPlan || journal.olderError || journal.loadingOlder) return;
+    const tracker = chronologyLoadRef.current;
+    if (
+      tracker &&
+      tracker.scope === viewGroup &&
+      (tracker.count >= MAX_CHRONOLOGY_OLDER_PAGES || tracker.cursor === journal.olderCursor)
+    ) {
+      return;
+    }
+    chronologyLoadRef.current = {
+      scope: viewGroup,
+      count: tracker && tracker.scope === viewGroup ? tracker.count + 1 : 1,
+      cursor: journal.olderCursor,
+    };
+    journal.loadOlder();
+  }, [active, showPlan, incompleteHistory, viewGroup, journal]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const [stuck, setStuck] = useState(false);
@@ -1863,6 +2198,11 @@ export function TasksPanel({
     const rows = scrollRef.current?.querySelectorAll<HTMLElement>("[data-step-id]") ?? [];
     const row = [...rows].find((element) => element.dataset.stepId === stepId);
     if (!row?.isConnected) return false;
+    const workGroups = row.closest("[data-work-groups]");
+    // Wait for group links and the history filter to settle before centering the row.
+    if (workGroups?.getAttribute("aria-busy") === "true") return false;
+    row.tabIndex = -1;
+    row.focus({ preventScroll: true });
     const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
     row.scrollIntoView({ block: "center", behavior: reduceMotion ? "auto" : "smooth" });
     setFlashStep(stepId);
@@ -1878,19 +2218,28 @@ export function TasksPanel({
   const taskToShow = useSessionTasksActions((state) => state.taskToShow);
   useEffect(() => {
     if (!active || !showPlan || taskToShow?.conversationId !== conversationId) return;
-    if (
-      fold !== "none" &&
-      !expanded &&
-      progress.some((item) => item.step.id === taskToShow.stepId && item.state === "done")
-    ) {
-      setExpandedGroup(group);
+    if (!showAll && hiddenCompletedIds.has(taskToShow.stepId) && canShowAllView) {
+      setAllViewGroup(viewGroup);
       return;
     }
     if (
+      !showAll &&
+      fold !== "none" &&
+      !expanded &&
+      progress.some(
+        (item) =>
+          item.step.id === taskToShow.stepId && !isPinnedStep(item, waits) && item.state === "done",
+      )
+    ) {
+      setExpandedState({ scope: viewGroup, fold });
+      return;
+    }
+    if (
+      !showAll &&
       !queuedExpanded &&
       progress.some((item) => item.step.id === taskToShow.stepId && isFoldedQueuedStep(item, waits))
     ) {
-      setExpandedQueuedGroup(queuedGroup);
+      setExpandedQueuedGroup(viewGroup);
       return;
     }
     let frame = 0;
@@ -1912,12 +2261,14 @@ export function TasksPanel({
     taskToShow,
     conversationId,
     jumpToStep,
+    showAll,
+    hiddenCompletedIds,
+    canShowAllView,
     expanded,
-    group,
     fold,
     progress,
     queuedExpanded,
-    queuedGroup,
+    viewGroup,
     waits,
   ]);
   const [graphOpen, setGraphOpen] = useState(false);
@@ -1980,7 +2331,10 @@ export function TasksPanel({
     }
     if (item.derivedChildWait) return undefined;
     const menuAction = taskMenuAction(item, taskAction, stopActiveWork);
-    const questionId = item.state === "needs_input" ? questions.get(item.step.id) : undefined;
+    const questionId =
+      item.state === "needs_input"
+        ? (item.derivedUserCardWait?.elicitationId ?? questions.get(item.step.id))
+        : undefined;
     return menuAction && questionId
       ? { ...menuAction, onSelect: () => showInChat(questionId) }
       : menuAction;
@@ -1991,6 +2345,7 @@ export function TasksPanel({
       ref={scrollRef}
       className="flex min-h-0 flex-1 flex-col overflow-y-auto"
       data-testid="tasks-panel"
+      data-tasks-scroll=""
       onScroll={(event) => setStuck(event.currentTarget.scrollTop > 0)}
     >
       <div className={cn("flex flex-1 flex-col gap-7 px-2 pb-4", !showPlan && "pt-4")}>
@@ -2065,16 +2420,58 @@ export function TasksPanel({
               onStop={planComplete ? undefined : stopActiveWork}
               stopping={!planComplete && stopping && stopWork !== undefined}
               onOpenGraph={plan ? () => setGraphOpen(true) : undefined}
+              showAll={showAll}
+              hiddenCompletedCount={showAll ? 0 : hiddenCompletedCount}
+              onToggleAllView={
+                canShowAllView
+                  ? () => {
+                      if (showAll) setWindowNowMs(Date.now());
+                      setAllViewGroup(showAll ? null : viewGroup);
+                    }
+                  : undefined
+              }
             />
+            {incompleteHistory && (
+              <div className="px-2 py-1 text-sm text-muted-foreground">
+                {journal.loadingOlder ? (
+                  <span role="status">Loading…</span>
+                ) : (
+                  <>
+                    {journal.olderError && <p role="alert">Earlier history is unavailable.</p>}
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        chronologyLoadRef.current = {
+                          scope: viewGroup,
+                          count: 1,
+                          cursor: journal.olderCursor,
+                        };
+                        journal.loadOlder();
+                      }}
+                    >
+                      {journal.olderError ? "Retry" : "Load more"}
+                    </Button>
+                  </>
+                )}
+              </div>
+            )}
             <TaskList
+              active={active}
+              plan={plan}
+              session={conversationId}
+              selected={taskToShow?.conversationId === conversationId ? taskToShow.stepId : null}
               progress={progress}
               waits={waits}
               motherPlan={Boolean(tasks.motherPlan)}
               fold={fold}
+              showAll={showAll}
+              hiddenCompletedIds={hiddenCompletedIds}
+              onShowAll={canShowAllView ? () => setAllViewGroup(viewGroup) : undefined}
               expanded={expanded}
-              onToggle={() => setExpandedGroup(expanded ? null : group)}
+              onToggle={() => setExpandedState(expanded ? null : { scope: viewGroup, fold })}
               queuedExpanded={queuedExpanded}
-              onToggleQueued={() => setExpandedQueuedGroup(queuedExpanded ? null : queuedGroup)}
+              onToggleQueued={() => setExpandedQueuedGroup(queuedExpanded ? null : viewGroup)}
               entries={entries}
               names={names}
               flashStep={flashStep}

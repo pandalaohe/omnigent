@@ -10,7 +10,10 @@ import {
 } from "react";
 import { XIcon } from "lucide-react";
 
-import { PendingApprovalCard, useApprovalVerdicts } from "@/components/approvals/pendingApprovals";
+import {
+  PendingApprovalCard,
+  type useApprovalVerdicts,
+} from "@/components/approvals/pendingApprovals";
 import { Button } from "@/components/ui/button";
 import { OWNS_COMMAND_ENTER_ATTRIBUTE } from "@/hooks/useApproveHotkey";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
@@ -41,7 +44,7 @@ export function SpacePendingInputPopover({
   title,
   items,
   failed = false,
-  snapshotVersionKey,
+  verdicts,
   anchor,
   areaRef,
   onClose,
@@ -52,8 +55,8 @@ export function SpacePendingInputPopover({
   items: InboxItem[];
   /** Whether loading them failed. */
   failed?: boolean;
-  /** Changes when the snapshots behind `items` refetch. */
-  snapshotVersionKey: string;
+  /** Kept by the Space frame across popover closes. */
+  verdicts: ReturnType<typeof useApprovalVerdicts>;
   /** The element the space named, in the space's area. */
   anchor: SpaceSelectionRect;
   /** The space's area, which the popover stays inside. */
@@ -61,7 +64,6 @@ export function SpacePendingInputPopover({
   onClose: () => void;
 }) {
   const isMobile = useIsMobileViewport();
-  const { verdictFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
   const frameRef = useRef<HTMLDivElement>(null);
   const cardsRef = useRef<HTMLDivElement>(null);
   const [area, setArea] = useState({ width: 0, height: 0 });
@@ -252,8 +254,9 @@ export function SpacePendingInputPopover({
             <PendingApprovalCard
               key={item.elicitation.elicitationId}
               item={item}
-              verdict={verdictFor(item)}
-              onSubmit={makeSubmit(item)}
+              verdict={verdicts.verdictFor(item)}
+              guidanceReadback={verdicts.guidanceFor(item)}
+              onSubmit={verdicts.makeSubmit(item)}
             />
           ))
         )}

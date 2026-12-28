@@ -18,7 +18,27 @@ export interface ProviderUsageLimitsSnapshot {
   scope?: string;
   pool?: string;
   capturedAt: number;
+  /** Group selection time, independent of the age of a member's windows. */
+  groupObservedAt?: number;
+  /** Server read order when several accepted group reports share an observation time. */
+  groupSnapshotAt?: number;
   windows: ProviderUsageWindow[];
+}
+
+export function olderPoolReading(
+  incoming: ProviderUsageLimitsSnapshot,
+  previous: ProviderUsageLimitsSnapshot | null | undefined,
+): boolean {
+  if (!previous || !incoming.pool || previous.pool !== incoming.pool) return false;
+  const order = incoming.groupObservedAt ?? incoming.capturedAt;
+  const previousOrder = previous.groupObservedAt ?? previous.capturedAt;
+  if (order !== previousOrder) return order < previousOrder;
+  // Different members' windows can have unrelated ages.
+  const sample = incoming.groupSnapshotAt ?? 0;
+  const previousSample = previous.groupSnapshotAt ?? 0;
+  if (sample !== previousSample) return sample < previousSample;
+  // A local clear wins against the exact response it invalidated.
+  return previous.windows.length === 0 && incoming.windows.length > 0;
 }
 
 export function isRoutedModelName(model: string | null | undefined): boolean {
@@ -95,6 +115,16 @@ export function providerUsageLimitsFromStoredValue(
       ? { pool: raw.pool.trim() }
       : {}),
     capturedAt: raw.capturedAt,
+    ...(typeof raw.groupObservedAt === "number" &&
+    Number.isFinite(raw.groupObservedAt) &&
+    raw.groupObservedAt > 0
+      ? { groupObservedAt: raw.groupObservedAt }
+      : {}),
+    ...(typeof raw.groupSnapshotAt === "number" &&
+    Number.isFinite(raw.groupSnapshotAt) &&
+    raw.groupSnapshotAt > 0
+      ? { groupSnapshotAt: raw.groupSnapshotAt }
+      : {}),
     windows,
   };
 }

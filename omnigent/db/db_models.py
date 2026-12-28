@@ -3672,6 +3672,8 @@ class SqlSessionPeerMessage(OmnigentBase):
     expires_at: Mapped[int] = mapped_column(Integer, nullable=False)
     # Relates to session_peer_messages.id. No DB foreign key (Rule R032).
     reply_peer_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    in_reply_to: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    accepted_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
     replied_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
     relay_depth: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default="1", default=1

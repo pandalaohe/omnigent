@@ -1278,6 +1278,7 @@ class ExecutorAdapter(HarnessApp):
         tool_input: dict[str, Any],
         *,
         phase: str = "tool_call",
+        allow_once: str | None = None,
     ) -> bool:
         """Stable bridge for tool-permission elicitation (``can_use_tool``).
 
@@ -1294,7 +1295,7 @@ class ExecutorAdapter(HarnessApp):
             return False
 
         elicitation_id = f"elicit_{secrets.token_hex(16)}"
-        params = self._permission_card(tool_name, tool_input, phase=phase)
+        params = self._permission_card(tool_name, tool_input, phase=phase, allow_once=allow_once)
         result = await ctx.elicit(elicitation_id, params)
         if result.action == "decline" and self._startup_source != "acp":
             # Signal via ctx.cancelled (the SDK swallows exceptions from control-request tasks).
@@ -1302,16 +1303,29 @@ class ExecutorAdapter(HarnessApp):
         return result.action == "accept"
 
     async def _stable_policy_elicitation_handler(
-        self, tool_name: str, tool_input: dict[str, Any]
+        self,
+        tool_name: str,
+        tool_input: dict[str, Any],
+        *,
+        allow_once: str | None = None,
     ) -> bool:
         if self._current_ctx is None:
+            if self._startup_source == "acp":
+                _logger.error(
+                    "policy elicitation callback fired with no active turn context "
+                    "(tool=%s); denying for ACP",
+                    tool_name,
+                )
+                return False
             _logger.warning(
                 "policy elicitation callback fired with no active turn context "
                 "(tool=%s); allowing per baseline",
                 tool_name,
             )
             return True
-        return await self._stable_elicitation_handler(tool_name, tool_input, phase="policy_ask")
+        return await self._stable_elicitation_handler(
+            tool_name, tool_input, phase="policy_ask", allow_once=allow_once
+        )
 
     def _permission_card(
         self,
@@ -1321,6 +1335,7 @@ class ExecutorAdapter(HarnessApp):
         requested_schema: dict[str, Any] | None = None,
         ask_user_question: dict[str, Any] | None = None,
         phase: str = "tool_call",
+        allow_once: str | None = None,
     ) -> ElicitationRequestParams:
         """Build the approval-card params for a tool-permission elicitation.
 
@@ -1358,7 +1373,14 @@ class ExecutorAdapter(HarnessApp):
 
         if isinstance(tool_input, dict):
             extras["tool_input"] = _bound_structured(tool_input)
-        acp_permission = self._startup_source == "acp" and phase == "tool_call"
+            raw_cwd = tool_input.get("cwd")
+            if isinstance(raw_cwd, str) and raw_cwd.strip():
+                extras["cwd"] = raw_cwd.strip()
+        acp_permission = self._startup_source == "acp" and phase in {"tool_call", "policy_ask"}
+        if acp_permission and phase == "policy_ask":
+            extras["acp_policy_ask"] = True
+        if acp_permission and isinstance(allow_once, str) and allow_once.strip():
+            extras["acp_allow_once"] = allow_once
         if acp_permission or _strip_mcp_tool_prefix(tool_name) in SHELL_TOOLS:
             command = tool_input.get("command")
             if isinstance(command, str):
@@ -1409,14 +1431,13 @@ class ExecutorAdapter(HarnessApp):
             tool_name,
             tool_input,
             phase="policy_ask" if policy_ask else "tool_call",
+            allow_once=allow_once,
             requested_schema={
                 "type": "object",
                 "properties": {"answer": {"type": "string", "enum": list(options)}},
                 "required": ["answer"],
             },
         )
-        if self._startup_source == "acp" and allow_once is not None:
-            params = params.model_copy(update={"acp_allow_once": allow_once})
         result = await ctx.elicit(elicitation_id, params)
         if result.action != "accept":
             if result.action == "decline" and self._startup_source != "acp":

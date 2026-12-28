@@ -782,6 +782,9 @@ _INSTANCE_SCOPED_LABEL_KEYS = frozenset(
         "omnigent.child_idle_batch",
         "omnigent.child_cap",
         "omnigent.child_idle_resume",
+        "omnigent.checkin_drift",
+        "omnigent.timer_waits",
+        "omnigent.aq_idem",
         "omnigent.last_provider_usage_limits",
         "omnigent.startup",
         "omnigent.launched_model",
@@ -1797,6 +1800,7 @@ class ConversationStore(ABC):
         *,
         before_position: int | None = None,
         response_id: str | None = None,
+        created_since: int | None = None,
     ) -> PagedList[ConversationItem]:
         """
         Return items in a conversation with cursor-based pagination.
@@ -1820,6 +1824,7 @@ class ConversationStore(ABC):
             with this type are returned, e.g. ``"compaction"``. ``None``
             means return all types.
         :param before_position: Exclusive transcript position bound captured by a turn event.
+        :param created_since: Inclusive creation timestamp bound, independent of position.
         :param response_id: Restrict items to this turn when provided.
         :returns: A :class:`PagedList` of
             :class:`ConversationItem` objects.
@@ -1884,7 +1889,7 @@ class ConversationStore(ABC):
         conversation_id: str,
         items: list[NewConversationItem],
         *,
-        while_label: str | tuple[str, str] | None = None,
+        while_label: str | tuple[str, str | None] | None = None,
         claim_absent_label: str | None = None,
     ) -> list[ConversationItem]:
         """
@@ -1906,8 +1911,10 @@ class ConversationStore(ABC):
             e.g. ``"conv_abc123"``.
         :param items: List of :class:`NewConversationItem` objects
             to persist.
-        :param while_label: Require this label in the append transaction, or
-            raise ConversationLabelConditionFailed without saving any item.
+        :param while_label: Require a label, an exact (key, value) pair, or
+            (key, None) for absence. Check in the append transaction and raise
+            ConversationLabelConditionFailed without saving any item on mismatch.
+            An empty list of items checks the condition without writing a message.
         :returns: The persisted :class:`ConversationItem` list
             with store-assigned IDs and timestamps.
         :raises NativeRecoveryItemSkipped: One historical reasoning item was
@@ -2345,17 +2352,43 @@ class ConversationStore(ABC):
         """Return every detached card record in the workspace, oldest first."""
         ...
 
+    def get_detached_card(self, elicitation_id: str) -> DetachedCard | None:
+        """Read one detached card in the current workspace."""
+        return next(
+            (card for card in self.list_detached_cards() if card.elicitation_id == elicitation_id),
+            None,
+        )
+
+    def list_detached_cards_for_session(self, session_id: str) -> list[DetachedCard]:
+        """Return detached card records for *session_id*, oldest first."""
+        return [card for card in self.list_detached_cards() if card.session_id == session_id]
+
     @abstractmethod
-    def update_detached_card(self, elicitation_id: str, **fields: Any) -> None:
+    def update_detached_card(
+        self,
+        elicitation_id: str,
+        *,
+        expected_state: str | None = None,
+        expected_verdict: dict[str, Any] | None = None,
+        unexpired: bool = False,
+        **fields: Any,
+    ) -> bool:
         """Patch one record: ``state`` and ``delivery_text`` verbatim,
         ``verdict`` and ``payload`` as dicts, ``expires_at`` in epoch seconds.
         A verdict's server answer_stamp atomically supersedes older answers;
-        superseded_ids also removes their not-yet-recorded pending rows."""
+        superseded_ids also removes their not-yet-recorded pending rows.
+        Return whether the row was updated. An expected state or verdict must
+        match before applying the patch or superseding other rows. With
+        ``unexpired``, also refuse a row past its expiry."""
         ...
 
     @abstractmethod
     def delete_detached_card(
-        self, elicitation_id: str, *, expected_verdict: dict[str, Any] | None = None
+        self,
+        elicitation_id: str,
+        *,
+        expected_verdict: dict[str, Any] | None = None,
+        expected_state: str | None = None,
     ) -> bool:
         """Delete one record, optionally only if its live verdict still matches.
         Return whether a record was deleted; a missing record is a no-op."""

@@ -6,7 +6,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import pytest
 from playwright.sync_api import Page, Request, Route, expect
@@ -7562,6 +7562,764 @@ def test_tasks_tab_mother_plan_child_status_layout(
 
 
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_tasks_tab_chronology_layout(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    """44-task Tasks panel keeps completed below queued and toggles chronological all view."""
+    chat = chat_session_contract
+    sid = chat.session_id
+    shots = Path(output_path)
+    base_epoch = int(time.time()) - 3600
+    chat.seed_transcript(1)
+    chat.update_session(status="running")
+    chat.contract.json(
+        "/v1/info",
+        {
+            "accounts_enabled": False,
+            "single_user": True,
+            "login_url": None,
+            "needs_setup": False,
+            "databricks_features": False,
+            "managed_sandboxes_enabled": False,
+            "sandbox_provider": None,
+            "sandbox_providers": [],
+            "sandbox_provider_capabilities": {},
+            "enabled_connections": [],
+            "sharing_mode": "off",
+            "public_sharing_enabled": False,
+            "server_version": "browser-chat-contract",
+            "smart_routing_enabled": False,
+            "smart_routing_sources": {"external": False, "oss": False},
+            "session_journal": True,
+            "features": {"workflows": True},
+            "harness_install_enabled": False,
+            "installable_harnesses": [],
+            "dictation_available": False,
+            "branding": {
+                "app_name": None,
+                "heading": None,
+                "logos": {"main": None, "loading": None, "favicon": None},
+                "powered_by": True,
+            },
+        },
+    )
+    chat.contract.json(f"/v1/sessions/{sid}/policies", list_payload([]))
+    chat.contract.json("/v1/policy-registry", list_payload([]))
+    chat.contract.json(f"/v1/sessions/{sid}/owner", {"owner": None})
+    chat.contract.json("/v1/workflows", list_payload([]))
+    child_id = "chronology-worker-01"
+    chat.contract.json(
+        f"/v1/sessions/{sid}/child_sessions",
+        list_payload(
+            [
+                {
+                    "id": child_id,
+                    "title": "worker:active-0",
+                    "session_name": "active-0",
+                    "tool": "worker",
+                    "busy": True,
+                    "current_task_status": "in_progress",
+                    "last_message_preview": "Running",
+                    "pending_elicitations_count": 0,
+                    "host_id": chat.host_id,
+                }
+            ]
+        ),
+    )
+    chat.contract.json(
+        re.compile(rf"/v1/sessions/{re.escape(child_id)}/child_sessions(?:\?.*)?$"),
+        list_payload([]),
+    )
+
+    steps: list[dict[str, object]] = []
+    for index in range(14):
+        if index < 7:
+            steps.append(
+                {
+                    "id": f"active-{index}",
+                    "name": f"Active task {index + 1}",
+                    "goal": None,
+                    "depends_on": [],
+                }
+            )
+        steps.append(
+            {
+                "id": f"done-{index}",
+                "name": f"Done task {index + 1}",
+                "goal": None,
+                "depends_on": [],
+            }
+        )
+    for index in range(23):
+        steps.append(
+            {
+                "id": f"queued-{index}",
+                "name": f"Queued task {index + 1}",
+                "goal": None,
+                "depends_on": [],
+            }
+        )
+
+    later_queued = {f"queued-{i}" for i in range(4, 23)}
+    plan_v1_steps = [step for step in steps if step["id"] not in later_queued]
+    entries: list[dict[str, object]] = [
+        {
+            "id": "c0",
+            "position": 0,
+            "created_at": base_epoch,
+            "scheduled_task_run_id": None,
+            "step": None,
+            "author": {"type": "agent"},
+            "kind": "plan",
+            "content": {"name": "Chronology 44-task check", "version": 1, "steps": plan_v1_steps},
+        },
+        {
+            "id": "c1",
+            "position": 1,
+            "created_at": base_epoch + 10,
+            "scheduled_task_run_id": None,
+            "step": "active-0",
+            "author": {"type": "omnigent"},
+            "kind": "dispatch",
+            "content": {"session_id": child_id},
+        },
+    ]
+    pos = 2
+    # Start done-13 first so chronological order differs visibly from plan order;
+    # queued-0 stays untouched in plan v1 (base_epoch), queued-1/2 tie across types.
+    done_order = list(reversed(range(14)))
+    for rank, idx in enumerate(done_order):
+        t_start = base_epoch + 60 + rank * 30
+        entries.append(
+            {
+                "id": f"c{pos}",
+                "position": pos,
+                "created_at": t_start,
+                "scheduled_task_run_id": None,
+                "step": f"done-{idx}",
+                "author": {"type": "agent"},
+                "kind": "status",
+                "content": {"status": "started", "text": "Working"},
+            }
+        )
+        pos += 1
+        if idx == 13:
+            entries.extend(
+                [
+                    {
+                        "id": f"c{pos}",
+                        "position": pos,
+                        "created_at": t_start + 15,
+                        "scheduled_task_run_id": None,
+                        "step": "done-13",
+                        "author": {"type": "agent"},
+                        "kind": "status",
+                        "content": {"status": "failed", "text": "Retry needed"},
+                    },
+                    {
+                        "id": f"c{pos + 1}",
+                        "position": pos + 1,
+                        "created_at": base_epoch + 810,
+                        "scheduled_task_run_id": None,
+                        "step": "done-13",
+                        "author": {"type": "agent"},
+                        "kind": "status",
+                        "content": {"status": "started", "text": "Retrying"},
+                    },
+                    {
+                        "id": f"c{pos + 2}",
+                        "position": pos + 2,
+                        "created_at": base_epoch + 840,
+                        "scheduled_task_run_id": None,
+                        "step": "done-13",
+                        "author": {"type": "agent"},
+                        "kind": "status",
+                        "content": {"status": "done", "text": "Finished on retry"},
+                    },
+                ]
+            )
+            pos += 3
+        else:
+            entries.append(
+                {
+                    "id": f"c{pos}",
+                    "position": pos,
+                    "created_at": t_start + 15,
+                    "scheduled_task_run_id": None,
+                    "step": f"done-{idx}",
+                    "author": {"type": "agent"},
+                    "kind": "status",
+                    "content": {"status": "done", "text": "Finished"},
+                }
+            )
+            pos += 1
+    for idx in range(7):
+        t_start = base_epoch + 600 + idx * 30
+        entries.append(
+            {
+                "id": f"c{pos}",
+                "position": pos,
+                "created_at": t_start,
+                "scheduled_task_run_id": None,
+                "step": f"active-{idx}",
+                "author": {"type": "agent"},
+                "kind": "status",
+                "content": {"status": "started", "text": "Running"},
+            }
+        )
+        pos += 1
+    for queued_id, offset in (("queued-1", 120), ("queued-2", 630), ("queued-3", 700)):
+        entries.append(
+            {
+                "id": f"c{pos}",
+                "position": pos,
+                "created_at": base_epoch + offset,
+                "scheduled_task_run_id": None,
+                "step": queued_id,
+                "author": {"type": "agent"},
+                "kind": "status",
+                "content": {"status": "queued", "text": "Waiting slot"},
+            }
+        )
+        pos += 1
+    entries.append(
+        {
+            "id": f"c{pos}",
+            "position": pos,
+            "created_at": base_epoch + 900,
+            "scheduled_task_run_id": None,
+            "step": None,
+            "author": {"type": "agent"},
+            "kind": "plan",
+            "content": {"name": "Chronology 44-task check", "version": 2, "steps": steps},
+        }
+    )
+
+    # Independent single-timestamp linear reference (no tier grouping).
+    first_started: dict[str, int] = {}
+    earliest_entry: dict[str, int] = {}
+    first_plan: dict[str, int] = {}
+    for entry in entries:
+        ts = int(entry["created_at"])  # type: ignore[arg-type]
+        if entry["kind"] == "plan":
+            for plan_step in entry["content"]["steps"]:  # type: ignore[index]
+                step_key = str(plan_step["id"])
+                if step_key not in first_plan or ts < first_plan[step_key]:
+                    first_plan[step_key] = ts
+        elif entry["step"]:
+            step_key = str(entry["step"])
+            if step_key not in earliest_entry or ts < earliest_entry[step_key]:
+                earliest_entry[step_key] = ts
+            content = entry["content"]
+            if entry["kind"] == "status" and content["status"] == "started":  # type: ignore[index]
+                if step_key not in first_started or ts < first_started[step_key]:
+                    first_started[step_key] = ts
+
+    def effective_time(step_id: str) -> int | None:
+        if step_id in first_started:
+            return first_started[step_id]
+        if step_id in earliest_entry:
+            return earliest_entry[step_id]
+        return first_plan.get(step_id)
+
+    ranked_steps = sorted(
+        (
+            (effective_time(str(step["id"])), idx, str(step["id"]))
+            for idx, step in enumerate(steps)
+        ),
+        key=lambda item: (item[0] is None, item[0] if item[0] is not None else 0, item[1]),
+    )
+    present_times = [ts for ts, _, _ in ranked_steps if ts is not None]
+    assert present_times == sorted(present_times), present_times
+    expected_all = [step_id for _, _, step_id in ranked_steps]
+    newest_first = list(reversed(entries))
+    chat.contract.json(
+        re.compile(rf"/v1/sessions/{re.escape(sid)}/journal(?:\?.*)?$"),
+        {
+            "object": "list",
+            "data": newest_first,
+            "first_id": newest_first[0]["id"],
+            "last_id": newest_first[-1]["id"],
+            "has_more": False,
+            "linked_sessions": {
+                child_id: {
+                    "id": child_id,
+                    "title": "worker:active-0",
+                    "archived": False,
+                    "busy": True,
+                    "current_task_status": "in_progress",
+                    "pending_elicitations_count": 0,
+                    "last_task_error": None,
+                    "activity_unverified": False,
+                    "host_id": chat.host_id,
+                }
+            },
+        },
+    )
+
+    open_live(page, chat, {"width": width, "height": height})
+    preview = page.get_by_test_id("tasks-preview")
+    expect(preview).to_be_visible(timeout=5_000)
+    preview.click()
+
+    panel = page.get_by_test_id("tasks-panel")
+    expect(panel).to_be_visible(timeout=5_000)
+    drawer = page.locator(
+        'aside[aria-label="Workspace"]' if width >= 768 else '[data-testid="tasks-panel-drawer"]'
+    )
+    expect(drawer).to_have_attribute("data-state", "open")
+    drawer.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+
+    queued_toggle = panel.get_by_test_id("tasks-queued-toggle")
+    completed_toggle = panel.get_by_test_id("tasks-completed-toggle")
+    view_toggle = panel.get_by_test_id("tasks-view-toggle")
+    expect(queued_toggle).to_have_text("Queued (23)")
+    expect(completed_toggle).to_have_text("Show completed (14)")
+    expect(view_toggle).to_have_text("Show all tasks")
+    expect(panel.get_by_test_id("tasks-row")).to_have_count(7)
+    assert_layout(panel, f"tasks-chronology-grouped-{width}", shots)
+
+    completed_toggle.click()
+    expect(completed_toggle).to_have_text("Hide completed (14)")
+    expect(panel.get_by_test_id("tasks-row")).to_have_count(21)
+    ys = panel.evaluate(
+        """() => {
+            const top = sel => document.querySelector(sel).getBoundingClientRect().y;
+            const ys = sel => [...document.querySelectorAll(sel)]
+                .map(el => el.getBoundingClientRect().y);
+            const running = ys('[data-testid="tasks-row"][data-state="running"]');
+            const done = ys('[data-testid="tasks-row"][data-state="done"]');
+            return {
+                maxRunningY: Math.max(...running),
+                queuedY: top('[data-testid="tasks-queued-toggle"]'),
+                doneToggleY: top('[data-testid="tasks-completed-toggle"]'),
+                minDoneY: Math.min(...done),
+            };
+        }"""
+    )
+    assert ys["maxRunningY"] < ys["queuedY"] < ys["doneToggleY"] < ys["minDoneY"], ys
+    page.screenshot(path=str(shots / f"tasks-chronology-completed-{width}.png"), full_page=False)
+
+    view_toggle.click()
+    expect(view_toggle).to_have_text("Group by status")
+    expect(panel.get_by_test_id("tasks-queued-toggle")).to_have_count(0)
+    expect(panel.get_by_test_id("tasks-completed-toggle")).to_have_count(0)
+    expect(panel.get_by_test_id("tasks-row")).to_have_count(44)
+    actual_all = panel.get_by_test_id("tasks-row").evaluate_all(
+        "els => els.map(el => el.getAttribute('data-step-id'))"
+    )
+    assert actual_all == expected_all, actual_all[:10]
+    expect(panel.get_by_test_id("tasks-linked-session-chip")).to_have_count(1)
+    assert_layout(panel, f"tasks-chronology-all-{width}", shots)
+    page.screenshot(path=str(shots / f"tasks-chronology-all-{width}.png"), full_page=False)
+
+    view_toggle.click()
+    expect(view_toggle).to_have_text("Show all tasks")
+    expect(queued_toggle).to_have_attribute("aria-expanded", "false")
+    expect(completed_toggle).to_have_attribute("aria-expanded", "true")
+    expect(panel.get_by_test_id("tasks-row")).to_have_count(21)
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_tasks_tab_completed_window_layout(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    """44-task grouped view hides completed rows >48h while keeping All view and folds intact."""
+    chat = chat_session_contract
+    sid = chat.session_id
+    shots = Path(output_path)
+    now_epoch = int(time.time())
+    window_s = 48 * 3600
+    chat.seed_transcript(1)
+    chat.update_session(status="running")
+    chat.contract.json(
+        "/v1/info",
+        {
+            "accounts_enabled": False,
+            "single_user": True,
+            "login_url": None,
+            "needs_setup": False,
+            "databricks_features": False,
+            "managed_sandboxes_enabled": False,
+            "sandbox_provider": None,
+            "sandbox_providers": [],
+            "sandbox_provider_capabilities": {},
+            "enabled_connections": [],
+            "sharing_mode": "off",
+            "public_sharing_enabled": False,
+            "server_version": "browser-chat-contract",
+            "smart_routing_enabled": False,
+            "smart_routing_sources": {"external": False, "oss": False},
+            "session_journal": True,
+            "features": {"workflows": True},
+            "harness_install_enabled": False,
+            "installable_harnesses": [],
+            "dictation_available": False,
+            "branding": {
+                "app_name": None,
+                "heading": None,
+                "logos": {"main": None, "loading": None, "favicon": None},
+                "powered_by": True,
+            },
+        },
+    )
+    chat.contract.json(f"/v1/sessions/{sid}/policies", list_payload([]))
+    chat.contract.json("/v1/policy-registry", list_payload([]))
+    chat.contract.json(f"/v1/sessions/{sid}/owner", {"owner": None})
+    chat.contract.json("/v1/workflows", list_payload([]))
+
+    steps: list[dict[str, object]] = []
+    for index in range(7):
+        steps.append(
+            {
+                "id": f"active-{index}",
+                "name": f"Active task {index + 1}",
+                "goal": None,
+                "depends_on": [],
+            }
+        )
+    for index in range(14):
+        steps.append(
+            {
+                "id": f"done-{index}",
+                "name": f"Done task {index + 1}",
+                "goal": None,
+                "depends_on": [],
+            }
+        )
+    for index in range(23):
+        steps.append(
+            {
+                "id": f"queued-{index}",
+                "name": f"Queued task {index + 1}",
+                "goal": None,
+                "depends_on": [],
+            }
+        )
+
+    entries: list[dict[str, object]] = [
+        {
+            "id": "w0",
+            "position": 0,
+            "created_at": now_epoch - window_s - 3600,
+            "scheduled_task_run_id": None,
+            "step": None,
+            "author": {"type": "agent"},
+            "kind": "plan",
+            "content": {"name": "Window 44-task check", "version": 1, "steps": steps},
+        }
+    ]
+    pos = 1
+    for index in range(7):
+        entries.append(
+            {
+                "id": f"w{pos}",
+                "position": pos,
+                "created_at": now_epoch - 600 + index * 10,
+                "scheduled_task_run_id": None,
+                "step": f"active-{index}",
+                "author": {"type": "agent"},
+                "kind": "status",
+                "content": {"status": "started", "text": "Running"},
+            }
+        )
+        pos += 1
+    for index in range(23):
+        entries.append(
+            {
+                "id": f"w{pos}",
+                "position": pos,
+                "created_at": now_epoch - 1200 + index * 10,
+                "scheduled_task_run_id": None,
+                "step": f"queued-{index}",
+                "author": {"type": "agent"},
+                "kind": "status",
+                "content": {"status": "queued", "text": "Waiting slot"},
+            }
+        )
+        pos += 1
+    recent_done_offsets = (window_s - 300, 1800, 1200, 600)
+    for index in range(14):
+        done_at = (
+            now_epoch - window_s - 600
+            if index < 10
+            else now_epoch - recent_done_offsets[index - 10]
+        )
+        entries.append(
+            {
+                "id": f"w{pos}",
+                "position": pos,
+                "created_at": done_at,
+                "scheduled_task_run_id": None,
+                "step": f"done-{index}",
+                "author": {"type": "agent"},
+                "kind": "status",
+                "content": {"status": "done", "text": "Finished"},
+            }
+        )
+        pos += 1
+
+    newest_first = list(reversed(entries))
+    chat.contract.json(
+        re.compile(rf"/v1/sessions/{re.escape(sid)}/journal(?:\?.*)?$"),
+        {
+            "object": "list",
+            "data": newest_first,
+            "first_id": newest_first[0]["id"],
+            "last_id": newest_first[-1]["id"],
+            "has_more": False,
+            "linked_sessions": {},
+        },
+    )
+
+    open_live(page, chat, {"width": width, "height": height})
+    preview = page.get_by_test_id("tasks-preview")
+    expect(preview).to_be_visible(timeout=5_000)
+    preview.click()
+
+    panel = page.get_by_test_id("tasks-panel")
+    expect(panel).to_be_visible(timeout=5_000)
+    drawer = page.locator(
+        'aside[aria-label="Workspace"]' if width >= 768 else '[data-testid="tasks-panel-drawer"]'
+    )
+    expect(drawer).to_have_attribute("data-state", "open")
+    drawer.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+
+    queued_toggle = panel.get_by_test_id("tasks-queued-toggle")
+    completed_toggle = panel.get_by_test_id("tasks-completed-toggle")
+    view_toggle = panel.get_by_test_id("tasks-view-toggle")
+    window_note = panel.get_by_test_id("tasks-completed-window-note")
+    expect(panel.get_by_test_id("tasks-summary")).to_have_text("14 / 44 completed")
+    expect(window_note).to_contain_text("10 completed >48h hidden")
+    expect(queued_toggle).to_have_text("Queued (23)")
+    expect(completed_toggle).to_have_text("Show completed (4)")
+    expect(panel.get_by_test_id("tasks-row")).to_have_count(7)
+    assert_layout(panel, f"tasks-window-grouped-{width}", shots)
+
+    completed_toggle.click()
+    expect(completed_toggle).to_have_text("Hide completed (4)")
+    expect(panel.get_by_test_id("tasks-row")).to_have_count(11)
+    ys = panel.evaluate(
+        """() => {
+            const top = sel => document.querySelector(sel).getBoundingClientRect().y;
+            const ys = sel => [...document.querySelectorAll(sel)]
+                .map(el => el.getBoundingClientRect().y);
+            const running = ys('[data-testid="tasks-row"][data-state="running"]');
+            const done = ys('[data-testid="tasks-row"][data-state="done"]');
+            return {
+                maxRunningY: Math.max(...running),
+                queuedY: top('[data-testid="tasks-queued-toggle"]'),
+                doneToggleY: top('[data-testid="tasks-completed-toggle"]'),
+                minDoneY: Math.min(...done),
+            };
+        }"""
+    )
+    assert ys["maxRunningY"] < ys["queuedY"] < ys["doneToggleY"] < ys["minDoneY"], ys
+
+    view_toggle.click()
+    expect(view_toggle).to_have_text("Group by status")
+    expect(panel.get_by_test_id("tasks-completed-window-note")).to_have_count(0)
+    expect(panel.get_by_test_id("tasks-row")).to_have_count(44)
+    assert_layout(panel, f"tasks-window-all-{width}", shots)
+
+    view_toggle.click()
+    expect(view_toggle).to_have_text("Show all tasks")
+    expect(window_note).to_contain_text("10 completed >48h hidden")
+    expect(queued_toggle).to_have_attribute("aria-expanded", "false")
+    expect(completed_toggle).to_have_attribute("aria-expanded", "true")
+    expect(panel.get_by_test_id("tasks-row")).to_have_count(11)
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_tasks_tab_automatic_waits_layout(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    """Automatic waits render user card pinned, timer HH:MM, and peer reply chips cleanly."""
+    chat = chat_session_contract
+    sid = chat.session_id
+    shots = Path(output_path)
+    now_epoch = int(time.time())
+    chat.seed_transcript(1)
+    chat.update_session(status="idle")
+
+    chat.contract.json(
+        "/v1/info",
+        {
+            "accounts_enabled": False,
+            "single_user": True,
+            "login_url": None,
+            "needs_setup": False,
+            "databricks_features": False,
+            "managed_sandboxes_enabled": False,
+            "sandbox_provider": None,
+            "sandbox_providers": [],
+            "sandbox_provider_capabilities": {},
+            "enabled_connections": [],
+            "sharing_mode": "off",
+            "public_sharing_enabled": False,
+            "server_version": "browser-chat-contract",
+            "smart_routing_enabled": False,
+            "smart_routing_sources": {"external": False, "oss": False},
+            "session_journal": True,
+            "features": {"workflows": True},
+            "harness_install_enabled": False,
+            "installable_harnesses": [],
+            "dictation_available": False,
+            "branding": {
+                "app_name": None,
+                "heading": None,
+                "logos": {"main": None, "loading": None, "favicon": None},
+                "powered_by": True,
+            },
+        },
+    )
+    chat.contract.json("/v1/sessions", lambda _request: list_payload([chat._session()]))
+    chat.contract.json(
+        "/health",
+        {"sessions": {sid: {"runner_online": True, "host_online": True}}},
+    )
+    chat.contract.json(f"/v1/sessions/{sid}/policies", list_payload([]))
+    chat.contract.json(f"/v1/sessions/{sid}/owner", {"owner": None})
+    chat.contract.json("/v1/policy-registry", list_payload([]))
+    chat.contract.json("/v1/workflows", list_payload([]))
+    chat.contract.json(f"/v1/sessions/{sid}/child_sessions", list_payload([]))
+
+    entries = [
+        {
+            "id": "w0",
+            "position": 0,
+            "created_at": now_epoch - 600,
+            "scheduled_task_run_id": None,
+            "step": None,
+            "author": {"type": "agent"},
+            "kind": "plan",
+            "content": {
+                "name": "Automatic wait tracking",
+                "version": 1,
+                "source": "agent",
+                "steps": [
+                    {
+                        "id": "confirm-card",
+                        "name": "Confirm release scope",
+                        "goal": "Answer open async card",
+                        "depends_on": [],
+                    },
+                    {
+                        "id": "wait-ci",
+                        "name": "Recheck CI gate",
+                        "goal": "Timer wakes when gate completes",
+                        "depends_on": [],
+                    },
+                    {
+                        "id": "ask-peer",
+                        "name": "Await core review reply",
+                        "goal": "Wait for peer answer",
+                        "depends_on": [],
+                    },
+                ],
+            },
+        }
+    ]
+    step_waits = {
+        "confirm-card": [
+            {
+                "kind": "user_card",
+                "id": "elicit_card_1",
+                "active": True,
+                "elicitation_id": "elicit_card_1",
+                "qid": "qa1b2c3",
+            }
+        ],
+        "wait-ci": [
+            {
+                "kind": "timer",
+                "id": "timer_ci_1",
+                "active": True,
+                "fire_at": now_epoch + 1800,
+            }
+        ],
+        "ask-peer": [
+            {
+                "kind": "peer_message",
+                "id": "peer_msg_1",
+                "active": True,
+                "peer_session_id": "peer-core-session",
+            }
+        ],
+    }
+    linked_sessions = {
+        "peer-core-session": {
+            "id": "peer-core-session",
+            "title": "core-helper",
+            "archived": False,
+            "busy": False,
+            "pending_elicitations_count": 0,
+        }
+    }
+    chat.contract.route(
+        re.compile(rf"/v1/sessions/{re.escape(sid)}/journal(?:\?.*)?$"),
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(
+                {
+                    "object": "list",
+                    "data": entries,
+                    "first_id": "w0",
+                    "last_id": "w0",
+                    "has_more": False,
+                    "linked_sessions": linked_sessions,
+                    "step_waits": step_waits,
+                }
+            ),
+        ),
+    )
+
+    open_live(page, chat, {"width": width, "height": height})
+    preview = page.get_by_test_id("tasks-preview")
+    expect(preview).to_be_visible(timeout=5_000)
+    preview.click()
+
+    panel = page.get_by_test_id("tasks-panel")
+    expect(panel).to_be_visible(timeout=5_000)
+    drawer = page.locator(
+        'aside[aria-label="Workspace"]' if width >= 768 else '[data-testid="tasks-panel-drawer"]'
+    )
+    expect(drawer).to_have_attribute("data-state", "open")
+    drawer.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+
+    card_row = panel.locator('[data-step-id="confirm-card"]')
+    expect(card_row).to_have_attribute("data-state", "needs_input")
+    expect(card_row).to_contain_text("Answer card #qa1b2c3")
+    queued_toggle = panel.get_by_test_id("tasks-queued-toggle")
+    expect(queued_toggle).to_have_text("Queued (2)")
+    queued_toggle.click()
+
+    timer_row = panel.locator('[data-step-id="wait-ci"]')
+    expect(timer_row).to_have_attribute("data-state", "queued")
+    expect(timer_row).to_contain_text("Queued until")
+    peer_row = panel.locator('[data-step-id="ask-peer"]')
+    expect(peer_row).to_have_attribute("data-state", "queued")
+    expect(peer_row).to_contain_text("Waiting for core-helper reply")
+    expect(peer_row.get_by_test_id("tasks-linked-session-chip")).to_be_visible()
+
+    assert_layout(panel, f"tasks-auto-waits-{width}", shots)
+    page.screenshot(path=str(shots / f"tasks-auto-waits-{width}.png"), full_page=False)
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
 def test_sidebar_worktree_mark_layout(
     page: Page,
     appearance_url: str,
@@ -9183,10 +9941,33 @@ def test_session_long_approval_and_question_card_height_cap(
 ) -> None:
     chat = chat_session_contract
     sid = chat.session_id
+    resolved_elicitations: dict[tuple[str, str], str] = {}
+
+    def _resolve_elicitation(request: Request) -> dict[str, object]:
+        parts = urlparse(request.url).path.rstrip("/").split("/")
+        body = request.post_data_json
+        action = body.get("action") if isinstance(body, dict) else None
+        if len(parts) >= 5 and isinstance(action, str):
+            resolved_elicitations[(unquote(parts[-4]), unquote(parts[-2]))] = action
+        return {"queued": False}
+
+    def _elicitation_status(request: Request) -> dict[str, object]:
+        parts = urlparse(request.url).path.rstrip("/").split("/")
+        key = (unquote(parts[-3]), unquote(parts[-1])) if len(parts) >= 4 else ("", "")
+        action = resolved_elicitations.get(key)
+        if action is None:
+            return {"status": "pending"}
+        return {"status": "resolved", "approval_action": action}
+
     chat.contract.json(
-        re.compile(r"/v1/sessions/[^/]+/elicitations/[^/]+/resolve$"),
-        {"status": "resolved"},
+        re.compile(r"/v1/sessions/[^/?]+/elicitations/[^/?]+/resolve$"),
+        _resolve_elicitation,
         method="POST",
+    )
+    chat.contract.json(
+        re.compile(r"/v1/sessions/[^/?]+/elicitations/[^/?]+$"),
+        _elicitation_status,
+        method="GET",
     )
     if open_side_panel:
         _install_right_panel_seed(
@@ -10626,7 +11407,7 @@ def test_icon_bounds_and_header_annotation_menu_layout(
                 const sdkMarks = Array.from(el.querySelectorAll('[data-testid="sdk-mark"]'))
                     .map(g => boxOf(g.getBoundingClientRect()));
                 const wt = el.querySelector('[data-worktree-state]');
-                const status = el.querySelector('[data-testid="subagent-status-label"]');
+                const status = el.querySelector('[data-testid="subagent-status-avatar"]');
                 return {
                     avatar: boxOf(avatar ? avatar.getBoundingClientRect() : null),
                     glyphs,
@@ -10742,7 +11523,7 @@ def test_icon_bounds_and_header_annotation_menu_layout(
                 const sdkMarks = Array.from(el.querySelectorAll('[data-testid="sdk-mark"]'))
                     .map(g => boxOf(g.getBoundingClientRect()));
                 const wt = el.querySelector('[data-worktree-state]');
-                const status = el.querySelector('[data-testid="subagent-status-label"]');
+                const status = el.querySelector('[data-testid="subagent-status-avatar"]');
                 return {
                     avatar: boxOf(avatar ? avatar.getBoundingClientRect() : null),
                     glyphs,

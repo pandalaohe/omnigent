@@ -1881,6 +1881,9 @@ async def _call_advice_gateway_once(
     return parsed
 
 
+_ADVICE_COMMAND_MAX_CHARS = 16 * 1024
+
+
 async def advise_with_model(
     *,
     prefs_store: SqlAlchemyUserPreferencesStore | None,
@@ -1893,7 +1896,51 @@ async def advise_with_model(
     settings_override: ReviewerSettings | None = None,
 ) -> dict[str, Any]:
     """Generate one non-blocking card advice entry via the configured reviewer model."""
+    from omnigent.server import child_approvals
     from omnigent.server.approval_advice import build_advice_unavailable, redact_for_c4_advice
+    from omnigent.server.approval_command_review import (
+        is_bounded_truncated_mapping,
+        is_truncated_json_preview,
+    )
+
+    if params.get("approval_blind") is True:
+        return build_advice_unavailable(
+            "model",
+            "Blind mode hides card details from agents.",
+            c4_redacted=False,
+        )
+
+    is_shell, shell_cmd = child_approvals._shell_action(params)
+    if is_shell:
+        if (
+            child_approvals._is_truncated_shell_command(params)
+            or not isinstance(shell_cmd, str)
+            or not shell_cmd.strip()
+        ):
+            return build_advice_unavailable(
+                "model",
+                "Command details are incomplete or exceed the advice review limit; "
+                "inspect the full command before deciding.",
+                c4_redacted=c4_redacted,
+            )
+        if c4_redacted:
+            shell_cmd = redact_for_c4_advice(shell_cmd)
+        if len(shell_cmd) > _ADVICE_COMMAND_MAX_CHARS:
+            return build_advice_unavailable(
+                "model",
+                "Command details exceed the advice review limit; "
+                "inspect the full command before deciding.",
+                c4_redacted=c4_redacted,
+            )
+    elif is_bounded_truncated_mapping(params.get("tool_input")) or is_truncated_json_preview(
+        params.get("content_preview")
+    ):
+        return build_advice_unavailable(
+            "model",
+            "Request details were truncated before advice generation; "
+            "inspect the full request before deciding.",
+            c4_redacted=c4_redacted,
+        )
 
     settings = settings_override or await asyncio.to_thread(
         read_owner_reviewer_settings, prefs_store, owner_id
@@ -1936,16 +1983,17 @@ async def advise_with_model(
         '"explanation": "<1-2 concise plain sentences>"}. '
         "Never return an empty explanation."
     )
-    user_payload = json.dumps(
-        {
-            "approval_class": approval_class or "C1",
-            "tool": raw_tool,
-            "message": raw_message[:400],
-            "preview": raw_preview[:1024],
-            "c4_redacted": c4_redacted,
-        },
-        ensure_ascii=False,
-    )
+    payload_obj: dict[str, Any] = {
+        "approval_class": approval_class or "C1",
+        "tool": raw_tool,
+        "message": raw_message[:400],
+        "preview": raw_preview[:1024],
+        "c4_redacted": c4_redacted,
+    }
+    if is_shell and isinstance(shell_cmd, str):
+        payload_obj["command"] = shell_cmd
+        payload_obj["command_complete"] = True
+    user_payload = json.dumps(payload_obj, ensure_ascii=False)
     client = http_client or _get_shared_http_client()
     candidates: list[tuple[str, bool]] = [(primary_model, False)]
     if fallback_model and fallback_model != primary_model:

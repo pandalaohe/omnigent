@@ -382,7 +382,12 @@ def _build_sys_session_send_schema(
                     "correlation_id": {
                         "type": "string",
                         "maxLength": 64,
-                        "description": "Optional peer reply id; reuse ref.",
+                        "description": "Optional topic. Reuse a unique ref to reply.",
+                    },
+                    "in_reply_to": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{32}$",
+                        "description": "Reply to this exact delivered peer message (msg id).",
                     },
                     "wait_seconds": {
                         "type": "integer",
@@ -413,6 +418,11 @@ def _build_sys_session_send_schema(
                     "plan_step": {
                         "type": "string",
                         "description": "Optional plan step ID; links dispatch.",
+                    },
+                    "await_reply": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Peer+plan_step: wait for reply.",
                     },
                     "args": {
                         "anyOf": [
@@ -857,7 +867,10 @@ class SysSessionGetInfoTool(Tool):
             "reattaches or wakes it; keep_warm.blocked_by=runner_relaunchable) "
             "or offline, with runner_state_reason. A hostless child uses its "
             "nearest host-bound ancestor; reconnect or wake through that ancestor "
-            "first. Each item ends with last_message_tail."
+            "first. Each item ends with last_message_tail. For a guided decline your "
+            "session decided, pass only session_id, elicitation_id and the decision_ref "
+            "from sys_approval_answer to read its current status. Acknowledged guidance "
+            "alone does not confirm task progress."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -918,6 +931,14 @@ class SysSessionGetInfoTool(Tool):
                                 "map (configured_harnesses). Default: true "
                                 "for a single session, false with session_ids."
                             ),
+                        },
+                        "elicitation_id": {
+                            "type": "string",
+                            "description": "Original approval id for scoped follow-up.",
+                        },
+                        "decision_ref": {
+                            "type": "string",
+                            "description": "Opaque reference from the winning guided decline.",
                         },
                     },
                     "required": [],

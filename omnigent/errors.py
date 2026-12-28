@@ -261,6 +261,7 @@ class ErrorCode:
     USAGE_CUTOVER_HOLD = "usage_cutover_hold"
     INTERNAL_ERROR = "internal_error"
     STORAGE_UNAVAILABLE = "storage_unavailable"
+    APPROVAL_NOT_SUBMITTED = "approval_not_submitted"
     STORED_CONTENT_UNREADABLE = "stored_content_unreadable"
     HARNESS_PROTOCOL_VIOLATION = "harness_protocol_violation"
     RUNNER_UNAVAILABLE = "runner_unavailable"
@@ -315,6 +316,7 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     ErrorCode.AGENT_BLOCKED_FOR_PROJECT: 409,
     ErrorCode.INTERNAL_ERROR: 500,
     ErrorCode.STORAGE_UNAVAILABLE: 503,
+    ErrorCode.APPROVAL_NOT_SUBMITTED: 503,
     ErrorCode.STORED_CONTENT_UNREADABLE: 500,
     # Harness protocol violations are server-side bugs in the
     # harness implementation — surface as 500 (no client action
@@ -384,6 +386,7 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     # Our fault, raised where the site knows it is ours.
     ErrorCode.INTERNAL_ERROR: ErrorCategory.SERVER,
     ErrorCode.STORAGE_UNAVAILABLE: ErrorCategory.SERVER,
+    ErrorCode.APPROVAL_NOT_SUBMITTED: ErrorCategory.SERVER,
     ErrorCode.STORED_CONTENT_UNREADABLE: ErrorCategory.SERVER,
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorCategory.SERVER,
     # WRONG_REPLICA is a routing/sharding artifact we own. It is expected and
@@ -439,6 +442,7 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.UNAUTHORIZED: ErrorImpact.BLOCKING,
     ErrorCode.INTERNAL_ERROR: ErrorImpact.BLOCKING,
     ErrorCode.STORAGE_UNAVAILABLE: ErrorImpact.TRANSIENT,
+    ErrorCode.APPROVAL_NOT_SUBMITTED: ErrorImpact.TRANSIENT,
     ErrorCode.STORED_CONTENT_UNREADABLE: ErrorImpact.BLOCKING,
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorImpact.BLOCKING,
     # Launch-time hard stops: the task cannot start until the host/deploy changes.
@@ -520,6 +524,7 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.HARNESS_PROTOCOL_VIOLATION: ErrorPhase.TURN,
     ErrorCode.INTERNAL_ERROR: ErrorPhase.UNKNOWN,
     ErrorCode.STORAGE_UNAVAILABLE: ErrorPhase.REQUEST,
+    ErrorCode.APPROVAL_NOT_SUBMITTED: ErrorPhase.REQUEST,
     ErrorCode.STORED_CONTENT_UNREADABLE: ErrorPhase.REQUEST,
     # Context-driven: a backing call can be cancelled or denied while serving
     # any stage.

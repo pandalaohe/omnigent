@@ -35,7 +35,8 @@ import type { ArchiveWorktreeMode } from "@/lib/archiveWorktreePreferences";
 import { getOmnigentHostGeneration } from "@/lib/host";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { currentPendingOrder, streamPendingStateSince } from "@/lib/pendingStateLedger";
-import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
+import { authenticatedFetch, captureIdentityFence, getCurrentUserId } from "@/lib/identity";
+import { markSessionDraftDeleted } from "@/lib/sessionDrafts";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import { startTimedInteraction } from "@/lib/analyticsEmit";
 import { SETTINGS_PAGE_SIZE as ARCHIVED_PAGE_SIZE } from "@/lib/settingsPagination";
@@ -1464,6 +1465,7 @@ export async function setConversationArchiveLock(
  * See designs/SESSION_GIT_WORKTREE.md.
  */
 export async function deleteConversation(id: string, deleteBranch = false): Promise<void> {
+  const identityIsCurrent = captureIdentityFence();
   const query = deleteBranch ? "?delete_branch=true" : "";
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}${query}`, {
     method: "DELETE",
@@ -1472,6 +1474,7 @@ export async function deleteConversation(id: string, deleteBranch = false): Prom
   // cleanup) over the bare status line so the delete-failed toast is
   // actionable instead of "404 Not Found".
   if (!res.ok) throw await apiErrorFromResponse(res);
+  if (identityIsCurrent()) markSessionDraftDeleted(id);
   // Drop any client-side queued messages for the now-deleted session; bound to
   // a dead conversation, they could never flush.
   useChatStore.getState().clearQueuedMessages(id);

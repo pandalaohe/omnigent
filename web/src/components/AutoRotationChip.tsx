@@ -21,7 +21,10 @@ import {
   SESSION_COLLAB_STORAGE_KEY,
   USER_PREFERENCES_DIRTY_STORAGE_KEY,
 } from "@/lib/sessionCollabPreferences";
-import { USER_PREFERENCES_PATCH_ACKNOWLEDGED_EVENT } from "@/lib/userPreferencesSync";
+import {
+  COLLAB_DIRTY_KEY,
+  USER_PREFERENCES_PATCH_ACKNOWLEDGED_EVENT,
+} from "@/lib/userPreferencesSync";
 
 interface SessionAutoRotationDraft {
   enabled: "default" | "on" | "off";
@@ -92,7 +95,7 @@ function ensureGlobalSessionCollabSyncListener(): void {
       sessionCollabSyncEpoch += 1;
       return;
     }
-    if (event.key === SESSION_COLLAB_STORAGE_KEY) {
+    if (event.key === SESSION_COLLAB_STORAGE_KEY || event.key === COLLAB_DIRTY_KEY) {
       if (isSessionCollabPreferenceDirty()) {
         globalPendingCrossTabSync = true;
         return;
@@ -220,7 +223,7 @@ export function AutoRotationChip({
         invalidate();
         return;
       }
-      if (event.key === SESSION_COLLAB_STORAGE_KEY) {
+      if (event.key === SESSION_COLLAB_STORAGE_KEY || event.key === COLLAB_DIRTY_KEY) {
         if (isSessionCollabPreferenceDirty()) {
           pendingCrossTabSync = true;
           return;

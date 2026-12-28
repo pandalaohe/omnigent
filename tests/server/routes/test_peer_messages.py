@@ -226,10 +226,22 @@ async def _mirror_runner_event(
     peer_env: dict[str, Any], receiver: Conversation, event: dict[str, Any]
 ) -> bool:
     """Persist the CLI's mirror of a forwarded copy as the external-item route does."""
+    from omnigent.runtime import pending_inputs
     from omnigent.server import peer_sweeper
     from omnigent.server.routes._sessions import orchestration
     from omnigent.server.routes.sessions import SessionEventInput
 
+    # A text match only identifies the bubble. Require the claimed paste receipt too.
+    assert (
+        pending_inputs.mark_lifecycle(
+            receiver.id,
+            pending_id=event["pending_id"],
+            delivery_attempt_id=event["delivery_attempt_id"],
+            stage="native_turn_completed",
+            input_received=True,
+        )
+        == event["pending_id"]
+    )
     item_id, replayed = await orchestration._persist_external_conversation_item(
         receiver.id,
         receiver,
@@ -684,7 +696,12 @@ class _FakePostEvent:
     """Recording ``post_event_impl`` with a scripted outcome."""
 
     def __init__(self, outcome: dict[str, Any] | None = None) -> None:
-        self.outcome: dict[str, Any] = outcome or {"queued": True, "item_id": "item_1"}
+        self.outcome: dict[str, Any] = outcome or {
+            "queued": True,
+            "forwarded": True,
+            "delivery_outcome": "steered",
+            "item_id": "item_1",
+        }
         self.calls: list[dict[str, Any]] = []
         self.error: BaseException | None = None
         self.dispatch: Callable[[str, Any], Awaitable[dict[str, Any]]] | None = None
@@ -1317,8 +1334,9 @@ async def test_reply_to_a_child_thread_is_delivered(
             ref=ref,
             text="question",
             state="delivered",
-            created_at=1,
-            expires_at=2,
+            created_at=now_epoch() - 1,
+            accepted_at=now_epoch(),
+            expires_at=now_epoch() + 300,
         )
     )
     resp = await peer_client.post(
@@ -1335,7 +1353,8 @@ async def test_reply_to_a_child_thread_is_delivered(
     assert body["reply_to"] == original.id
     replied = peer_env["peer_store"].get(original.id)
     assert replied is not None
-    assert replied.replied_at is not None
+    # A native pending id is not proof that the terminal accepted the reply.
+    assert replied.replied_at is None
 
 
 @pytest.mark.parametrize("harness", ["claude-native", "pi-native", "antigravity-native"])
@@ -2799,12 +2818,69 @@ async def test_reply_detection_with_correlation_id(
     assert updated is not None
     assert updated.reply_peer_id == reply.json()["peer_id"]
     assert updated.replied_at is not None
+    polled = await peer_client.get(
+        f"/v1/peer-messages/{original_id}?wait_for_reply=true",
+        headers=_headers(ALICE, peer_env["sender_token"]),
+    )
+    assert polled.json()["confirmed_reply"]["peer_id"] == updated.reply_peer_id
+    peer_env["perm_store"].grant(BOB, sender.id, LEVEL_READ)
+    limited = await peer_client.get(
+        f"/v1/peer-messages/{original_id}?wait_for_reply=true", headers=_headers(BOB)
+    )
+    assert limited.status_code == 200
+    assert limited.json()["reply_peer_id"] is None
+    assert "confirmed_reply" not in limited.json()
+
+
+@pytest.mark.parametrize("outcome", ["queued", "buffered", "started", "unconfirmed", None])
+async def test_forwarded_without_runner_acceptance_cannot_override_refusal(
+    peer_client: httpx.AsyncClient, peer_env: dict[str, Any], outcome: str | None
+) -> None:
+    sender, receiver = peer_env["sender"], peer_env["receiver"]
+    peer_env["fake"].outcome = {"forwarded": True, "delivery_outcome": outcome}
+    sent = await peer_client.request(
+        **_send(peer_env, receiver.id, sender.id, peer_env["sender_token"])
+    )
+    peer_id = sent.json()["peer_id"]
+    assert peer_env["peer_store"].get(peer_id).accepted_at is None
+    peer_env["conv_store"].set_labels(sender.id, {"peer_inbound": "refuse"})
+    reply = await peer_client.request(
+        **_send(peer_env, sender.id, receiver.id, peer_env["receiver_token"], in_reply_to=peer_id)
+    )
+    assert reply.json()["reason"] == "invalid_reply"
+    assert len(peer_env["fake"].calls) == 1
+
+
+async def test_live_scope_blocks_new_child_initiative_before_dispatch(
+    peer_client: httpx.AsyncClient, peer_env: dict[str, Any]
+) -> None:
+    parent = _owned_parent(peer_env)
+    token, runner = _runner_pair()
+    child = peer_env["conv_store"].create_conversation(
+        kind="sub_agent",
+        title="child",
+        agent_id=AGENT_ID,
+        parent_conversation_id=parent.id,
+        runner_id=runner,
+    )
+    target = peer_env["receiver"]
+    settings = {"crossTreeInitiator": "parent"}
+    peer_env["app"].state.user_preferences_store = SimpleNamespace(
+        get=lambda owner: {"settings": {"session_collab": settings}}
+    )
+    refused = await peer_client.request(**_send(peer_env, target.id, child.id, token))
+    assert refused.json()["reason"] == "outside_message_reach"
+    assert not peer_env["fake"].calls
+    settings["crossTreeInitiator"] = "child"
+    allowed = await peer_client.request(**_send(peer_env, target.id, child.id, token))
+    assert allowed.json()["disposition"] == "delivered"
+    assert len(peer_env["fake"].calls) == 1
 
 
 async def test_reply_detection_without_correlation_id(
     peer_client: httpx.AsyncClient, peer_env: dict[str, Any]
 ) -> None:
-    """A correlation-less reverse send marks the newest unreplied record."""
+    """An uncorrelated reverse send starts its own topic."""
     sender = peer_env["sender"]
     receiver = peer_env["receiver"]
     first = await peer_client.post(
@@ -2818,7 +2894,8 @@ async def test_reply_detection_without_correlation_id(
         json={"sender_session_id": receiver.id, "text": f"a2-{uuid.uuid4().hex}"},
         headers=_headers(ALICE, peer_env["receiver_token"]),
     )
-    assert reply.json().get("reply_to") == first.json()["peer_id"], reply.text
+    assert "reply_to" not in reply.json()
+    assert peer_env["peer_store"].get(first.json()["peer_id"]).reply_peer_id is None
 
 
 # ── GET + action ────────────────────────────────────────────────────
@@ -3505,9 +3582,9 @@ async def test_redirect_loop_is_refused(
         headers=_headers(ALICE, peer_env["sender_token"]),
     )
     body = resp.json()
-    assert body["disposition"] == "delivered", resp.text
+    assert body["disposition"] == "refused", resp.text
     assert "redirected_to" not in body
-    assert peer_env["fake"].calls[0]["session_id"] == a.id
+    assert not peer_env["fake"].calls
 
 
 async def test_redirect_refuses_when_the_final_target_is_archived(
@@ -3569,8 +3646,9 @@ async def test_redirected_reply_marks_the_successor_thread(
             ref=thread,
             text="question",
             state="delivered",
-            created_at=1,
-            expires_at=2,
+            created_at=now_epoch() - 1,
+            accepted_at=now_epoch(),
+            expires_at=now_epoch() + 300,
         )
     )
     resp = await peer_client.post(

@@ -48,14 +48,13 @@ from omnigent.entities import SessionPeerMessage
 from omnigent.entities.conversation import Conversation, ErrorData, MessageData
 from omnigent.runtime import pending_inputs
 from omnigent.sdk_peer_delivery import sdk_attempt, sdk_attempt_reason
-from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.peer_reach import evaluate_peer_send
 from omnigent.server.routes._sessions.helpers import _session_status_from_cache
 from omnigent.server.routes.sessions.routes_peer import (
     _NATIVE_ATTEMPT_REASON_PREFIX,
     _NATIVE_CLAIMED_REASON_PREFIX,
     _PEER_INBOUND_HOLD,
     _PEER_INBOUND_LABEL,
-    _PEER_INBOUND_REFUSE,
     _PEER_QUEUE_NEXT_TURN_REASON,
     _PEER_RELEASED_REASON,
     _first_text_block,
@@ -68,10 +67,8 @@ from omnigent.server.routes.sessions.routes_peer import (
     effective_owner_id,
     format_peer_back_notice,
     has_older_undelivered,
-    is_reply_to_own,
 )
 from omnigent.server.schemas import SessionEventInput
-from omnigent.server.user_preferences_store import read_collab_settings
 from omnigent.stores import ConversationStore
 from omnigent.stores.peer_message_store import PeerMessageStore
 from omnigent.stores.permission_store import PermissionStore
@@ -103,6 +100,48 @@ def _is_record_marker(item: Any, record_id: str) -> bool:
     return text is not None and _peer_envelope_msg_id(text) == record_id
 
 
+def _bound_mirror(item: Any, record: SessionPeerMessage) -> bool:
+    """A text match alone may settle legacy status but cannot grant a reply."""
+    native_attempt = _native_attempt_id(record.reason)
+    if getattr(item, "status", None) == "failed" or not _is_record_marker(item, record.id):
+        return False
+    if _native_claimed(record.reason):
+        assert record.reason is not None
+        claim, _, phase = record.reason.removeprefix(_NATIVE_CLAIMED_REASON_PREFIX).partition(":")
+        return bool(
+            claim
+            and item.data.web_stable_id == record.id
+            and (
+                item.data.peer_claim_attempt == claim
+                or (phase == "received" and item.data.peer_claim_attempt == f"waiting:{claim}")
+            )
+        )
+    response = getattr(item, "response_id", None)
+    return (
+        native_attempt is not None
+        and isinstance(response, str)
+        and response.startswith(("codex_", "pi-consumed-user-", "agy-consumed-user-"))
+        and item.data.web_stable_id == native_attempt
+    )
+
+
+def confirm_late_paste(
+    store: PeerMessageStore, session_id: str, peer_id: str, attempt_id: str
+) -> None:
+    """Join an attempt-bound paste with its mirror even when the mirror arrived first."""
+    claim = f"{_NATIVE_CLAIMED_REASON_PREFIX}{attempt_id}"
+    record = store.get(peer_id)
+    if record is not None and record.reason == claim:
+        store.transition(
+            peer_id,
+            "delivering",
+            f"{claim}:received",
+            ("delivering",),
+            expected_receiver_id=session_id,
+            expected_reason=claim,
+        )
+
+
 def settle_from_mirrored_envelope(
     store: PeerMessageStore,
     conversation_store: ConversationStore,
@@ -127,9 +166,20 @@ def settle_from_mirrored_envelope(
     peer_id = _peer_envelope_msg_id(text) if text is not None else None
     if peer_id is None or not _is_record_marker(item, peer_id):
         return False
-    if not _legacy_delivering(store.get(peer_id), session_id):
+    record = store.get(peer_id)
+    if record is None or not _legacy_delivering(record, session_id):
         return False
-    return store.transition(peer_id, "delivered", None, ("delivering",))
+    if _native_claimed(record.reason) and not _bound_mirror(item, record):
+        return False
+    return store.transition(
+        peer_id,
+        "delivered",
+        None,
+        ("delivering",),
+        expected_receiver_id=session_id,
+        expected_reason=record.reason,
+        accepted=_bound_mirror(item, record),
+    )
 
 
 def mark_peer_copy_claimed(
@@ -156,6 +206,8 @@ def mark_peer_copy_claimed(
         "delivering",
         mark,
         ("delivering",),
+        expected_receiver_id=session_id,
+        expected_reason=record.reason,
         exclude_reason_prefix=_NATIVE_CLAIMED_REASON_PREFIX,
     ):
         return True
@@ -170,6 +222,7 @@ def _legacy_delivering(record: SessionPeerMessage | None, session_id: str) -> bo
         record is not None
         and record.receiver_session_id == session_id
         and record.state == "delivering"
+        and not (record.reason or "").startswith("deferred:")
         and _native_attempt_id(record.reason) is None
         and sdk_attempt(record.reason) is None
     )
@@ -353,6 +406,8 @@ class PeerSweeper:
                 None,
                 (record.state,),
                 notice=True,
+                expected_receiver_id=record.receiver_session_id,
+                expected_reason=record.reason,
             )
             if moved:
                 await self._notify_for(record, "expired", None, receiver_title, self._app)
@@ -369,82 +424,43 @@ class PeerSweeper:
                 "closed",
                 (record.state,),
                 notice=True,
+                expected_receiver_id=record.receiver_session_id,
+                expected_reason=record.reason,
             )
             if moved:
                 await self._notify_for(record, "failed", "closed", receiver_title, self._app)
             return
-        if (receiver.labels or {}).get(_PEER_INBOUND_LABEL) == _PEER_INBOUND_REFUSE:
-            receiver_owner = effective_owner_id(
-                receiver, self._conversation_store, self._permission_store
-            )
-            if not await asyncio.to_thread(
-                is_reply_to_own,
-                self._store,
-                getattr(self._app, "state", None),
-                refusing_session_id=receiver.id,
-                replier_session_id=record.sender_session_id,
-                correlation_id=record.ref,
-                refusing_owner=receiver_owner or RESERVED_USER_LOCAL,
-                now=now,
-            ):
-                moved = await asyncio.to_thread(
-                    self._store.transition,
-                    record.id,
-                    "refused_by_user",
-                    "receiver_refuses",
-                    (record.state,),
-                    notice=True,
-                )
-                if moved:
-                    await self._notify_for(
-                        record, "refused_by_user", "receiver_refuses", receiver_title, self._app
-                    )
-                return
         sender = await asyncio.to_thread(
             self._conversation_store.get_conversation, record.sender_session_id
         )
-        sender_owner = (
-            effective_owner_id(sender, self._conversation_store, self._permission_store)
-            if sender is not None
-            else None
-        )
-        if self._permission_store is not None and sender is not None:
-            receiver_owner = effective_owner_id(
-                receiver, self._conversation_store, self._permission_store
+        refusal: str | None = "closed"
+        if sender is not None:
+            decision, _ = await asyncio.to_thread(
+                evaluate_peer_send,
+                sender,
+                receiver,
+                self._conversation_store,
+                self._permission_store,
+                getattr(getattr(self._app, "state", None), "user_preferences_store", None),
+                self._store,
+                now=now,
+                in_reply_to=record.in_reply_to,
             )
-            if sender_owner is None or sender_owner != receiver_owner:
-                moved = await asyncio.to_thread(
-                    self._store.transition,
-                    record.id,
-                    "failed",
-                    "not_same_owner",
-                    (record.state,),
-                    notice=True,
-                )
-                if moved:
-                    await self._notify_for(
-                        record, "failed", "not_same_owner", receiver_title, self._app
-                    )
-                return
-        # Re-check the sender owner's master switch: it may have gone off
-        # after the send queued, and the record can then never deliver.
-        prefs_store = getattr(getattr(self._app, "state", None), "user_preferences_store", None)
-        settings = await asyncio.to_thread(
-            read_collab_settings, prefs_store, sender_owner or RESERVED_USER_LOCAL
-        )
-        if not settings.enabled:
+            refusal = decision.refusal
+        if refusal:
+            terminal = "refused_by_user" if refusal == "receiver_refuses" else "failed"
             moved = await asyncio.to_thread(
                 self._store.transition,
                 record.id,
-                "failed",
-                "collab_disabled",
+                terminal,
+                refusal,
                 (record.state,),
+                expected_receiver_id=record.receiver_session_id,
+                expected_reason=record.reason,
                 notice=True,
             )
             if moved:
-                await self._notify_for(
-                    record, "failed", "collab_disabled", receiver_title, self._app
-                )
+                await self._notify_for(record, terminal, refusal, receiver_title, self._app)
             return
         if (
             record.state in ("pending", "queued")
@@ -456,7 +472,13 @@ class PeerSweeper:
             # the user explicitly released carries the released marker and
             # must deliver despite the still-held receiver policy.
             await asyncio.to_thread(
-                self._store.transition, record.id, "held", None, (record.state,)
+                self._store.transition,
+                record.id,
+                "held",
+                None,
+                (record.state,),
+                expected_receiver_id=receiver.id,
+                expected_reason=record.reason,
             )
             return
         if record.state == "held":
@@ -509,11 +531,14 @@ class PeerSweeper:
             attempt_reason,
             (origin_state,),
             exclude_reason_prefix=_NATIVE_CLAIMED_REASON_PREFIX,
+            expected_receiver_id=receiver.id,
+            expected_reason=record.reason,
         )
         if not moved:
             # Lost the CAS race — another tick (or the inline route) already
             # claimed this record.
             return
+        attempt_reason = attempt_reason or record.reason
         sender = await asyncio.to_thread(
             self._conversation_store.get_conversation, record.sender_session_id
         )
@@ -620,6 +645,8 @@ class PeerSweeper:
             reason,
             ("delivering",),
             expected_reason=attempt_reason,
+            expected_receiver_id=receiver.id,
+            accepted=result_state == "delivered" and reason is None,
         )
 
     async def _revert_delivering(
@@ -870,6 +897,20 @@ class PeerSweeper:
     async def _reconcile_one(
         self, record: SessionPeerMessage, now: int, *, age_from: int | None = None
     ) -> None:
+        if (record.reason or "").startswith("deferred:"):
+            # A startup or discussion queue owns dispatch until it returns this exact input.
+            if record.expires_at <= now:
+                await asyncio.to_thread(
+                    self._store.transition,
+                    record.id,
+                    "expired",
+                    None,
+                    ("delivering",),
+                    expected_receiver_id=record.receiver_session_id,
+                    expected_reason=record.reason,
+                    notice=True,
+                )
+            return
         sdk = sdk_attempt(record.reason)
         if sdk is not None:
             attempt_id, phase = sdk
@@ -910,6 +951,7 @@ class PeerSweeper:
             return
         attempt_id = _native_attempt_id(record.reason)
         native_attempt = attempt_id is not None
+        receipt_required = native_attempt or _native_claimed(record.reason)
         limit = 5
         while True:
             matches = await asyncio.to_thread(
@@ -919,18 +961,10 @@ class PeerSweeper:
                 limit,
             )
             if any(
-                _is_record_marker(match, record.id)
-                and (
-                    # A copy the runner lost is stored as a failed row; it is no receipt.
-                    getattr(match, "status", None) != "failed"
-                    if not native_attempt
-                    else (
-                        isinstance(match.response_id, str)
-                        and match.response_id.startswith(
-                            ("codex_", "pi-consumed-user-", "agy-consumed-user-")
-                        )
-                    )
-                )
+                _bound_mirror(match, record)
+                if receipt_required
+                else _is_record_marker(match, record.id)
+                and getattr(match, "status", None) != "failed"
                 for match in matches
             ):
                 break
@@ -946,7 +980,9 @@ class PeerSweeper:
                 "delivered",
                 None,
                 ("delivering",),
-                expected_reason=record.reason if native_attempt else None,
+                expected_receiver_id=record.receiver_session_id,
+                expected_reason=record.reason,
+                accepted=receipt_required,
             )
             return
         if native_attempt:

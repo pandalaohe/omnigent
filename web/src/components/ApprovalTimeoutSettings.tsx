@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { LockIcon, TriangleAlertIcon } from "lucide-react";
 
 import { useApprovalTimeoutPreferences } from "@/hooks/useApprovalTimeoutPreferences";
 import {
+  APPROVAL_TIMEOUT_CHANGED_EVENT,
   type AdviceSource,
   type ApprovalClass,
   type ApprovalClassRule,
@@ -18,15 +19,1050 @@ import {
   writeApprovalTimeoutPreferences,
 } from "@/lib/approvalTimeoutPreferences";
 import { interfaceText } from "@/lib/interfaceText";
+import { authenticatedFetch } from "@/lib/identity";
+import { USER_PREFERENCES_PATCH_ACKNOWLEDGED_EVENT } from "@/lib/userPreferencesSync";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Segmented } from "@/components/ui/segmented";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import { SettingRow } from "@/components/SettingsFields";
 import { SettingsSelect } from "@/components/VoiceInputSettings";
 import { APPROVAL_TIMEOUT_ENTRY } from "@/pages/settings/search/catalog/general";
 import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 import { SettingsEntryLabel } from "@/pages/settings/search/SettingsItem";
 import { SettingsOwner } from "@/pages/settings/search/settingsOwnership";
+
+const parentApprovalPreferencePath = "/v1/me/parent-approval-preference";
+const parentApprovalClasses = ["C1", "C2", "C3", "C4", "C5"] as const;
+const parentApprovalLevels = ["hidden", "advice", "approve"] as const;
+const parentHighRiskCategories = [
+  "destructive_ops",
+  "external_actions",
+  "secrets_credentials",
+  "governance_controls",
+] as const;
+type ParentApprovalClass = (typeof parentApprovalClasses)[number];
+type ParentApprovalLevel = (typeof parentApprovalLevels)[number];
+type ParentApprovalLevels = Record<ParentApprovalClass, ParentApprovalLevel>;
+type ParentHighRiskCategory = (typeof parentHighRiskCategories)[number];
+
+const levelRank: Record<ParentApprovalLevel, number> = {
+  hidden: 0,
+  advice: 1,
+  approve: 2,
+};
+
+const parentApprovalConstraints = {
+  none: null,
+  routing_off: "parentApprovalRoutingOff",
+  restricted: "parentApprovalRestricted",
+  unavailable: "parentApprovalUnavailable",
+} as const;
+const parentApprovalFeedback = {
+  loading: "parentApprovalLoading",
+  saving: "parentApprovalSaving",
+  saved: "parentApprovalSaved",
+  revoked: "parentApprovalRevoked",
+  loadFailed: "parentApprovalLoadFailed",
+  saveFailed: "parentApprovalSaveFailed",
+  readbackFailed: "parentApprovalReadbackFailed",
+  conflict: "parentApprovalConflict",
+  stale: "parentApprovalStale",
+} as const;
+
+const parentLevelLabelKey: Record<
+  ParentApprovalLevel,
+  "parentApprovalLevelHidden" | "parentApprovalLevelAdvice" | "parentApprovalLevelApprove"
+> = {
+  hidden: "parentApprovalLevelHidden",
+  advice: "parentApprovalLevelAdvice",
+  approve: "parentApprovalLevelApprove",
+};
+
+const parentClassLabelKey: Record<
+  ParentApprovalClass,
+  "approvalClassC1" | "approvalClassC2" | "approvalClassC3" | "approvalClassC4" | "approvalClassC5"
+> = {
+  C1: "approvalClassC1",
+  C2: "approvalClassC2",
+  C3: "approvalClassC3",
+  C4: "approvalClassC4",
+  C5: "approvalClassC5",
+};
+
+const parentClassPartKey: Record<
+  ParentApprovalClass,
+  "parentLevelC1" | "parentLevelC2" | "parentLevelC3" | "parentLevelC4" | "parentLevelC5"
+> = {
+  C1: "parentLevelC1",
+  C2: "parentLevelC2",
+  C3: "parentLevelC3",
+  C4: "parentLevelC4",
+  C5: "parentLevelC5",
+};
+
+const parentHighRiskLabelKey: Record<
+  ParentHighRiskCategory,
+  | "parentHighRiskDestructiveOps"
+  | "parentHighRiskExternalActions"
+  | "parentHighRiskSecretsCredentials"
+  | "parentHighRiskGovernanceControls"
+> = {
+  destructive_ops: "parentHighRiskDestructiveOps",
+  external_actions: "parentHighRiskExternalActions",
+  secrets_credentials: "parentHighRiskSecretsCredentials",
+  governance_controls: "parentHighRiskGovernanceControls",
+};
+
+const allHiddenLevels: ParentApprovalLevels = {
+  C1: "hidden",
+  C2: "hidden",
+  C3: "hidden",
+  C4: "hidden",
+  C5: "hidden",
+};
+
+const DEFAULT_GUIDANCE_MAX_CHARS = 2000;
+
+interface ParentApprovalPreference {
+  version?: number;
+  enabled: boolean;
+  has_explicit_levels?: boolean;
+  has_explicit_high_risk_categories?: boolean;
+  high_risk_categories?: ParentHighRiskCategory[];
+  available_high_risk_categories?: ParentHighRiskCategory[];
+  levels?: ParentApprovalLevels;
+  offer_guidance?: string | null;
+  decline_guidance?: string | null;
+  default_offer_guidance?: string;
+  default_decline_guidance?: string;
+  guidance_max_chars?: number;
+  revision: string;
+  eligible_classes: ParentApprovalClass[];
+  constraint: keyof typeof parentApprovalConstraints;
+}
+
+function hasUnsafeGuidanceChar(text: string): boolean {
+  return Array.from(text).some((character) => {
+    const code = character.codePointAt(0)!;
+    return (
+      (code < 32 && code !== 9 && code !== 10) ||
+      (code >= 0x7f && code <= 0x9f) ||
+      code === 0xfeff ||
+      (code >= 0x202a && code <= 0x202e) ||
+      (code >= 0x2066 && code <= 0x2069) ||
+      (code >= 0xd800 && code <= 0xdfff)
+    );
+  });
+}
+
+function normalizeGuidanceDraft(value: string | null): string | null {
+  if (value === null) return null;
+  const normalized = value.replace(/\r\n?/g, "\n");
+  if (normalized === "") return "";
+  return normalized.trim();
+}
+
+function trimmedGuidanceLength(draft: string | null, fallback: string): number {
+  const normalized = normalizeGuidanceDraft(draft);
+  return Array.from(normalized ?? fallback).length;
+}
+
+function validateGuidanceDraft(
+  value: string | null,
+  maxChars: number,
+):
+  | "parentApprovalGuidanceUnsafe"
+  | "parentApprovalGuidanceWhitespace"
+  | "parentApprovalGuidanceTooLong"
+  | null {
+  if (value === null || value === "") return null;
+  const normalized = value.replace(/\r\n?/g, "\n");
+  if (hasUnsafeGuidanceChar(normalized)) return "parentApprovalGuidanceUnsafe";
+  const cleaned = normalized.trim();
+  if (!cleaned) return "parentApprovalGuidanceWhitespace";
+  if (Array.from(cleaned).length > maxChars) return "parentApprovalGuidanceTooLong";
+  return null;
+}
+
+function guidanceModeKey(
+  value: string | null,
+):
+  | "parentApprovalGuidanceModeDefault"
+  | "parentApprovalGuidanceModeOff"
+  | "parentApprovalGuidanceModeCustom" {
+  if (value === null) return "parentApprovalGuidanceModeDefault";
+  if (value === "") return "parentApprovalGuidanceModeOff";
+  return "parentApprovalGuidanceModeCustom";
+}
+
+function isValidLevelsMap(value: unknown): value is ParentApprovalLevels {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  return parentApprovalClasses.every(
+    (cls) =>
+      typeof record[cls] === "string" &&
+      parentApprovalLevels.includes(record[cls] as ParentApprovalLevel),
+  );
+}
+
+function cloneLevels(levels: ParentApprovalLevels): ParentApprovalLevels {
+  return { C1: levels.C1, C2: levels.C2, C3: levels.C3, C4: levels.C4, C5: levels.C5 };
+}
+
+function changedClasses(
+  saved: ParentApprovalLevels,
+  draft: ParentApprovalLevels,
+): { cls: ParentApprovalClass; from: ParentApprovalLevel; to: ParentApprovalLevel }[] {
+  return parentApprovalClasses
+    .filter((cls) => saved[cls] !== draft[cls])
+    .map((cls) => ({ cls, from: saved[cls], to: draft[cls] }));
+}
+
+function hasLevelExpansion(saved: ParentApprovalLevels, draft: ParentApprovalLevels): boolean {
+  return parentApprovalClasses.some((cls) => levelRank[draft[cls]] > levelRank[saved[cls]]);
+}
+
+function isValidHighRiskList(value: unknown): value is ParentHighRiskCategory[] {
+  return (
+    Array.isArray(value) &&
+    value.every(
+      (item) =>
+        typeof item === "string" &&
+        parentHighRiskCategories.includes(item as ParentHighRiskCategory),
+    )
+  );
+}
+
+function normalizeHighRisk(categories: ParentHighRiskCategory[]): ParentHighRiskCategory[] {
+  return parentHighRiskCategories.filter((cat) => categories.includes(cat));
+}
+
+function sameHighRisk(a: ParentHighRiskCategory[], b: ParentHighRiskCategory[]): boolean {
+  const left = normalizeHighRisk(a);
+  const right = normalizeHighRisk(b);
+  return left.length === right.length && left.every((cat, idx) => cat === right[idx]);
+}
+
+function hasHighRiskExpansion(
+  saved: ParentHighRiskCategory[],
+  draft: ParentHighRiskCategory[],
+): boolean {
+  return saved.some((cat) => !draft.includes(cat));
+}
+
+async function readParentApprovalPreference(
+  signal?: AbortSignal,
+): Promise<ParentApprovalPreference> {
+  const response = await authenticatedFetch(parentApprovalPreferencePath, {
+    cache: "no-store",
+    signal,
+  });
+  if (!response.ok) throw new Error("Could not read parent approval preference");
+  const preference = (await response.json()) as ParentApprovalPreference | null;
+  if (
+    typeof preference?.enabled !== "boolean" ||
+    typeof preference.revision !== "string" ||
+    !Array.isArray(preference.eligible_classes) ||
+    !preference.eligible_classes.every((value) => parentApprovalClasses.includes(value)) ||
+    !Object.hasOwn(parentApprovalConstraints, preference.constraint) ||
+    (preference.levels !== undefined && !isValidLevelsMap(preference.levels)) ||
+    (preference.has_explicit_high_risk_categories !== undefined &&
+      typeof preference.has_explicit_high_risk_categories !== "boolean") ||
+    (preference.high_risk_categories !== undefined &&
+      !isValidHighRiskList(preference.high_risk_categories)) ||
+    (preference.available_high_risk_categories !== undefined &&
+      !isValidHighRiskList(preference.available_high_risk_categories)) ||
+    (preference.offer_guidance !== undefined &&
+      preference.offer_guidance !== null &&
+      typeof preference.offer_guidance !== "string") ||
+    (preference.decline_guidance !== undefined &&
+      preference.decline_guidance !== null &&
+      typeof preference.decline_guidance !== "string") ||
+    (preference.default_offer_guidance !== undefined &&
+      typeof preference.default_offer_guidance !== "string") ||
+    (preference.default_decline_guidance !== undefined &&
+      typeof preference.default_decline_guidance !== "string") ||
+    (preference.guidance_max_chars !== undefined &&
+      (typeof preference.guidance_max_chars !== "number" ||
+        !Number.isInteger(preference.guidance_max_chars) ||
+        preference.guidance_max_chars <= 0))
+  ) {
+    throw new Error("Invalid parent approval preference");
+  }
+  return preference;
+}
+
+function ParentApprovalPreferenceSetting() {
+  const entry = APPROVAL_TIMEOUT_ENTRY;
+  const confirmId = useId();
+  const offerGuidanceId = useId();
+  const declineGuidanceId = useId();
+  const [preference, setPreference] = useState<ParentApprovalPreference | null>(null);
+  const [draft, setDraft] = useState<ParentApprovalLevels | null>(null);
+  const [highRiskDraft, setHighRiskDraft] = useState<ParentHighRiskCategory[]>([]);
+  const [offerGuidanceDraft, setOfferGuidanceDraft] = useState<string | null>(null);
+  const [declineGuidanceDraft, setDeclineGuidanceDraft] = useState<string | null>(null);
+  const [serverGuidanceErrors, setServerGuidanceErrors] = useState<{
+    offer?: "parentApprovalGuidanceSecret" | "parentApprovalGuidanceUnsafe";
+    decline?: "parentApprovalGuidanceSecret" | "parentApprovalGuidanceUnsafe";
+  } | null>(null);
+  const [confirmExpansion, setConfirmExpansion] = useState(false);
+  const [feedback, setFeedback] = useState<keyof typeof parentApprovalFeedback | null>("loading");
+  const [reload, setReload] = useState(0);
+  const generation = useRef(0);
+  const patchPending = useRef(false);
+  const rulesChanged = useRef(false);
+
+  useEffect(() => {
+    function changed() {
+      rulesChanged.current = true;
+      if (patchPending.current) return;
+      generation.current++;
+      setFeedback("stale");
+    }
+    function synced(event: Event) {
+      if ((event as CustomEvent).detail?.namespace !== "approval_timeout") return;
+      rulesChanged.current = false;
+      // The mandatory GET after PATCH will already include this acknowledgement.
+      if (patchPending.current) return;
+      generation.current++;
+      setFeedback("loading");
+      setReload((value) => value + 1);
+    }
+    window.addEventListener(APPROVAL_TIMEOUT_CHANGED_EVENT, changed);
+    window.addEventListener(USER_PREFERENCES_PATCH_ACKNOWLEDGED_EVENT, synced);
+    return () => {
+      window.removeEventListener(APPROVAL_TIMEOUT_CHANGED_EVENT, changed);
+      window.removeEventListener(USER_PREFERENCES_PATCH_ACKNOWLEDGED_EVENT, synced);
+    };
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const version = generation.current;
+    void readParentApprovalPreference(controller.signal).then(
+      (current) => {
+        if (controller.signal.aborted || version !== generation.current) return;
+        setPreference(current);
+        setDraft(current.levels ? cloneLevels(current.levels) : null);
+        setHighRiskDraft(normalizeHighRisk(current.high_risk_categories ?? []));
+        setOfferGuidanceDraft(current.offer_guidance ?? null);
+        setDeclineGuidanceDraft(current.decline_guidance ?? null);
+        setServerGuidanceErrors(null);
+        setConfirmExpansion(false);
+        setFeedback(null);
+      },
+      () => {
+        if (!controller.signal.aborted && version === generation.current) setFeedback("loadFailed");
+      },
+    );
+    return () => controller.abort();
+  }, [reload]);
+
+  function editDraft(next: ParentApprovalLevels) {
+    setDraft(next);
+    setConfirmExpansion(false);
+  }
+
+  function editHighRiskDraft(next: ParentHighRiskCategory[]) {
+    setHighRiskDraft(normalizeHighRisk(next));
+    setConfirmExpansion(false);
+  }
+
+  function applyBulk(level: ParentApprovalLevel) {
+    editDraft({ C1: level, C2: level, C3: level, C4: level, C5: level });
+  }
+
+  async function submitChanges({ revokeAll = false } = {}) {
+    if (!preference || !preference.levels || !draft || patchPending.current) return;
+    const savedOffer = preference.offer_guidance ?? null;
+    const savedDecline = preference.decline_guidance ?? null;
+    const hasHighRiskSupport = Array.isArray(preference.available_high_risk_categories);
+    const savedHR = normalizeHighRisk(preference.high_risk_categories ?? []);
+    const availHR = normalizeHighRisk(preference.available_high_risk_categories ?? []);
+    const nextLevels = revokeAll ? allHiddenLevels : draft;
+    const levelsChanged = revokeAll || changedClasses(preference.levels, nextLevels).length > 0;
+    const nextHighRisk = revokeAll ? [...availHR] : normalizeHighRisk(highRiskDraft);
+    const highRiskChanged =
+      hasHighRiskSupport && (revokeAll || !sameHighRisk(savedHR, nextHighRisk));
+    const includeHighRisk =
+      hasHighRiskSupport &&
+      (highRiskChanged || (levelsChanged && !preference.has_explicit_high_risk_categories));
+    const normalizedOffer = revokeAll ? savedOffer : normalizeGuidanceDraft(offerGuidanceDraft);
+    const normalizedDecline = revokeAll
+      ? savedDecline
+      : normalizeGuidanceDraft(declineGuidanceDraft);
+    const offerChanged = !revokeAll && normalizedOffer !== savedOffer;
+    const declineChanged = !revokeAll && normalizedDecline !== savedDecline;
+    const maxChars = preference.guidance_max_chars ?? DEFAULT_GUIDANCE_MAX_CHARS;
+    if (
+      !revokeAll &&
+      (validateGuidanceDraft(offerGuidanceDraft, maxChars) !== null ||
+        validateGuidanceDraft(declineGuidanceDraft, maxChars) !== null)
+    ) {
+      return;
+    }
+    if (!revokeAll && !levelsChanged && !highRiskChanged && !offerChanged && !declineChanged)
+      return;
+    const expands =
+      !revokeAll &&
+      ((levelsChanged && hasLevelExpansion(preference.levels, nextLevels)) ||
+        (highRiskChanged && hasHighRiskExpansion(savedHR, nextHighRisk)));
+    if (expands && !confirmExpansion) return;
+    patchPending.current = true;
+    const version = ++generation.current;
+    setServerGuidanceErrors(null);
+    setFeedback("saving");
+    const payload: {
+      levels?: ParentApprovalLevels;
+      high_risk_categories?: ParentHighRiskCategory[];
+      offer_guidance?: string | null;
+      decline_guidance?: string | null;
+      expected_revision: string;
+      confirm_expansion?: boolean;
+    } = levelsChanged
+      ? { levels: nextLevels, expected_revision: preference.revision }
+      : { expected_revision: preference.revision };
+    if (includeHighRisk) payload.high_risk_categories = nextHighRisk;
+    if (offerChanged) payload.offer_guidance = normalizedOffer;
+    if (declineChanged) payload.decline_guidance = normalizedDecline;
+    if (expands) payload.confirm_expansion = true;
+    try {
+      const response = await authenticatedFetch(parentApprovalPreferencePath, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (version !== generation.current) return;
+      if (!response.ok) {
+        if (response.status === 422) {
+          const errBody = (await response.json().catch(() => null)) as {
+            detail?: { code?: string; field?: string | null };
+          } | null;
+          if (version !== generation.current) return;
+          const detail = errBody?.detail;
+          if (
+            detail &&
+            typeof detail === "object" &&
+            (detail.code === "guidance_contains_secret" || detail.code === "invalid_guidance")
+          ) {
+            const key =
+              detail.code === "guidance_contains_secret"
+                ? "parentApprovalGuidanceSecret"
+                : "parentApprovalGuidanceUnsafe";
+            setServerGuidanceErrors(
+              detail.field === "offer_guidance"
+                ? { offer: key }
+                : detail.field === "decline_guidance"
+                  ? { decline: key }
+                  : { offer: key, decline: key },
+            );
+            setConfirmExpansion(false);
+            setFeedback(null);
+            return;
+          }
+        }
+        setConfirmExpansion(false);
+        setFeedback(response.status === 409 ? "conflict" : "saveFailed");
+        return;
+      }
+    } catch {
+      if (version === generation.current) {
+        setConfirmExpansion(false);
+        setFeedback("saveFailed");
+      }
+      return;
+    } finally {
+      patchPending.current = false;
+    }
+    try {
+      const current = await readParentApprovalPreference();
+      if (version !== generation.current) return;
+      setPreference(current);
+      setDraft(current.levels ? cloneLevels(current.levels) : null);
+      setHighRiskDraft(normalizeHighRisk(current.high_risk_categories ?? []));
+      setOfferGuidanceDraft(current.offer_guidance ?? null);
+      setDeclineGuidanceDraft(current.decline_guidance ?? null);
+      setConfirmExpansion(false);
+      const levelsMatch =
+        !levelsChanged ||
+        (current.levels !== undefined && changedClasses(current.levels, nextLevels).length === 0);
+      const highRiskMatches =
+        !includeHighRisk ||
+        (current.has_explicit_high_risk_categories === true &&
+          sameHighRisk(current.high_risk_categories ?? [], nextHighRisk));
+      const offerMatches = !offerChanged || (current.offer_guidance ?? null) === normalizedOffer;
+      const declineMatches =
+        !declineChanged || (current.decline_guidance ?? null) === normalizedDecline;
+      const matches = levelsMatch && highRiskMatches && offerMatches && declineMatches;
+      setFeedback(
+        rulesChanged.current ? "stale" : !matches ? "conflict" : revokeAll ? "revoked" : "saved",
+      );
+    } catch {
+      if (version === generation.current) setFeedback("readbackFailed");
+    }
+  }
+
+  const busy = feedback === "loading" || feedback === "saving";
+  const failed = feedback !== null && !busy && feedback !== "saved" && feedback !== "revoked";
+  const constraint = preference && parentApprovalConstraints[preference.constraint];
+  const unavailable = preference?.constraint === "unavailable" && !preference.enabled;
+  const savedLevels = preference?.levels;
+  const legacyServer = preference !== null && !savedLevels;
+  const supportsGuidance =
+    preference?.default_offer_guidance !== undefined &&
+    preference?.default_decline_guidance !== undefined;
+  const guidanceMaxChars = preference?.guidance_max_chars ?? DEFAULT_GUIDANCE_MAX_CHARS;
+  const savedOfferGuidance = preference?.offer_guidance ?? null;
+  const savedDeclineGuidance = preference?.decline_guidance ?? null;
+  const offerGuidanceError =
+    (supportsGuidance ? validateGuidanceDraft(offerGuidanceDraft, guidanceMaxChars) : null) ??
+    serverGuidanceErrors?.offer ??
+    null;
+  const declineGuidanceError =
+    (supportsGuidance ? validateGuidanceDraft(declineGuidanceDraft, guidanceMaxChars) : null) ??
+    serverGuidanceErrors?.decline ??
+    null;
+  const offerGuidanceDirty =
+    supportsGuidance && normalizeGuidanceDraft(offerGuidanceDraft) !== savedOfferGuidance;
+  const declineGuidanceDirty =
+    supportsGuidance && normalizeGuidanceDraft(declineGuidanceDraft) !== savedDeclineGuidance;
+  const supportsHighRisk = Array.isArray(preference?.available_high_risk_categories);
+  const availableHighRisk = normalizeHighRisk(preference?.available_high_risk_categories ?? []);
+  const savedHighRisk = normalizeHighRisk(preference?.high_risk_categories ?? []);
+  const highRiskAdded = supportsHighRisk
+    ? highRiskDraft.filter((cat) => !savedHighRisk.includes(cat))
+    : [];
+  const highRiskRemoved = supportsHighRisk
+    ? savedHighRisk.filter((cat) => !highRiskDraft.includes(cat))
+    : [];
+  const highRiskDirty = supportsHighRisk && !sameHighRisk(savedHighRisk, highRiskDraft);
+  const changes = savedLevels && draft ? changedClasses(savedLevels, draft) : [];
+  const isDirty = changes.length > 0 || highRiskDirty || offerGuidanceDirty || declineGuidanceDirty;
+  const expansionPending =
+    (savedLevels && draft ? hasLevelExpansion(savedLevels, draft) : false) ||
+    (supportsHighRisk && hasHighRiskExpansion(savedHighRisk, highRiskDraft));
+  const anyDelegated = savedLevels
+    ? parentApprovalClasses.some((cls) => savedLevels[cls] !== "hidden")
+    : false;
+  const controlsDisabled = !savedLevels || !draft || busy || unavailable || feedback === "stale";
+  const saveDisabled =
+    controlsDisabled ||
+    !isDirty ||
+    failed ||
+    offerGuidanceError !== null ||
+    declineGuidanceError !== null ||
+    (expansionPending && !confirmExpansion);
+  const statusKey =
+    preference?.constraint === "none"
+      ? "parentApprovalOn"
+      : anyDelegated
+        ? "parentApprovalLimited"
+        : "parentApprovalOff";
+  const levelOptions = parentApprovalLevels.map((value) => ({
+    value,
+    label: interfaceText(parentLevelLabelKey[value]),
+    testId: `parent-level-option-${value}`,
+  }));
+
+  return (
+    <div
+      className="max-w-2xl space-y-3 border-t border-border pt-5"
+      data-testid="parent-approval-preference"
+    >
+      <div className="space-y-1">
+        <div className="text-ui font-medium">{interfaceText("parentApprovalPreferenceLabel")}</div>
+        <p className="text-sm text-muted-foreground">{interfaceText("parentApprovalScope")}</p>
+        <p className="text-xs text-muted-foreground">{interfaceText("parentApprovalLegend")}</p>
+      </div>
+
+      {legacyServer ? (
+        <p
+          role="note"
+          data-testid="parent-approval-legacy-notice"
+          className="rounded-md border border-border bg-muted/60 px-3 py-2 text-xs text-muted-foreground"
+        >
+          {interfaceText("parentApprovalLegacyHost")}
+        </p>
+      ) : (
+        savedLevels &&
+        draft && (
+          <>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-muted-foreground">
+                {interfaceText("parentApprovalBulkLabel")}
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                <Button
+                  {...settingsControlProps(entry, "parentBulkHidden")}
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="min-h-11 md:min-h-8"
+                  disabled={controlsDisabled}
+                  onClick={() => applyBulk("hidden")}
+                >
+                  {entry.parts.parentBulkHidden}
+                </Button>
+                <Button
+                  {...settingsControlProps(entry, "parentBulkAdvice")}
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="min-h-11 md:min-h-8"
+                  disabled={controlsDisabled}
+                  onClick={() => applyBulk("advice")}
+                >
+                  {entry.parts.parentBulkAdvice}
+                </Button>
+                <Button
+                  {...settingsControlProps(entry, "parentBulkApprove")}
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="min-h-11 md:min-h-8"
+                  disabled={controlsDisabled}
+                  onClick={() => applyBulk("approve")}
+                >
+                  {entry.parts.parentBulkApprove}
+                </Button>
+              </div>
+            </div>
+
+            <div
+              className="space-y-1.5 rounded-md border border-border p-2.5"
+              data-testid="parent-approval-preview"
+            >
+              {parentApprovalClasses.map((cls) => (
+                <div
+                  key={cls}
+                  data-testid={`parent-level-row-${cls}`}
+                  className="flex flex-col gap-2 rounded px-1.5 py-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+                >
+                  <div className="min-w-0">
+                    <div className="text-sm font-medium">
+                      {interfaceText(parentClassLabelKey[cls])}
+                    </div>
+                    {cls === "C4" && (
+                      <p className="text-xs text-muted-foreground">
+                        {interfaceText("parentApprovalC4Note")}
+                      </p>
+                    )}
+                    {cls === "C5" && (
+                      <p className="text-xs text-muted-foreground">
+                        {interfaceText("parentApprovalC5Note")}
+                      </p>
+                    )}
+                  </div>
+                  <div className="shrink-0">
+                    <Segmented<ParentApprovalLevel>
+                      {...settingsControlProps(entry, parentClassPartKey[cls])}
+                      label={entry.parts[parentClassPartKey[cls]]}
+                      value={draft[cls]}
+                      compact
+                      disabled={controlsDisabled}
+                      options={levelOptions.map((opt) => ({
+                        ...opt,
+                        testId: `parent-level-${cls}-${opt.value}`,
+                      }))}
+                      onChange={(level) => editDraft({ ...draft, [cls]: level })}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {supportsHighRisk && (
+              <div
+                className="space-y-2.5 rounded-md border border-border p-3"
+                data-testid="parent-high-risk-section"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <div className="text-sm font-medium">
+                      {interfaceText("parentHighRiskTitle")}
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      {interfaceText("parentHighRiskScopeNote")}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <Button
+                      {...settingsControlProps(entry, "parentHighRiskClearAll")}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      data-testid="parent-high-risk-clear-all"
+                      className="min-h-11 md:min-h-8"
+                      disabled={controlsDisabled || highRiskDraft.length === 0}
+                      onClick={() => editHighRiskDraft([])}
+                    >
+                      {entry.parts.parentHighRiskClearAll}
+                    </Button>
+                    <Button
+                      {...settingsControlProps(entry, "parentHighRiskSelectAll")}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      data-testid="parent-high-risk-select-all"
+                      className="min-h-11 md:min-h-8"
+                      disabled={controlsDisabled || sameHighRisk(highRiskDraft, availableHighRisk)}
+                      onClick={() => editHighRiskDraft(availableHighRisk)}
+                    >
+                      {entry.parts.parentHighRiskSelectAll}
+                    </Button>
+                  </div>
+                </div>
+                <div className="grid gap-1.5 sm:grid-cols-2">
+                  {availableHighRisk.map((cat) => {
+                    const checked = highRiskDraft.includes(cat);
+                    return (
+                      <label
+                        key={cat}
+                        className="flex min-h-11 cursor-pointer items-center gap-2 rounded border border-border/70 px-2.5 py-1.5 text-xs md:min-h-9"
+                      >
+                        <input
+                          {...settingsControlProps(entry, parentHighRiskLabelKey[cat])}
+                          type="checkbox"
+                          data-testid={`parent-high-risk-${cat}`}
+                          checked={checked}
+                          disabled={controlsDisabled}
+                          onChange={(event) => {
+                            const next = event.target.checked
+                              ? [...highRiskDraft, cat]
+                              : highRiskDraft.filter((item) => item !== cat);
+                            editHighRiskDraft(next);
+                          }}
+                          className="size-4 shrink-0"
+                        />
+                        <span>{interfaceText(parentHighRiskLabelKey[cat])}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+                <p
+                  className="text-xs text-muted-foreground"
+                  data-testid="parent-high-risk-saved-state"
+                >
+                  {savedHighRisk.length === 0
+                    ? interfaceText("parentHighRiskSavedEmpty")
+                    : interfaceText("parentHighRiskSavedList", {
+                        categories: savedHighRisk
+                          .map((cat) => interfaceText(parentHighRiskLabelKey[cat]))
+                          .join(", "),
+                      })}
+                </p>
+              </div>
+            )}
+
+            {isDirty && (
+              <div
+                data-testid="parent-approval-diff"
+                className="space-y-1 rounded-md bg-muted/60 px-3 py-2 text-xs"
+              >
+                <p className="font-medium">{interfaceText("parentApprovalChangesTitle")}</p>
+                <ul className="space-y-0.5 text-muted-foreground">
+                  {changes.map(({ cls, from, to }) => (
+                    <li key={cls}>
+                      {interfaceText(parentClassLabelKey[cls])}:{" "}
+                      {interfaceText(parentLevelLabelKey[from])} →{" "}
+                      {interfaceText(parentLevelLabelKey[to])}
+                    </li>
+                  ))}
+                  {highRiskAdded.length > 0 && (
+                    <li>
+                      {interfaceText("parentHighRiskDiffAdded", {
+                        categories: highRiskAdded
+                          .map((cat) => interfaceText(parentHighRiskLabelKey[cat]))
+                          .join(", "),
+                      })}
+                    </li>
+                  )}
+                  {highRiskRemoved.length > 0 && (
+                    <li>
+                      {interfaceText("parentHighRiskDiffRemoved", {
+                        categories: highRiskRemoved
+                          .map((cat) => interfaceText(parentHighRiskLabelKey[cat]))
+                          .join(", "),
+                      })}
+                    </li>
+                  )}
+                </ul>
+              </div>
+            )}
+
+            {expansionPending && (
+              <label
+                htmlFor={confirmId}
+                data-testid="parent-approval-confirm-expansion"
+                className="flex min-h-11 cursor-pointer items-start gap-2.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200"
+              >
+                <input
+                  {...settingsControlProps(entry, "parentConfirmExpansion")}
+                  id={confirmId}
+                  type="checkbox"
+                  checked={confirmExpansion}
+                  disabled={controlsDisabled}
+                  onChange={(event) => setConfirmExpansion(event.target.checked)}
+                  className="mt-0.5 size-4 shrink-0"
+                />
+                <span>{interfaceText("parentApprovalExpansionConfirm")}</span>
+              </label>
+            )}
+
+            {supportsGuidance && (
+              <div
+                className="space-y-4 rounded-md border border-border p-3"
+                data-testid="parent-approval-guidance-section"
+              >
+                <div className="space-y-0.5">
+                  <div className="text-sm font-medium">
+                    {interfaceText("parentApprovalGuidanceTitle")}
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {interfaceText("parentApprovalGuidanceFrameNote")}
+                  </p>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label htmlFor={offerGuidanceId} className="text-sm font-medium">
+                      {interfaceText("parentOfferGuidanceLabel")}
+                    </label>
+                    <span className="text-xs text-muted-foreground">
+                      {interfaceText(guidanceModeKey(offerGuidanceDraft))} ·{" "}
+                      {trimmedGuidanceLength(
+                        offerGuidanceDraft,
+                        preference.default_offer_guidance ?? "",
+                      )}{" "}
+                      / {guidanceMaxChars}
+                    </span>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {interfaceText("parentOfferGuidanceHint")}
+                  </p>
+                  <Textarea
+                    {...settingsControlProps(entry, "parentOfferGuidance")}
+                    id={offerGuidanceId}
+                    data-testid="parent-offer-guidance-input"
+                    rows={3}
+                    aria-invalid={offerGuidanceError !== null}
+                    disabled={controlsDisabled}
+                    value={offerGuidanceDraft ?? preference.default_offer_guidance ?? ""}
+                    onChange={(event) => {
+                      const next = event.target.value.replaceAll("\0", "");
+                      const defaultText = preference.default_offer_guidance ?? "";
+                      setOfferGuidanceDraft(next === defaultText ? null : next);
+                      setServerGuidanceErrors((prev) =>
+                        prev?.offer ? { ...prev, offer: undefined } : prev,
+                      );
+                    }}
+                    className="min-h-20 max-h-48 resize-y overflow-y-auto field-sizing-fixed text-xs"
+                  />
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      {...settingsControlProps(entry, "parentOfferGuidanceReset")}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="min-h-11 md:min-h-8"
+                      disabled={controlsDisabled || offerGuidanceDraft === null}
+                      onClick={() => {
+                        setOfferGuidanceDraft(null);
+                        setServerGuidanceErrors((prev) =>
+                          prev?.offer ? { ...prev, offer: undefined } : prev,
+                        );
+                      }}
+                    >
+                      {entry.parts.parentOfferGuidanceReset}
+                    </Button>
+                    <Button
+                      {...settingsControlProps(entry, "parentOfferGuidanceClear")}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="min-h-11 md:min-h-8"
+                      disabled={controlsDisabled || offerGuidanceDraft === ""}
+                      onClick={() => {
+                        setOfferGuidanceDraft("");
+                        setServerGuidanceErrors((prev) =>
+                          prev?.offer ? { ...prev, offer: undefined } : prev,
+                        );
+                      }}
+                    >
+                      {entry.parts.parentOfferGuidanceClear}
+                    </Button>
+                  </div>
+                  {offerGuidanceError && (
+                    <p role="alert" className="text-xs text-destructive">
+                      {interfaceText(offerGuidanceError, { max: guidanceMaxChars })}
+                    </p>
+                  )}
+                </div>
+
+                <div className="space-y-2 border-t border-border pt-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label htmlFor={declineGuidanceId} className="text-sm font-medium">
+                      {interfaceText("parentDeclineGuidanceLabel")}
+                    </label>
+                    <span className="text-xs text-muted-foreground">
+                      {interfaceText(guidanceModeKey(declineGuidanceDraft))} ·{" "}
+                      {trimmedGuidanceLength(
+                        declineGuidanceDraft,
+                        preference.default_decline_guidance ?? "",
+                      )}{" "}
+                      / {guidanceMaxChars}
+                    </span>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    {interfaceText("parentDeclineGuidanceHint")}
+                  </p>
+                  <Textarea
+                    {...settingsControlProps(entry, "parentDeclineGuidance")}
+                    id={declineGuidanceId}
+                    data-testid="parent-decline-guidance-input"
+                    rows={3}
+                    aria-invalid={declineGuidanceError !== null}
+                    disabled={controlsDisabled}
+                    value={declineGuidanceDraft ?? preference.default_decline_guidance ?? ""}
+                    onChange={(event) => {
+                      const next = event.target.value.replaceAll("\0", "");
+                      const defaultText = preference.default_decline_guidance ?? "";
+                      setDeclineGuidanceDraft(next === defaultText ? null : next);
+                      setServerGuidanceErrors((prev) =>
+                        prev?.decline ? { ...prev, decline: undefined } : prev,
+                      );
+                    }}
+                    className="min-h-20 max-h-48 resize-y overflow-y-auto field-sizing-fixed text-xs"
+                  />
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      {...settingsControlProps(entry, "parentDeclineGuidanceReset")}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="min-h-11 md:min-h-8"
+                      disabled={controlsDisabled || declineGuidanceDraft === null}
+                      onClick={() => {
+                        setDeclineGuidanceDraft(null);
+                        setServerGuidanceErrors((prev) =>
+                          prev?.decline ? { ...prev, decline: undefined } : prev,
+                        );
+                      }}
+                    >
+                      {entry.parts.parentDeclineGuidanceReset}
+                    </Button>
+                    <Button
+                      {...settingsControlProps(entry, "parentDeclineGuidanceClear")}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="min-h-11 md:min-h-8"
+                      disabled={controlsDisabled || declineGuidanceDraft === ""}
+                      onClick={() => {
+                        setDeclineGuidanceDraft("");
+                        setServerGuidanceErrors((prev) =>
+                          prev?.decline ? { ...prev, decline: undefined } : prev,
+                        );
+                      }}
+                    >
+                      {entry.parts.parentDeclineGuidanceClear}
+                    </Button>
+                  </div>
+                  {declineGuidanceError && (
+                    <p role="alert" className="text-xs text-destructive">
+                      {interfaceText(declineGuidanceError, { max: guidanceMaxChars })}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                {...settingsControlProps(entry, "saveParentApprovalPreference")}
+                type="button"
+                size="sm"
+                className="min-h-11 md:min-h-8"
+                disabled={saveDisabled}
+                onClick={() => void submitChanges()}
+              >
+                {entry.parts.saveParentApprovalPreference}
+              </Button>
+              <Button
+                {...settingsControlProps(entry, "cancelParentApprovalPreference")}
+                type="button"
+                variant="outline"
+                size="sm"
+                className="min-h-11 md:min-h-8"
+                disabled={!isDirty || busy}
+                onClick={() => {
+                  setDraft(cloneLevels(savedLevels));
+                  setHighRiskDraft(savedHighRisk);
+                  setOfferGuidanceDraft(savedOfferGuidance);
+                  setDeclineGuidanceDraft(savedDeclineGuidance);
+                  setServerGuidanceErrors(null);
+                  setConfirmExpansion(false);
+                }}
+              >
+                {entry.parts.cancelParentApprovalPreference}
+              </Button>
+              <Button
+                {...settingsControlProps(entry, "revokeAllParentApprovalPreference")}
+                type="button"
+                variant="destructive"
+                size="sm"
+                className="min-h-11 md:min-h-8"
+                disabled={busy || !savedLevels || unavailable}
+                onClick={() => void submitChanges({ revokeAll: true })}
+              >
+                {entry.parts.revokeAllParentApprovalPreference}
+              </Button>
+            </div>
+          </>
+        )
+      )}
+
+      {preference && !failed && feedback !== "loading" && (
+        <div className="space-y-1 rounded-md bg-muted/60 px-3 py-2 text-xs">
+          <p className="font-medium">{interfaceText(statusKey)}</p>
+          {constraint && <p className="text-muted-foreground">{interfaceText(constraint)}</p>}
+        </div>
+      )}
+
+      <p className="text-xs text-muted-foreground">{interfaceText("parentApprovalLimits")}</p>
+      <p className="text-xs text-muted-foreground">
+        {interfaceText("parentApprovalDisableEffect")}
+      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <p
+          role="status"
+          className={failed ? "text-sm text-destructive" : "text-sm text-muted-foreground"}
+        >
+          {feedback && interfaceText(parentApprovalFeedback[feedback])}
+        </p>
+        <Button
+          {...settingsControlProps(entry, "reloadParentApprovalPreference")}
+          type="button"
+          variant="outline"
+          size="sm"
+          className="min-h-11 md:min-h-8"
+          disabled={busy}
+          onClick={() => {
+            rulesChanged.current = false;
+            generation.current++;
+            setFeedback("loading");
+            setReload((value) => value + 1);
+          }}
+        >
+          {entry.parts.reloadParentApprovalPreference}
+        </Button>
+      </div>
+    </div>
+  );
+}
 
 function ApprovalClassRowHeader({
   labelKey,
@@ -108,24 +1144,30 @@ export function ApprovalTimeoutSettings() {
     setMinutesDraft(preferences.timeoutMinutes.toString());
   }, [preferences.timeoutMinutes]);
 
-  const writePolicyPatch = (patch: Partial<typeof policy>) => {
-    writeApprovalTimeoutPreferences({
-      timeoutMinutes: patch.timeout_minutes ?? preferences.timeoutMinutes,
-      stopTurn: patch.stop_turn ?? preferences.stopTurn,
-      asyncApprovals: patch.async_approvals ?? preferences.asyncApprovals,
-      policy: { ...policy, ...patch },
-    });
+  const writePolicyPatch = (patch: Partial<typeof policy>, editedClass?: ApprovalClass) => {
+    writeApprovalTimeoutPreferences(
+      {
+        timeoutMinutes: patch.timeout_minutes ?? preferences.timeoutMinutes,
+        stopTurn: patch.stop_turn ?? preferences.stopTurn,
+        asyncApprovals: patch.async_approvals ?? preferences.asyncApprovals,
+        policy: { ...policy, ...patch },
+      },
+      editedClass,
+    );
   };
 
   const updateClassRule = (cls: ApprovalClass, patch: Partial<ApprovalClassRule>) => {
     const current = policy.classes[cls];
     const nextRule = clampApprovalClassRule(cls, { ...current, ...patch }, current);
-    writePolicyPatch({
-      classes: {
-        ...policy.classes,
-        [cls]: nextRule,
+    writePolicyPatch(
+      {
+        classes: {
+          ...policy.classes,
+          [cls]: nextRule,
+        },
       },
-    });
+      cls,
+    );
   };
 
   const updateMinutes = (value: string) => {
@@ -285,6 +1327,8 @@ export function ApprovalTimeoutSettings() {
         </SettingRow>
       </div>
 
+      {policy.mode === "advanced" && <ParentApprovalPreferenceSetting />}
+
       {policy.mode === "simple" ? (
         <div className="space-y-3 border-t border-border pt-5">
           <SettingRow
@@ -310,10 +1354,23 @@ export function ApprovalTimeoutSettings() {
           )}
           <div
             data-testid="approval-simple-summary"
-            className="rounded-md bg-muted/60 px-3 py-2 text-xs text-muted-foreground"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-muted/60 px-3 py-2 text-xs text-muted-foreground"
           >
-            Simple preset: C1 Routine local → parent auto · C2/C3/C5 → advise only · C4 Secrets →{" "}
-            {policy.c4_redacted_advice ? "advise (redacted first)" : "blind (hidden from agents)"}
+            <span>
+              {interfaceText("parentApprovalSimpleScope")} · C4 Secrets →{" "}
+              {policy.c4_redacted_advice ? "advise (redacted first)" : "blind (hidden from agents)"}
+            </span>
+            <Button
+              {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "openAdvancedDelegation")}
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="open-advanced-parent-delegation"
+              className="min-h-11 md:min-h-7"
+              onClick={() => writePolicyPatch({ mode: "advanced" })}
+            >
+              {APPROVAL_TIMEOUT_ENTRY.parts.openAdvancedDelegation}
+            </Button>
           </div>
         </div>
       ) : (

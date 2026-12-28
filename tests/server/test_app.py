@@ -79,6 +79,46 @@ def test_server_version_reads_version_constant() -> None:
     assert server_app._server_version() == VERSION
 
 
+@pytest.mark.parametrize(
+    ("opt_in", "replicas", "inventory", "unresolved", "expected"),
+    [
+        (False, True, True, 0, False),
+        (True, False, True, 0, False),
+        (True, True, False, 0, False),
+        (True, True, True, 1, False),
+        (True, True, True, 0, True),
+    ],
+)
+def test_peer_reach_activation_requires_explicit_rollout_proof(
+    opt_in: bool, replicas: bool, inventory: bool, unresolved: int, expected: bool
+) -> None:
+    assert (
+        server_app.peer_reach_activation_ready(
+            deployment_opt_in=opt_in,
+            all_replicas_verified=replicas,
+            legacy_inventory_complete=inventory,
+            unresolved_legacy=unresolved,
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "ready", "expected"),
+    [
+        ({"childPeerReach": "tree"}, False, False),
+        ({"crossTreeInitiator": "parent"}, False, False),
+        ({"enabled": False}, False, True),
+        ({"childPeerReach": "tree"}, True, True),
+        (None, False, True),
+    ],
+)
+def test_peer_reach_write_guard_only_blocks_new_selectors(
+    value: object, ready: bool, expected: bool
+) -> None:
+    assert server_app.peer_reach_write_allowed(value, ready=ready) is expected
+
+
 @pytest.mark.asyncio
 async def test_well_known_manifest_shape(client: httpx.AsyncClient) -> None:
     """GET /.well-known/omnigent.json returns the version manifest.

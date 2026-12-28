@@ -275,10 +275,7 @@ async def test_input_ask_yaml_refuse(
         resp = await asyncio.wait_for(message_task, timeout=5.0)
         body = resp.json()
         assert body.get("denied") is True, f"declined INPUT ASK should deny; got {body}"
-        assert "reason" in body, f"deny verdict missing reason: {body}"
-        assert "Confirm this message before processing" in body["reason"], (
-            f"expected exact ASK reason in deny verdict; got {body['reason']!r}"
-        )
+        assert body["reason"] == "always_ask_on_input: Confirm this message before processing."
     finally:
         for task in [drain_task, message_task if "message_task" in dir() else None]:
             if task is not None and not task.done():

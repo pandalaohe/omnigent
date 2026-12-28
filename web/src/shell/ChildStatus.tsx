@@ -113,7 +113,7 @@ const STATUS_COPY: Record<ChildActivity, Record<SupportedLanguage, ChildStatusCo
   },
   waiting: {
     en: { label: "Waiting", details: "Reason pending" },
-    "zh-CN": { label: "等待中", details: "原因待确认" },
+    "zh-CN": { label: "等待中", details: "正在等待，原因待确认" },
     ja: { label: "待機中", details: "理由不明" },
     ko: { label: "대기 중", details: "사유 확인 필요" },
   },

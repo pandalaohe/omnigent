@@ -2,6 +2,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { SessionTasksView } from "./useSessionTasks";
 import type * as IdentityModule from "@/lib/identity";
+import { authenticatedFetch } from "@/lib/identity";
 import { useTaskFrames } from "./useTaskFrames";
 import { useTaskWaits, receiptId } from "./useTaskWaits";
 import { sessionTaskList } from "@/lib/sessionJournal";
@@ -13,6 +14,7 @@ const user = vi.hoisted(() => ({ id: "reader" }));
 vi.mock("@/lib/identity", async (importOriginal) => ({
   ...(await importOriginal<typeof IdentityModule>()),
   getCurrentUserId: () => user.id,
+  authenticatedFetch: vi.fn(),
 }));
 
 const session = "plan-session";
@@ -149,6 +151,38 @@ it("joins a persisted accepted workflow answer by both identities after reload",
   );
   expect(result.current.waits.get("draft")?.receipt).toBe("accepted");
   localStorage.removeItem('task-waits:["reader","reopened"]');
+});
+
+it("only submits an inherited manual wait through the successor check", async () => {
+  conversationRegistry.acquire(session).setState({ loadingConversation: false });
+  const tasks = view();
+  tasks.motherPlan = true;
+  const content = tasks.progress[0]!.status!.content;
+  const send = vi.fn();
+  const { result, rerender } = renderHook(() => useTaskWaits(session, tasks, send));
+  expect(result.current.waits.get("draft")?.report).toBeUndefined();
+  content.carried_from = { successor: session, step: "draft", session_id: "old", message_id: "m1" };
+  rerender();
+  expect(result.current.waits.get("draft")?.report).toBeUndefined();
+  content.response_owner = "successor";
+  rerender();
+  expect(result.current.waits.get("draft")?.original).toBe("/c/old?message=m1");
+  delete content.response_owner;
+  content.pending_receipt = { receipt_id: "reported" };
+  content.retry_notification = true;
+  rerender();
+  expect(result.current.waits.get("draft")?.retryNotification).toBe(true);
+  vi.mocked(authenticatedFetch).mockResolvedValue(new Response(null, { status: 204 }));
+  await act(async () => {
+    await result.current.waits.get("draft")!.report!();
+  });
+  expect(authenticatedFetch).toHaveBeenCalledWith(
+    "/v1/sessions/plan-session/journal/handled/e1?step=draft&plan_id=e0",
+    expect.objectContaining({ method: "POST" }),
+  );
+  expect(send).not.toHaveBeenCalled();
+  expect(result.current.waits.get("draft")?.receipt).toBe("accepted");
+  expect(result.current.waits.get("draft")?.report).toBeUndefined();
 });
 
 it("prefers confirmed delivery over a locally failed request", async () => {

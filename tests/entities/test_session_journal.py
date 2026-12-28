@@ -17,6 +17,7 @@ from omnigent.entities.session_journal import (
     is_cleared_plan,
     normalize_content,
     normalize_dispatch,
+    normalize_dispatch_result,
     normalize_linked_sessions,
     normalize_note,
     normalize_plan,
@@ -256,7 +257,10 @@ def test_plan_raw_size_is_capped() -> None:
 def test_contents_only_for_kinds_with_a_writer() -> None:
     with pytest.raises(InvalidJournalEntryError, match="unknown plan fields: version"):
         normalize_content("plan", {"name": "A", "steps": [_step("a")], "version": 7})
-    with pytest.raises(InvalidJournalEntryError, match="dispatch_result entries can't be written"):
+    with pytest.raises(
+        InvalidJournalEntryError,
+        match="a dispatch_result entry has wait_kind, timer_id, and outcome",
+    ):
         normalize_content("dispatch_result", {})
     with pytest.raises(InvalidJournalEntryError, match="kind must be one of"):
         normalize_content("objective", {})
@@ -326,3 +330,108 @@ def test_dispatch_and_status_linked_sessions_validation() -> None:
         normalize_linked_sessions(sid1)
     with pytest.raises(InvalidJournalEntryError, match=f"at most {LINKED_SESSIONS_MAX}"):
         normalize_linked_sessions([f"{i:032x}" for i in range(1, LINKED_SESSIONS_MAX + 2)])
+
+
+def test_wait_kind_dispatch_and_dispatch_result_validation() -> None:
+    sid = "a" * 32
+    peer_id = "b" * 32
+    receiver = "c" * 32
+
+    assert normalize_dispatch({"wait_kind": "session", "session_id": f"conv_{sid}"}) == {
+        "session_id": sid
+    }
+    card = normalize_content(
+        "dispatch",
+        {"wait_kind": "user_card", "elicitation_id": "elicit_1234", "qid": "q123456"},
+    )
+    assert card == {
+        "wait_kind": "user_card",
+        "elicitation_id": "elicit_1234",
+        "qid": "q123456",
+    }
+    assert "session_id" not in card
+
+    timer = normalize_content(
+        "dispatch",
+        {
+            "wait_kind": "timer",
+            "timer_id": "timer_abc",
+            "fire_at": 1_800_000_000,
+            "repeat": True,
+            "durable": False,
+        },
+    )
+    assert timer == {
+        "wait_kind": "timer",
+        "timer_id": "timer_abc",
+        "fire_at": 1_800_000_000,
+        "repeat": True,
+        "durable": False,
+    }
+    assert "session_id" not in timer
+
+    peer = normalize_content(
+        "dispatch",
+        {
+            "wait_kind": "peer_message",
+            "peer_id": peer_id,
+            "receiver_session_id": f"conv_{receiver}",
+        },
+    )
+    assert peer == {
+        "wait_kind": "peer_message",
+        "peer_id": peer_id,
+        "receiver_session_id": receiver,
+    }
+    assert "session_id" not in peer
+
+    assert normalize_dispatch_result(
+        {"wait_kind": "timer", "timer_id": "timer_abc", "outcome": "fired"}
+    ) == {"wait_kind": "timer", "timer_id": "timer_abc", "outcome": "fired"}
+    assert normalize_content(
+        "dispatch_result",
+        {"wait_kind": "timer", "timer_id": "timer_abc", "outcome": "cancelled"},
+    ) == {"wait_kind": "timer", "timer_id": "timer_abc", "outcome": "cancelled"}
+
+    with pytest.raises(InvalidJournalEntryError, match="wait_kind must be one of"):
+        normalize_dispatch({"wait_kind": "unknown"})
+    with pytest.raises(InvalidJournalEntryError, match="non-negative integer"):
+        normalize_dispatch(
+            {
+                "wait_kind": "timer",
+                "timer_id": "timer_1",
+                "fire_at": True,
+                "repeat": False,
+                "durable": False,
+            }
+        )
+    with pytest.raises(InvalidJournalEntryError, match="non-negative integer"):
+        normalize_dispatch(
+            {
+                "wait_kind": "timer",
+                "timer_id": "timer_1",
+                "fire_at": -1,
+                "repeat": False,
+                "durable": False,
+            }
+        )
+    with pytest.raises(InvalidJournalEntryError, match="must be booleans"):
+        normalize_dispatch(
+            {
+                "wait_kind": "timer",
+                "timer_id": "timer_1",
+                "fire_at": 100,
+                "repeat": "yes",
+                "durable": False,
+            }
+        )
+    with pytest.raises(InvalidJournalEntryError, match="outcome must be one of"):
+        normalize_dispatch_result(
+            {"wait_kind": "timer", "timer_id": "timer_1", "outcome": "timeout"}
+        )
+    with pytest.raises(InvalidJournalEntryError, match="wait_kind must be 'timer'"):
+        normalize_dispatch_result(
+            {"wait_kind": "peer_message", "timer_id": "timer_1", "outcome": "fired"}
+        )
+    with pytest.raises(InvalidJournalEntryError, match="elicitation_id"):
+        normalize_dispatch({"wait_kind": "user_card", "elicitation_id": "bad id!", "qid": "q1"})

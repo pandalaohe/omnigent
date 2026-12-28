@@ -1623,6 +1623,50 @@ describe("chatStore — switchTo", () => {
     expect(getAskUserQuestionDraft("elic_vis", regionSignature)).toBeDefined();
   });
 
+  it("retires only the former parent's missing mirror on focus when the child still waits", async () => {
+    const card = {
+      type: "response.elicitation_request" as const,
+      elicitation_id: "elic_moved",
+      params: {
+        mode: "form",
+        message: "Confirm?",
+        phase: "tool_call_approval",
+        policy_name: "test_policy",
+        content_preview: "",
+        target_session_id: "conv_worker",
+      },
+    };
+    for (const id of ["conv_before", "conv_after"]) {
+      seedSession(id, []);
+      seedPendingElicitations(id, [card]);
+    }
+    await useChatStore.getState().switchTo("conv_before");
+    await useChatStore.getState().switchTo("conv_after");
+    const mirror = (id: string) =>
+      conversationRegistry
+        .peek(id)!
+        .getState()
+        .blocks.find(
+          (block) => block.type === "elicitation" && block.elicitationId === card.elicitation_id,
+        );
+    expect(mirror("conv_before")).toMatchObject({ status: "pending" });
+    seedPendingElicitations("conv_before", []);
+    fetchMock.mockImplementation((url: RequestInfo | URL, options?: RequestInit) =>
+      String(url).endsWith("/conv_worker/elicitations/elic_moved")
+        ? mockResponse({ status: "pending" })
+        : defaultFetchHandler(url, options),
+    );
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.waitFor(() => expect(mirror("conv_before")).toMatchObject({ status: "responded" }));
+    expect(mirror("conv_after")).toMatchObject({ status: "pending" });
+    expect(
+      await useChatStore
+        .getState()
+        .submitApproval("elic_moved", "accept", undefined, undefined, "conv_before"),
+    ).toBe(false);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/resolve"))).toBe(false);
+  });
+
   it("does not replace a live parent handoff with an older visibility snapshot", async () => {
     const id = "conv_parent_race";
     const triage = {
@@ -17735,6 +17779,307 @@ describe("chatStore — handleSessionEvent (resource events)", () => {
 });
 
 describe("chatStore — submitApproval", () => {
+  it("keeps a guided decline retryable only when the server confirms it did not settle", async () => {
+    useChatStore.setState({
+      conversationId: "conv_abc",
+      blocks: [
+        {
+          ...elicitationBlock("elic_guided"),
+          asyncKind: "approval",
+          declineGuidanceFingerprint: "bound-request",
+        },
+      ],
+    });
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse(
+          { error: { code: "approval_not_submitted", message: "Rejection did not settle" } },
+          { ok: false, status: 503 },
+        ),
+      )
+      // The second POST is ambiguous, and the reconciliation GET is unavailable.
+      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 503 }))
+      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 503 }));
+    const snapshotReads = () =>
+      fetchMock.mock.calls.filter(
+        ([url, init]) =>
+          String(url).split("?")[0] === "/v1/sessions/conv_abc" &&
+          (init?.method ?? "GET") === "GET",
+      );
+    const submit = () =>
+      useChatStore.getState().submitApproval("elic_guided", "decline", {
+        child_feedback: "Next step: Verify the result.",
+        decline_guidance_version: 1,
+        request_fingerprint: "bound-request",
+      });
+
+    expect(await submit()).toBe(false);
+    expect(snapshotReads()).toHaveLength(0);
+    expect(useChatStore.getState().blocks[0]).toMatchObject({ status: "pending", response: null });
+    await expect(submit()).rejects.toMatchObject({ status: 503 });
+    await vi.waitFor(() => expect(snapshotReads()).toHaveLength(1));
+    expect(useChatStore.getState().blocks[0]).toMatchObject({ status: "pending", response: null });
+  });
+
+  it("submits ordinary form fields named like guidance", async () => {
+    useChatStore.setState({
+      conversationId: "conv_abc",
+      blocks: [
+        {
+          ...elicitationBlock("elic_form"),
+          requestedSchema: {
+            properties: {
+              child_feedback: { type: "string" },
+              decline_guidance_version: { type: "integer" },
+            },
+          },
+        },
+      ],
+    });
+    const content = { child_feedback: "Form answer", decline_guidance_version: 1 };
+    expect(await useChatStore.getState().submitApproval("elic_form", "accept", content)).toBe(true);
+    expect(useChatStore.getState().blocks[0]).toMatchObject({
+      status: "responded",
+      response: { action: "accept", content },
+    });
+  });
+
+  it("posts a bound guided decline without storing a draft or inventing a verdict", async () => {
+    useChatStore.setState({
+      conversationId: "conv_abc",
+      blocks: [
+        {
+          ...elicitationBlock("elic_guided"),
+          asyncKind: "approval",
+          targetSessionId: "conv_child",
+          declineGuidanceFingerprint: "bound-child-request",
+        },
+      ],
+    });
+    let finish!: (response: Response) => void;
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const content = {
+      child_feedback: "Next step: Verify the test result.",
+      decline_guidance_version: 1,
+      request_fingerprint: "bound-child-request",
+    };
+    const submission = useChatStore.getState().submitApproval("elic_guided", "decline", content);
+    expect(useChatStore.getState().blocks[0]).toMatchObject({ status: "pending", response: null });
+    expect(await useChatStore.getState().submitApproval("elic_guided", "decline", content)).toBe(
+      false,
+    );
+    const posts = fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/resolve"));
+    expect(posts).toHaveLength(1);
+    expect(String(posts[0]?.[0])).toContain("/sessions/conv_child/elicitations/elic_guided");
+    expect(JSON.parse((posts[0]![1] as RequestInit).body as string)).toEqual({
+      action: "decline",
+      content,
+    });
+    // A competing verdict wins even if the user's guided rejection receives a 202.
+    handleSessionEvent({
+      type: "elicitation_resolved",
+      elicitationId: "elic_guided",
+      action: "accept",
+    });
+    finish(mockResponse({ queued: false }, { status: 202 }));
+    expect(await submission).toBe(true);
+    expect(useChatStore.getState().blocks[0]).toMatchObject({
+      status: "responded",
+      response: { action: "accept" },
+    });
+    expect(JSON.stringify(useChatStore.getState().blocks)).not.toContain(content.child_feedback);
+  });
+
+  it("posts a bound structured v2 guided decline without storing a draft or inventing a verdict", async () => {
+    useChatStore.setState({
+      conversationId: "conv_abc",
+      blocks: [
+        {
+          ...elicitationBlock("elic_guided_v2"),
+          asyncKind: "approval",
+          targetSessionId: "conv_child",
+          declineGuidanceFingerprint: "bound-child-request-v2",
+          declineGuidanceStructured: true,
+        },
+      ],
+    });
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse(
+          { error: { code: "approval_not_submitted", message: "Rejection did not settle" } },
+          { ok: false, status: 503 },
+        ),
+      )
+      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 503 }))
+      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 503 }));
+    const content = {
+      decline_reason: "Operation is too broad.",
+      next_step: "Verify the test result instead.",
+      decline_guidance_version: 2,
+      request_fingerprint: "bound-child-request-v2",
+    };
+    const submit = () =>
+      useChatStore.getState().submitApproval("elic_guided_v2", "decline", content);
+    expect(await submit()).toBe(false);
+    expect(useChatStore.getState().blocks[0]).toMatchObject({ status: "pending", response: null });
+    await expect(submit()).rejects.toMatchObject({ status: 503 });
+    expect(useChatStore.getState().blocks[0]).toMatchObject({ status: "pending", response: null });
+    expect(JSON.stringify(useChatStore.getState().blocks)).not.toContain(content.decline_reason);
+    expect(JSON.stringify(useChatStore.getState().blocks)).not.toContain(content.next_step);
+  });
+
+  it("updates declineGuidanceStructured when reconciling a pending approval", async () => {
+    useChatStore.setState({
+      conversationId: "conv_abc",
+      blocks: [
+        {
+          ...elicitationBlock("elic_guided_reconcile"),
+          asyncKind: "approval",
+          declineGuidanceFingerprint: "bound-request",
+        },
+      ],
+    });
+    const sink = pushableStream();
+    const pump = pumpStreamEvents(
+      "conv_abc",
+      sink.stream,
+      new AbortController(),
+      useChatStore.setState,
+      useChatStore.getState,
+    );
+    sink.push(
+      sse("response.elicitation_request", {
+        elicitation_id: "elic_guided_reconcile",
+        params: {
+          message: "Run check?",
+          async_kind: "approval",
+          decline_guidance_v1: true,
+          decline_guidance_structured: true,
+          decline_guidance_fingerprint: "bound-request",
+        },
+      }),
+    );
+    sink.push("data: [DONE]\n\n");
+    sink.close();
+    await pump;
+    expect(useChatStore.getState().blocks[0]).toMatchObject({
+      declineGuidanceFingerprint: "bound-request",
+      declineGuidanceStructured: true,
+    });
+  });
+
+  const carriedQuestion = (id: string) => ({
+    ...elicitationBlock(id),
+    asyncKind: "question" as const,
+    interactionId: "elic_source",
+    askUserQuestion: { questions: [{ question: "Pick a region", options: [] }] },
+  });
+  const carriedLineage = (ids: string[]) =>
+    mockResponse({
+      segments: ids.map((id) => ({ id })),
+      newer_cursor: null,
+      older_cursor: null,
+      boundary: null,
+    });
+
+  it("holds a carried verdict until the authorized successor opens its matching card", async () => {
+    vi.useFakeTimers();
+    useChatStore.setState({
+      conversationId: "conv_source",
+      blocks: [carriedQuestion("elic_source")],
+    });
+    conversationRegistry.acquire("conv_unrelated").setState({
+      blocks: [carriedQuestion("elic_unrelated")],
+    });
+    let edgeCommitted = false;
+    fetchMock.mockImplementation((url: RequestInfo | URL, options?: RequestInit) => {
+      const path = String(url);
+      if (path.includes("conv_source/lineage?")) {
+        return carriedLineage(edgeCommitted ? ["conv_successor", "conv_source"] : ["conv_source"]);
+      }
+      if (path.endsWith("conv_source/elicitations/elic_source/resolve")) {
+        return mockResponse({ code: "conflict" }, { status: 409, ok: false });
+      }
+      if (path.endsWith("conv_source/elicitations/elic_source")) {
+        return mockResponse({ status: "resolved", reason: "carried" });
+      }
+      return defaultFetchHandler(url, options);
+    });
+    const content = { "Pick a region": "eu-west" };
+    const nextMeta = { omnigent_question_images: { "Pick a region": ["new-image"] } };
+    const retarget = vi.fn(async () => nextMeta);
+    const result = useChatStore
+      .getState()
+      .submitApproval("elic_source", "accept", content, undefined, "conv_source", {
+        revision: 3,
+        retarget,
+      });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(retarget).not.toHaveBeenCalled();
+
+    edgeCommitted = true;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(retarget).not.toHaveBeenCalled();
+
+    conversationRegistry.acquire("conv_successor").setState({
+      blocks: [carriedQuestion("elic_successor")],
+    });
+    await expect(result).resolves.toBe(true);
+    expect(retarget).toHaveBeenCalledExactlyOnceWith("conv_successor");
+    const posts = fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/resolve"));
+    expect(posts.map(([url]) => url)).toEqual([
+      "/v1/sessions/conv_source/elicitations/elic_source/resolve",
+      "/v1/sessions/conv_successor/elicitations/elic_successor/resolve",
+    ]);
+    expect(JSON.parse((posts.at(-1)![1] as RequestInit).body as string)).toMatchObject({
+      content,
+      _meta: nextMeta,
+      revision: 3,
+    });
+  });
+
+  it("times out without uploading or posting to a matching card outside the committed lineage", async () => {
+    vi.useFakeTimers();
+    useChatStore.setState({
+      conversationId: "conv_source",
+      blocks: [
+        {
+          ...carriedQuestion("elic_source"),
+          status: "responded",
+          response: { action: "auto_resolved", reason: "carried" },
+        },
+      ],
+    });
+    conversationRegistry.acquire("conv_unrelated").setState({
+      blocks: [carriedQuestion("elic_unrelated")],
+    });
+    fetchMock.mockImplementation((url: RequestInfo | URL, options?: RequestInit) =>
+      String(url).includes("conv_source/lineage?")
+        ? carriedLineage(["conv_successor", "conv_source"])
+        : defaultFetchHandler(url, options),
+    );
+    const retarget = vi.fn();
+    const result = useChatStore
+      .getState()
+      .submitApproval(
+        "elic_source",
+        "accept",
+        { "Pick a region": "eu-west" },
+        undefined,
+        "conv_source",
+        { revision: 3, retarget },
+      );
+    await vi.advanceTimersByTimeAsync(10_000);
+    await expect(result).resolves.toBe(false);
+    expect(retarget).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/resolve"))).toBe(false);
+  });
+
   it("keeps an async question draft visible until success and retryable after failure", async () => {
     useChatStore.setState({
       conversationId: "conv_abc",

@@ -1106,6 +1106,178 @@ it("counts user-visible cards once and updates after a parent passes an approval
   );
   expect(waiting.getAllByRole("link")).toHaveLength(2);
 });
+it("keeps blind+offered cards visible without continuous polling while hiding non-blind offered cards", async () => {
+  enableBoard();
+  localStorage.setItem(
+    BOARD_PREFERENCES_KEY,
+    JSON.stringify({ defaultView: "sessions", refresh: 15 }),
+  );
+  const now = Date.now() / 1000;
+  const offeredTriage = (offerId: string) => ({
+    offer_id: offerId,
+    root_session_id: "parent",
+    mode: "answer",
+    state: "offered",
+  });
+  const parent: BoardSession = {
+    id: "parent",
+    title: "Parent session",
+    status: "idle",
+    updated_at: now,
+    pending_approval_ids: [],
+  };
+  const blindFlag: BoardSession = {
+    id: "child-blind-flag",
+    title: "Blind flag child",
+    status: "waiting",
+    parent_session_id: "parent",
+    updated_at: now,
+    pending_approval_ids: ["e-blind-flag"],
+    pending_elicitation_key: "k-blind-flag",
+  };
+  const blindSource: BoardSession = {
+    id: "child-blind-source",
+    title: "Blind source child",
+    status: "waiting",
+    parent_session_id: "parent",
+    updated_at: now,
+    pending_approval_ids: ["e-blind-src"],
+    pending_elicitation_key: "k-blind-src",
+  };
+  const blindStatus: BoardSession = {
+    id: "child-blind-status",
+    title: "Blind status child",
+    status: "waiting",
+    parent_session_id: "parent",
+    updated_at: now,
+    pending_approval_ids: ["e-blind-sts"],
+    pending_elicitation_key: "k-blind-sts",
+  };
+  const parentOwned: BoardSession = {
+    id: "child-parent-owned",
+    title: "Parent owned child",
+    status: "waiting",
+    parent_session_id: "parent",
+    updated_at: now,
+    pending_approval_ids: [],
+    pending_elicitation_key: "k-parent-owned",
+  };
+  const staleOffered: BoardSession = {
+    id: "child-stale-offered",
+    title: "Stale non-blind offered",
+    status: "waiting",
+    parent_session_id: "parent",
+    updated_at: now,
+    pending_approval_ids: ["e-stale-off"],
+    pending_elicitation_key: "k-stale-off",
+  };
+  mocks.sessions = [parent, blindFlag, blindSource, blindStatus, parentOwned, staleOffered];
+  mocks.prompts = {
+    "child-blind-flag": [
+      {
+        elicitation_id: "e-blind-flag",
+        params: {
+          message: "Blind flag prompt",
+          approval_blind: true,
+          approval_advice: { source: "blind", status: "blind" },
+          triage: offeredTriage("o-flag"),
+        },
+      },
+    ],
+    "child-blind-source": [
+      {
+        elicitation_id: "e-blind-src",
+        params: {
+          message: "Blind source prompt",
+          approval_advice: { source: "blind" },
+          triage: offeredTriage("o-src"),
+        },
+      },
+    ],
+    "child-blind-status": [
+      {
+        elicitation_id: "e-blind-sts",
+        params: {
+          message: "Blind status prompt",
+          approval_advice: { status: "blind" },
+          triage: offeredTriage("o-sts"),
+        },
+      },
+    ],
+    "child-parent-owned": [
+      {
+        elicitation_id: "e-parent-owned",
+        params: {
+          message: "Hidden parent prompt",
+          triage: offeredTriage("o-parent"),
+        },
+      },
+    ],
+    "child-stale-offered": [
+      {
+        elicitation_id: "e-stale-off",
+        params: {
+          message: "Hidden stale offered prompt",
+          triage: offeredTriage("o-stale"),
+        },
+      },
+    ],
+  };
+  mocks.promptRevisions = {
+    "child-blind-flag": "k-blind-flag",
+    "child-blind-source": "k-blind-src",
+    "child-blind-status": "k-blind-sts",
+    "child-parent-owned": "k-parent-owned",
+    "child-stale-offered": "k-stale-off",
+  };
+
+  const promptReads = () =>
+    mocks.fetch.mock.calls.filter(([path]) => String(path).includes("include_live_status=false"));
+
+  renderBoard();
+  await waitFor(() => expect(promptReads()).toHaveLength(4));
+  await waitFor(() =>
+    expect(clients.at(-1)!.isFetching({ queryKey: ["taskBoard", "prompts"] })).toBe(0),
+  );
+
+  const client = clients.at(-1)!;
+  for (const row of [blindFlag, blindSource, blindStatus]) {
+    const query = client.getQueryCache().find({
+      queryKey: ["taskBoard", "prompts", row.id, row.pending_elicitation_key],
+    });
+    expect(query).toBeDefined();
+    const refetchInterval = (query!.options as { refetchInterval?: (q: unknown) => number | false })
+      .refetchInterval;
+    expect(refetchInterval?.(query)).toBe(false);
+  }
+
+  const waitingButton = await screen.findByRole("button", { name: "3 Waiting on me" });
+  fireEvent.click(waitingButton);
+  const waiting = within(screen.getByRole("region", { name: "Waiting on me" }));
+  expect(waiting.getByRole("link", { name: /Blind flag prompt/ })).toBeTruthy();
+  expect(waiting.getByRole("link", { name: /Blind source prompt/ })).toBeTruthy();
+  expect(waiting.getByRole("link", { name: /Blind status prompt/ })).toBeTruthy();
+  expect(
+    waiting.queryByRole("link", { name: /Hidden parent prompt|Hidden stale offered prompt/ }),
+  ).toBeNull();
+  expect(waiting.getAllByRole("link")).toHaveLength(3);
+
+  const actionable = boardAttentionData.collectActionableSessionPrompts(
+    [blindFlag, blindSource, blindStatus, parentOwned, staleOffered].map((row) => ({
+      ...row,
+      pending_elicitations: mocks.prompts[row.id] as Record<string, unknown>[],
+    })),
+  );
+  expect(actionable.map((item) => item.id).sort()).toEqual([
+    "e-blind-flag",
+    "e-blind-src",
+    "e-blind-sts",
+  ]);
+  for (const item of actionable) {
+    expect(item.placeholder).toBe(false);
+    expect(item.offeredTo).toBeUndefined();
+  }
+});
 it("drops answered IDs, shows uncounted placeholders and retries mismatched revisions with refresh off", async () => {
   enableBoard();
   localStorage.setItem(

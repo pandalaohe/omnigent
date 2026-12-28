@@ -330,6 +330,7 @@ export function readApprovalTimeoutPreferences(): ApprovalTimeoutPreferences {
 
 export function writeApprovalTimeoutPreferences(
   preferences: ApprovalTimeoutPreferencesInput,
+  editedClass?: ApprovalClass,
 ): void {
   if (typeof window === "undefined") return;
   const mergedPolicy = normalizeApprovalCardPolicy(
@@ -356,14 +357,42 @@ export function writeApprovalTimeoutPreferences(
     policy: mergedPolicy,
   };
   const isDefault = isDefaultApprovalPreferences(normalized);
+  const storedClasses: Partial<Record<ApprovalClass, ApprovalClassRule>> = {
+    ...mergedPolicy.classes,
+  };
+  const stored = { ...normalized, policy: { ...mergedPolicy, classes: storedClasses } };
+  try {
+    if (mergedPolicy.mode === "advanced" && mergedPolicy.simple_timeout_action === "deny") {
+      // Opening Advanced must not turn an inherited preset into a user-selected
+      // advisory restriction. Older explicit rules remain explicit even if equal.
+      const previous = JSON.parse(
+        window.localStorage.getItem(APPROVAL_TIMEOUT_STORAGE_KEY) ?? "null",
+      )?.policy;
+      for (const cls of ["C2", "C3"] as const) {
+        const rule = mergedPolicy.classes[cls];
+        if (
+          cls !== editedClass &&
+          (previous?.mode !== "advanced" || !Object.hasOwn(previous.classes ?? {}, cls)) &&
+          rule.degree === "advise" &&
+          rule.advice_source === "inherit" &&
+          rule.timeout_action === "deny"
+        ) {
+          if (cls === "C2") delete storedClasses.C2;
+          else delete storedClasses.C3;
+        }
+      }
+    }
+  } catch {
+    // Unknown provenance keeps the explicit rules.
+  }
   try {
     if (isDefault) window.localStorage.removeItem(APPROVAL_TIMEOUT_STORAGE_KEY);
-    else window.localStorage.setItem(APPROVAL_TIMEOUT_STORAGE_KEY, JSON.stringify(normalized));
+    else window.localStorage.setItem(APPROVAL_TIMEOUT_STORAGE_KEY, JSON.stringify(stored));
   } catch {
     // Storage denial or quota exhaustion must not break the settings page.
   }
   window.dispatchEvent(new Event(APPROVAL_TIMEOUT_CHANGED_EVENT));
-  queueUserPreferencePatch("approval_timeout", isDefault ? null : normalized);
+  queueUserPreferencePatch("approval_timeout", isDefault ? null : stored);
 }
 
 export function sessionApprovalCardModeFromLabels(

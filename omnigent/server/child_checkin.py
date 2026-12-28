@@ -154,7 +154,18 @@ def patch_checkin_labels(
 def add_checkin_followup(
     store: ConversationStore, session_id: str, request: ChildFollowupAdd, now: int
 ) -> FollowUp:
-    item = FollowUp("", now + request.after_minutes * 60, request.text)
+    item, _ = add_checkin_followup_with_hint(store, session_id, request, now)
+    return item
+
+
+def add_checkin_followup_with_hint(
+    store: ConversationStore,
+    session_id: str,
+    request: ChildFollowupAdd,
+    now: int,
+) -> tuple[FollowUp, str | None]:
+    """Create the requested item and find an active match in the same label snapshot."""
+    item = FollowUp("", now + request.after_minutes * 60, strip_nul_bytes(request.text))
     raw = encode_followup(item)
     fid = ""
 
@@ -167,8 +178,18 @@ def add_checkin_followup(
             fid = secrets.token_hex(4)
         return _indexed_change(current, {f"{FOLLOWUP_PREFIX}{fid}": raw}, set())
 
-    store.mutate_label_group(session_id, CHECKIN_LABEL_PREFIX, change)
-    return FollowUp(fid, item.due, strip_nul_bytes(item.text))
+    labels = store.mutate_label_group(session_id, CHECKIN_LABEL_PREFIX, change)
+    duplicate_id = next(
+        (
+            existing.id
+            for existing in checkin_followups(labels).values()
+            if existing.id != fid
+            and not existing.uncertain
+            and (existing.due == item.due or existing.text.strip() == item.text.strip())
+        ),
+        None,
+    )
+    return replace(item, id=fid), duplicate_id
 
 
 def remove_checkin_followup(store: ConversationStore, session_id: str, fid: str) -> None:

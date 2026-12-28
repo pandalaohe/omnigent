@@ -1,10 +1,107 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { ARCHIVE_TRANSCRIPT_ENTRY } from "@/pages/settings/search/catalog/archived";
 import { auditSettingsDom } from "@/test/settingsDomAudit";
 import { AnsweredQuestionCard } from "./AnsweredQuestionCard";
+import { ApprovalCard } from "./ApprovalCard";
 
 afterEach(cleanup);
+
+const repeated = [
+  {
+    question: "Same?",
+    header: "Platforms",
+    options: [{ label: "Phone" }, { label: "Desktop" }],
+    multiSelect: true,
+  },
+  { question: "Same?", header: "Timing", options: [{ label: "Later" }], multiSelect: false },
+];
+
+const asyncCard = {
+  inChat: true,
+  elicitationId: "elicit_abcdef",
+  message: "Choose",
+  phase: "async_question",
+  policyName: "claude_async_question",
+  asyncKind: "question",
+  contentPreview: "",
+  requestedSchema: {},
+} as const;
+
+it("blocks duplicate prompt keys in chat and only sends a decline on cancel", () => {
+  const onSubmit = vi.fn();
+  render(
+    <ApprovalCard
+      {...asyncCard}
+      askUserQuestion={{ questions: repeated }}
+      status="pending"
+      response={null}
+      onSubmit={onSubmit}
+    />,
+  );
+  expect(screen.getByText("This question card has duplicate answer IDs.")).toBeVisible();
+  expect(screen.queryByTestId("ask-user-question-submit")).toBeNull();
+  expect(screen.queryByRole("radio")).toBeNull();
+  expect(screen.queryByRole("checkbox")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(onSubmit.mock.calls).toEqual([[asyncCard.elicitationId, "decline"]]);
+});
+
+it.each(["Timing", undefined])("does not guess a repeated prompt answer for id %s", (id) => {
+  const questions = [
+    { ...repeated[0]!, id: "Platforms" },
+    { ...repeated[1]!, id },
+  ];
+  render(
+    <AnsweredQuestionCard
+      payload={{ questions }}
+      answers={{ Platforms: ["Phone", "Desktop"], "Same?": "stale answer" }}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: /Same/ }));
+  expect(screen.getByText("Phone; Desktop")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Next question" }));
+  expect(screen.queryByText("stale answer")).toBeNull();
+  expect(screen.getByText("Answer details unavailable")).toBeVisible();
+});
+
+it("keeps ordered receipt answers, headers and options together across reopen and remount", () => {
+  const onSubmit = vi.fn();
+  const card = (
+    <ApprovalCard
+      {...asyncCard}
+      askUserQuestion={{ questions: repeated }}
+      status="responded"
+      response={{
+        action: "accept",
+        content: { 0: "Phone; Desktop", 1: "Tomorrow" },
+        _meta: { detachedReceiptId: asyncCard.elicitationId },
+      }}
+      onSubmit={onSubmit}
+    />
+  );
+  for (const key of ["initial", "reload"]) {
+    const view = render(card);
+    const toggle = screen.getByRole("button", { name: /Same/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(screen.getByText("Platforms")).toBeVisible();
+    expect(screen.getByText("Phone")).toBeVisible();
+    expect(screen.getByText("Phone; Desktop")).toBeVisible();
+    expect(screen.queryByText("Later")).toBeNull();
+    expect(screen.queryByText("Tomorrow")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Next question" }));
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    expect(screen.getByText("Timing")).toBeVisible();
+    expect(screen.getByText("Later")).toBeVisible();
+    expect(screen.getByText("Tomorrow")).toBeVisible();
+    expect(screen.queryByText("Phone")).toBeNull();
+    expect(screen.queryByText("Phone; Desktop")).toBeNull();
+    expect(onSubmit, key).not.toHaveBeenCalled();
+    view.unmount();
+  }
+});
 
 it("owns archive answer actions and preserves focus while paging", () => {
   const entry = ARCHIVE_TRANSCRIPT_ENTRY;

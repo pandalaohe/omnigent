@@ -60,6 +60,11 @@ PLAN_SOURCES: tuple[str, ...] = ("agent", "workflow")
 # Linked session IDs attached to a plan step (manual relink / dispatch entries).
 LINKED_SESSIONS_MAX = 16
 LINKED_SESSION_ID_MAX = 128
+# Automatic wait kinds carried on Omnigent-authored dispatch entries.
+DISPATCH_WAIT_KINDS: tuple[str, ...] = ("session", "user_card", "timer", "peer_message")
+DISPATCH_RESULT_OUTCOMES: tuple[str, ...] = ("fired", "cancelled")
+WAIT_ID_MAX_CHARS = 128
+_WAIT_ID_TOKEN = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 # Names the write that appended an entry, e.g. "tool:<tool call ID>".
 IDEMPOTENCY_KEY_MAX_CHARS = 128
 # One page of a journal read; the agent's tool reads at most 100 entries at a time.
@@ -298,11 +303,90 @@ def normalize_linked_sessions(raw: object) -> list[str]:
     return deduped
 
 
+def _wait_id_token(field: str, value: object) -> str:
+    """Validate an opaque wait identifier (elicitation ID, qid, or timer ID)."""
+    text = _text(field, value).strip()
+    if not _WAIT_ID_TOKEN.fullmatch(text):
+        raise InvalidJournalEntryError(
+            f"{field} must be 1-{WAIT_ID_MAX_CHARS} characters of "
+            "letters, digits, '_', '.', ':', or '-'"
+        )
+    return text
+
+
 def normalize_dispatch(content: Mapping[str, Any]) -> dict[str, Any]:
-    """Check an Omnigent ``dispatch`` entry's fields."""
-    if set(content) != {"session_id"}:
-        raise InvalidJournalEntryError("a dispatch entry has one field, session_id")
-    return {"session_id": normalize_session_id(content.get("session_id"))}
+    """Check an Omnigent ``dispatch`` entry for session, card, timer, or peer waits."""
+    if "wait_kind" not in content:
+        if set(content) != {"session_id"}:
+            raise InvalidJournalEntryError("a dispatch entry has one field, session_id")
+        return {"session_id": normalize_session_id(content.get("session_id"))}
+    wait_kind = content.get("wait_kind")
+    if wait_kind == "session":
+        if set(content) != {"wait_kind", "session_id"}:
+            raise InvalidJournalEntryError("a session dispatch entry has wait_kind and session_id")
+        return {"session_id": normalize_session_id(content.get("session_id"))}
+    if wait_kind == "user_card":
+        if set(content) != {"wait_kind", "elicitation_id", "qid"}:
+            raise InvalidJournalEntryError(
+                "a user_card dispatch entry has wait_kind, elicitation_id, and qid"
+            )
+        return {
+            "wait_kind": "user_card",
+            "elicitation_id": _wait_id_token("elicitation_id", content.get("elicitation_id")),
+            "qid": _wait_id_token("qid", content.get("qid")),
+        }
+    if wait_kind == "timer":
+        if set(content) != {"wait_kind", "timer_id", "fire_at", "repeat", "durable"}:
+            raise InvalidJournalEntryError(
+                "a timer dispatch entry has wait_kind, timer_id, fire_at, repeat, and durable"
+            )
+        fire_at = content.get("fire_at")
+        if not isinstance(fire_at, int) or isinstance(fire_at, bool) or fire_at < 0:
+            raise InvalidJournalEntryError("fire_at must be a non-negative integer")
+        repeat = content.get("repeat")
+        durable = content.get("durable")
+        if not isinstance(repeat, bool) or not isinstance(durable, bool):
+            raise InvalidJournalEntryError("repeat and durable must be booleans")
+        return {
+            "wait_kind": "timer",
+            "timer_id": _wait_id_token("timer_id", content.get("timer_id")),
+            "fire_at": fire_at,
+            "repeat": repeat,
+            "durable": durable,
+        }
+    if wait_kind == "peer_message":
+        if set(content) != {"wait_kind", "peer_id", "receiver_session_id"}:
+            raise InvalidJournalEntryError(
+                "a peer_message dispatch entry has wait_kind, peer_id, and receiver_session_id"
+            )
+        return {
+            "wait_kind": "peer_message",
+            "peer_id": normalize_session_id(content.get("peer_id"), field="peer_id"),
+            "receiver_session_id": normalize_session_id(
+                content.get("receiver_session_id"), field="receiver_session_id"
+            ),
+        }
+    raise InvalidJournalEntryError(f"wait_kind must be one of {', '.join(DISPATCH_WAIT_KINDS)}")
+
+
+def normalize_dispatch_result(content: Mapping[str, Any]) -> dict[str, Any]:
+    """Check an Omnigent ``dispatch_result`` entry settling a non-durable timer wait."""
+    if set(content) != {"wait_kind", "timer_id", "outcome"}:
+        raise InvalidJournalEntryError(
+            "a dispatch_result entry has wait_kind, timer_id, and outcome"
+        )
+    if content.get("wait_kind") != "timer":
+        raise InvalidJournalEntryError("dispatch_result wait_kind must be 'timer'")
+    outcome = content.get("outcome")
+    if outcome not in DISPATCH_RESULT_OUTCOMES:
+        raise InvalidJournalEntryError(
+            f"outcome must be one of {', '.join(DISPATCH_RESULT_OUTCOMES)}"
+        )
+    return {
+        "wait_kind": "timer",
+        "timer_id": _wait_id_token("timer_id", content.get("timer_id")),
+        "outcome": outcome,
+    }
 
 
 def normalize_status(
@@ -518,6 +602,8 @@ def normalize_content(kind: str, content: Mapping[str, Any]) -> dict[str, Any]:
         )
     if kind == "dispatch":
         return normalize_dispatch(content)
+    if kind == "dispatch_result":
+        return normalize_dispatch_result(content)
     if kind == "note":
         if set(content) != {"body"}:
             raise InvalidJournalEntryError("a note has exactly one field, body")

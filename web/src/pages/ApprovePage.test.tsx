@@ -27,6 +27,8 @@ vi.mock("@/lib/uiLanguage", async (importOriginal) => ({
 
 vi.mock("@/lib/identity", () => ({
   authenticatedFetch: vi.fn(),
+  getCurrentUserId: () => "alice",
+  subscribeIdentity: () => () => {},
 }));
 
 /** A Response-like stub: only `ok`, `status`, and `json()` are read. */
@@ -563,6 +565,47 @@ it.each([false, true])(
     }
   },
 );
+
+describe("ApprovePage command review continuity", () => {
+  it("renders folded complete full_command and expands to reveal tail", async () => {
+    const fullCmd = `echo '准备启动另一个程序'\n${"a".repeat(1300)}\necho APPROVE_TAIL`;
+    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
+      jsonResponse({
+        status: "pending",
+        message: "Run safe command",
+        phase: "permission_tier",
+        policy_name: "permission_tier_once",
+        tool_name: "sys_os_shell",
+        cwd: "/opt/work/project",
+        content_preview: JSON.stringify({ command: fullCmd }).slice(0, 1024),
+        full_command: fullCmd,
+      }),
+    );
+    renderPage("sess_cmd", "eli_cmd");
+    expect(await screen.findByTestId("approval-card-command-folded")).toBeVisible();
+    expect(screen.queryByTestId("approval-card-command-incomplete")).toBeNull();
+    fireEvent.click(screen.getByTestId("approval-card-command-toggle"));
+    expect(screen.getByTestId("approval-card-command").textContent).toContain("APPROVE_TAIL");
+    expect(screen.getByTestId("approval-card-cwd")).toHaveTextContent("/opt/work/project");
+  });
+
+  it("warns without expand toggle on incomplete command_incomplete response", async () => {
+    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
+      jsonResponse({
+        status: "pending",
+        message: "Run command",
+        phase: "permission_tier",
+        policy_name: "permission_tier_once",
+        tool_name: "sys_os_shell",
+        command_incomplete: true,
+        content_preview: '{"command":"echo half',
+      }),
+    );
+    renderPage("sess_inc", "eli_inc");
+    expect(await screen.findByTestId("approval-card-command-incomplete")).toBeVisible();
+    expect(screen.queryByTestId("approval-card-command-toggle")).toBeNull();
+  });
+});
 
 describe("ApprovePage scroll body capping", () => {
   const longText = Array.from(

@@ -4211,6 +4211,21 @@ class LinkedSessionSummary(BaseModel):
     host_id: str | None = None
 
 
+class StepWaitSummary(BaseModel):
+    """Hydrated live status of an automatic wait attached to a plan step."""
+
+    kind: Literal["user_card", "timer", "peer_message"]
+    id: str
+    active: bool
+    elicitation_id: str | None = None
+    qid: str | None = None
+    fire_at: int | None = None
+    durable: bool | None = None
+    position: int | None = None
+    peer_session_id: str | None = None
+    terminal_state: str | None = None
+
+
 class SessionJournalPage(BaseModel):
     """
     One page of a session's journal, for ``GET /v1/sessions/{id}/journal``.
@@ -4222,6 +4237,7 @@ class SessionJournalPage(BaseModel):
     last_id: str | None = None
     has_more: bool = False
     linked_sessions: dict[str, LinkedSessionSummary] = Field(default_factory=dict)
+    step_waits: dict[str, list[StepWaitSummary]] = Field(default_factory=dict)
 
 
 class WorkflowStep(BaseModel):
@@ -4541,15 +4557,37 @@ class SessionJournalDispatchRequest(BaseModel):
     """
     Body of ``POST /v1/sessions/{id}/journal/dispatches``, sent by the runner.
 
-    Appends an Omnigent-authored ``dispatch`` entry linking *step* to
-    *session_id* when ``sys_session_create`` or ``sys_session_send`` is called
-    with ``plan_step``.
+    Appends an Omnigent-authored ``dispatch`` entry linking *step* to a child
+    session (default/``wait_kind="session"``), timer, or peer message wait.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     step: str = Field(min_length=1, max_length=64)
-    session_id: str = Field(min_length=1, max_length=128)
+    idempotency_key: str = Field(min_length=1, max_length=128)
+    wait_kind: Literal["session", "timer", "peer_message"] | None = None
+    session_id: str | None = Field(default=None, min_length=1, max_length=128)
+    timer_id: str | None = Field(default=None, min_length=1, max_length=128)
+    fire_at: int | None = Field(default=None, ge=0)
+    repeat: bool | None = None
+    durable: bool | None = None
+    peer_id: str | None = Field(default=None, min_length=1, max_length=128)
+    receiver_session_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class SessionJournalDispatchResultRequest(BaseModel):
+    """
+    Body of ``POST /v1/sessions/{id}/journal/dispatch-results``, sent by the runner.
+
+    Settles a non-durable runner timer wait attached to *step*.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    step: str = Field(min_length=1, max_length=64)
+    wait_kind: Literal["timer"]
+    timer_id: str = Field(min_length=1, max_length=128)
+    outcome: Literal["fired", "cancelled"]
     idempotency_key: str = Field(min_length=1, max_length=128)
 
 
@@ -6723,7 +6761,8 @@ class ElicitationResolvedEvent(_SSEEventBase):
     type: Literal["response.elicitation_resolved"]
     elicitation_id: str
     action: Literal["accept", "decline", "cancel"] | None = None
-    reason: Literal["unanswered", "timed_out"] | None = None
+    reason: Literal["unanswered", "timed_out", "carried"] | None = None
+    target_session_id: str | None = None
     answered_by: ElicitationAnswerer | None = None
 
 

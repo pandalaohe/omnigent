@@ -527,6 +527,7 @@ async def test_child_codex_elicitation_bubbles_to_parent_stream(
             "type": "response.elicitation_resolved",
             "elicitation_id": elicitation_id,
             "action": "accept",
+            "target_session_id": child_id,
         }
 
         resp = await hook_task
@@ -607,6 +608,7 @@ async def test_child_policy_elicitation_bubbles_to_parent_stream(
             "type": "response.elicitation_resolved",
             "elicitation_id": elicitation_id,
             "action": "accept",
+            "target_session_id": child_id,
         }
 
         resp = await evaluate
@@ -706,6 +708,7 @@ async def test_decline_verdict_rides_resolved_events_to_parent(
             "type": "response.elicitation_resolved",
             "elicitation_id": elicitation_id,
             "action": "decline",
+            "target_session_id": child_id,
         }
 
         resp = await evaluate
@@ -815,6 +818,7 @@ async def test_child_mcp_elicitation_bubbles_to_parent_stream(
             "type": "response.elicitation_resolved",
             "elicitation_id": elicitation_id,
             "action": "accept",
+            "target_session_id": child_id,
         }
     finally:
         for task in [parent_drain, parent_resolved]:
@@ -891,6 +895,7 @@ async def test_child_claude_ask_user_question_bubbles_to_parent_stream(
             "type": "response.elicitation_resolved",
             "elicitation_id": elicitation_id,
             "action": "accept",
+            "target_session_id": child_id,
         }
 
         resp = await hook_task

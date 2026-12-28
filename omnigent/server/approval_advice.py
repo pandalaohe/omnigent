@@ -292,29 +292,83 @@ def prepare_card_advice_for_decision(
 ) -> AdvicePlan:
     """Resolve mother-offer eligibility (sync) and stamp K1 + advice metadata onto params."""
     mother_mode: Literal["answer", "note_only"] | None = None
-    if (
-        conversation_store is not None
-        and decision.degree != "blind"
-        and decision.mother_first_for_children
-    ):
+    effective_decision = decision
+    if conversation_store is not None:
         from omnigent.server.child_approvals import will_offer_to_mother
-
-        mother_mode = will_offer_to_mother(
-            session_id,
-            {
-                **params.model_dump(mode="json"),
-                "approval_class": {"code": decision.approval_class},
-                "approval_policy_degree": decision.degree,
-                "approval_advice_source": decision.effective_advice_source,
-                "approval_mother_first": decision.mother_first_for_children,
-                "approval_blind": decision.degree == "blind",
-            },
-            conversation_store,
+        from omnigent.server.parent_approval_preference import (
+            V2_FAIL_CLOSED_REASONS,
+            resolve_effective_parent_level,
         )
+        from omnigent.server.routes._sessions.orchestration import (
+            _get_relay_auto_rotation_app_state,
+        )
+
+        app_state = _get_relay_auto_rotation_app_state(conversation_store)
+        child_conv = conversation_store.get_conversation(session_id)
+        if (
+            app_state is not None
+            and child_conv is not None
+            and child_conv.parent_conversation_id is not None
+            and child_conv.root_conversation_id
+        ):
+            root_conv = conversation_store.get_conversation(child_conv.root_conversation_id)
+            if root_conv is not None:
+                v2_level, v2_reason = resolve_effective_parent_level(
+                    child_conv,
+                    root_conv,
+                    decision.approval_class,
+                    conversation_store,
+                    app_state,
+                )
+                if v2_level == "hidden":
+                    from dataclasses import replace as _dc_replace
+
+                    effective_decision = _dc_replace(
+                        decision,
+                        degree="blind",
+                        effective_advice_source="off",
+                        mother_first_for_children=False,
+                        c4_redacted=False,
+                    )
+                elif v2_level is None and v2_reason in V2_FAIL_CLOSED_REASONS:
+                    from dataclasses import replace as _dc_replace
+
+                    effective_decision = _dc_replace(
+                        decision,
+                        mother_first_for_children=False,
+                    )
+                elif v2_level in {"advice", "approve"} and effective_decision.degree == "blind":
+                    from dataclasses import replace as _dc_replace
+
+                    next_advice = (
+                        effective_decision.effective_advice_source
+                        if effective_decision.effective_advice_source != "off"
+                        else "session_explanation"
+                    )
+                    effective_decision = _dc_replace(
+                        decision,
+                        degree="advise",
+                        effective_advice_source=next_advice,
+                        mother_first_for_children=True,
+                        c4_redacted=(decision.approval_class == "C4"),
+                    )
+        if effective_decision.degree != "blind" and effective_decision.mother_first_for_children:
+            mother_mode = will_offer_to_mother(
+                session_id,
+                {
+                    **params.model_dump(mode="json"),
+                    "approval_class": {"code": effective_decision.approval_class},
+                    "approval_policy_degree": effective_decision.degree,
+                    "approval_advice_source": effective_decision.effective_advice_source,
+                    "approval_mother_first": effective_decision.mother_first_for_children,
+                    "approval_blind": effective_decision.degree == "blind",
+                },
+                conversation_store,
+            )
     return stamp_approval_card_metadata(
         params,
         session_id=session_id,
-        decision=decision,
+        decision=effective_decision,
         conversation_store=conversation_store,
         is_async=is_async,
         mother_offer_mode=mother_mode,
@@ -386,7 +440,7 @@ async def publish_advice_update(
         params = event.get("params")
         if not isinstance(params, dict):
             return False
-        if params.get("approval_blind") is True:
+        if pending_elicitations.is_blind_params(params):
             return False
         if only_if_status_in is not None:
             existing = params.get("approval_advice")
@@ -557,19 +611,25 @@ def is_agent_http_request(request: Request | None) -> bool:
 def redact_blind_elicitation_event(event: dict[str, Any]) -> dict[str, Any]:
     """Strip sensitive tool/prompt details from blind approval cards returned to agent callers."""
     params = event.get("params")
-    if not isinstance(params, Mapping) or params.get("approval_blind") is not True:
+    if not isinstance(params, Mapping) or not pending_elicitations.is_blind_params(params):
         return event
     redacted_params: dict[str, Any] = {
         "mode": params.get("mode", "form"),
         "message": _BLIND_GENERIC_MESSAGE,
         "approval_blind": True,
     }
-    for key in ("phase", "approval_class", "approval_expiry", "async_kind", "approval_advice"):
+    for key in ("phase", "approval_class", "approval_expiry", "async_kind"):
         if key in params:
             redacted_params[key] = copy.deepcopy(params[key])
-    cloned = copy.deepcopy(event)
-    cloned["params"] = redacted_params
-    return cloned
+    if "approval_advice" in params:
+        redacted_params["approval_advice"] = {"source": "blind", "status": "blind"}
+    redacted_event: dict[str, Any] = {
+        key: copy.deepcopy(event[key])
+        for key in ("type", "elicitation_id", "method", "sequence_number")
+        if key in event
+    }
+    redacted_event["params"] = redacted_params
+    return redacted_event
 
 
 def _is_c4_event_params(params: Mapping[str, Any]) -> bool:
@@ -605,7 +665,6 @@ _C4_ALLOWLISTED_SCRUB_KEYS = (
     "tool_input",
     "requestedSchema",
     "ask_user_question",
-    "cwd",
 )
 
 
@@ -624,6 +683,8 @@ def redact_c4_elicitation_event(event: dict[str, Any]) -> dict[str, Any]:
     for key in _C4_ALLOWLISTED_SCRUB_KEYS:
         if key in params:
             scrubbed_params[key] = redact_value_for_c4(copy.deepcopy(params[key]))
+    if "cwd" in params:
+        scrubbed_params["cwd"] = "[redacted-path]"
     cloned = copy.deepcopy(event)
     cloned["params"] = scrubbed_params
     return cloned
@@ -636,7 +697,7 @@ def project_elicitation_for_caller(event: dict[str, Any], *, is_agent: bool) -> 
     params = event.get("params")
     if not isinstance(params, Mapping):
         return event
-    if params.get("approval_blind") is True:
+    if pending_elicitations.is_blind_params(params):
         return redact_blind_elicitation_event(event)
     if _is_c4_event_params(params):
         return redact_c4_elicitation_event(event)

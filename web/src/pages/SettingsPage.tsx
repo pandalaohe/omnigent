@@ -164,6 +164,7 @@ import {
   BACKGROUND_SESSION_TITLES_ENTRY,
   CARD_FOLD_ENTRY,
   CHILD_SESSIONS_ENTRY,
+  CLEAR_BROWSER_DRAFTS_ENTRY,
   CONTEXT_LIMITS_ENTRY,
   FILE_LINK_ACCESS_ENTRY,
   GENERAL_JUMP_LINKS_ENTRY,
@@ -299,6 +300,8 @@ import {
   writeSessionNavigationPreferences,
 } from "@/lib/sessionNavigationPreferences";
 import { changePassword, signOutOfBrowserSession } from "@/lib/accountsApi";
+import { useBrowserDraftScope } from "@/lib/browserDrafts";
+import { clearCurrentBrowserDrafts } from "@/lib/sessionDrafts";
 import {
   beginGithubConnect,
   disconnectGithub,
@@ -2913,6 +2916,7 @@ function GeneralSection() {
           <div className="mt-4 border-t border-border pt-4">
             <SendViewingMarkerControl />
           </div>
+          <BrowserDraftsSetting />
         </SettingsGroup>
         {isFeatureEnabled(info, "project_kanban") && (
           <SettingsGroup title="Projects" testId="settings-group-projects">
@@ -2991,6 +2995,8 @@ function GeneralSection() {
 function SessionsSection() {
   const info = useServerInfo();
   const sessionCollabEnabled = sessionCollabAvailable(info);
+  const durablePeerMessaging = isFeatureEnabled(info, "session_peer_messaging");
+  const reachReady = info !== "loading" && info.features?.session_peer_reach_ready === true;
   const titleInstructions = info !== "loading" && info.session_title_instructions === true;
   const sectionLinks = [
     ...(sessionCollabEnabled ? [{ id: "session-collab", label: "Session collaboration" }] : []),
@@ -3044,7 +3050,7 @@ function SessionsSection() {
               title="Session collaboration"
               className="mt-4 border-t border-border pt-4"
             >
-              <SessionCollabSettings />
+              <SessionCollabSettings ordinaryOnly={!durablePeerMessaging} reachReady={reachReady} />
             </ExpandableSettings>
           )}
           <ExpandableSettings
@@ -4144,6 +4150,45 @@ function UpdatesSection() {
         </div>
       )}
     </Section>
+  );
+}
+
+function BrowserDraftsSetting() {
+  const scope = useBrowserDraftScope();
+  const [status, setStatus] = useState<"saving" | "cleared" | "failed">();
+  useEffect(() => setStatus(undefined), [scope]);
+  if (!scope) return null;
+  return (
+    <SettingsItem
+      entry={CLEAR_BROWSER_DRAFTS_ENTRY}
+      className="mt-4 space-y-2 border-t border-border pt-4"
+    >
+      <Button
+        {...settingsControlProps(CLEAR_BROWSER_DRAFTS_ENTRY, "clear")}
+        type="button"
+        variant="destructive"
+        size="sm"
+        disabled={status === "saving"}
+        onClick={() => {
+          setStatus("saving");
+          void clearCurrentBrowserDrafts(scope).then((cleared) =>
+            setStatus(cleared ? "cleared" : "failed"),
+          );
+        }}
+      >
+        {CLEAR_BROWSER_DRAFTS_ENTRY.label}
+      </Button>
+      {status === "cleared" && (
+        <p role="status" className="text-sm">
+          {interfaceText("draftsCleared")}
+        </p>
+      )}
+      {status === "failed" && (
+        <p role="alert" className="text-sm text-destructive">
+          {interfaceText("draftsClearFailed")}
+        </p>
+      )}
+    </SettingsItem>
   );
 }
 

@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   singleUser: false,
   isAdmin: false,
   sessionCollabEnabled: false,
+  sessionReachEnabled: false,
   customAgentsEnabled: false as boolean | undefined,
   agentInstall: false,
   enabledConnections: [] as string[],
@@ -37,6 +38,7 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
     single_user: mocks.singleUser,
     features: {
       session_peer_messaging: mocks.sessionCollabEnabled,
+      session_peer_reach: mocks.sessionReachEnabled,
       custom_agents_settings_ui: mocks.customAgentsEnabled,
     },
     agent_install: mocks.agentInstall,
@@ -80,6 +82,7 @@ beforeEach(() => {
   mocks.singleUser = false;
   mocks.isAdmin = false;
   mocks.sessionCollabEnabled = false;
+  mocks.sessionReachEnabled = false;
   mocks.customAgentsEnabled = false;
   mocks.agentInstall = false;
   mocks.enabledConnections = [];
@@ -735,6 +738,13 @@ describe("useSettingsRoute", () => {
       </TooltipProvider>,
     );
     expect(screen.getByTestId("settings-nav-sessions")).toHaveAttribute("aria-current", "page");
+    expect(settingsLegacyDestination("/settings/session-collab", false)).toBeNull();
+    mocks.sessionCollabEnabled = false;
+    mocks.sessionReachEnabled = true;
+    expect(routeHook("/settings/session-collab")).toEqual({
+      inSettings: true,
+      section: "sessions",
+    });
   });
 
   it("keeps General as the bare settings default when a login session exists", () => {

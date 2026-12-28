@@ -2,8 +2,9 @@
 // kind of prompt, how many and since when. Never the prompt itself, its options or the answer.
 
 import type { Conversation } from "@/hooks/useConversations";
-import type { InboxItem } from "@/lib/inbox";
+import { pendingApprovalCount, type InboxItem } from "@/lib/inbox";
 import type { ElicitationRequest } from "@/lib/events";
+import { isEditorLevel } from "@/lib/permissionsApi";
 
 import type { SpacePendingInputItem, SpacePendingInputKind } from "../sdk/spaceProtocol";
 
@@ -12,6 +13,16 @@ export function pendingInputKind(elicitation: ElicitationRequest): SpacePendingI
   if (elicitation.askUserQuestion) return "question";
   if (elicitation.mode === "url") return "other";
   return "permission";
+}
+
+export function canShowPendingInputRow(row: Conversation): boolean {
+  return !row.archived && isEditorLevel(row.permission_level);
+}
+
+function indexedItems(row: Conversation, items: readonly InboxItem[]): readonly InboxItem[] {
+  if (row.pending_approval_ids == null) return items;
+  const actionable = new Set(row.pending_approval_ids);
+  return items.filter((item) => actionable.has(item.elicitation.elicitationId));
 }
 
 /**
@@ -26,9 +37,10 @@ export function retainedItemsBySession(
 ): Record<string, readonly InboxItem[]> {
   const retained: Record<string, readonly InboxItem[]> = {};
   for (const row of rows) {
-    if (row.archived || (row.pending_elicitations_count ?? 0) <= 0) continue;
+    if (!canShowPendingInputRow(row) || pendingApprovalCount(row) === 0) continue;
     const items = Object.hasOwn(loaded, row.id) ? loaded[row.id] : previous[row.id];
-    if (items) retained[row.id] = items;
+    // The current index can withdraw one prompt while the replacement snapshot loads.
+    if (items) retained[row.id] = indexedItems(row, items);
   }
   return retained;
 }
@@ -53,9 +65,12 @@ export function pendingInputTargets(
   const targets = new Map<string, PendingInputTarget>();
   const rowIds = new Set(rows.map((row) => row.id));
   for (const row of rows) {
-    if (row.archived || (row.pending_elicitations_count ?? 0) <= 0) continue;
-    const items = itemsBySession[row.id] ?? [];
-    targets.set(row.id, { rowId: row.id, items });
+    if (!canShowPendingInputRow(row)) continue;
+    // On the local overlay the id of an answer in flight is already removed.
+    const items = indexedItems(row, itemsBySession[row.id] ?? []);
+    // A parent can carry indexed child prompts while its own count is zero.
+    if ((row.pending_elicitations_count ?? 0) > 0) targets.set(row.id, { rowId: row.id, items });
+    if (pendingApprovalCount(row) === 0) continue;
     for (const item of items) {
       const child = item.resolveSessionId;
       if (child === row.id || rowIds.has(child)) continue;

@@ -108,6 +108,19 @@ export interface LinkedSessionLive extends LinkedSessionSummaryWire {
   tool?: string | null;
 }
 
+export interface StepWaitSummaryWire {
+  kind: "user_card" | "timer" | "peer_message";
+  id: string;
+  active: boolean;
+  elicitation_id?: string | null;
+  qid?: string | null;
+  fire_at?: number | null;
+  durable?: boolean | null;
+  position?: number | null;
+  peer_session_id?: string | null;
+  terminal_state?: string | null;
+}
+
 export interface JournalPage {
   object: "list";
   data: JournalEntry[];
@@ -115,6 +128,7 @@ export interface JournalPage {
   last_id: string | null;
   has_more: boolean;
   linked_sessions?: Record<string, LinkedSessionSummaryWire>;
+  step_waits?: Record<string, StepWaitSummaryWire[]>;
 }
 
 export function sessionJournalKey(conversationId: string | undefined) {
@@ -135,7 +149,11 @@ export async function fetchJournalPage(
   const response = await authenticatedFetch(
     `/v1/sessions/${encodeURIComponent(conversationId)}/journal?${params}`,
   );
-  if (!response.ok) throw new Error(`Couldn't load the session's tasks (${response.status})`);
+  if (!response.ok) {
+    throw new Error(`Couldn't load the session's tasks (${response.status})`, {
+      cause: response.status,
+    });
+  }
   return (await response.json()) as JournalPage;
 }
 
@@ -304,15 +322,38 @@ export interface StepProgress {
   linkedSessions?: LinkedSessionChip[];
   /** Present when ``needs_input`` was derived from a linked waiting child session. */
   derivedChildWait?: { sessionId: string; label: string } | null;
+  /** Present when ``needs_input`` was derived from an active ``ask_user_async`` card. */
+  derivedUserCardWait?: { elicitationId: string; qid: string | null } | null;
+  /** Clickable peer session chips derived from ``peer_message`` waits. */
+  peerWaitChips?: LinkedSessionChip[];
   /** Derived status reason on a mother plan when not directly repeating status.text. */
   derivedReason?: string | null;
 }
+
+/** Browser-local 24-hour ``HH:MM`` clock label for an epoch-seconds timestamp. */
+export function formatLocalHourMinute(epochSeconds: number): string {
+  const date = new Date(epochSeconds * 1000);
+  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+}
+
+const NON_DURABLE_TIMER_GRACE_S = 30;
 
 const LINKED_SESSIONS_MAX = 16;
 
 function shortSessionId(id: string): string {
   if (id.startsWith("conv_") && id.length > 11) return id.slice(0, 11);
   return id.length > 8 ? id.slice(0, 8) : id;
+}
+
+/** Keep the unfiltered journal for history while projecting only current inputs. */
+export function currentStepEntries(entries: readonly JournalEntry[]): JournalEntry[] {
+  const run = currentRunEntries(entries);
+  const since = currentPlan(run)?.content.work_since as Record<string, number> | undefined;
+  if (!since) return run;
+  return run.filter(
+    (entry) =>
+      !entry.step || !Object.hasOwn(since, entry.step) || entry.position >= since[entry.step],
+  );
 }
 
 /**
@@ -325,9 +366,11 @@ function shortSessionId(id: string): string {
 export function resolveStepLinks(entries: readonly JournalEntry[]): Map<string, string[]> {
   const links = new Map<string, string[]>();
   const redactedSteps = new Set<string>();
-  for (const entry of currentRunEntries(entries)) {
+  for (const entry of currentStepEntries(entries)) {
     if (!entry.step) continue;
     if (entry.kind === "dispatch") {
+      const waitKind = entry.content.wait_kind;
+      if (typeof waitKind === "string" && waitKind !== "session") continue;
       if (entry.content.redacted === true) {
         redactedSteps.add(entry.step);
         continue;
@@ -452,6 +495,12 @@ export interface StepProgressOptions {
   selfWorking?: boolean;
   /** Live + journal-hydrated summaries keyed by session ID. */
   linkedSessions?: ReadonlyMap<string, LinkedSessionLive>;
+  /** Server-projected current-run automatic wait summaries keyed by step ID. */
+  stepWaits?: Readonly<Record<string, readonly StepWaitSummaryWire[]>>;
+  /** Elicitation IDs already answered in live client state for zero-reload clearing. */
+  respondedElicitationIds?: ReadonlySet<string>;
+  /** Current epoch seconds used to bound expired non-durable timer waits. */
+  nowSeconds?: number;
 }
 
 /**
@@ -472,13 +521,14 @@ export function stepProgress(
   const motherPlan = options?.motherPlan ?? false;
   const selfWorking = options?.selfWorking ?? sessionWorking;
   const linkedMap = options?.linkedSessions;
+  const stepWaits = options?.stepWaits;
+  const respondedIds = options?.respondedElicitationIds;
+  const nowSeconds = options?.nowSeconds ?? Math.floor(Date.now() / 1000);
+  const isWorkflowPlan = planWorkflowId(entries) !== null;
   const stepLinks = resolveStepLinks(entries);
+  const since = currentPlan(entries)?.content.work_since as Record<string, number> | undefined;
   const statuses = new Map<string, JournalEntry[]>();
-  for (const entry of entries) {
-    if (entry.kind === "plan_status" || isClearedPlan(entry)) {
-      statuses.clear();
-      continue;
-    }
+  for (const entry of currentStepEntries(entries)) {
     if (!entry.step || entry.kind !== "status" || !statusOf(entry)) continue;
     const list = statuses.get(entry.step);
     if (list) list.push(entry);
@@ -492,11 +542,119 @@ export function stepProgress(
     const linkIds = stepLinks.get(step.id) ?? [];
     const chips = linkIds.map((id) => classifyLinkedSession(id, linkedMap?.get(id)));
 
+    const projected =
+      !isWorkflowPlan && stepWaits && Object.hasOwn(stepWaits, step.id)
+        ? (stepWaits[step.id] ?? [])
+        : [];
+    const rawWaits =
+      since && Object.hasOwn(since, step.id)
+        ? projected.filter((wait) => (wait.position ?? -1) >= since[step.id])
+        : projected;
+    const activeCard =
+      rawWaits.find(
+        (wait) =>
+          wait.kind === "user_card" &&
+          wait.active &&
+          !(wait.elicitation_id && respondedIds?.has(wait.elicitation_id)),
+      ) ?? null;
+    const activeTimer =
+      rawWaits
+        .filter(
+          (wait) =>
+            wait.kind === "timer" &&
+            wait.active &&
+            typeof wait.fire_at === "number" &&
+            (wait.durable !== false || nowSeconds <= wait.fire_at + NON_DURABLE_TIMER_GRACE_S),
+        )
+        .sort((left, right) => (left.fire_at ?? 0) - (right.fire_at ?? 0))[0] ?? null;
+    const activePeers = rawWaits.filter((wait) => wait.kind === "peer_message" && wait.active);
+    const latestPeer = rawWaits.findLast((wait) => wait.kind === "peer_message") ?? null;
+    const terminalPeer =
+      latestPeer &&
+      !latestPeer.active &&
+      typeof latestPeer.terminal_state === "string" &&
+      latestPeer.terminal_state.length > 0 &&
+      !(
+        status !== null &&
+        typeof latestPeer.position === "number" &&
+        status.position > latestPeer.position
+      )
+        ? latestPeer
+        : null;
+    const peerChipFor = (wait: StepWaitSummaryWire): LinkedSessionChip =>
+      wait.peer_session_id
+        ? classifyLinkedSession(wait.peer_session_id, linkedMap?.get(wait.peer_session_id))
+        : classifyLinkedSession("redacted:peer", undefined);
+    const peerChipMap = new Map<string, LinkedSessionChip>();
+    for (const wait of activePeers) {
+      const chip = peerChipFor(wait);
+      if (!peerChipMap.has(chip.id)) peerChipMap.set(chip.id, chip);
+    }
+    if (activePeers.length === 0 && terminalPeer && (label === null || label === "queued")) {
+      const chip = peerChipFor(terminalPeer);
+      if (!peerChipMap.has(chip.id)) peerChipMap.set(chip.id, chip);
+    }
+    const peerWaitChips = [...peerChipMap.values()];
+    const waitingChild = motherPlan
+      ? chips.find((chip) => !chip.archived && chip.status === "waiting_user")
+      : undefined;
+
+    const applyActiveWait = (): Pick<
+      StepProgress,
+      "state" | "derivedUserCardWait" | "derivedChildWait" | "derivedReason"
+    > | null => {
+      if (label === "done" || label === "failed" || isWorkflowPlan) {
+        return null;
+      }
+      if (activeCard && activeCard.elicitation_id) {
+        const qid = typeof activeCard.qid === "string" && activeCard.qid ? activeCard.qid : null;
+        return {
+          state: "needs_input",
+          derivedUserCardWait: { elicitationId: activeCard.elicitation_id, qid },
+          derivedReason: qid ? `Answer card #${qid}` : "Answer card",
+        };
+      }
+      if (label === "needs_input") return null;
+      if (waitingChild) {
+        return {
+          state: "needs_input",
+          derivedChildWait: { sessionId: waitingChild.id, label: waitingChild.label },
+          derivedReason: "Waiting on linked session",
+        };
+      }
+      if (activeTimer && typeof activeTimer.fire_at === "number") {
+        return {
+          state: "queued",
+          derivedReason: `Queued until ${formatLocalHourMinute(activeTimer.fire_at)}`,
+        };
+      }
+      if (activePeers.length > 0) {
+        const firstChip = peerChipFor(activePeers[0]);
+        return {
+          state: "queued",
+          derivedReason: `Waiting for ${firstChip.label} reply`,
+        };
+      }
+      if (terminalPeer && (label === null || label === "queued")) {
+        const failedChip = peerChipFor(terminalPeer);
+        return {
+          state: "queued",
+          derivedReason: `Peer reply failed: ${terminalPeer.terminal_state} (${failedChip.label})`,
+        };
+      }
+      return null;
+    };
+
+    const waitOverride = applyActiveWait();
     if (!motherPlan) {
       let state: StepState = "waiting";
-      if (label === "started") {
+      if (waitOverride) {
+        state = waitOverride.state;
+      } else if (label === "started") {
         state = awaitingUser ? "needs_input" : sessionWorking ? "running" : "stopped";
-      } else if (label) state = label;
+      } else if (label) {
+        state = label;
+      }
       return {
         step,
         state,
@@ -505,24 +663,30 @@ export function stepProgress(
         native: false,
         activeForm: null,
         ...(chips.length > 0 ? { linkedSessions: chips } : {}),
+        ...(peerWaitChips.length > 0 ? { peerWaitChips } : {}),
+        ...(waitOverride?.derivedUserCardWait
+          ? { derivedUserCardWait: waitOverride.derivedUserCardWait }
+          : {}),
+        ...(waitOverride?.derivedReason ? { derivedReason: waitOverride.derivedReason } : {}),
       };
     }
 
     let state: StepState;
     let derivedChildWait: { sessionId: string; label: string } | null = null;
+    let derivedUserCardWait: { elicitationId: string; qid: string | null } | null = null;
     let derivedReason: string | null = null;
 
     if (label === "done" || label === "failed") {
       state = label;
+    } else if (waitOverride) {
+      state = waitOverride.state;
+      derivedChildWait = waitOverride.derivedChildWait ?? null;
+      derivedUserCardWait = waitOverride.derivedUserCardWait ?? null;
+      derivedReason = waitOverride.derivedReason ?? null;
     } else if (label === "needs_input") {
       state = "needs_input";
     } else if (chips.length > 0) {
-      const waitingChild = chips.find((chip) => !chip.archived && chip.status === "waiting_user");
-      if (waitingChild) {
-        state = "needs_input";
-        derivedChildWait = { sessionId: waitingChild.id, label: waitingChild.label };
-        derivedReason = "Waiting on linked session";
-      } else if (chips.some((chip) => !chip.archived && chip.status === "running")) {
+      if (chips.some((chip) => !chip.archived && chip.status === "running")) {
         state = "running";
       } else if (chips.every((chip) => chip.available && chip.archived)) {
         state = "queued";
@@ -559,7 +723,6 @@ export function stepProgress(
       }
     } else {
       state = "queued";
-      derivedReason = "Waiting for a session";
     }
 
     return {
@@ -570,7 +733,9 @@ export function stepProgress(
       native: false,
       activeForm: null,
       ...(chips.length > 0 ? { linkedSessions: chips } : {}),
+      ...(peerWaitChips.length > 0 ? { peerWaitChips } : {}),
       ...(derivedChildWait ? { derivedChildWait } : {}),
+      ...(derivedUserCardWait ? { derivedUserCardWait } : {}),
       ...(derivedReason ? { derivedReason } : {}),
     };
   });
@@ -591,7 +756,8 @@ export function stepProgress(
       if (
         !item.status &&
         !(item.linkedSessions && item.linkedSessions.length > 0) &&
-        item.step.depends_on.length > 0
+        !item.derivedUserCardWait &&
+        !item.derivedReason
       ) {
         const failedNames: string[] = [];
         const pendingNames: string[] = [];
@@ -604,11 +770,220 @@ export function stepProgress(
           item.derivedReason = `Waiting · ${joinNames(failedNames)} failed`;
         } else if (pendingNames.length > 0) {
           item.derivedReason = `Waiting for ${joinNames(pendingNames)} to finish`;
+        } else {
+          item.derivedReason = "Waiting for a session";
         }
       }
     }
   }
   return progress;
+}
+
+function recordMin(map: Map<string, number>, key: string, value: number): void {
+  const existing = map.get(key);
+  if (existing === undefined || value < existing) {
+    map.set(key, value);
+  }
+}
+
+/**
+ * Order task rows linearly by a single effective timestamp per step for the
+ * current run without altering live attempt timing (`startedAt`):
+ *
+ * 1. Earliest `started` status entry for the step in the current scheduled
+ *    occurrence (never later completion, update, or retry).
+ * 2. Otherwise, earliest non-plan step entry in the current scheduled
+ *    occurrence (for example `queued`, `dispatch`, `done`, `failed`, or `note`).
+ * 3. Otherwise, earliest plan entry that includes the step in this run.
+ * 4. Otherwise, genuinely missing (`null`, never fabricated).
+ *
+ * All rows with an effective timestamp sort ascending across all entry types;
+ * cross-type ties keep original `progress` order, and missing timestamps sort
+ * last in original order.
+ */
+export function sortProgressChronologically(
+  progress: readonly StepProgress[],
+  entries: readonly JournalEntry[],
+): StepProgress[] {
+  const firstStartedAt = new Map<string, number>();
+  const earliestStepEntryAt = new Map<string, number>();
+  const firstPlanInclusionAt = new Map<string, number>();
+  const runEntries = currentRunEntries(entries);
+  const activeRunId = runEntries.at(-1)?.scheduled_task_run_id ?? null;
+
+  let occurrenceStart = 0;
+  for (let index = runEntries.length - 1; index >= 0; index -= 1) {
+    const entry = runEntries[index];
+    if (entry.kind === "plan") continue;
+    if ((entry.scheduled_task_run_id ?? null) !== activeRunId) {
+      occurrenceStart = index + 1;
+      break;
+    }
+  }
+
+  for (let index = 0; index < runEntries.length; index += 1) {
+    const entry = runEntries[index];
+    if (entry.kind === "plan") {
+      for (const step of planSteps(entry)) {
+        recordMin(firstPlanInclusionAt, step.id, entry.created_at);
+      }
+      continue;
+    }
+    if (index < occurrenceStart || !entry.step || entry.kind === "plan_status") continue;
+    recordMin(earliestStepEntryAt, entry.step, entry.created_at);
+    if (entry.kind === "status" && statusOf(entry) === "started") {
+      recordMin(firstStartedAt, entry.step, entry.created_at);
+    }
+  }
+
+  return progress
+    .map((item, index) => {
+      const id = item.step.id;
+      const time =
+        firstStartedAt.get(id) ??
+        earliestStepEntryAt.get(id) ??
+        firstPlanInclusionAt.get(id) ??
+        null;
+      return { item, time, index };
+    })
+    .sort((left, right) => {
+      if (left.time === null && right.time === null) return left.index - right.index;
+      if (left.time === null) return 1;
+      if (right.time === null) return -1;
+      return left.time - right.time || left.index - right.index;
+    })
+    .map((entry) => entry.item);
+}
+
+/** Rolling visibility window for completed rows in grouped view (48 hours). */
+export const COMPLETED_WINDOW_SECONDS = 48 * 60 * 60;
+export const COMPLETED_WINDOW_MS = COMPLETED_WINDOW_SECONDS * 1000;
+
+function isValidEpochSeconds(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
+}
+
+function isCarriedEntry(entry: JournalEntry): boolean {
+  return entry.content.carried_from != null && typeof entry.content.carried_from === "object";
+}
+
+/**
+ * Resolve each completed non-native step's reliable original completion time
+ * (epoch seconds) in the current run.
+ *
+ * Walks backwards through contiguous trailing `done` entries so post-completion
+ * edits/relinks preserve the original completion time while any non-`done` status
+ * (reopen/redo) restarts the clock. Entries copied across session handover
+ * (`carried_from`) or lacking a valid timestamp are omitted (unknown stays visible).
+ * When `hasOlder` is true, traversal stops at unloaded position gaps.
+ */
+export function reliableCompletedAtMap(
+  progress: readonly StepProgress[],
+  entries: readonly JournalEntry[],
+  hasOlder = false,
+): Map<string, number> {
+  const runEntries = currentRunEntries(entries);
+  const statusesByStep = new Map<string, { entry: JournalEntry; runIndex: number }[]>();
+  for (let runIndex = 0; runIndex < runEntries.length; runIndex += 1) {
+    const entry = runEntries[runIndex]!;
+    if (!entry.step || entry.kind !== "status" || statusOf(entry) === null) continue;
+    const list = statusesByStep.get(entry.step);
+    if (list) list.push({ entry, runIndex });
+    else statusesByStep.set(entry.step, [{ entry, runIndex }]);
+  }
+
+  const completedAt = new Map<string, number>();
+  for (const item of progress) {
+    if (item.state !== "done" || item.native || !item.status || statusOf(item.status) !== "done") {
+      continue;
+    }
+    const history = statusesByStep.get(item.step.id);
+    if (!history || history.length === 0) continue;
+    let streakFirst = history[history.length - 1]!;
+    if (statusOf(streakFirst.entry) !== "done") continue;
+    for (let index = history.length - 2; index >= 0; index -= 1) {
+      const candidate = history[index]!;
+      if (statusOf(candidate.entry) !== "done") break;
+      if (
+        (candidate.entry.scheduled_task_run_id ?? null) !==
+        (streakFirst.entry.scheduled_task_run_id ?? null)
+      ) {
+        break;
+      }
+      if (
+        hasOlder &&
+        streakFirst.entry.position - candidate.entry.position !==
+          streakFirst.runIndex - candidate.runIndex
+      ) {
+        break;
+      }
+      streakFirst = candidate;
+    }
+    if (isCarriedEntry(streakFirst.entry)) continue;
+    if (!isValidEpochSeconds(streakFirst.entry.created_at)) continue;
+    completedAt.set(item.step.id, streakFirst.entry.created_at);
+  }
+  return completedAt;
+}
+
+export interface CompletedWindowPartition {
+  visibleCompleted: StepProgress[];
+  hiddenCompleted: StepProgress[];
+  hiddenCompletedIds: ReadonlySet<string>;
+  /** First epoch ms at which a visible known-time completed step becomes strictly older than windowMs, or null. */
+  nextExpiryAtMs: number | null;
+}
+
+/**
+ * Partition grouped completed rows against a rolling window: strictly older
+ * (`nowMs - completedAtMs > windowMs`) hides; exact boundary and unknown timestamps stay visible.
+ */
+export function partitionCompletedByWindow(
+  completed: readonly StepProgress[],
+  completedAtByStep: ReadonlyMap<string, number>,
+  nowMs: number,
+  windowMs = COMPLETED_WINDOW_MS,
+): CompletedWindowPartition {
+  const visibleCompleted: StepProgress[] = [];
+  const hiddenCompleted: StepProgress[] = [];
+  const hiddenCompletedIds = new Set<string>();
+  let nextExpiryAtMs: number | null = null;
+  for (const item of completed) {
+    const completedAt = completedAtByStep.get(item.step.id);
+    if (completedAt === undefined) {
+      visibleCompleted.push(item);
+      continue;
+    }
+    const completedAtMs = completedAt * 1000;
+    if (nowMs - completedAtMs > windowMs) {
+      hiddenCompleted.push(item);
+      hiddenCompletedIds.add(item.step.id);
+      continue;
+    }
+    visibleCompleted.push(item);
+    const expiryAtMs = completedAtMs + windowMs + 1;
+    if (nextExpiryAtMs === null || expiryAtMs < nextExpiryAtMs) {
+      nextExpiryAtMs = expiryAtMs;
+    }
+  }
+  return { visibleCompleted, hiddenCompleted, hiddenCompletedIds, nextExpiryAtMs };
+}
+
+/** Whether older journal pages are still needed to hold the current run without position gaps. */
+export function hasIncompleteCurrentRunHistory(
+  entries: readonly JournalEntry[],
+  hasOlder: boolean,
+): boolean {
+  if (!hasOlder || entries.length === 0) return false;
+  const newest = entries.at(-1)!;
+  const boundaryIndex = entries.findLastIndex(
+    (entry) => entry.kind === "plan_status" || isClearedPlan(entry),
+  );
+  if (boundaryIndex >= 0) {
+    const boundary = entries[boundaryIndex];
+    return entries.length - boundaryIndex < newest.position - boundary.position + 1;
+  }
+  return entries[0].position > 0 || entries.length < newest.position + 1;
 }
 
 /** The steps to show when the agent wrote statuses or dispatches without a plan. */

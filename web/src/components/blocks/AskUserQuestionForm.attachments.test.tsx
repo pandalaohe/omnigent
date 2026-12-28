@@ -12,6 +12,8 @@ import {
 import { useFileDropTarget } from "@/hooks/useFileDropTarget";
 import { useState } from "react";
 import * as filesApi from "@/lib/filesApi";
+import * as identity from "@/lib/identity";
+import { readAskUserQuestionDraft, saveAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
 import {
   captureQuestionCardInputTarget,
   clearQuestionCardInputTarget,
@@ -660,6 +662,44 @@ describe("async question answer attachments", () => {
     expect(screen.getByTestId("ask-user-question-custom-input")).toHaveValue(
       "[image 1] [image 2] ",
     );
+  });
+
+  it("preserves another editor's memory-only draft during the first upload", async () => {
+    const viewer = vi.spyOn(identity, "getCurrentUserId").mockReturnValue("viewer");
+    const id = "elicit_upload";
+    let finishUpload!: (value: Awaited<ReturnType<typeof filesApi.uploadFile>>) => void;
+    vi.mocked(filesApi.uploadFile).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishUpload = resolve;
+        }),
+    );
+    try {
+      const submit = renderAsyncForm(
+        [{ id: "q1", question: "Show the problem" }],
+        undefined,
+        undefined,
+        undefined,
+        id,
+      );
+      const image = new File(["png"], "photo.png", { type: "image/png" });
+      fireEvent.change(screen.getByLabelText("Choose answer files"), {
+        target: { files: [image] },
+      });
+      fireEvent.click(screen.getByTestId("ask-user-question-submit"));
+      await waitFor(() => expect(filesApi.uploadFile).toHaveBeenCalledOnce());
+      const first = readAskUserQuestionDraft(id).entry!;
+      const newer = { ...first.draft, customInputs: { q1: "new edit" } };
+      const saved = await saveAskUserQuestionDraft(id, first.signature, newer);
+      expect(saved.status).toBe("unavailable");
+      finishUpload({ id: "photo" } as Awaited<ReturnType<typeof filesApi.uploadFile>>);
+      await waitFor(() => expect(submit).toHaveBeenCalledOnce());
+      const submission = submit.mock.calls[0]![2];
+      await submission.acknowledgeDraft({ interactionId: id, revision: submission.revision });
+      expect(readAskUserQuestionDraft(id).entry?.draft).toEqual(newer);
+    } finally {
+      viewer.mockRestore();
+    }
   });
 
   it("freezes edits, deletion, navigation, cancellation and injection during upload", async () => {

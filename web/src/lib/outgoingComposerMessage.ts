@@ -3,6 +3,7 @@ import {
   splitKnownSlashCommand,
 } from "@/components/composer/composerHighlight";
 import type { Comment } from "@/hooks/useComments";
+import type { SessionDraftSubmission } from "@/lib/sessionDrafts";
 import {
   formatViewingMarker,
   readEffectiveViewingTarget,
@@ -78,6 +79,7 @@ export interface PendingViewingSubmission {
   viewingEligible: boolean;
   viewingDismissed?: boolean;
   isCommand?: boolean;
+  draftSubmission?: SessionDraftSubmission;
   claimed: boolean;
 }
 

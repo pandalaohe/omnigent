@@ -1,3 +1,4 @@
+import { parseApprovalCommandReview } from "./approvalCommand";
 import { parseNativePermissionDelivery } from "./nativePermissionDelivery";
 import { parsePermissionReviewRecord } from "./permissionReview";
 import { mcpAppFromItem } from "./mcpAppResource";
@@ -351,6 +352,19 @@ export function parseApprovalClassStamp(raw: unknown): ApprovalClassStamp | unde
       ? { hardLockedNoTimeoutApprove: value.hard_locked_no_timeout_approve }
       : {}),
   };
+}
+
+export function isBlindApprovalParams(params: Record<string, unknown> | undefined): boolean {
+  if (!params) return false;
+  if (params.approval_blind === true) return true;
+  const advice = params.approval_advice;
+  return (
+    typeof advice === "object" &&
+    advice !== null &&
+    !Array.isArray(advice) &&
+    ((advice as Record<string, unknown>).source === "blind" ||
+      (advice as Record<string, unknown>).status === "blind")
+  );
 }
 
 export function parseApprovalAdvice(raw: unknown): ApprovalAdvice | undefined {
@@ -1526,8 +1540,43 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
     const approvalClass = parseApprovalClassStamp(p.approval_class);
     const approvalAdvice = parseApprovalAdvice(p.approval_advice);
     const approvalExpiry = parseApprovalExpiryStamp(p.approval_expiry);
-    const approvalBlind = p.approval_blind === true;
+    const approvalBlind = isBlindApprovalParams(p);
+    const declineGuidanceFingerprint =
+      asyncKind === "approval" &&
+      !approvalBlind &&
+      p.decline_guidance_v1 === true &&
+      typeof p.decline_guidance_fingerprint === "string" &&
+      p.decline_guidance_fingerprint.trim()
+        ? p.decline_guidance_fingerprint
+        : undefined;
+    const declineGuidanceStructured =
+      Boolean(declineGuidanceFingerprint) && p.decline_guidance_structured === true;
     const adviceUpdate = data.advice_update === true;
+    const commandReview = parseApprovalCommandReview({
+      phase,
+      toolName,
+      command: typeof command === "string" ? command : null,
+      fullCommand: typeof p.full_command === "string" ? p.full_command : null,
+      commandIncomplete: p.command_incomplete === true,
+      toolInput: p.tool_input,
+      contentPreview: String(p.content_preview ?? ""),
+      askUserQuestion:
+        askUserQuestionRaw &&
+        typeof askUserQuestionRaw === "object" &&
+        !Array.isArray(askUserQuestionRaw)
+          ? askUserQuestionRaw
+          : null,
+      exitPlanMode:
+        exitPlanModeRaw && typeof exitPlanModeRaw === "object" && !Array.isArray(exitPlanModeRaw)
+          ? exitPlanModeRaw
+          : null,
+      fileEdit: fileEditRequestFromWire(p.file_edit),
+      terminalAccess: parseTerminalAccess(p),
+      requestedSchema:
+        requestedSchema && typeof requestedSchema === "object" && !Array.isArray(requestedSchema)
+          ? (requestedSchema as Record<string, unknown>)
+          : {},
+    });
     return {
       type: "elicitation_request",
       ...(typeof data.created_at === "number" ? { createdAtS: data.created_at } : {}),
@@ -1536,6 +1585,8 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       ...(approvalAdvice ? { approvalAdvice } : {}),
       ...(approvalExpiry ? { approvalExpiry } : {}),
       ...(approvalBlind ? { approvalBlind: true } : {}),
+      ...(declineGuidanceFingerprint ? { declineGuidanceFingerprint } : {}),
+      ...(declineGuidanceStructured ? { declineGuidanceStructured: true } : {}),
       ...(adviceUpdate ? { adviceUpdate: true } : {}),
       ...(typeof p.reviewer_reason === "string" && p.reviewer_reason.trim()
         ? { reviewerReason: p.reviewer_reason.trim() }
@@ -1546,6 +1597,9 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
         : {}),
       ...(p.is_blocking === false ? { isBlocking: false as const } : {}),
       elicitationId,
+      ...(typeof p.interaction_id === "string" && p.interaction_id
+        ? { interactionId: p.interaction_id }
+        : {}),
       targetSessionId:
         typeof targetSessionId === "string" && targetSessionId ? targetSessionId : null,
       message: String(p.message ?? ""),
@@ -1605,6 +1659,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       source,
       toolName,
       cwd: typeof cwd === "string" && cwd ? cwd : null,
+      ...(commandReview ? { commandReview } : {}),
       agyPermission,
     } satisfies ElicitationRequest;
   }
@@ -1631,6 +1686,9 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
     return {
       type: "elicitation_resolved",
       elicitationId,
+      ...(typeof data.target_session_id === "string" && data.target_session_id
+        ? { targetSessionId: data.target_session_id }
+        : {}),
       ...(answeredBy ? { answeredBy } : {}),
       // Keep the verdict when present so the card can show it instead
       // of the ambiguous "Resolved elsewhere" pill.
@@ -1638,7 +1696,8 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       // Only a verdict-less clear may say why: "unanswered" means the
       // prompt expired and "timed_out" means the deadline stopped the
       // turn, so the card can tell the user what happened.
-      ...(!hasVerdict && (data.reason === "unanswered" || data.reason === "timed_out")
+      ...(!hasVerdict &&
+      (data.reason === "unanswered" || data.reason === "timed_out" || data.reason === "carried")
         ? { reason: data.reason }
         : {}),
     } satisfies ElicitationResolved;

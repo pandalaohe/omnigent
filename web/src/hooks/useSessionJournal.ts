@@ -14,12 +14,13 @@ import {
   type Query,
   type QueryClient,
 } from "@tanstack/react-query";
-import { useContext, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import {
   fetchJournalEntryPosition,
   fetchJournalPage,
   currentPlan,
-  currentRunEntries,
+  currentStepEntries,
+  isClearedPlan,
   mergeJournalEntries,
   planSteps,
   resolveStepLinks,
@@ -28,6 +29,7 @@ import {
   type JournalEntry,
   type JournalPage,
   type LinkedSessionSummaryWire,
+  type StepWaitSummaryWire,
 } from "@/lib/sessionJournal";
 import { isSessionStreamOpen, subscribeSessionStreams } from "@/lib/sessionStreamSignals";
 import { isTempConvId } from "@/lib/tempConversationId";
@@ -54,9 +56,12 @@ const liveEntriesDuringFetch = new WeakMap<Query, Map<string, JournalEntry>>();
 const liveLinkedEntriesPendingHydration = new WeakMap<Query, Set<string>>();
 // Single-flight hydration guard per cached journal query so burst events never overlap GETs.
 const liveHydrationInFlight = new WeakMap<Query, boolean>();
+// Reactive generation bumped on every queued hydration entry so consecutive events always rerun.
+const liveHydrationRevision = new WeakMap<Query, number>();
 
 interface ExternalPollObserver {
   links: Map<string, Set<string>>;
+  hasPeerWaits: boolean;
   olderExist: boolean;
 }
 
@@ -68,6 +73,38 @@ interface ExternalPollSlot {
 
 // One session-keyed poll timer per (QueryClient, conversationId) shared across observers.
 const externalPollSlots = new WeakMap<QueryClient, Map<string, ExternalPollSlot>>();
+const accessRevision = new WeakMap<Query, number>();
+
+// Requests outside TanStack's fetch lifecycle can outlive a denial and retry.
+function journalReadCurrent(client: QueryClient, id: string) {
+  const key = sessionJournalKey(id);
+  const query = client.getQueryCache().find({ queryKey: key, exact: true });
+  const revision = query && accessRevision.get(query);
+  return () =>
+    query !== undefined &&
+    query === client.getQueryCache().find({ queryKey: key, exact: true }) &&
+    revision === accessRevision.get(query);
+}
+
+function denied(error: unknown): error is Error {
+  return error instanceof Error && [401, 403, 404].some((status) => error.cause === status);
+}
+
+// A failed read normally leaves TanStack's previous data available. A live update
+// would then mark that data successful again, even after the viewer lost access.
+function discardDeniedJournal(client: QueryClient, id: string, error: unknown) {
+  if (!denied(error)) return;
+  const key = sessionJournalKey(id);
+  const cache = client.getQueryCache();
+  const journal = cache.find({ queryKey: key, exact: true });
+  if (!journal || (!journal.state.data && journal.state.error === error)) return;
+  accessRevision.set(journal, (accessRevision.get(journal) ?? 0) + 1);
+  liveHydrationInFlight.delete(journal);
+  liveEntriesDuringFetch.delete(journal);
+  liveLinkedEntriesPendingHydration.delete(journal);
+  for (const query of cache.findAll({ queryKey: key })) query.reset();
+  journal.setState({ status: "error", error, errorUpdatedAt: Date.now() });
+}
 
 async function drainLiveLinkedHydration(
   queryClient: QueryClient,
@@ -79,6 +116,7 @@ async function drainLiveLinkedHydration(
   const initialSet = liveLinkedEntriesPendingHydration.get(targetQuery);
   if (!initialSet || initialSet.size === 0) return;
 
+  const current = journalReadCurrent(queryClient, conversationId);
   liveHydrationInFlight.set(targetQuery, true);
   try {
     /* oxlint-disable no-await-in-loop -- bounded single-flight drain across burst entries */
@@ -91,19 +129,25 @@ async function drainLiveLinkedHydration(
         order: "desc",
         limit: PAGE_SIZE,
       });
+      if (!current()) return;
       const currentData = queryClient.getQueryData<JournalData>(key);
-      if (currentData && page.linked_sessions) {
+      if (
+        currentData &&
+        !denied(targetQuery.state.error) &&
+        (page.linked_sessions || page.step_waits !== undefined)
+      ) {
         queryClient.setQueryData<JournalData>(
           key,
-          withEntries(currentData, [], page.linked_sessions),
+          withEntries(currentData, [], page.linked_sessions, page.step_waits),
         );
       }
     }
     /* oxlint-enable no-await-in-loop */
-  } catch {
+  } catch (error) {
+    if (current()) discardDeniedJournal(queryClient, conversationId, error);
     // Best-effort live link summary hydration; next poll or stream update retries.
   } finally {
-    liveHydrationInFlight.delete(targetQuery);
+    if (current()) liveHydrationInFlight.delete(targetQuery);
     const remaining = liveLinkedEntriesPendingHydration.get(targetQuery);
     if (remaining && remaining.size === 0) {
       liveLinkedEntriesPendingHydration.delete(targetQuery);
@@ -113,7 +157,10 @@ async function drainLiveLinkedHydration(
 
 function referencedSessionIds(entry: JournalEntry): string[] {
   if (entry.kind === "dispatch") {
-    const sid = entry.content.session_id;
+    const sid =
+      entry.content.wait_kind === "peer_message"
+        ? entry.content.receiver_session_id
+        : entry.content.session_id;
     return typeof sid === "string" && sid.trim() ? [sid] : [];
   }
   if (entry.kind === "status" && Array.isArray(entry.content.linked_sessions)) {
@@ -246,6 +293,21 @@ async function readStepPages(
   return pages;
 }
 
+function isRunBoundaryEntry(entry: JournalEntry): boolean {
+  return entry.kind === "plan_status" || isClearedPlan(entry);
+}
+
+function isWaitProjectionEntry(entry: JournalEntry): boolean {
+  if (entry.kind === "dispatch_result") return true;
+  if (entry.kind !== "dispatch") return false;
+  const waitKind = entry.content.wait_kind;
+  return waitKind === "user_card" || waitKind === "timer" || waitKind === "peer_message";
+}
+
+function needsStepWaitsRefresh(entry: JournalEntry): boolean {
+  return isWaitProjectionEntry(entry) || entry.kind === "plan_status" || entry.kind === "plan";
+}
+
 function mergeLinkedMaps(
   pages: readonly JournalPage[] | undefined,
 ): Record<string, LinkedSessionSummaryWire> {
@@ -283,11 +345,16 @@ function withEntries(
   data: JournalData,
   entries: JournalEntry[],
   linkedSessions?: Record<string, LinkedSessionSummaryWire>,
+  stepWaits?: Record<string, StepWaitSummaryWire[]>,
 ): JournalData {
-  const known = new Set(data.pages.flatMap((page) => page.data.map((entry) => entry.id)));
-  const fresh = entries.filter((entry) => !known.has(entry.id));
+  let fresh = entries;
+  if (entries.length) {
+    const known = new Set(data.pages.flatMap((page) => page.data.map((entry) => entry.id)));
+    fresh = entries.filter((entry) => !known.has(entry.id));
+  }
   const hasLinked = linkedSessions !== undefined && Object.keys(linkedSessions).length > 0;
-  if (fresh.length === 0 && !hasLinked) return data;
+  const hasWaits = stepWaits !== undefined;
+  if (fresh.length === 0 && !hasLinked && !hasWaits) return data;
   const [first, ...rest] = data.pages;
   // Pages are newest first, so new entries go to the front of the first page.
   const data0 = fresh.length > 0 ? mergeJournalEntries(first.data, fresh).reverse() : first.data;
@@ -297,7 +364,12 @@ function withEntries(
   return {
     ...data,
     pages: [
-      { ...first, data: data0, ...(mergedLinked ? { linked_sessions: mergedLinked } : {}) },
+      {
+        ...first,
+        data: data0,
+        ...(mergedLinked ? { linked_sessions: mergedLinked } : {}),
+        ...(hasWaits ? { step_waits: stepWaits } : {}),
+      },
       ...rest,
     ],
   };
@@ -316,14 +388,18 @@ export function applyJournalEntry(
 ): void {
   const key = sessionJournalKey(conversationId);
   const query = queryClient.getQueryCache().find({ queryKey: key, exact: true });
+  if (denied(query?.state.error)) return;
   const data = queryClient.getQueryData<JournalData>(key);
   const refs = referencedSessionIds(entry);
-  if (query && refs.length > 0) {
+  const runBoundary = isRunBoundaryEntry(entry);
+  const refreshWaits = needsStepWaitsRefresh(entry);
+  if (query && (refs.length > 0 || refreshWaits)) {
     const knownSummaries = data ? mergeLinkedMaps(data.pages) : {};
-    if (refs.some((id) => !Object.hasOwn(knownSummaries, id))) {
+    if (refreshWaits || refs.some((id) => !Object.hasOwn(knownSummaries, id))) {
       const pendingIds = liveLinkedEntriesPendingHydration.get(query) ?? new Set<string>();
       pendingIds.add(entry.id);
       liveLinkedEntriesPendingHydration.set(query, pendingIds);
+      liveHydrationRevision.set(query, (liveHydrationRevision.get(query) ?? 0) + 1);
     }
   }
   if (query?.state.fetchStatus === "fetching") {
@@ -332,7 +408,10 @@ export function applyJournalEntry(
     liveEntriesDuringFetch.set(query, pending);
   }
   if (!data || data.pages.length === 0) return;
-  queryClient.setQueryData<JournalData>(key, withEntries(data, [entry]));
+  queryClient.setQueryData<JournalData>(
+    key,
+    withEntries(data, [entry], undefined, runBoundary ? {} : undefined),
+  );
 }
 
 /** Fetch what the cached journal missed, e.g. while the stream was down. */
@@ -348,20 +427,35 @@ export async function catchUpSessionJournal(
   }
   const entries: JournalEntry[] = [];
   const mergedLinked: Record<string, LinkedSessionSummaryWire> = {};
+  const current = journalReadCurrent(queryClient, conversationId);
+  let latestStepWaits: Record<string, StepWaitSummaryWire[]> | undefined;
   let cursor = after.id;
   /* oxlint-disable no-await-in-loop -- each page needs the previous page's last entry */
   for (let page = 0; page < CATCH_UP_MAX_PAGES; page += 1) {
-    const next = await fetchJournalPage(conversationId, {
-      order: "asc",
-      after: cursor,
-      limit: PAGE_SIZE,
-    });
+    let next: JournalPage;
+    try {
+      next = await fetchJournalPage(conversationId, {
+        order: "asc",
+        after: cursor,
+        limit: PAGE_SIZE,
+      });
+    } catch (error) {
+      if (!current()) return;
+      discardDeniedJournal(queryClient, conversationId, error);
+      throw error;
+    }
+    if (!current()) return;
     entries.push(...next.data);
     if (next.linked_sessions) Object.assign(mergedLinked, next.linked_sessions);
+    if (next.step_waits !== undefined) latestStepWaits = next.step_waits;
     if (!next.has_more || !next.last_id) {
       const data = queryClient.getQueryData<JournalData>(key);
-      if (data)
-        queryClient.setQueryData<JournalData>(key, withEntries(data, entries, mergedLinked));
+      if (data && !denied(queryClient.getQueryState(key)?.error)) {
+        queryClient.setQueryData<JournalData>(
+          key,
+          withEntries(data, entries, mergedLinked, latestStepWaits),
+        );
+      }
       return;
     }
     cursor = next.last_id;
@@ -378,10 +472,15 @@ export interface SessionJournalView {
   entries: JournalEntry[];
   /** Live/archived summaries hydrated by GET /journal for referenced session IDs. */
   linkedSessions?: Record<string, LinkedSessionSummaryWire>;
+  /** Server-projected current-run automatic wait summaries keyed by step ID. */
+  stepWaits?: Record<string, StepWaitSummaryWire[]>;
   isLoading: boolean;
   error: Error | null;
   hasOlder: boolean;
+  olderCursor?: string | null;
+  olderError?: Error | null;
   loadingOlder: boolean;
+  refreshWaits?: () => void;
   loadOlder: () => void;
   retry: () => void;
 }
@@ -435,6 +534,14 @@ export function useSessionJournal(
     }
   }, [queryClient, conversationId, query.isFetching, query.status]);
 
+  // A failed history page must not discard the visible plan. Keep access errors fatal.
+  const status = query.error?.cause;
+  const olderError =
+    query.isFetchNextPageError &&
+    (typeof status !== "number" || status >= 500 || status === 408 || status === 429)
+      ? query.error
+      : null;
+  const hasCurrentPage = query.isSuccess || olderError !== null;
   const streamOpen = useSyncExternalStore(
     (notify) => subscribeSessionStreams(notify),
     () => (conversationId ? isSessionStreamOpen(conversationId) : false),
@@ -461,10 +568,10 @@ export function useSessionJournal(
     });
   }, [active, conversationId, queryClient, catchUp]);
   useEffect(() => {
-    if (!active || (streamOpen && !catchUpError) || query.status !== "success") return;
+    if (!active || (streamOpen && !catchUpError) || !hasCurrentPage) return;
     const timer = window.setInterval(() => void catchUp(), JOURNAL_FALLBACK_REFETCH_MS);
     return () => window.clearInterval(timer);
-  }, [active, streamOpen, catchUpError, catchUp, query.status]);
+  }, [active, streamOpen, catchUpError, catchUp, hasCurrentPage]);
 
   // When older pages exist, the current plan and its steps' statuses may be
   // among them, so read those two kinds on their own. Shares the journal's key
@@ -554,6 +661,7 @@ export function useSessionJournal(
     return merged;
   }, [pages, extraPages]);
 
+  const stepWaits = pages?.[0]?.step_waits;
   const cachedJournalQuery = queryClient.getQueryCache().find({
     queryKey: sessionJournalKey(conversationId),
     exact: true,
@@ -561,22 +669,37 @@ export function useSessionJournal(
   const pendingHydrationCount = cachedJournalQuery
     ? (liveLinkedEntriesPendingHydration.get(cachedJournalQuery)?.size ?? 0)
     : 0;
+  const pendingHydrationRevision = cachedJournalQuery
+    ? (liveHydrationRevision.get(cachedJournalQuery) ?? 0)
+    : 0;
   useEffect(() => {
-    if (!active || !conversationId || query.status !== "success" || pendingHydrationCount === 0) {
+    if (!active || !conversationId || !hasCurrentPage || pendingHydrationCount === 0) {
       return;
     }
     void drainLiveLinkedHydration(queryClient, conversationId);
-  }, [active, conversationId, query.status, queryClient, pendingHydrationCount]);
+  }, [
+    active,
+    conversationId,
+    hasCurrentPage,
+    queryClient,
+    pendingHydrationCount,
+    pendingHydrationRevision,
+  ]);
   const error =
-    query.error ??
+    (hasCurrentPage ? null : query.error) ??
     (olderExist ? planAndStatuses.error : null) ??
-    (readBoundary ? runBoundary.error : null);
+    (readBoundary ? runBoundary.error : null) ??
+    (denied(catchUpError) ? catchUpError : null);
+  useEffect(() => {
+    if (conversationId) discardDeniedJournal(queryClient, conversationId, error);
+  }, [queryClient, conversationId, error]);
   return {
     entries: error ? [] : entries,
     linkedSessions: error ? {} : linkedSessions,
+    stepWaits: error ? {} : (stepWaits ?? {}),
     hydrated:
       active &&
-      query.isSuccess &&
+      hasCurrentPage &&
       !query.isFetching &&
       (!olderExist || planAndStatuses.isSuccess) &&
       (!readBoundary || runBoundary.isSuccess),
@@ -587,7 +710,12 @@ export function useSessionJournal(
         (readBoundary && runBoundary.isPending)),
     error: error ?? catchUpError,
     hasOlder: query.hasNextPage,
+    olderCursor: pages?.at(-1)?.last_id,
+    olderError,
     loadingOlder: query.isFetchingNextPage,
+    refreshWaits: useCallback(() => {
+      void catchUp({ cancelRefetch: false });
+    }, [catchUp]),
     loadOlder: () => void query.fetchNextPage(),
     retry: () => {
       if (!active) return;
@@ -608,6 +736,7 @@ export function useExternalLinkedSummaryPolling(
   linkedSessions: Record<string, LinkedSessionSummaryWire> | undefined,
   olderExist: boolean,
   liveChildIds?: ReadonlySet<string>,
+  stepWaits?: Record<string, StepWaitSummaryWire[]>,
 ): void {
   const queryClient = useContext(QueryClientContext);
   const conversationId =
@@ -617,10 +746,9 @@ export function useExternalLinkedSummaryPolling(
 
   const externalLinks = useMemo(() => {
     const links = new Map<string, Set<string>>();
-    if (!active) return links;
-    const runEntries = currentRunEntries(entries);
+    if (!active) return { links, hasPeerWaits: false };
+    const runEntries = currentStepEntries(entries);
     const stepLinks = resolveStepLinks(runEntries);
-    if (stepLinks.size === 0) return links;
     const activeStepIds = plan ? new Set(planSteps(plan).map((step) => step.id)) : null;
     const latestStepStatus = new Map<string, string>();
     for (const entry of runEntries) {
@@ -642,23 +770,32 @@ export function useExternalLinkedSummaryPolling(
         links.set(stepId, ids);
       }
     }
-    return links;
-  }, [active, entries, plan, linkedSessions, liveChildIds]);
+    const hasPeerWaits = Object.entries(stepWaits ?? {}).some(([stepId, waits]) => {
+      if (activeStepIds && !activeStepIds.has(stepId)) return false;
+      const status = latestStepStatus.get(stepId);
+      if (status === "done" || status === "failed") return false;
+      return waits.some((wait) => wait.kind === "peer_message" && wait.active);
+    });
+    return { links, hasPeerWaits };
+  }, [active, entries, plan, linkedSessions, liveChildIds, stepWaits]);
 
   const observerRef = useRef<ExternalPollObserver>({
     links: new Map(),
+    hasPeerWaits: false,
     olderExist: false,
   });
   useEffect(() => {
-    observerRef.current.links = externalLinks;
+    observerRef.current.links = externalLinks.links;
+    observerRef.current.hasPeerWaits = externalLinks.hasPeerWaits;
     observerRef.current.olderExist = olderExist;
   }, [externalLinks, olderExist]);
 
-  const hasActiveExternalLinks = externalLinks.size > 0;
+  const shouldPoll = externalLinks.links.size > 0 || externalLinks.hasPeerWaits;
   useEffect(() => {
-    if (!active || !hasActiveExternalLinks || !queryClient || !conversationId) return;
+    if (!active || !shouldPoll || !queryClient || !conversationId) return;
     const observer = observerRef.current;
-    observer.links = externalLinks;
+    observer.links = externalLinks.links;
+    observer.hasPeerWaits = externalLinks.hasPeerWaits;
     observer.olderExist = olderExist;
 
     let byConv = externalPollSlots.get(queryClient);
@@ -683,6 +820,7 @@ export function useExternalLinkedSummaryPolling(
         }
         const missing = new Map<string, Set<string>>();
         let anyOlder = false;
+        let anyPeerWaits = false;
         for (const item of activeSlot.observers) {
           for (const [step, ids] of item.links) {
             const union = missing.get(step) ?? new Set<string>();
@@ -690,10 +828,12 @@ export function useExternalLinkedSummaryPolling(
             missing.set(step, union);
           }
           if (item.olderExist) anyOlder = true;
+          if (item.hasPeerWaits) anyPeerWaits = true;
         }
-        if (!missing.size) return;
+        if (!missing.size && !anyPeerWaits) return;
 
         activeSlot.inFlight = true;
+        const current = journalReadCurrent(queryClient, conversationId);
         void (async () => {
           try {
             const page = await fetchJournalPage(conversationId, {
@@ -717,13 +857,19 @@ export function useExternalLinkedSummaryPolling(
                 for (const extra of extras) Object.assign(mergedLinked, extra.linked_sessions);
               }
             }
-            if (Object.keys(mergedLinked).length > 0) {
+            if (!current() || !activeSlot.observers.size) return;
+            const waits = [...activeSlot.observers].some((item) => item.hasPeerWaits)
+              ? page.step_waits
+              : undefined;
+            if (Object.keys(mergedLinked).length > 0 || waits !== undefined) {
               const key = sessionJournalKey(conversationId);
+              if (denied(queryClient.getQueryState(key)?.error)) return;
               queryClient.setQueryData<JournalData>(key, (prev) =>
-                prev ? withEntries(prev, [], mergedLinked) : prev,
+                prev ? withEntries(prev, [], mergedLinked, waits) : prev,
               );
             }
-          } catch {
+          } catch (error) {
+            if (current()) discardDeniedJournal(queryClient, conversationId, error);
             // Best-effort linked peer summary refresh; next tick retries.
           } finally {
             activeSlot.inFlight = false;
@@ -743,7 +889,7 @@ export function useExternalLinkedSummaryPolling(
     };
     // observerRef syncs externalLinks/olderExist without resetting the shared interval timer.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, hasActiveExternalLinks, conversationId, queryClient]);
+  }, [active, shouldPoll, conversationId, queryClient]);
 }
 
 /**

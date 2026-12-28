@@ -20,6 +20,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { Link, useNavigate } from "@/lib/routing";
+import { BoardWorkBlocks } from "@/shell/WorkBlockList";
 import { toast } from "sonner";
 import { continueArchivedSession } from "@/lib/sessionsApi";
 import { isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
@@ -819,28 +820,38 @@ export function TaskBoardSessionDetail({
         </div>
       )}
 
-      {planSteps.length > 0 && (
-        <div className="tb-sd-block">
-          <header>
-            <ListChecksIcon size={14} aria-hidden="true" />
-            <span>{t("sessions.detail.planTitle")}</span>
-            {planSummary && (
-              <span className="tb-sd-meta">
-                {t("sessions.planProgress", { done: planSummary.done, total: planSummary.total })}
-              </span>
-            )}
-          </header>
-          <div className="tb-sd-block-body">
-            <ol className="tb-sd-steps">
-              {planSteps.map((step) => (
-                <li key={step.id} className={step.state}>
-                  {step.label}
-                </li>
-              ))}
-            </ol>
-          </div>
-        </div>
-      )}
+      <BoardWorkBlocks
+        key={sessionId}
+        session={sessionId}
+        version={String(row.native?.updated_at ?? "")}
+        fallback={
+          planSteps.length > 0 && (
+            <div className="tb-sd-block">
+              <header>
+                <ListChecksIcon size={14} aria-hidden="true" />
+                <span>{t("sessions.detail.planTitle")}</span>
+                {planSummary && (
+                  <span className="tb-sd-meta">
+                    {t("sessions.planProgress", {
+                      done: planSummary.done,
+                      total: planSummary.total,
+                    })}
+                  </span>
+                )}
+              </header>
+              <div className="tb-sd-block-body">
+                <ol className="tb-sd-steps">
+                  {planSteps.map((step) => (
+                    <li key={step.id} className={step.state}>
+                      {step.label}
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            </div>
+          )
+        }
+      />
 
       {(preview || row.session.next || liveTool) && (
         <div className="tb-sd-block">

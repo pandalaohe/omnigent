@@ -24,6 +24,7 @@ from omnigent.entities.conversation import (
     ErrorData,
     MessageData,
     NewConversationItem,
+    PeerInputOrigin,
     SlashCommandData,
     StartupInputOptions,
 )
@@ -202,6 +203,8 @@ class StartupInputContext:
     notice_item: bool = False
     notice_turn: bool = False
     quota_resume: bool = False
+    peer_producer: bool = False
+    peer_origin: PeerInputOrigin | None = None
 
     async def is_disconnected(self) -> bool:
         return False
@@ -462,6 +465,7 @@ class ManagedStartupInputs:
         runtime_notice: bool = False,
         notice_markers: bool = False,
         stable_id: str | None = None,
+        peer_origin: PeerInputOrigin | None = None,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
 
@@ -531,6 +535,14 @@ class ManagedStartupInputs:
         item.data = item.data.model_copy(
             update={
                 "startup_options": StartupInputOptions(
+                    producer=(
+                        "peer"
+                        if peer_origin is not None
+                        else "system"
+                        if automatic or runtime_notice or current_scheduled_run()
+                        else "human"
+                    ),
+                    peer_origin=peer_origin.model_dump() if peer_origin is not None else None,
                     model_override=event.model_override,
                     tools=event.tools,
                     background_titles_enabled=background_session_titles_enabled(headers),
@@ -1326,6 +1338,8 @@ class ManagedStartupInputs:
                 item.id,
                 recovery_id=options.recovery_id if options else None,
                 runtime_notice=bool(options and options.runtime_notice),
+                peer_producer=bool(options and options.producer == "peer"),
+                peer_origin=options.restored_peer_origin() if options else None,
                 notice_item=bool(options and options.notice_item),
                 notice_turn=bool(options and options.notice_turn),
                 quota_resume=bool(options and options.automatic == QUOTA_RESUME_AUTOMATIC),

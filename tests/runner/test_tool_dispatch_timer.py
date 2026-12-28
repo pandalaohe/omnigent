@@ -39,6 +39,8 @@ class _TimerPostRecorder:
             ``"/v1/sessions/conv_x/events"``.
         :returns: HTTP 202 response matching the session event endpoint.
         """
+        if request.url.path.endswith("/timers/duplicate-hint"):
+            return httpx.Response(404)
         self.posts.append(
             {
                 "url": request.url.path,
@@ -167,6 +169,8 @@ async def test_timer_delivery_logs_http_error_status(caplog: pytest.LogCaptureFi
             self.post_seen = asyncio.Event()
 
         async def __call__(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/timers/duplicate-hint"):
+                return httpx.Response(404)
             self.posts.append({"url": request.url.path, "method": request.method})
             self.post_seen.set()
             return httpx.Response(400, text="bad request")

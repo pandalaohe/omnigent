@@ -2456,6 +2456,26 @@ def retained_runner_ids(
 _ancestor_elicitation_mirror_lock = threading.Lock()
 
 
+def _retire_old_mirrors(session_id: str, eid: str, ancestors: list[str]) -> None:
+    from omnigent.server.routes._sessions.subagent_reconciliation import _silently_clear_pending
+
+    _silently_clear_pending(
+        [
+            (recipient, event)
+            for recipient, event in pending_elicitations.mirror_snapshots(session_id, eid)
+            if recipient not in ancestors
+        ]
+    )
+
+
+def _mirror_slot_available(recipient: str, origin: str, eid: str) -> bool:
+    entry = pending_elicitations.lookup(eid, conversation_id=recipient)
+    if entry is None:
+        return True
+    params = entry[1].get("params")
+    return isinstance(params, dict) and params.get("target_session_id") == origin
+
+
 def _publish_elicitation_request_to_ancestors(
     conv_store: ConversationStore,
     session_id: str,
@@ -2474,11 +2494,9 @@ def _publish_elicitation_request_to_ancestors(
     :param event: Event whose ``elicitation_id`` selects the child's current
         entry; mirrored as-is only when it has no id.
     """
-    ancestor_ids = _ancestor_session_ids(conv_store, session_id)
-    if not ancestor_ids:
-        return
     elicitation_id = event.get("elicitation_id")
     with _ancestor_elicitation_mirror_lock:
+        ancestor_ids = _ancestor_session_ids(conv_store, session_id)
         if isinstance(elicitation_id, str) and elicitation_id:
             # Mirror the child's current entry: a newer delivery state or a
             # resolution may have landed while this mirror waited for a thread.
@@ -2486,6 +2504,7 @@ def _publish_elicitation_request_to_ancestors(
             if current is None:
                 return
             event = current[1]
+            _retire_old_mirrors(session_id, elicitation_id, ancestor_ids)
         params = event.get("params")
         child = conv_store.get_conversation(session_id)
         source = (
@@ -2495,7 +2514,10 @@ def _publish_elicitation_request_to_ancestors(
         )
         mirrored = _targeted_elicitation_event(event, target_session_id=session_id, source=source)
         for ancestor_id in ancestor_ids:
-            session_stream.publish(ancestor_id, mirrored)
+            if not isinstance(elicitation_id, str) or _mirror_slot_available(
+                ancestor_id, session_id, elicitation_id
+            ):
+                session_stream.publish(ancestor_id, mirrored)
 
 
 def _publish_elicitation_resolved_to_ancestors(
@@ -2520,15 +2542,23 @@ def _publish_elicitation_resolved_to_ancestors(
     :param reason: Optional no-verdict reason carried through to the
         mirrors; see :func:`_publish_elicitation_resolved`.
     """
-    ancestor_ids = _ancestor_session_ids(conv_store, session_id)
     if answered_by is None:
         answered_by = _elicitation_answer_actor(session_id, elicitation_id)
     with _ancestor_elicitation_mirror_lock:
         if pending_elicitations.lookup(elicitation_id, conversation_id=session_id) is not None:
             return  # The child re-asked under this id; its request mirror owns the card.
+        ancestor_ids = _ancestor_session_ids(conv_store, session_id)
+        _retire_old_mirrors(session_id, elicitation_id, ancestor_ids)
         for ancestor_id in ancestor_ids:
+            if not _mirror_slot_available(ancestor_id, session_id, elicitation_id):
+                continue
             _publish_elicitation_resolved(
-                ancestor_id, elicitation_id, action=action, reason=reason, answered_by=answered_by
+                ancestor_id,
+                elicitation_id,
+                action=action,
+                reason=reason,
+                answered_by=answered_by,
+                target_session_id=session_id,
             )
 
 
@@ -2543,8 +2573,8 @@ def _pending_elicitation_snapshot_for_session(
     Pending prompts from descendant sub-agents are appended with
     ``params.target_session_id`` so a cold-loaded ancestor chat can
     render and resolve child approvals.
-    Duplicate ids are skipped because live mirroring also records the
-    ancestor copy in the in-memory index.
+    Existing mirror copies are refreshed from their originating child.
+    Requests are deduplicated by origin session and elicitation id.
 
     Descendants are found by walking up from the sessions that have a
     prompt, so the database work follows their depth rather than the
@@ -2557,7 +2587,8 @@ def _pending_elicitation_snapshot_for_session(
     """
     from omnigent.server.routes._codex_elicitation import is_session_private_question
 
-    events = pending_elicitations.snapshot_for(conv.id)
+    events = pending_elicitations.original_requests(conv.id)
+    seen: set[tuple[str, str]] = set()
     other_pending = [
         session_id
         for session_id in pending_elicitations.pending_session_ids()
@@ -2565,23 +2596,24 @@ def _pending_elicitation_snapshot_for_session(
     ]
     if not other_pending:
         return events
-    seen = {
-        event.get("elicitation_id")
-        for event in events
-        if isinstance(event.get("elicitation_id"), str)
-    }
     for child in _pending_descendant_sessions(conv_store, conv, other_pending):
-        for event in pending_elicitations.snapshot_for(child.id):
+        for event in pending_elicitations.original_requests(child.id):
             params = event.get("params")
+            if isinstance(params, dict) and params.get("target_session_id") not in (
+                None,
+                child.id,
+            ):
+                continue
             if isinstance(params, dict) and is_session_private_question(params):
                 # Async question cards are scoped to their own session and
                 # never mirrored into ancestors, live or on cold load.
                 continue
             elicitation_id = event.get("elicitation_id")
-            if isinstance(elicitation_id, str) and elicitation_id in seen:
-                continue
             if isinstance(elicitation_id, str):
-                seen.add(elicitation_id)
+                key = (child.id, elicitation_id)
+                if key in seen:
+                    continue
+                seen.add(key)
             events.append(
                 _targeted_elicitation_event(
                     event,
@@ -5458,7 +5490,7 @@ _VALID_ELICITATION_ACTIONS: tuple[str, ...] = ("accept", "decline", "cancel")
 # waiting (a severed poll never re-parked, or the ask timed out) before anyone
 # answered, so the prompt is gone rather than decided. ``"timed_out"``: the
 # deadline stopped the turn, so the prompt is gone by the user's own setting.
-_VALID_ELICITATION_RESOLVED_REASONS: tuple[str, ...] = ("unanswered", "timed_out")
+_VALID_ELICITATION_RESOLVED_REASONS: tuple[str, ...] = ("unanswered", "timed_out", "carried")
 
 
 def _elicitation_answer_actor(session_id: str, elicitation_id: str) -> dict[str, str] | None:
@@ -5476,6 +5508,7 @@ def _publish_elicitation_resolved(
     reason: str | None = None,
     *,
     answered_by: dict[str, str] | None = None,
+    target_session_id: str | None = None,
 ) -> None:
     """
     Universal "approval done" signal — single publish drives both
@@ -5502,14 +5535,21 @@ def _publish_elicitation_resolved(
     from omnigent.server.child_approvals import cancel_deadline
     from omnigent.server.terminal_agent_access import release_terminal_access_request
 
-    if answered_by is None:
+    if target_session_id is None and reason != "carried":
+        previous = pending_elicitations.resolution_for(session_id, elicitation_id)
+        if previous is not None and previous.get("reason") == "carried":
+            return  # The old waiter's cleanup must not replace the carry signal.
+    if answered_by is None and target_session_id is None:
         answered_by = _elicitation_answer_actor(session_id, elicitation_id)
-    cancel_deadline(session_id, elicitation_id)
-    release_terminal_access_request(session_id, elicitation_id)
+    if target_session_id is None:
+        cancel_deadline(session_id, elicitation_id)
+        release_terminal_access_request(session_id, elicitation_id)
     payload: dict[str, Any] = {
         "type": "response.elicitation_resolved",
         "elicitation_id": elicitation_id,
     }
+    if target_session_id is not None:
+        payload["target_session_id"] = target_session_id
     if action in _VALID_ELICITATION_ACTIONS:
         payload["action"] = action
         if answered_by is not None:
@@ -5525,9 +5565,12 @@ async def _forward_approval_to_runner(
     session_id: str,
     data: dict[str, Any],
     runner_router: RunnerRouter | None,
-) -> None:
+    *,
+    still_current: Callable[[], bool] | None = None,
+    delivery_id: str | None = None,
+) -> bool:
     """
-    Forward an approval verdict to the session's bound runner.
+    Forward a verdict and return whether the runner acknowledged delivery.
 
     Runner-side elicitations (policy approvals parked in the runner's
     ``_pending_approvals`` dict, scaffold dispatch) resolve when the
@@ -5550,20 +5593,27 @@ async def _forward_approval_to_runner(
         runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
     else:
         runner_client = await _get_runner_client(session_id, runner_router)
-    if runner_client is None:
-        return
+    if runner_client is None or (
+        still_current is not None and not await asyncio.to_thread(still_current)
+    ):
+        return False
+    envelope: dict[str, Any] = {"type": _APPROVAL_TYPE, "data": data}
+    if delivery_id is not None:
+        envelope["approval_delivery_id"] = delivery_id
     try:
-        await runner_client.post(
+        response = await runner_client.post(
             f"/v1/sessions/{session_id}/events",
-            json={"type": _APPROVAL_TYPE, "data": data},
+            json=envelope,
             timeout=10.0,
         )
+        return response.status_code in (200, 204)
     except (httpx.HTTPError, ConnectionError):
         _logger.exception(
             "Approval forward failed for %r",
             session_id,
             extra={"session_id": session_id},
         )
+        return False
 
 
 # ``conversation_items.response_id`` is ``String(64)``; a longer id fails the insert.
@@ -13507,6 +13557,20 @@ async def _redact_stream_journal_event(
     if conversation_store is None:
         conversation_store = getattr(request.app.state, "conversation_store", None)
     if kind == "dispatch":
+        if content.get("wait_kind") == "peer_message":
+            rid = content.get("receiver_session_id")
+            if isinstance(rid, str) and not await _can_read_stream_target(
+                request,
+                rid,
+                user_id=user_id,
+                permission_store=permission_store,
+                conversation_store=conversation_store,
+            ):
+                return {
+                    **payload,
+                    "entry": {**entry, "content": {"wait_kind": "peer_message", "redacted": True}},
+                }
+            return payload
         sid = content.get("session_id")
         if isinstance(sid, str) and not await _can_read_stream_target(
             request,

@@ -1,4 +1,5 @@
 import { randomUUID } from "@/lib/randomUUID";
+import { normalizePeerReach } from "@/lib/peerReach";
 import { canonicalTerminalFields } from "@/lib/terminalKeyBar";
 import {
   mergeUsagePreferencePatch,
@@ -180,6 +181,8 @@ export const USER_PREFERENCES_DIRTY_KEY = "omnigent:user-preferences-dirty";
 const USER_PREFERENCES_DIRTY_VALUES_KEY = "omnigent:user-preferences-dirty-values";
 // Older clients interpret an incomplete mobile_assistant snapshot as a deletion.
 const TERMINAL_KEYBOARD_DIRTY_KEY = "omnigent:terminal-keyboard-dirty";
+export const COLLAB_DIRTY_KEY = "omnigent:session-collab-edit-queue";
+const COLLAB_WRITE_GEN_PREFIX = "omnigent:session-collab-write-gen:";
 const MOBILE_ASSISTANT_DEVICE_STORAGE_KEY = "omnigent:mobile-assistant-device-state";
 
 let preferenceFetcher: PreferenceFetcher | null = null;
@@ -193,6 +196,7 @@ let terminalKeyboardSaveVersion = 0;
 let usageSaveVersion = 0;
 let taskBoardSaveVersion = 0;
 let promptSnippetsSaveVersion = 0;
+let collabSaveVersion = 0;
 let promptSnippetsScopeDeactivated = false;
 const PROMPT_SNIPPETS_WRITE_GEN_PREFIX = "omnigent:prompt-snippets-write-gen:";
 let taskBoardTimer: number | undefined;
@@ -226,6 +230,297 @@ const patchWaiters = new Set<{
   serialized: string;
   finish: (error?: Error) => void;
 }>();
+
+interface CollabOperation {
+  id: string;
+  value: Record<string, unknown> | null;
+  retry?: boolean;
+}
+interface CollabQueue {
+  collabOperations: CollabOperation[];
+}
+let collabTimer: number | undefined;
+let collabInFlight: number | undefined;
+const collabWaiters = new Map<string, (error?: Error) => void>();
+
+function collabOperations(): CollabOperation[] {
+  const queue = readQueueValue(COLLAB_DIRTY_KEY, "session_collab");
+  const stored = queue.value as Partial<CollabQueue> | null;
+  return queue.found && Array.isArray(stored?.collabOperations) ? stored.collabOperations : [];
+}
+
+function storeCollabOperations(operations: CollabOperation[]): void {
+  writeQueueValue(
+    COLLAB_DIRTY_KEY,
+    "session_collab",
+    { collabOperations: operations },
+    !operations.length,
+  );
+}
+
+function importLegacyCollabOperation(): void {
+  if (!readLegacyDirtyNamespaces().has("session_collab")) return;
+  const dirty = readDirtyValue("session_collab");
+  const value = dirty.found ? dirty.value : localNamespaceValue("session_collab");
+  // Recover the wrapper emitted by an earlier build as well as old snapshots.
+  const wrapped =
+    value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Partial<CollabQueue>).collabOperations
+      : undefined;
+  const imported = Array.isArray(wrapped)
+    ? wrapped.map((operation) => ({
+        ...operation,
+        retry:
+          operation.retry ??
+          (operation.value === null ||
+            (!("childPeerReach" in asPlainRecord(operation.value)) &&
+              !("crossTreeInitiator" in asPlainRecord(operation.value)))),
+      }))
+    : [{ id: randomUUID(), value: value === null ? null : asPlainRecord(value), retry: true }];
+  const current = collabOperations();
+  const known = new Set(current.map((operation) => operation.id));
+  storeCollabOperations([...imported.filter((operation) => !known.has(operation.id)), ...current]);
+  clearLegacyDirty("session_collab");
+}
+
+function collabWriteGeneration(scope = dirtyOwnerKey()): string | null {
+  try {
+    return window.localStorage.getItem(`${COLLAB_WRITE_GEN_PREFIX}${scope}`);
+  } catch {
+    return null;
+  }
+}
+
+function bumpCollabWriteGeneration(): void {
+  collabSaveVersion += 1;
+  try {
+    window.localStorage.setItem(`${COLLAB_WRITE_GEN_PREFIX}${dirtyOwnerKey()}`, randomUUID());
+  } catch {
+    /* Local generation still fences this tab. */
+  }
+}
+
+function applyCollabOperations(base: unknown, operations: CollabOperation[]): unknown {
+  let current = base;
+  for (const operation of operations) {
+    if (operation.value === null) {
+      const raw = asPlainRecord(current);
+      current = Object.fromEntries(
+        ["enabled", "childPeerReach", "crossTreeInitiator", "sessionChoice"]
+          .filter((key) => key in raw)
+          .map((key) => [key, raw[key]]),
+      );
+    } else {
+      current = mergeShallowDictPatch(current, operation.value);
+    }
+  }
+  return current;
+}
+
+function applyCollabCache(operations: CollabOperation[]): void {
+  applyingServerPreferences = true;
+  try {
+    applyNamespace(
+      "session_collab",
+      applyCollabOperations(lastServerValues.get("session_collab") ?? null, operations),
+    );
+  } finally {
+    applyingServerPreferences = false;
+  }
+}
+
+function scheduleCollabPatch(delay = 250, attempt = 0): void {
+  if (
+    collabTimer !== undefined ||
+    collabInFlight !== undefined ||
+    !serverSupportsPreferences ||
+    !preferenceFetcher
+  )
+    return;
+  const generation = syncGeneration;
+  collabTimer = window.setTimeout(() => {
+    collabTimer = undefined;
+    if (!isCurrentPreferenceGeneration(generation) || !preferenceFetcher) return;
+    const operations = collabOperations();
+    if (!operations.length) return;
+    const batch: CollabOperation[] = [];
+    for (const operation of operations) {
+      if (batch.length && (operation.value === null || batch[0].value === null)) break;
+      batch.push(operation);
+    }
+    const ids = new Set(batch.map((operation) => operation.id));
+    const value =
+      batch[0].value === null
+        ? null
+        : Object.assign({}, ...batch.map((operation) => operation.value));
+    const fetcher = preferenceFetcher;
+    const before = lastServerValues.get("session_collab") ?? null;
+    collabInFlight = generation;
+    void (async () => {
+      let error: Error | undefined;
+      try {
+        const response = await fetcher("/v1/me/preferences/session_collab", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ value }),
+        });
+        if (!isCurrentPreferenceGeneration(generation)) return;
+        if (!response.ok)
+          throw Object.assign(
+            new Error("Couldn't save settings. Check your connection and retry."),
+            { status: response.status },
+          );
+        let envelope: unknown = await response.json().catch(() => null);
+        if (!isCurrentPreferenceGeneration(generation)) return;
+        if (!validCollabEnvelope(envelope)) {
+          const refreshed = await fetcher("/v1/me", { cache: "no-store" });
+          if (!isCurrentPreferenceGeneration(generation)) return;
+          if (!refreshed.ok) throw new Error("Couldn't confirm settings. Retry.");
+          const body = (await refreshed.json()) as { user_id?: unknown; preferences?: unknown };
+          if (!isCurrentPreferenceGeneration(generation)) return;
+          const responseOwner = typeof body.user_id === "string" ? body.user_id : null;
+          if (responseOwner !== activeOwnerId || !validCollabEnvelope(body.preferences))
+            throw new Error("Couldn't confirm settings. Retry.");
+          envelope = body.preferences;
+        }
+        if (!validCollabEnvelope(envelope)) throw new Error("Couldn't confirm settings. Retry.");
+        bumpCollabWriteGeneration();
+        lastServerValues.set("session_collab", envelope.settings.session_collab ?? null);
+        lastAcknowledged.set(
+          "session_collab",
+          serializedNamespaceValue("session_collab", envelope.settings.session_collab ?? null),
+        );
+        if (
+          value !== null &&
+          Object.entries(value).some(
+            ([key, expected]) =>
+              JSON.stringify(asPlainRecord(envelope.settings.session_collab)[key]) !==
+              JSON.stringify(expected),
+          )
+        )
+          throw new Error("The server did not confirm these settings. Retry.");
+        if (value === null) {
+          const prior = asPlainRecord(before);
+          const confirmed = asPlainRecord(envelope.settings.session_collab);
+          if (
+            JSON.stringify(normalizePeerReach(prior)) !==
+              JSON.stringify(normalizePeerReach(confirmed)) ||
+            (prior.enabled === false && confirmed.enabled !== false) ||
+            ("sessionChoice" in prior &&
+              JSON.stringify(prior.sessionChoice) !== JSON.stringify(confirmed.sessionChoice))
+          ) {
+            throw new Error("The server did not preserve collaboration settings. Retry.");
+          }
+        }
+      } catch (cause) {
+        error = cause instanceof Error ? cause : new Error("Couldn't save settings. Retry.");
+      }
+      if (!isCurrentPreferenceGeneration(generation)) return;
+      importLegacyCollabOperation();
+      const transient =
+        error !== undefined &&
+        (!("status" in error) ||
+          typeof error.status !== "number" ||
+          error.status >= 500 ||
+          [408, 425, 429].includes(error.status));
+      // A rollout refusal rejects the whole PATCH, including unrelated edits.
+      const reachConflict =
+        error !== undefined &&
+        "status" in error &&
+        error.status === 409 &&
+        value !== null &&
+        ("childPeerReach" in value || "crossTreeInitiator" in value);
+      const retryIds = new Set(
+        batch
+          .filter(
+            (operation) =>
+              (transient && operation.retry) ||
+              (reachConflict &&
+                operation.value !== null &&
+                !("childPeerReach" in operation.value) &&
+                !("crossTreeInitiator" in operation.value)),
+          )
+          .map((operation) => operation.id),
+      );
+      const remaining = collabOperations().filter(
+        (operation) => !ids.has(operation.id) || retryIds.has(operation.id),
+      );
+      storeCollabOperations(remaining);
+      applyCollabCache(remaining);
+      for (const operation of batch) {
+        if (retryIds.has(operation.id)) continue;
+        const superseded =
+          value !== null &&
+          operation.value !== null &&
+          Object.entries(operation.value).some(
+            ([key, original]) => JSON.stringify(value[key]) !== JSON.stringify(original),
+          );
+        collabWaiters.get(operation.id)?.(
+          error ??
+            (superseded ? new Error("A newer edit replaced this save. Please retry.") : undefined),
+        );
+      }
+      if (error) {
+        // The reach editor observes its own rejected promise. A namespace-wide
+        // rejection would abort unrelated saves that are still in the queue.
+        if (!reachConflict) {
+          window.dispatchEvent(
+            new CustomEvent(USER_PREFERENCES_PATCH_REJECTED_EVENT, {
+              detail: {
+                namespace: "session_collab",
+                status: "status" in error ? error.status : 0,
+                detail: error.message,
+              },
+            }),
+          );
+        }
+        if (!("status" in error) || error.status !== 422) void refreshUserPreferencesFromServer();
+      } else {
+        window.dispatchEvent(
+          new CustomEvent(USER_PREFERENCES_PATCH_ACKNOWLEDGED_EVENT, {
+            detail: { namespace: "session_collab" },
+          }),
+        );
+      }
+      if (collabInFlight === generation) collabInFlight = undefined;
+      if (retryIds.size) {
+        if (attempt < 3) scheduleCollabPatch(1000 * 2 ** attempt, attempt + 1);
+      } else scheduleCollabPatch();
+    })();
+  }, delay);
+}
+
+function validCollabEnvelope(value: unknown): value is UserPreferencesEnvelope {
+  if (!isEnvelope(value) || Array.isArray(value.settings)) return false;
+  const collab = value.settings.session_collab ?? null;
+  return (
+    (collab === null || (typeof collab === "object" && !Array.isArray(collab))) &&
+    normalizePeerReach(collab) !== null
+  );
+}
+
+function queueCollabOperation(value: unknown | null, finish?: (error?: Error) => void): string {
+  const operation: CollabOperation = {
+    id: randomUUID(),
+    value: value === null ? null : asPlainRecord(sessionCollabSyncValue(value)),
+    retry:
+      !finish &&
+      (value === null ||
+        (!("childPeerReach" in asPlainRecord(value)) &&
+          !("crossTreeInitiator" in asPlainRecord(value)))),
+  };
+  if (finish)
+    collabWaiters.set(operation.id, (error) => {
+      collabWaiters.delete(operation.id);
+      finish(error);
+    });
+  importLegacyCollabOperation();
+  const operations = [...collabOperations(), operation];
+  storeCollabOperations(operations);
+  applyCollabCache(operations);
+  scheduleCollabPatch();
+  return operation.id;
+}
 
 function settlePatchWaiters(namespace: UserPreferenceNamespace, serialized: string, error?: Error) {
   for (const waiter of patchWaiters) {
@@ -319,6 +614,7 @@ function readLegacyDirtyNamespaces(
 
 function readDirtyNamespaces(raw?: string | null): Set<UserPreferenceNamespace> {
   const dirty = readLegacyDirtyNamespaces(raw);
+  if (readQueueValue(COLLAB_DIRTY_KEY, "session_collab").found) dirty.add("session_collab");
   if (readQueueValue(TERMINAL_KEYBOARD_DIRTY_KEY, "mobile_assistant").found) {
     dirty.add("mobile_assistant");
   }
@@ -330,6 +626,7 @@ export function isUserPreferenceNamespaceDirty(
   rawDirty?: string | null,
 ): boolean {
   if (typeof window === "undefined") return false;
+  if (rawDirty === null) return false;
   if (namespace === "task_board") return hasPendingTaskBoardEdit(pendingTaskBoardEdit());
   return readDirtyNamespaces(
     rawDirty === undefined ? window.localStorage.getItem(USER_PREFERENCES_DIRTY_KEY) : rawDirty,
@@ -870,12 +1167,15 @@ function hydrateServerEnvelope(
   skipUsage = false,
   skipTaskBoard = false,
   skipPromptSnippets = false,
+  skipCollab = false,
 ): void {
   const dirty = readDirtyNamespaces();
   const pendingDirty: UserPreferenceNamespace[] = [];
   applyingServerPreferences = true;
   try {
     for (const namespace of Object.keys(CATEGORY_CONFIG) as UserPreferenceNamespace[]) {
+      if (namespace === "session_collab" && (skipCollab || collabInFlight === syncGeneration))
+        continue;
       if (skipMobile && namespace === "mobile_assistant") continue;
       if (skipUsage && namespace === "usage_context") continue;
       if (skipTaskBoard && namespace === "task_board") continue;
@@ -888,6 +1188,14 @@ function hydrateServerEnvelope(
       }
       if (dirty.has(namespace)) {
         const retained = readDirtyValue(namespace);
+        if (namespace === "session_collab") {
+          importLegacyCollabOperation();
+          const operations = collabOperations();
+          storeCollabOperations(operations);
+          applyNamespace(namespace, applyCollabOperations(serverNamespace, operations));
+          pendingDirty.push(namespace);
+          continue;
+        }
         if (namespace === "calling_defaults") {
           // The old queue held whole host snapshots, with no revision or
           // leaf baseline. Keep them recoverable, but never replay over
@@ -936,6 +1244,10 @@ function hydrateServerEnvelope(
     applyingServerPreferences = false;
   }
   for (const namespace of pendingDirty) {
+    if (namespace === "session_collab") {
+      scheduleCollabPatch();
+      continue;
+    }
     const retained = readDirtyValue(namespace);
     queueUserPreferencePatch(
       namespace,
@@ -955,6 +1267,8 @@ export async function refreshUserPreferencesFromServer(): Promise<void> {
   const promptSnippetsVersion = promptSnippetsSaveVersion;
   const promptSnippetsScope = dirtyOwnerKey();
   const promptSnippetsWriteGen = readPromptSnippetsWriteGeneration(promptSnippetsScope);
+  const collabVersion = collabSaveVersion;
+  const collabWriteGen = collabWriteGeneration();
   try {
     const response = await fetcher("/v1/me", { cache: "no-store" });
     if (!isCurrentPreferenceGeneration(generation)) return;
@@ -975,14 +1289,17 @@ export async function refreshUserPreferencesFromServer(): Promise<void> {
     const skipPromptSnippets =
       promptSnippetsVersion !== promptSnippetsSaveVersion ||
       promptSnippetsWriteGen !== readPromptSnippetsWriteGeneration(promptSnippetsScope);
+    const skipCollab =
+      collabVersion !== collabSaveVersion || collabWriteGen !== collabWriteGeneration();
     hydrateServerEnvelope(
       data.preferences,
       skipMobile,
       skipUsage,
       skipTaskBoard,
       skipPromptSnippets,
+      skipCollab,
     );
-    if (skipMobile || skipUsage || skipTaskBoard || skipPromptSnippets) {
+    if (skipMobile || skipUsage || skipTaskBoard || skipPromptSnippets || skipCollab) {
       void refreshUserPreferencesFromServer();
     }
   } catch {
@@ -1010,6 +1327,11 @@ function installRefreshListeners(): void {
 
 function cancelPreferenceActivity(): void {
   cancelTaskBoardPatch();
+  if (collabTimer !== undefined) window.clearTimeout(collabTimer);
+  collabTimer = undefined;
+  collabInFlight = undefined;
+  for (const finish of collabWaiters.values()) finish(new Error("The account or server changed."));
+  collabWaiters.clear();
   taskBoardImportRejected = false;
   for (const waiter of patchWaiters) waiter.finish(new Error("The account or server changed."));
   for (const timer of pendingTimers.values()) window.clearTimeout(timer);
@@ -1951,6 +2273,10 @@ export function queueUserPreferencePatch(
   ) {
     return;
   }
+  if (namespace === "session_collab") {
+    queueCollabOperation(value);
+    return;
+  }
   const syncValue =
     namespace === "mobile_assistant"
       ? mergeMobilePatch(readDirtyValue(namespace).value, value)
@@ -2053,6 +2379,32 @@ export function queueAcknowledgedUserPreferencePatch(
     return Promise.reject(new Error("Settings sync is not ready. Try again when connected."));
   }
   if (signal?.aborted) return Promise.reject(new Error("Save cancelled."));
+  if (namespace === "session_collab") {
+    return new Promise((resolve, reject) => {
+      let operationId: string | undefined;
+      const abort = () => finish(new Error("Save cancelled."));
+      const timer = window.setTimeout(
+        () => finish(new Error("Save wasn't confirmed. Check your connection and retry.")),
+        30_000,
+      );
+      let done = false;
+      const finish = (error?: Error) => {
+        if (done) return;
+        done = true;
+        if (operationId) collabWaiters.delete(operationId);
+        window.clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+        if (error) reject(error);
+        else resolve();
+      };
+      signal?.addEventListener("abort", abort, { once: true });
+      try {
+        operationId = queueCollabOperation(value, finish);
+      } catch (error) {
+        finish(error instanceof Error ? error : new Error("Couldn't queue settings."));
+      }
+    });
+  }
   const serialized = serializedNamespaceValue(namespace, value);
   if (lastAcknowledged.get(namespace) === serialized && !readDirtyNamespaces().has(namespace)) {
     return Promise.resolve();
@@ -2089,7 +2441,13 @@ export function syncAllUserPreferencesFromLocal(): void {
   for (const namespace of Object.keys(CATEGORY_CONFIG) as UserPreferenceNamespace[]) {
     if (namespace === "task_board") continue;
     const value = envelope.settings[namespace] ?? null;
-    if (namespace === "usage_context" && value !== null) {
+    if (namespace === "session_collab" && value !== null) {
+      const patch = shallowDictDifference(lastServerValues.get(namespace), value);
+      delete patch.childPeerReach;
+      delete patch.crossTreeInitiator;
+      delete patch.sessionChoice;
+      if (Object.keys(patch).length) queueUserPreferencePatch(namespace, patch);
+    } else if (namespace === "usage_context" && value !== null) {
       const patch = usagePreferenceDifference(lastServerValues.get(namespace), value, true);
       const board = usagePreferenceObject(patch.board);
       Reflect.deleteProperty(board, "bands");
@@ -2105,6 +2463,11 @@ export function syncAllUserPreferencesFromLocal(): void {
 
 /** Test-only reset for module-scoped boot/debounce state. */
 export function resetUserPreferencesSyncForTests(): void {
+  if (collabTimer !== undefined) window.clearTimeout(collabTimer);
+  collabTimer = undefined;
+  collabInFlight = undefined;
+  for (const finish of collabWaiters.values()) finish(new Error("Settings sync reset."));
+  collabWaiters.clear();
   cancelTaskBoardPatch();
   taskBoardInFlight = undefined;
   taskBoardImportRejected = false;
@@ -2122,6 +2485,7 @@ export function resetUserPreferencesSyncForTests(): void {
   lastServerValues.clear();
   usageBandWrites = Promise.resolve();
   usageSaveVersion = 0;
+  collabSaveVersion = 0;
   taskBoardSaveVersion = 0;
   promptSnippetsSaveVersion = 0;
   promptSnippetsScopeDeactivated = false;

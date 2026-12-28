@@ -49,6 +49,10 @@ export function labelOf(file: File): TokenLabel | undefined {
   return registry.get(file);
 }
 
+export function restoreFileLabel(file: File, label: TokenLabel | undefined): void {
+  if (label) registry.set(file, label);
+}
+
 function kindOf(file: File): TokenKind {
   return file.type.startsWith("image/") ? "image" : "file";
 }

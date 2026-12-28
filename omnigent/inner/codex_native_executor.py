@@ -503,6 +503,151 @@ async def _read_native_delivery_receipt(
     return None
 
 
+_GUIDANCE_ITEM_LIMIT = 40
+_GUIDANCE_OBSERVATION_TIMEOUT = 3.0
+
+
+async def read_codex_decline_guidance_progress(
+    bridge_dir: Path,
+    *,
+    session_id: str,
+    thread_id: str,
+    turn_id: str,
+    message_id: str,
+) -> Literal["acknowledged", "continued", "blocked"] | None:
+    """Find the exact receipt and, on the latest input segment, observe its outcome."""
+    state = read_bridge_state(bridge_dir)
+    if state is None or state.session_id != session_id or state.thread_id != thread_id:
+        return None
+    client = client_for_transport(state.socket_path, client_name="omnigent-guidance-status")
+    try:
+        async with asyncio.timeout(_GUIDANCE_OBSERVATION_TIMEOUT):
+            try:
+                await client.connect()
+                # Observe the turn first. The subsequent item page can then expose any
+                # input that superseded the guidance before the observed outcome.
+                try:
+                    turns = await client.request(
+                        "thread/turns/list",
+                        {
+                            "threadId": thread_id,
+                            "limit": 1,
+                            "sortDirection": "desc",
+                            "itemsView": "notLoaded",
+                        },
+                    )
+                except CodexAppServerResponseError:
+                    turns = {}
+                items = await client.request(
+                    "thread/items/list",
+                    {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "limit": _GUIDANCE_ITEM_LIMIT,
+                        "sortDirection": "desc",
+                        "deferOutput": {"commandExecution": True, "mcpToolCall": True},
+                    },
+                )
+                evidence = _codex_guidance_input_segment(items, turn_id, message_id)
+                if evidence is None:
+                    return None
+            finally:
+                await client.close()
+    except (TimeoutError, OSError, RuntimeError, WebSocketException):
+        return None
+
+    current = read_bridge_state(bridge_dir)
+    if current is None or not _codex_binding_matches(current, state):
+        return None
+    received_ms, continued = evidence
+    result = _json_object(turns.get("result"))
+    page = result.get("data") if result is not None else None
+    turn = _json_object(page[0]) if isinstance(page, list) and len(page) == 1 else None
+    if (
+        received_ms is None
+        or turn is None
+        or turn.get("id") != turn_id
+        or current.active_turn_id not in (None, turn_id)
+    ):
+        return "acknowledged"
+    status = turn.get("status")
+    if status == "failed":
+        error = _json_object(turn.get("error"))
+        code = error.get("codexErrorInfo") if error is not None else None
+        completed_at = turn.get("completedAt")
+        if (
+            isinstance(code, str | dict)
+            and code
+            and type(completed_at) is int
+            and completed_at * 1000 > received_ms
+        ):
+            return "blocked"
+    if continued and status in ("inProgress", "completed"):
+        return "continued"
+    return "acknowledged"
+
+
+def _codex_guidance_input_segment(
+    response: CodexMessage, turn_id: str, message_id: str
+) -> tuple[int | None, bool] | None:
+    result = _json_object(response.get("result"))
+    items = result.get("data") if result is not None else None
+    if not isinstance(items, list) or len(items) > _GUIDANCE_ITEM_LIMIT:
+        return None
+    latest_work_start = 0
+    newer_user_input = False
+    receipt_found = False
+    received_ms = None
+    for value in items:
+        entry = _json_object(value)
+        if entry is None or entry.get("turnId") != turn_id:
+            return None
+        item = _json_object(entry.get("item"))
+        if item is None or not isinstance(item.get("id"), str) or not item["id"]:
+            return None
+        completed = entry.get("completedAtMs")
+        if completed is None:
+            completed = item.get("completedAtMs")
+        kind = item.get("type")
+        if kind == "userMessage":
+            if item.get("clientId") == message_id:
+                if receipt_found:
+                    return None
+                receipt_found = True
+                if not newer_user_input and type(completed) is int and completed > 0:
+                    received_ms = completed
+            newer_user_input = True
+            continue
+        if newer_user_input:
+            continue
+        started = entry.get("startedAtMs")
+        if started is None:
+            started = item.get("startedAtMs")
+        if (
+            type(started) is not int
+            or type(completed) is not int
+            or not 0 < started <= completed
+            or item.get("status") != "completed"
+        ):
+            continue
+        if (
+            kind == "fileChange" and isinstance(item.get("changes"), list) and item["changes"]
+        ) or (
+            kind == "commandExecution"
+            # Codex reports a new exec_command process as unifiedExecStartup.
+            # Interactions with an existing process and plugin work don't prove continuation.
+            and item.get("source") in ("agent", "unifiedExecStartup")
+            and item.get("pluginId") is None
+            and item.get("scriptPath") is None
+            and type(item.get("exitCode")) is int
+            and item["exitCode"] == 0
+        ):
+            latest_work_start = max(latest_work_start, started)
+    if receipt_found:
+        return received_ms, received_ms is not None and latest_work_start > received_ms
+    return None
+
+
 async def _native_delivery_request_once(
     client: CodexAppServerClient,
     method: _NativeDeliveryMethod,
@@ -510,6 +655,7 @@ async def _native_delivery_request_once(
     state: CodexNativeBridgeState,
     *,
     bridge_dir: Path,
+    accept_steer_readback: bool = False,
 ) -> CodexMessage | None:
     """Pair each RPC attempt with its result, including a rejected stale steer."""
     attempt_id = uuid.uuid4().hex
@@ -569,7 +715,9 @@ async def _native_delivery_request_once(
             exception_type=type(exc).__name__,
             rpc_error_code=exc.code if isinstance(exc, CodexAppServerResponseError) else None,
         )
-        if isinstance(exc, (OSError, WebSocketException)):
+        if isinstance(exc, (OSError, WebSocketException)) or (
+            accept_steer_readback and isinstance(exc, TimeoutError)
+        ):
             if isinstance(client_message_id, str):
                 confirmed_turn = await _read_native_delivery_receipt(
                     client,
@@ -591,6 +739,8 @@ async def _native_delivery_request_once(
                         outcome="native_receipt_confirmed",
                     )
                     # The forwarder owns current turn state; this receipt can already be old.
+                    if accept_steer_readback:
+                        return {"result": {"turnId": confirmed_turn}}
                     return None
             raise InjectionDeliveryAmbiguous(str(exc)) from exc
         raise
@@ -783,22 +933,28 @@ async def _steer_codex_turn(
     bridge_dir: Path,
     state: CodexNativeBridgeState,
     input_items: list[dict[str, object]],
+    require_matching_ack: bool = False,
 ) -> NativeTurnAcceptance | None:
     """Steer one bridge-recorded active Codex turn."""
     assert state.active_turn_id is not None
-    response = await _native_delivery_request(
-        client,
-        "turn/steer",
-        {
-            "threadId": state.thread_id,
-            "expectedTurnId": state.active_turn_id,
-            "input": input_items,
-        },
-        state,
-        bridge_dir=bridge_dir,
-    )
+    params: CodexParams = {
+        "threadId": state.thread_id,
+        "expectedTurnId": state.active_turn_id,
+        "input": input_items,
+    }
+    if require_matching_ack:
+        _require_codex_binding(bridge_dir, state)
+        response = await _native_delivery_request_once(
+            client, "turn/steer", params, state, bridge_dir=bridge_dir, accept_steer_readback=True
+        )
+    else:
+        response = await _native_delivery_request(
+            client, "turn/steer", params, state, bridge_dir=bridge_dir
+        )
     result = _json_object(response.get("result")) if response is not None else None
     turn_id = result.get("turnId") if result is not None else None
+    if require_matching_ack and turn_id != state.active_turn_id:
+        raise InjectionDeliveryAmbiguous("Codex did not acknowledge input on the requested turn.")
     if isinstance(turn_id, str) and turn_id:
         from omnigent.native.input_diagnostics import current_input_attributes
 
@@ -983,6 +1139,7 @@ async def _inject_codex_turn(
     input_items: list[dict[str, object]],
     settings_overrides: Mapping[str, object],
     strict_steer: bool = False,
+    require_matching_ack: bool = False,
 ) -> _CodexInjectionResult:
     """Retain input while a standalone shell or explicitly refused compaction settles."""
     if strict_steer:
@@ -994,6 +1151,7 @@ async def _inject_codex_turn(
                 input_items=input_items,
                 settings_overrides=settings_overrides,
                 strict_steer=True,
+                require_matching_ack=require_matching_ack,
             )
         except CodexAppServerResponseError as error:
             if state.active_turn_id is not None and is_compaction_steer_refusal(error):
@@ -1092,6 +1250,7 @@ async def _inject_codex_turn_once(
     input_items: list[dict[str, object]],
     settings_overrides: Mapping[str, object],
     strict_steer: bool = False,
+    require_matching_ack: bool = False,
 ) -> _CodexInjectionResult:
     """Steer an active turn or start one, recovering one proven stale steer."""
     if state.active_turn_id is None:
@@ -1112,6 +1271,7 @@ async def _inject_codex_turn_once(
             bridge_dir=bridge_dir,
             state=state,
             input_items=input_items,
+            require_matching_ack=require_matching_ack,
         )
         return acceptance, None
     except CodexAppServerResponseError as error:
@@ -1639,6 +1799,16 @@ class CodexNativeExecutor(Executor):
                                 and (config.extra or {}).get("delivery_mode") == "steer"
                             )
                             if strict_steer:
+                                assert config is not None
+                                expected_turn = (config.extra or {}).get("expected_native_turn_id")
+                                if (
+                                    expected_turn is not None
+                                    and expected_turn != state.active_turn_id
+                                ):
+                                    raise _CodexStrictSteerRefused(
+                                        "approval_turn_changed",
+                                        "The original approval turn has ended.",
+                                    )
                                 native_acceptance, started_state = await _inject_codex_turn(
                                     client,
                                     bridge_dir=self._bridge_dir,
@@ -1646,6 +1816,7 @@ class CodexNativeExecutor(Executor):
                                     input_items=input_items,
                                     settings_overrides=settings_overrides,
                                     strict_steer=True,
+                                    require_matching_ack=expected_turn is not None,
                                 )
                             else:
                                 native_acceptance, started_state = await _inject_codex_turn(

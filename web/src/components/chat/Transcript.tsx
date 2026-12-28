@@ -109,6 +109,7 @@ import {
   WorkingIndicatorRow,
   bubbleKey,
   collectPendingElicitations,
+  projectChildApprovalVerdicts,
   computeIsTurnActive,
   computeIsWorking,
   extractUserText,
@@ -425,17 +426,19 @@ function TranscriptImpl({
   // were sent.
   const bubbleCacheRef = useRef<BubbleCache>(createBubbleCache());
   const bubbles = useMemo<Bubble[]>(() => {
-    const committed = stripGatedSubagentRoutingChips(
-      reorderCommittedRequestElicitations(
-        buildBubbles(
-          blocks,
-          activeResponse,
-          bubbleCacheRef.current,
-          interruptedResponseIds,
-          computeIsWorking(sessionStatus),
+    const committed = projectChildApprovalVerdicts(
+      stripGatedSubagentRoutingChips(
+        reorderCommittedRequestElicitations(
+          buildBubbles(
+            blocks,
+            activeResponse,
+            bubbleCacheRef.current,
+            interruptedResponseIds,
+            computeIsWorking(sessionStatus),
+          ),
         ),
+        subagentRoutingOverride,
       ),
-      subagentRoutingOverride,
     );
     return withUncommittedUserBubbles(
       committed,

@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     type _CodexReleaseSnapshot = tuple[CodexNativeAppServer | None, str | None, Path | None]
 
 import httpx
+from cachetools import TTLCache
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import TypeAdapter, ValidationError
@@ -352,6 +353,15 @@ _SIGN_IN_HOLD_MAX_REPEATS = 3
 
 
 @dataclasses.dataclass
+class _ApprovalDelivery:
+    """Serialize retries of a single server winner, including a lost HTTP response."""
+
+    lock: asyncio.Lock = dataclasses.field(default_factory=asyncio.Lock)
+    interrupted: bool = False
+    acknowledged: bool = False
+
+
+@dataclasses.dataclass
 class _SignInHold:
     """
     One session's wait for a launcher sign-in that refused its queued message.
@@ -519,6 +529,29 @@ def _is_non_steerable_slash_command(content: object) -> bool:
         return False
     first = text.split(None, 1)[0].lower()
     return first in _NON_STEERABLE_SLASH_COMMANDS
+
+
+class _CodexNotice(_TurnMessage):
+    """Carry retirement through buffering without putting it on the wire."""
+
+    retired: asyncio.Event
+
+
+async def _wait_for_admitted_notice(
+    task: asyncio.Task[None] | None,
+    pending_ids: set[str],
+    notice_id: str,
+    remaining_ms: int,
+    current: Callable[[], Awaitable[bool]],
+) -> bool:
+    """A coalesced task still owns the notice. Never cancel it or join its successor."""
+    if task is None or notice_id not in pending_ids:
+        return True
+    async with asyncio.timeout(remaining_ms / 1000):
+        if not await current():
+            return False
+        await asyncio.wait({task})
+        return not task.cancelled() and await current()
 
 
 def _steer_refused_response(reason: str, detail: str) -> JSONResponse:
@@ -2136,6 +2169,8 @@ def _harness_error_response_error(response: object) -> dict[str, str]:
 _session_timers: dict[str, dict[str, asyncio.Task[None]]] = {}
 # Schedule of each live ``sys_timer_set`` timer, listed when a handover moves it.
 _timer_schedules: dict[str, _JsonObject] = {}
+# Optional (origin_conversation_id, plan_step) attached to each live non-durable timer.
+_timer_plan_steps: dict[str, tuple[str, str]] = {}
 
 
 def _has_live_async_tasks(
@@ -2178,6 +2213,23 @@ def unregister_timer(session_id: str, timer_id: str) -> None:
     if timers is not None:
         timers.pop(timer_id, None)
     _timer_schedules.pop(timer_id, None)
+    _timer_plan_steps.pop(timer_id, None)
+
+
+def record_timer_plan_step(timer_id: str, step: str, *, conversation_id: str) -> None:
+    """Remember the origin session and plan step attached to a live runner-memory timer."""
+    _timer_plan_steps[timer_id] = (conversation_id, step)
+
+
+def timer_plan_step_binding(timer_id: str) -> tuple[str, str] | None:
+    """Return ``(origin_conversation_id, step)`` for a live runner-memory timer, if any."""
+    return _timer_plan_steps.get(timer_id)
+
+
+def timer_plan_step(timer_id: str) -> str | None:
+    """Return the plan step attached to a live runner-memory timer, if any."""
+    binding = _timer_plan_steps.get(timer_id)
+    return None if binding is None else binding[1]
 
 
 def record_timer_schedule(
@@ -2985,6 +3037,26 @@ def create_runner_app(
     app.state.sign_in_holds = _sign_in_holds
     # The web message each background turn carries, so a sign-in refusal can queue it again.
     _turn_message_bodies: dict[str, _JsonObject] = {}
+
+    @dataclasses.dataclass
+    class _SuccessionOpening:
+        stable_id: str
+        turn_epoch: int | None = None
+        consumed: bool = False
+
+    # A re-key registers only the successor's opening, never arbitrary user inputs.
+    _succession_openings: dict[str, _SuccessionOpening] = {}
+
+    def _opening_for(conv_id: str, message: Mapping[str, object]) -> _SuccessionOpening | None:
+        opening = _succession_openings.get(conv_id)
+        if (
+            opening is not None
+            and message.get("runtime_notice") is True
+            and message.get("stable_id") == opening.stable_id
+        ):
+            return opening
+        return None
+
     _author_attribution_sessions: set[str] = set()
     _ingest_next_seq: dict[str, int] = {}
     _ingest_now_serving: dict[str, int] = {}
@@ -2995,6 +3067,11 @@ def create_runner_app(
     _awaiting_native_turn_idle: set[str] = set()
     # Server pending IDs owned by each session's current turn, including injections.
     _turn_pending_ids: dict[str, set[str]] = {}
+    # The request and its queued message own the flag. No retained IDs after
+    # cancellation, failed admission, queue disposal or normal completion.
+    _notice_retirements: WeakValueDictionary[tuple[str, str], asyncio.Event] = (
+        WeakValueDictionary()
+    )
     _interrupted_sessions: set[str] = set()
     app.state.interrupted_sessions = _interrupted_sessions
     _turn_dispatch_cancellers: dict[str, tuple[int, Callable[[], list[asyncio.Task[object]]]]] = {}
@@ -3208,6 +3285,8 @@ def create_runner_app(
         return False
 
     def _should_claim_approval_notice(conv_id: str, body: Mapping[str, object]) -> bool:
+        if body.get("_peer_input_claim") is True:
+            return True
         return body.get("_approval_notice") is True and (
             not _is_native_harness(conv_id)
             or _session_harness_name(conv_id) == "antigravity-native"
@@ -3220,7 +3299,11 @@ def create_runner_app(
             body,
             {
                 "code": "native_input_claim_refused",
-                "message": "Queued approval notice could not be claimed.",
+                "message": (
+                    "Queued session message could not be claimed."
+                    if body.get("_peer_input_claim") is True
+                    else "Queued approval notice could not be claimed."
+                ),
                 "undelivered": True,
             },
             source="runner",
@@ -6863,6 +6946,9 @@ def create_runner_app(
         await resource_registry.cleanup_session(session_id)
         _permission_tier_targets.pop(session_id, None)
         _permission_tier_commits.pop(session_id, None)
+        from omnigent.runtime.c2_recoverability import session_disposable_registry
+
+        session_disposable_registry.clear_session(session_id)
 
         await _delete_native_bridge_dirs(
             server_client=server_client,
@@ -6937,6 +7023,7 @@ def create_runner_app(
         _session_event_queues.pop(session_id, None)
         _session_inboxes.pop(session_id, None)
         _held_successions.pop(session_id, None)
+        _succession_openings.pop(session_id, None)
         for _old_id, _successor_id in list(_succeeded_parents.items()):
             if session_id in (_old_id, _successor_id):
                 del _succeeded_parents[_old_id]
@@ -8725,6 +8812,9 @@ def create_runner_app(
                 )
         _turn_occurrences[conv_id] = _shared_scheduled_run(turn_inputs)
         _turn_bind_epoch[conv_id] = next(_turn_epoch_seq)
+        if body is not None and (opening := _opening_for(conv_id, body)) is not None:
+            # Bind inside the ingest slot, before the background task gets a turn.
+            opening.turn_epoch = _turn_bind_epoch[conv_id]
         if conv_id in _codex_mirror_inputs:
             _codex_mirror_inputs[conv_id] = history_entries or []
         source = body or {}
@@ -8780,12 +8870,21 @@ def create_runner_app(
             )
 
     def _message_replay(conv_id: str, body: Mapping[str, Any]) -> str | None:
-        """Classify a repeated forward that is still queued or running.
+        """Classify a repeated forward, including a completed succession opening.
 
         The server re-forwards a message under the same pending id when an
         earlier forward timed out on its side; the runner may still hold that
         earlier forward, so taking the repeat would deliver the message twice.
         """
+        if opening := _opening_for(conv_id, body):
+            if opening.consumed:
+                return "opening_consumed"
+            if (
+                opening.turn_epoch is not None
+                and conv_id in _active_turns
+                and opening.turn_epoch == _turn_bind_epoch.get(conv_id)
+            ):
+                return "duplicate"
         if body.get("workflow_answer") is True:
             stable_id = body.get("stable_id")
             if isinstance(stable_id, str):
@@ -10351,18 +10450,27 @@ def create_runner_app(
             # so the server won't fall back). Each input that needs final
             # admission must also open its own turn, in queue order.
             _drain_is_acp = is_acp_harness(_session_harness_name(session_id))
+
+            def starts_separate_turn(item: Mapping[str, object]) -> bool:
+                return (
+                    item.get("delivery_mode") == "queue"
+                    or (_drain_is_acp and item.get("runtime_notice") is True)
+                    or _opening_for(session_id, item) is not None
+                )
+
             if (
                 _is_native_harness(session_id)
                 or any(_is_sdk_compact_body(b) for b in buf)
                 or any(b.get("input_admission_required") is True for b in buf)
                 or any(b.get("_approval_notice") is True for b in buf)
                 or any(b.get("workflow_run_id") is not None for b in buf)
-                or buf[0].get("delivery_mode") == "queue"
-                or (_drain_is_acp and buf[0].get("runtime_notice") is True)
+                or starts_separate_turn(buf[0])
             ):
                 drained: list[dict[str, Any]] = []
                 while buf:
                     candidate = buf.pop(0)
+                    if isinstance(candidate, _CodexNotice) and candidate.retired.is_set():
+                        continue
                     if not _is_stale_for_cancel(session_id, candidate):
                         drained = [candidate]
                         break
@@ -10370,19 +10478,12 @@ def create_runner_app(
                     _session_message_buffers.pop(session_id, None)
                 if not drained:
                     return
-            elif any(
-                b.get("delivery_mode") == "queue"
-                or (_drain_is_acp and b.get("runtime_notice") is True)
-                for b in buf
-            ):
-                # Preserve legacy coalescing for leading omitted-mode messages while
-                # keeping every explicit queue or queued ACP notice in its own turn.
-                first_queue_idx = next(
-                    idx
-                    for idx, item in enumerate(buf)
-                    if item.get("delivery_mode") == "queue"
-                    or (_drain_is_acp and item.get("runtime_notice") is True)
+            elif (
+                first_queue_idx := next(
+                    (idx for idx, item in enumerate(buf) if starts_separate_turn(item)), None
                 )
+            ) is not None:
+                # Coalesce the ordinary prefix even when a succession opening follows.
                 drained = [
                     candidate
                     for candidate in buf[:first_queue_idx]
@@ -12386,8 +12487,11 @@ def create_runner_app(
             and harness_name == "claude-native"
         ):
             harness_body["pending_input_claim_required"] = True
-        if msg_body.get("_approval_notice") is True:
-            harness_body["_approval_notice"] = True
+        if msg_body.get("_approval_notice") is True or msg_body.get("_peer_input_claim") is True:
+            if msg_body.get("_peer_input_claim") is True:
+                harness_body["_peer_input_claim"] = True
+            else:
+                harness_body["_approval_notice"] = True
             if isinstance(msg_body.get("_approval_notice_claim_id"), str):
                 harness_body["_approval_notice_claim_id"] = msg_body["_approval_notice_claim_id"]
         if msg_body.get("delivery_mode") == "queue":
@@ -13730,6 +13834,7 @@ def create_runner_app(
                     if k in event_body
                 }
                 _check_notice_at_handoff = _should_claim_approval_notice(conv_id, event_body)
+                event_body.pop("_peer_input_claim", None)
                 event_body.pop("_approval_notice", None)
                 event_body.pop("_approval_notice_claim_id", None)
                 if _is_stale_for_cancel(conv_id, body):
@@ -14408,6 +14513,17 @@ def create_runner_app(
                                         "code"
                                     ) == "input_execution_acceptance_unknown":
                                         event["input_execution_skipped"] = "unknown"
+                                    elif (
+                                        _terminal_response_type == "response.completed"
+                                        and event.get("input_execution_skipped") is None
+                                        and event.get("input_received", True) is True
+                                        and (opening := _succession_openings.get(conv_id))
+                                        is not None
+                                        and opening.turn_epoch == stream_turn_epoch
+                                        and event.get("input_stable_id", opening.stable_id)
+                                        == opening.stable_id
+                                    ):
+                                        opening.consumed = True
                                 if turn_input_identity:
                                     event.update(turn_input_identity)
                                 if data_index is not None:
@@ -14656,13 +14772,38 @@ def create_runner_app(
             },
         )
 
+    from omnigent.native.elicitation_reattach import PRE_RESOLVED_ELICITATION_TTL_S
+
+    approval_deliveries: TTLCache[tuple[str, str, str], _ApprovalDelivery] = TTLCache(
+        maxsize=4096, ttl=PRE_RESOLVED_ELICITATION_TTL_S
+    )
+
     @app.post("/v1/sessions/{conversation_id}/events")
     async def post_session_events(
         conversation_id: str,
         request: Request,
         stream: bool = Query(default=False),
     ) -> Response:
-        response = await _post_session_events(conversation_id, request, stream)
+        body = await request.json()
+        delivery_id = body.get("approval_delivery_id") if isinstance(body, dict) else None
+        if (
+            isinstance(delivery_id, str)
+            and re.fullmatch(r"[0-9a-f]{32}", delivery_id)
+            and body.get("type") == "approval"
+        ):
+            data = body.get("data") or {}
+            key = (conversation_id, str(data.get("elicitation_id", "")), delivery_id)
+            delivery = approval_deliveries.setdefault(key, _ApprovalDelivery())
+            async with delivery.lock:
+                if delivery.acknowledged:
+                    return Response(status_code=204)
+                response = await _post_session_events(
+                    conversation_id, request, stream, approval_delivery=delivery
+                )
+                if response.status_code in (200, 204):
+                    delivery.acknowledged = True
+        else:
+            response = await _post_session_events(conversation_id, request, stream)
         response.headers["X-Omnigent-Pending-Input-Claim"] = "1"
         return response
 
@@ -14676,6 +14817,206 @@ def create_runner_app(
         )
         response.headers["X-Omnigent-Pending-Input-Claim"] = "1"
         return response
+
+    @app.post("/v1/sessions/{session_id}/decline-guidance-notice", include_in_schema=False)
+    async def wait_for_decline_notice(session_id: str, request: Request) -> Response:
+        """Retire an unstarted notice or wait for its already-running task."""
+        if request.client is None or request.client.host != "tunnel":
+            return Response(status_code=403)
+        body = await request.json()
+        if not isinstance(body, dict):
+            return Response(status_code=400)
+        pending_id = body.get("pending_id")
+        if not isinstance(pending_id, str) or not re.fullmatch(
+            r"pending_[0-9a-f]{32}", pending_id
+        ):
+            return Response(status_code=400)
+        remaining_ms = body.get("remaining_ms")
+        if type(remaining_ms) is not int or not 0 < remaining_ms <= 86_400_000:
+            return Response(status_code=400)
+
+        async def current() -> bool:
+            if _session_harness_name(session_id) != _CODEX_NATIVE_HARNESS:
+                return False
+            state = await _codex_native_bridge_state_for_session(
+                session_id, action="approval notice"
+            )
+            return (
+                state is not None
+                and state.thread_id == body.get("thread_id")
+                and state.active_turn_id is not None
+                and state.active_turn_id == body.get("turn_id")
+                and _known_cancel_generation.get(session_id, 0) == body.get("cancel_generation")
+            )
+
+        try:
+            async with asyncio.timeout(remaining_ms / 1000):
+                retirement = _notice_retirements.get((session_id, pending_id))
+                if retirement is not None:
+                    # The server has resolved this exact notice. Retire it before
+                    # the bridge lookup can yield to admission. A replacement
+                    # turn must receive neither the stale notice nor guidance.
+                    retirement.set()
+                    if not await current():
+                        return Response(status_code=409)
+                ready = await _wait_for_admitted_notice(
+                    _active_turns.get(session_id),
+                    _turn_pending_ids.get(session_id, set()),
+                    pending_id,
+                    remaining_ms,
+                    current,
+                )
+        except TimeoutError:
+            return Response(status_code=409)
+        return Response(status_code=204 if ready else 409)
+
+    @app.get("/v1/sessions/{session_id}/decline-guidance-progress", include_in_schema=False)
+    async def get_decline_guidance_progress(session_id: str, request: Request) -> JSONResponse:
+        from omnigent.inner.codex_native_executor import read_codex_decline_guidance_progress
+
+        params = request.query_params
+        thread_id = params.get("thread_id", "")
+        turn_id = params.get("turn_id", "")
+        message_id = params.get("message_id", "")
+        cancel_generation = params.get("cancel_generation", "")
+        bridge_id = params.get("bridge_id")
+
+        def response(status: str) -> JSONResponse:
+            return JSONResponse(content={"status": status}, headers={"Cache-Control": "no-store"})
+
+        if (
+            request.client is None
+            or request.client.host != "tunnel"
+            or not all(
+                re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value)
+                for value in (session_id, thread_id, turn_id)
+            )
+            or not re.fullmatch(r"[0-9a-f]{32}", message_id)
+            or not re.fullmatch(r"[0-9]{1,20}", cancel_generation)
+            or (bridge_id is not None and len(bridge_id) > 128)
+        ):
+            return response("unavailable")
+        expected_generation = int(cancel_generation)
+
+        def current() -> bool:
+            return (
+                _session_harness_name(session_id) == _CODEX_NATIVE_HARNESS
+                and _known_cancel_generation.get(session_id, 0) == expected_generation
+                and _native_pane_status.get(session_id) not in {"stopped", "killed"}
+            )
+
+        if not current():
+            return response("unavailable")
+        bridge_dir = _native_runtime.codex_native_bridge_dir(session_id, bridge_id=bridge_id)
+        if _native_runtime._codex_bridge_registered_to_other_session(bridge_dir, session_id):
+            return response("unavailable")
+        status = await read_codex_decline_guidance_progress(
+            bridge_dir,
+            session_id=session_id,
+            thread_id=thread_id,
+            turn_id=turn_id,
+            message_id=message_id,
+        )
+        return response(status if status is not None and current() else "unavailable")
+
+    @app.post("/v1/sessions/{session_id}/c2-recoverability-check", include_in_schema=False)
+    async def check_c2_recoverability(session_id: str, request: Request) -> JSONResponse:
+        from omnigent.runtime.c2_recoverability import (
+            C2ExecutionBinding,
+            inspect_c2_recoverability,
+            session_disposable_registry,
+            verify_c2_execution_binding,
+        )
+
+        if request.client is None or request.client.host != "tunnel":
+            return JSONResponse(status_code=403, content={"error": "forbidden"})
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id):
+            return JSONResponse(status_code=400, content={"error": "invalid_session_id"})
+        try:
+            body = await request.json()
+        except ValueError:
+            return JSONResponse(status_code=400, content={"error": "invalid_json"})
+        if not isinstance(body, dict):
+            return JSONResponse(status_code=400, content={"error": "invalid_payload"})
+        workspace_root = body.get("workspace_root")
+        cwd = body.get("cwd")
+        command = body.get("command")
+        command_argv = body.get("command_argv")
+        disposable_roots = body.get("disposable_roots") or []
+        verified_backups = body.get("verified_backups") or []
+        raw_expected = body.get("expected_binding")
+        if (
+            not isinstance(workspace_root, str)
+            or not workspace_root
+            or not isinstance(cwd, str)
+            or not cwd
+            or (command is not None and not isinstance(command, str))
+            or (
+                command_argv is not None
+                and (
+                    not isinstance(command_argv, list)
+                    or not all(isinstance(tok, str) for tok in command_argv)
+                )
+            )
+            or not isinstance(disposable_roots, list)
+            or len(disposable_roots) > 64
+            or not all(isinstance(item, str) for item in disposable_roots)
+            or not isinstance(verified_backups, list)
+            or len(verified_backups) > 64
+            or not all(
+                isinstance(item, dict)
+                and isinstance(item.get("target_path"), str)
+                and isinstance(item.get("backup_path"), str)
+                for item in verified_backups
+            )
+        ):
+            return JSONResponse(status_code=400, content={"error": "invalid_payload"})
+        merged_disposable: list[str] = []
+        for root_path in (
+            *disposable_roots,
+            *session_disposable_registry.verified_roots(session_id, workspace_root),
+        ):
+            if root_path not in merged_disposable and len(merged_disposable) < 64:
+                merged_disposable.append(root_path)
+        if raw_expected is not None:
+            expected = C2ExecutionBinding.from_dict(raw_expected)
+            if expected is None:
+                return JSONResponse(status_code=400, content={"error": "invalid_binding"})
+            report, matched, mismatch_reason = await asyncio.to_thread(
+                verify_c2_execution_binding,
+                expected_binding=expected,
+                workspace_root=workspace_root,
+                cwd=cwd,
+                command=command,
+                command_argv=command_argv,
+                disposable_roots=merged_disposable,
+                verified_backups=verified_backups,
+            )
+        else:
+            report = await asyncio.to_thread(
+                inspect_c2_recoverability,
+                workspace_root=workspace_root,
+                cwd=cwd,
+                command=command,
+                command_argv=command_argv,
+                disposable_roots=merged_disposable,
+                verified_backups=verified_backups,
+            )
+            matched = report.verdict == "recoverable" and report.binding is not None
+            mismatch_reason = None
+        return JSONResponse(
+            content={
+                "verdict": report.verdict,
+                "evidence_categories": list(report.evidence_categories),
+                "unverified_reasons": list(report.unverified_reasons),
+                "target_count": report.target_count,
+                "inspected_entries": report.inspected_entries,
+                "binding": report.binding.to_dict() if report.binding is not None else None,
+                "binding_matched": matched,
+                "mismatch_reason": mismatch_reason,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get(f"/v1/sessions/{{conversation_id}}{CHECK_HANDBACK_WARM_SUFFIX}")
     async def get_check_handback_warm(conversation_id: str) -> JSONResponse:
@@ -14709,6 +15050,7 @@ def create_runner_app(
         request: Request,
         stream: bool,
         *,
+        approval_delivery: _ApprovalDelivery | None = None,
         workflow_control: bool = False,
         live_only: bool = False,
     ) -> Response:
@@ -14768,6 +15110,25 @@ def create_runner_app(
                 if authorized_command is not None:
                     body["authorized_native_shell_command"] = authorized_command
         body_type = body.get("type") if isinstance(body, dict) else None
+        retirement = None
+        if (
+            body_type == "message"
+            and request.client is not None
+            and request.client.host == "tunnel"
+            and body.get("harness") == _CODEX_NATIVE_HARNESS
+            and body.get("runtime_notice") is True
+            and body.get("delivery_mode") is None
+            and isinstance(stable_id := body.get("stable_id"), str)
+            and re.fullmatch(r"[0-9a-f]{32}", stable_id)
+        ):
+            from omnigent.runtime.pending_inputs import make_pending_id
+
+            notice_id = make_pending_id(conversation_id, stable_id)
+            if body.get("pending_id") == notice_id:
+                # Register before any admission await, including the FIFO ticket.
+                retirement = _notice_retirements.setdefault(
+                    (conversation_id, notice_id), asyncio.Event()
+                )
         if isinstance(body, dict) and body_type in ("message", None):
             if not await _settle_abandoned_inputs(conversation_id):
                 return JSONResponse(
@@ -15566,7 +15927,11 @@ def create_runner_app(
                 )
             if permission_refusal := await _permission_turn_refusal(conversation_id):
                 return permission_refusal
-            message_body = _TurnMessage(body, current_scheduled_run())
+            if retirement is not None:
+                message_body = _CodexNotice(body, current_scheduled_run())
+                message_body.retired = retirement
+            else:
+                message_body = _TurnMessage(body, current_scheduled_run())
             message_body["conversation_id"] = conversation_id
             _incoming_allow_terminals = message_body.pop("allow_terminals", None)
             if isinstance(_incoming_allow_terminals, bool):
@@ -15638,6 +16003,8 @@ def create_runner_app(
                 if _session_delete_epochs.get(conversation_id, 0) != _post_delete_epoch:
                     return JSONResponse(status_code=404, content={"error": "session_deleted"})
                 replay = _message_replay(conversation_id, message_body)
+                if replay == "opening_consumed":
+                    return Response(status_code=204)
                 if replay == "input_identity_conflict":
                     return JSONResponse(status_code=409, content={"error": replay})
                 if replay == "duplicate":
@@ -15813,6 +16180,23 @@ def create_runner_app(
                     return _replayed_forward
 
                 _delivery_mode = message_body.get("delivery_mode")
+                _raw_guidance_target = message_body.get("_decline_guidance_target")
+                _guidance_target = (
+                    _raw_guidance_target if isinstance(_raw_guidance_target, dict) else None
+                )
+                if "_decline_guidance_target" in message_body and (
+                    _guidance_target is None
+                    or _delivery_mode != "steer"
+                    or not isinstance(_guidance_target.get("thread_id"), str)
+                    or not isinstance(_guidance_target.get("turn_id"), str)
+                    or not isinstance(message_body.get("stable_id"), str)
+                    or _peer_delivery is not None
+                    or _session_harness_name(conversation_id) != _CODEX_NATIVE_HARNESS
+                ):
+                    return _steer_refused_response(
+                        "invalid_approval_target",
+                        "Decline guidance requires its original Codex turn.",
+                    )
                 if _delivery_mode is not None and _delivery_mode not in ("queue", "steer"):
                     return JSONResponse(
                         status_code=422,
@@ -15874,6 +16258,7 @@ def create_runner_app(
                                 "no_active_turn",
                                 "No active turn to steer.",
                             )
+                        _codex_state = None
                         if _steer_harness == _CODEX_NATIVE_HARNESS:
                             try:
                                 (
@@ -15896,6 +16281,19 @@ def create_runner_app(
                         _native_steer_body = dict(message_body)
                         _native_steer_body.pop("delivery_mode", None)
                         _native_steer_body["strict_native_steer"] = True
+                        if _guidance_target is not None:
+                            if (
+                                _codex_state is None
+                                or _codex_state.thread_id != _guidance_target["thread_id"]
+                                or _codex_state.active_turn_id != _guidance_target["turn_id"]
+                            ):
+                                return _steer_refused_response(
+                                    "approval_turn_changed",
+                                    "The original approval turn has ended.",
+                                )
+                            _native_steer_body["expected_native_turn_id"] = (
+                                _codex_state.active_turn_id
+                            )
                         if _steer_harness == "pi-native":
                             _pi_turn_id = _turn_identities.get(conversation_id, {}).get("turn_id")
                             if not isinstance(_pi_turn_id, str) or not _pi_turn_id:
@@ -15931,10 +16329,23 @@ def create_runner_app(
                             )
                         _native_event_body = _wrap_as_message_event(_native_steer_body)
                         _native_event_body.pop("workflow_run_id", None)
+                        if _guidance_target is not None and _is_stale_for_cancel(
+                            conversation_id, message_body
+                        ):
+                            return _stale_cancel_response()
+                        if _native_event_body.pop("_peer_input_claim", False) is True:
+                            if not await _claim_queued_approval_notice(
+                                conversation_id, message_body
+                            ):
+                                return _steer_refused_response(
+                                    "native_input_claim_refused",
+                                    "The receiver did not accept this session message.",
+                                )
                         _refusal_code: str | None = None
                         _refusal_detail: str | None = None
                         _refusal_ambiguous = False
                         _completed_steer = False
+                        _steer_received = False
                         _prev_live_resp = _live_response_id.get(conversation_id)
                         _steer_pending_id = message_body.get("pending_id")
                         if isinstance(_steer_pending_id, str) and _steer_pending_id:
@@ -15984,6 +16395,10 @@ def create_runner_app(
                                                 )
                                             elif _evt_type == "response.completed":
                                                 _completed_steer = True
+                                                _steer_received = (
+                                                    _evt.get("input_received") is True
+                                                    and _evt.get("input_execution_skipped") is None
+                                                )
                                             elif _evt_type == "response.failed":
                                                 _resp_obj = _evt.get("response")
                                                 _err = (
@@ -16039,7 +16454,13 @@ def create_runner_app(
                                 content={
                                     "status": "steered",
                                     "delivery_outcome": "steered",
+                                    **({"input_received": True} if _steer_received else {}),
                                     "detail": "Message steered into the active native turn.",
+                                    **(
+                                        {"decline_guidance_ack": message_body["stable_id"]}
+                                        if _guidance_target is not None
+                                        else {}
+                                    ),
                                 },
                             )
                         if _refusal_ambiguous:
@@ -16154,6 +16575,8 @@ def create_runner_app(
                         },
                     )
 
+                if retirement is not None and retirement.is_set():
+                    return Response(status_code=204)
                 _confirmed_stream = stream and message_body.get("confirm_delivery") is True
                 if conversation_id in _active_turns:
                     if _confirmed_stream:
@@ -16175,6 +16598,7 @@ def create_runner_app(
                         and not _native
                         and not _awaiting_approval
                         and not _acp_runner_notice
+                        and _opening_for(conversation_id, message_body) is None
                         and message_body.get("workflow_run_id") is None
                         and conversation_id in _live_response_id
                     )
@@ -16447,6 +16871,8 @@ def create_runner_app(
                     # Reserve the turn before releasing the lock that permission switches own.
                     if refusal := await _permission_turn_refusal(conversation_id):
                         return refusal
+                    if retirement is not None and retirement.is_set():
+                        return Response(status_code=204)
                     if _is_stale_for_cancel(conversation_id, message_body):
                         if _peer_delivery is not None:
                             _track_sdk_peer(conversation_id, _peer_delivery)
@@ -18423,15 +18849,21 @@ def create_runner_app(
                 _elicit_action == "accept",
                 _elicit_content if isinstance(_elicit_content, dict) else None,
             )
+            if runner_owned_approval and approval_delivery is not None:
+                approval_delivery.acknowledged = True
             # Ordinary Pi dialog rejection is an answer, not a tool denial.
             pi_dialog = str(_data.get("elicitation_id", "")).startswith("elicit_pi_")
             if (
                 _elicit_action == "decline"
                 and not answer_by_message
                 and (runner_owned_approval or not pi_dialog)
+                and (approval_delivery is None or not approval_delivery.interrupted)
             ):
                 try:
                     _int_client = await process_manager.get_client(conversation_id, "any")
+                    # A failed lookup sent nothing. Once POST starts, its outcome may be lost.
+                    if approval_delivery is not None:
+                        approval_delivery.interrupted = True
                     await _int_client.post(
                         f"/v1/sessions/{conversation_id}/events",
                         json={"type": "interrupt"},
@@ -18439,6 +18871,8 @@ def create_runner_app(
                     )
                 except Exception:  # noqa: BLE001 — best-effort; deny path continues
                     pass
+            if runner_owned_approval and approval_delivery is not None:
+                return Response(status_code=204)
             body = {**_data, "type": "approval"}
 
         if body_type == "keep_warm_touch":
@@ -18520,6 +18954,7 @@ def create_runner_app(
             body = None
         target_session_id = body.get("target_session_id") if isinstance(body, dict) else None
         moved_ids = body.get("moved_ids") if isinstance(body, dict) else None
+        opening_id = body.get("opening_id") if isinstance(body, dict) else None
         archive_states = body.get("archive_states") if isinstance(body, dict) else None
         if archive_states is None:
             archive_states = {}
@@ -18549,6 +18984,10 @@ def create_runner_app(
         # re-hold a successor that no later release would drain.
         first_call = _succeeded_parents.get(session_id) != target_session_id
         _succeeded_parents[session_id] = target_session_id
+        if isinstance(opening_id, str) and re.fullmatch(r"[0-9a-f]{32}", opening_id):
+            previous = _succession_openings.get(target_session_id)
+            if previous is None or previous.stable_id != opening_id:
+                _succession_openings[target_session_id] = _SuccessionOpening(opening_id)
         rotations_started.pop(session_id, None)
         _reset_acp_auto_compact(session_id)
         _rekey_subagent_work_for_succession(session_id, target_session_id)
@@ -19403,6 +19842,9 @@ def create_runner_app(
         if process_manager is not None:
             await process_manager.release(session_id)
         await resource_registry.cleanup_session(session_id)
+        from omnigent.runtime.c2_recoverability import session_disposable_registry
+
+        session_disposable_registry.clear_session(session_id)
         # The session keeps running here (session delete is DELETE /v1/sessions/{id}),
         # and its native transcript still reads the cached attachments.
         await _delete_native_bridge_dirs(
@@ -19440,6 +19882,9 @@ def create_runner_app(
         if process_manager is not None:
             await process_manager.release(session_id)
         await resource_registry.cleanup_session(session_id)
+        from omnigent.runtime.c2_recoverability import session_disposable_registry
+
+        session_disposable_registry.clear_session(session_id)
         _clear_session_agent_caches(session_id)
         return JSONResponse(
             status_code=200,

@@ -131,4 +131,46 @@ describe("spacePendingInputItems", () => {
     expect(replaced).toEqual({ a: [] });
     expect(retainedItemsBySession([row("a", 1, 3, { archived: true })], {}, kept)).toEqual({});
   });
+
+  it("lists only indexed child prompts from a zero-own-count row while its snapshot reloads", () => {
+    const parent = row("parent", 0, 40, {
+      child_pending_elicitations_count: 1,
+      pending_approval_ids: ["child-prompt"],
+    });
+    const previous = bySession([
+      {
+        row: row("parent", 1, 30),
+        pendingElicitations: [
+          { elicitation_id: "child-prompt", params: { mode: "form", target_session_id: "child" } },
+          {
+            elicitation_id: "unrelated-prompt",
+            params: { mode: "form", target_session_id: "other" },
+          },
+        ],
+      },
+    ]);
+    const retained = retainedItemsBySession([parent], {}, previous);
+
+    expect(spacePendingInputItems([parent], retained)).toEqual([
+      { sessionId: "child", kind: "permission", count: 1, since: 40 },
+    ]);
+    expect(spacePendingInputItems([{ ...parent, pending_approval_ids: [] }], retained)).toEqual([]);
+    expect(retainedItemsBySession([{ ...parent, pending_approval_ids: [] }], {}, retained)).toEqual(
+      {},
+    );
+    expect(
+      retainedItemsBySession([{ ...parent, pending_approval_ids: undefined }], {}, retained),
+    ).toEqual({});
+    expect(retainedItemsBySession([{ ...parent, archived: true }], {}, retained)).toEqual({});
+    expect(retainedItemsBySession([{ ...parent, permission_level: 1 }], {}, retained)).toEqual({});
+    expect(retainedItemsBySession([], {}, retained)).toEqual({});
+
+    // A revoked or archived child with its own row cannot come back through its mirror.
+    for (const child of [
+      row("child", 1, 50, { permission_level: 0 }),
+      row("child", 1, 50, { archived: true }),
+    ]) {
+      expect(spacePendingInputItems([parent, child], retained)).toEqual([]);
+    }
+  });
 });

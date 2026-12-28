@@ -348,10 +348,11 @@ async def test_reply_poll_replied() -> None:
                 return httpx.Response(200, json=_record("queued"))
             return httpx.Response(
                 200,
-                json=_record("delivered", reply_peer_id="peer_reply1", replied_at=2),
+                json={
+                    **_record("delivered", reply_peer_id="peer_reply1", replied_at=2),
+                    "confirmed_reply": {"peer_id": "peer_reply1", "text": "got it"},
+                },
             )
-        if request.url.path == "/v1/peer-messages/peer_reply1":
-            return httpx.Response(200, json=_record("delivered", text="got it"))
         if request.url.path in (
             f"/v1/sessions/{_CALLER}",
             f"/v1/sessions/{_CALLER}/collab-settings",
@@ -398,26 +399,28 @@ async def test_reply_poll_marks_only_record_get_with_bounded_wait_budget(
                 raise httpx.ReadTimeout("lost initial request")
             if polls == 2:
                 return httpx.Response(200, json=_record("queued"))
+            if request.url.params.get("wait_for_reply") != "true":
+                return httpx.Response(200, json=_record("failed"))
             return httpx.Response(
                 200,
-                json=_record("delivered", reply_peer_id="peer_reply1", replied_at=2),
+                json={
+                    **_record("delivered", reply_peer_id="peer_reply1", replied_at=2),
+                    "confirmed_reply": {"peer_id": "peer_reply1", "text": "got it"},
+                },
             )
-        if request.method == "GET" and request.url.path == "/v1/peer-messages/peer_reply1":
-            return httpx.Response(200, json=_record("delivered", text="got it"))
         raise AssertionError(f"unexpected {request.method} {request.url.path}")
 
     async with _client(handler) as client:
         out = await _poll_peer_reply(client, "peer_abc123", 30)
     assert out == {"peer_id": "peer_reply1", "text": "got it"}
     raw_poll_headers = [header for path, header in seen if path == "/v1/peer-messages/peer_abc123"]
-    assert markers == ["1", "1", None, None]
+    assert markers == ["1", "1", None]
     assert len(raw_poll_headers) == 3
     assert all(header is not None for header in raw_poll_headers)
     poll_headers = [float(header) for header in raw_poll_headers if header is not None]
     assert all(0 < seconds <= 30 for seconds in poll_headers)
     assert poll_headers[1] < poll_headers[0]
-    reply_headers = [header for path, header in seen if path == "/v1/peer-messages/peer_reply1"]
-    assert reply_headers and all(header is None for header in reply_headers)
+    assert all(path == "/v1/peer-messages/peer_abc123" for path, _ in seen)
 
 
 @pytest.mark.asyncio
@@ -519,72 +522,27 @@ async def test_reply_poll_bounds_request_timeout_and_sleep_by_remaining_budget(
 
 
 @pytest.mark.asyncio
-async def test_reply_detected_near_budget_fetch_timeout_returns_without_text(
+async def test_legacy_link_does_not_fetch_unconfirmed_reply_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """X4: a reply detected at 0.9 s of a 1 s budget must not overshoot the
-    deadline fetching its text. The remaining ~0.1 s budget threads into the
-    fetch's own timeout; a fetch that times out inside it still reports the
-    reply as detected (text unavailable) rather than block past the caller's
-    deadline or lose the detected-reply signal entirely.
-    """
-    import time as _time
+    from omnigent.runner import tool_dispatch
 
-    from omnigent.runner.tool_dispatch import _poll_peer_reply
-
-    real_monotonic = _time.monotonic
-    start = real_monotonic()
-    calls = 0
-
-    def _fake_clock() -> float:
-        nonlocal calls
-        calls += 1
-        # Calls 1-2 (the deadline calc, then the loop's remaining check
-        # before the GET) read as "just started"; call 3+ (remaining for
-        # the text fetch, after the reply is detected) reads as 0.9 s in —
-        # simulating a reply detected near the end of the wait budget
-        # without a real sleep.
-        return start if calls <= 2 else start + 0.9
-
-    monkeypatch.setattr(_time, "monotonic", _fake_clock)
-
-    seen_fetch_timeout: list[float | None] = []
+    monkeypatch.setattr(tool_dispatch, "_PEER_REPLY_POLL_S", 0)
+    seen = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/peer-messages/peer_abc123":
+        seen.append(request.url.path)
+        assert request.url.params["wait_for_reply"] == "true"
+        if len(seen) == 1:
             return httpx.Response(
-                200,
-                json=_record("delivered", reply_peer_id="peer_reply1", replied_at=2),
+                200, json=_record("delivered", reply_peer_id="old", replied_at=2)
             )
-        if request.url.path == "/v1/peer-messages/peer_reply1":
-            seen_fetch_timeout.append(request.extensions.get("timeout", {}).get("read"))
-            raise httpx.ReadTimeout("simulated slow fetch", request=request)
-        raise AssertionError(f"unexpected {request.method} {request.url.path}")
+        return httpx.Response(200, json=_record("expired"))
 
     async with _client(handler) as client:
-        out = await _poll_peer_reply(client, "peer_abc123", 1)
-    assert out == {"peer_id": "peer_reply1", "text": None}
-    assert seen_fetch_timeout, "the reply-text fetch was never attempted"
-    fetch_timeout = seen_fetch_timeout[0]
-    assert fetch_timeout is not None and fetch_timeout == pytest.approx(0.1, abs=0.02)
-
-
-@pytest.mark.asyncio
-async def test_exhausted_budget_fetch_returns_without_request() -> None:
-    """``remaining <= 0`` reports the reply as detected without any request."""
-    from omnigent.runner.tool_dispatch import _fetch_peer_reply_text
-
-    called = False
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal called
-        called = True
-        raise AssertionError(f"unexpected {request.method} {request.url.path}")
-
-    async with _client(handler) as client:
-        out = await _fetch_peer_reply_text(client, "peer_reply1", remaining=0)
-    assert out == {"peer_id": "peer_reply1", "text": None}
-    assert not called
+        out = await tool_dispatch._poll_peer_reply(client, "peer_abc123", 1)
+    assert out == {"state": "expired"}
+    assert seen == ["/v1/peer-messages/peer_abc123"] * 2
 
 
 @pytest.mark.asyncio
@@ -682,13 +640,19 @@ async def test_peer_opts_reach_peer_route_by_id(monkeypatch: pytest.MonkeyPatch)
     async with _client(handler) as client:
         out = json.loads(
             await _execute_subagent_tool(
-                {"session_id": _TARGET, "args": "hello peer", "correlation_id": "corr_1"},
+                {
+                    "session_id": _TARGET,
+                    "args": "hello peer",
+                    "correlation_id": "corr_1",
+                    "in_reply_to": "a" * 32,
+                },
                 server_client=client,
                 conversation_id=_CALLER,
             )
         )
     assert out["peer"] is True
     assert posted and posted[0].get("correlation_id") == "corr_1"
+    assert posted[0]["in_reply_to"] == "a" * 32
 
 
 @pytest.mark.asyncio

@@ -16,7 +16,8 @@ from typing import TYPE_CHECKING, Any, Literal
 from omnigent.child_checkin import CHECKIN_LABEL_PREFIX, FOLLOWUP_NEXT_KEY, LAST_KEY
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id, workspace_scope
 from omnigent.db.utils import now_epoch
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, work_blocks
+from omnigent.entities.session_journal import LINKED_SESSIONS_MAX
 from omnigent.runner.launch_failure import classify_native_turn_error
 from omnigent.runtime import turn_activity
 from omnigent.runtime.pending_elicitations import snapshot_for
@@ -28,6 +29,7 @@ from omnigent.server.child_checkin import (
     session_checkin_policy,
     settle_checkin_followups,
 )
+from omnigent.server.json_labels import decode_json_labels, encode_json_labels
 from omnigent.server.routes._host_wait_probe import HostWaitProbeOutcome, probe_waits_on_host
 from omnigent.server.routes._sessions.common import _session_status_cache
 from omnigent.server.routes._sessions.helpers import (
@@ -86,12 +88,19 @@ from omnigent.wait_probe import WaitProbeRequest
 
 if TYPE_CHECKING:
     from omnigent.server.host_registry import HostRegistry
+    from omnigent.stores.peer_message_store import PeerMessageStore
+    from omnigent.stores.scheduled_task_store import ScheduledTaskStore
+    from omnigent.stores.session_journal_store import (
+        CurrentRunJournalSnapshot,
+        SessionJournalStore,
+    )
 
 _logger = logging.getLogger(__name__)
 CHILD_IDLE_LABEL = "omnigent.child_idle"
 CHILD_IDLE_BATCH_LABEL = "omnigent.child_idle_batch"
 CHILD_RESUME_LABEL = "omnigent.child_idle_resume"
 CHECKIN_LAST_LABEL = LAST_KEY
+CHECKIN_DRIFT_KEY = "omnigent.checkin_drift"
 _BATCH_LEASE_S = 300
 _POST_TIMEOUT_S = 120
 NoticeOutcome = Literal["accepted", "deferred", "rejected", "uncertain"]
@@ -244,6 +253,7 @@ def build_checkin_text(
     roster: list[str],
     capacity: str | None,
     followups: list[str],
+    plan_drift: list[str] | None = None,
 ) -> str:
     lines = [
         "[System: child status check-in]",
@@ -262,7 +272,262 @@ def build_checkin_text(
         lines.append(f"Capacity: {capacity}")
     if followups:
         lines.extend(["Due follow-ups:", *followups])
+    if plan_drift:
+        lines.extend(["Plan drift:", *plan_drift])
     return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class PlanDriftItem:
+    """One open plan step whose linked work settled or sat unlinked past threshold."""
+
+    step_id: str
+    step_name: str
+    kind: Literal["linked_child_settled", "unlinked_stale"]
+    anchor: int
+    detail: str
+    linked_sessions: tuple[str, ...] = ()
+    stale_hours: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "step_id": self.step_id,
+            "step_name": self.step_name,
+            "kind": self.kind,
+            "detail": self.detail,
+        }
+        if self.linked_sessions:
+            payload["linked_sessions"] = list(self.linked_sessions)
+        if self.stale_hours is not None:
+            payload["stale_hours"] = self.stale_hours
+        return payload
+
+
+def resolve_step_links_from_snapshot(
+    snapshot: CurrentRunJournalSnapshot,
+) -> dict[str, list[str]]:
+    """Resolve active delegated session links per step from a current-run snapshot."""
+    links: dict[str, list[str]] = {}
+    dispatch_entries = [
+        entry
+        for entry in snapshot.wait_entries
+        if entry.kind == "dispatch"
+        and entry.step
+        and entry.content.get("wait_kind") in (None, "session")
+    ]
+    steps = snapshot.plan.content.get("steps", [])
+    for step in steps:
+        step_id = step.get("id")
+        if not isinstance(step_id, str) or not step_id:
+            continue
+        latest_status = snapshot.latest_statuses.get(step_id)
+        if latest_status is not None and isinstance(
+            latest_status.content.get("linked_sessions"), list
+        ):
+            base = [
+                sid
+                for sid in latest_status.content["linked_sessions"]
+                if isinstance(sid, str) and sid
+            ]
+            newer = [
+                sid
+                for entry in dispatch_entries
+                if entry.step == step_id
+                and entry.position > latest_status.position
+                and isinstance((sid := entry.content.get("session_id")), str)
+                and sid
+            ]
+            merged = list(dict.fromkeys([*base, *newer]))[:LINKED_SESSIONS_MAX]
+        else:
+            collected = [
+                sid
+                for entry in dispatch_entries
+                if entry.step == step_id
+                and isinstance((sid := entry.content.get("session_id")), str)
+                and sid
+            ]
+            merged = list(dict.fromkeys(collected))[:LINKED_SESSIONS_MAX]
+        if merged:
+            links[step_id] = merged
+    return links
+
+
+def _is_linked_child_settled(conv: Conversation, now: int) -> bool:
+    """Whether a linked child session is affirmatively done, closed, archived, or settled idle."""
+    if conv.archived or is_session_closed(conv.labels, conv.title):
+        return True
+    if conv.live_status != "idle":
+        return False
+    if WAIT_SPEC_KEY in conv.labels or has_pending_card(conv):
+        return False
+    if _has_server_wait_hint(conv) or _server_wait_source(conv, now) is not None:
+        return False
+    idle_state = _IdleState.parse(conv.labels.get(CHILD_IDLE_LABEL))
+    return idle_state is not None and idle_state.signal in ("idle", "completed")
+
+
+def collect_plan_drift(
+    journal_store: SessionJournalStore,
+    conv_store: ConversationStore,
+    peer_store: PeerMessageStore | None,
+    scheduled_store: ScheduledTaskStore | None,
+    parent: Conversation,
+    children_by_id: Mapping[str, Conversation],
+    now: int,
+    stale_hours: int,
+    *,
+    snapshot: CurrentRunJournalSnapshot | None = None,
+    refresh_linked: bool = False,
+) -> list[PlanDriftItem]:
+    """Return open steps whose linked child settled or that sat unlinked past *stale_hours*."""
+    from omnigent.server.session_journal import project_current_run_step_waits
+
+    snap = snapshot if snapshot is not None else journal_store.current_run_plan_snapshot(parent.id)
+    if snap is None or snap.plan.workflow_id is not None:
+        return []
+    step_waits = project_current_run_step_waits(
+        journal_store,
+        conv_store,
+        peer_store,
+        scheduled_store,
+        parent.id,
+        now,
+        wait_entries=snap.wait_entries,
+    )
+    links_by_step = resolve_step_links_from_snapshot(snap)
+    open_steps: list[tuple[str, str, Any, list[str]]] = []
+    linked_ids_to_fetch: list[str] = []
+    for step in snap.plan.content.get("steps", []):
+        step_id = step.get("id")
+        if not isinstance(step_id, str) or not step_id:
+            continue
+        latest_status = snap.latest_statuses.get(step_id)
+        status_label = latest_status.content.get("status") if latest_status is not None else None
+        if status_label in ("done", "failed"):
+            continue
+        if any(wait.active for wait in step_waits.get(step_id, ())):
+            continue
+        links = links_by_step.get(step_id, [])
+        for sid in links:
+            if (refresh_linked or sid not in children_by_id) and sid not in linked_ids_to_fetch:
+                linked_ids_to_fetch.append(sid)
+        step_name = step.get("name") if isinstance(step.get("name"), str) else step_id
+        open_steps.append((step_id, step_name, latest_status, links))
+    all_convs: dict[str, Conversation] = dict(children_by_id)
+    if linked_ids_to_fetch:
+        fetched = conv_store.get_conversations(linked_ids_to_fetch)
+        if refresh_linked:
+            for sid in linked_ids_to_fetch:
+                all_convs.pop(sid, None)
+        all_convs.update(fetched)
+
+    threshold_s = max(1, stale_hours) * 3600
+    items: list[PlanDriftItem] = []
+    since = work_blocks.since(snap.plan.content, parent.id)
+    for step_id, step_name, latest_status, links in open_steps:
+        anchor = latest_status.position if latest_status is not None else since.get(step_id, 0)
+        if links:
+            linked_convs = [all_convs.get(sid) for sid in links]
+            if all(
+                conv is not None and _is_linked_child_settled(conv, now) for conv in linked_convs
+            ):
+                items.append(
+                    PlanDriftItem(
+                        step_id=step_id,
+                        step_name=step_name,
+                        kind="linked_child_settled",
+                        anchor=anchor,
+                        detail="Linked session(s) settled while step remains open",
+                        linked_sessions=tuple(links),
+                    )
+                )
+        else:
+            last_at = (
+                latest_status.created_at if latest_status is not None else snap.plan.created_at
+            )
+            elapsed_s = max(0, now - last_at)
+            if elapsed_s >= threshold_s:
+                items.append(
+                    PlanDriftItem(
+                        step_id=step_id,
+                        step_name=step_name,
+                        kind="unlinked_stale",
+                        anchor=anchor,
+                        detail=f"No linked session or wait; unchanged for {elapsed_s // 3600}h",
+                        stale_hours=elapsed_s // 3600,
+                    )
+                )
+    return items
+
+
+def _filter_due_drift(
+    labels: Mapping[str, str],
+    plan_id: str,
+    items: list[PlanDriftItem],
+    now: int,
+    stale_hours: int,
+) -> list[PlanDriftItem]:
+    """Suppress drift alerts already delivered for the same plan, step, kind, and anchor."""
+    if not items:
+        return []
+    record = decode_json_labels(labels, CHECKIN_DRIFT_KEY)
+    sent: Mapping[str, Any] = {}
+    if isinstance(record, dict) and record.get("plan_id") == plan_id:
+        raw_sent = record.get("sent")
+        if isinstance(raw_sent, dict):
+            sent = raw_sent
+    cooldown_s = max(1, stale_hours) * 3600
+    due: list[PlanDriftItem] = []
+    for item in items:
+        entry = sent.get(f"{item.step_id}:{item.kind}")
+        if (
+            isinstance(entry, dict)
+            and entry.get("anchor") == item.anchor
+            and type(entry.get("at")) is int
+            and now - entry["at"] < cooldown_s
+        ):
+            continue
+        due.append(item)
+    return due
+
+
+def _record_checkin_drift_sent(
+    conv_store: ConversationStore,
+    parent_id: str,
+    plan_id: str,
+    items: list[PlanDriftItem],
+    now: int,
+) -> None:
+    """Persist delivered drift markers atomically in the parent's label group."""
+    if not items:
+        return
+
+    def change(current: dict[str, str]) -> LabelGroupChange:
+        existing = decode_json_labels(current, CHECKIN_DRIFT_KEY)
+        sent: dict[str, dict[str, int]] = {}
+        if isinstance(existing, dict) and existing.get("plan_id") == plan_id:
+            raw_sent = existing.get("sent")
+            if isinstance(raw_sent, dict):
+                for key, value in raw_sent.items():
+                    if (
+                        isinstance(key, str)
+                        and isinstance(value, dict)
+                        and type(value.get("anchor")) is int
+                        and type(value.get("at")) is int
+                    ):
+                        sent[key] = {"anchor": value["anchor"], "at": value["at"]}
+        for item in items:
+            sent[f"{item.step_id}:{item.kind}"] = {"anchor": item.anchor, "at": now}
+        encoded = encode_json_labels(CHECKIN_DRIFT_KEY, {"plan_id": plan_id, "sent": sent})
+        deletes = {
+            key
+            for key in current
+            if (key == CHECKIN_DRIFT_KEY or key.startswith(f"{CHECKIN_DRIFT_KEY}."))
+            and key not in encoded
+        }
+        return LabelGroupChange(upserts=encoded, deletes=deletes)
+
+    conv_store.mutate_label_group(parent_id, CHECKIN_DRIFT_KEY, change)
 
 
 _WAIT_SOURCE_BY_LIVENESS: dict[str, str] = {
@@ -1305,7 +1570,7 @@ class ChildIdleSweeper:
 
     def _collect_groups(
         self,
-    ) -> tuple[dict[str, list[Conversation]], dict[str, ChildIdleSettings]]:
+    ) -> tuple[dict[str, list[Conversation]], dict[str, ChildIdleSettings], set[str]]:
         prefs = getattr(self._app.state, "user_preferences_store", None)
         children = self._children()
         parent_ids = list(
@@ -1394,7 +1659,45 @@ class ChildIdleSweeper:
                 _logger.warning("Invalid follow-up discovery timestamp for %s", parent_id)
             except Exception:
                 _logger.exception("Could not inspect follow-ups for %s", parent_id)
-        return groups, settings_by_parent
+        from omnigent.server.session_journal import open_store as open_journal_store
+
+        journal_store = open_journal_store(self._store)
+        journal_head_ids: set[str] = set()
+        if journal_store is not None:
+            head_ids = journal_store.list_journal_head_conversation_ids()
+            journal_head_ids = set(head_ids)
+            missing_head_ids = [cid for cid in head_ids if cid not in groups]
+            if missing_head_ids:
+                to_fetch = [cid for cid in missing_head_ids if cid not in rows]
+                if to_fetch:
+                    fetched_heads = self._store.get_conversations(to_fetch)
+                    rows.update({cid: fetched_heads.get(cid) for cid in to_fetch})
+                live_candidates: list[str] = []
+                for cid in missing_head_ids:
+                    try:
+                        live = self._live_parent(rows.get(cid), rows)
+                    except Exception:  # noqa: BLE001 — defer broken lineage
+                        continue
+                    live_parent_by_id[cid] = live
+                    if live is not None and live.id == cid:
+                        live_candidates.append(cid)
+                if live_candidates:
+                    now = self._clock()
+                    for pid in journal_store.list_active_plan_conversation_ids(
+                        candidate_ids=live_candidates
+                    ):
+                        try:
+                            parent, settings = resolve_parent_settings(pid)
+                            if parent is None or settings is None or not settings.enabled:
+                                continue
+                            policy = effective_checkin_policy(parent, settings)
+                            if not cooldown_open(parent, policy.min_gap_s, now):
+                                continue
+                            groups.setdefault(parent.id, [])
+                            settings_by_parent[parent.id] = settings
+                        except Exception:
+                            _logger.exception("Could not inspect plan drift for %s", pid)
+        return groups, settings_by_parent, journal_head_ids
 
     @staticmethod
     def _oldest_wait_activity(children: list[Conversation]) -> int:
@@ -1428,7 +1731,9 @@ class ChildIdleSweeper:
                 # so the sweep completes within its bounded interval.
                 host_budgets: dict[str | None, list[int]] = {}
                 with workspace_scope(workspace_id):
-                    groups, settings_by_parent = await asyncio.to_thread(self._collect_groups)
+                    groups, settings_by_parent, journal_head_ids = await asyncio.to_thread(
+                        self._collect_groups
+                    )
                     ordered = sorted(
                         groups.items(),
                         key=lambda entry: (
@@ -1446,6 +1751,7 @@ class ChildIdleSweeper:
                                 harness_cache,
                                 tick_deadline=tick_deadline,
                                 host_budgets=host_budgets,
+                                has_journal=parent_id in journal_head_ids,
                             )
                         except Exception:
                             _logger.exception(
@@ -1461,6 +1767,7 @@ class ChildIdleSweeper:
         *,
         tick_deadline: float | None = None,
         host_budgets: dict[str | None, list[int]] | None = None,
+        has_journal: bool = True,
     ) -> None:
         claim = await asyncio.to_thread(self._claim_batch, parent_id)
         if claim is None:
@@ -1474,6 +1781,7 @@ class ChildIdleSweeper:
                 harness_cache,
                 tick_deadline=tick_deadline,
                 host_budgets=host_budgets,
+                has_journal=has_journal,
             )
         finally:
             await asyncio.to_thread(
@@ -1563,6 +1871,7 @@ class ChildIdleSweeper:
         *,
         tick_deadline: float | None = None,
         host_budgets: dict[str | None, list[int]] | None = None,
+        has_journal: bool = True,
     ) -> None:
         now = self._clock()
         current: list[tuple[Conversation, _IdleState]] = []
@@ -1665,11 +1974,49 @@ class ChildIdleSweeper:
             for key, item in checkin_followups(labels).items()
             if settings.enabled and not item.uncertain and item.due <= now
         }
-        if not current and not due_waits and not followups:
+        journal_store: Any = None
+        plan_snapshot: CurrentRunJournalSnapshot | None = None
+        due_drift: list[PlanDriftItem] = []
+        if settings.enabled and has_journal:
+            from omnigent.server.session_journal import open_store as open_journal_store
+
+            journal_store = open_journal_store(self._store)
+            if journal_store is not None:
+                plan_snapshot = await asyncio.to_thread(
+                    journal_store.current_run_plan_snapshot, parent_id
+                )
+                if plan_snapshot is not None:
+                    parent_for_drift = await asyncio.to_thread(
+                        self._store.get_conversation, parent_id
+                    )
+                    if parent_for_drift is not None:
+                        state_for_drift = getattr(self._app, "state", None)
+                        raw_drift = await asyncio.to_thread(
+                            collect_plan_drift,
+                            journal_store,
+                            self._store,
+                            getattr(state_for_drift, "peer_message_store", None),
+                            getattr(state_for_drift, "scheduled_task_store", None),
+                            parent_for_drift,
+                            {child.id: child for child in children},
+                            now,
+                            settings.drift_stale_hours,
+                            snapshot=plan_snapshot,
+                            refresh_linked=True,
+                        )
+                        due_drift = _filter_due_drift(
+                            parent_for_drift.labels,
+                            plan_snapshot.run_id,
+                            raw_drift,
+                            now,
+                            settings.drift_stale_hours,
+                        )
+        if not current and not due_waits and not followups and not due_drift:
             return
         if (
             not followups
             and not has_pull_forward
+            and not due_drift
             and current
             and now < min(state.queued for _, state in current) + settings.merge_window_s
         ):
@@ -1686,9 +2033,15 @@ class ChildIdleSweeper:
         )
         if not cooldown_open(parent, effective_gap_s, self._clock()):
             return
-        items = await asyncio.to_thread(
-            self._store.list_latest_message_items_for_conversations,
-            [child.id for child, _ in current] + [child.fresh.id for child, _, _ in due_waits],
+        message_child_ids = [child.id for child, _ in current] + [
+            child.fresh.id for child, _, _ in due_waits
+        ]
+        items = (
+            await asyncio.to_thread(
+                self._store.list_latest_message_items_for_conversations, message_child_ids
+            )
+            if message_child_ids
+            else {}
         )
         lines: dict[str, str] = {}
         try:
@@ -1910,7 +2263,7 @@ class ChildIdleSweeper:
             if result == "ok":
                 item.state, item.raw = new_state, new_raw
                 previous_waits.append((item, old_raw, new_raw))
-        if not previous and not previous_waits and not followups:
+        if not previous and not previous_waits and not followups and not due_drift:
             await asyncio.to_thread(
                 self._store.compare_and_set_label,
                 parent_id,
@@ -2050,6 +2403,7 @@ class ChildIdleSweeper:
                     return []
 
             async def _render_checkin_text(acting_user: str | None) -> str | None:
+                nonlocal plan_snapshot
                 if prefs_store is not None:
                     owner_for_settings = acting_user
                     if owner_for_settings is None:
@@ -2085,6 +2439,7 @@ class ChildIdleSweeper:
                             )
                         previous_waits.clear()
                         followups.clear()
+                        due_drift.clear()
                         kept_previous: list[tuple[str, str, str]] = []
                         for child_id, old_label, reserved in previous:
                             if child_id in idle_only_ids:
@@ -2105,7 +2460,38 @@ class ChildIdleSweeper:
                         self._revalidate_reserved_waits, parent_id, list(previous_waits)
                     )
                     previous_waits[:] = surviving
-                if not previous and not previous_waits and not followups:
+                if due_drift and journal_store is not None:
+                    fresh_parent = await asyncio.to_thread(self._store.get_conversation, parent_id)
+                    fresh_snapshot = await asyncio.to_thread(
+                        journal_store.current_run_plan_snapshot, parent_id
+                    )
+                    if fresh_parent is None or fresh_snapshot is None:
+                        due_drift.clear()
+                    else:
+                        state_for_drift = getattr(self._app, "state", None)
+                        refreshed_now = self._clock()
+                        refreshed_drift = await asyncio.to_thread(
+                            collect_plan_drift,
+                            journal_store,
+                            self._store,
+                            getattr(state_for_drift, "peer_message_store", None),
+                            getattr(state_for_drift, "scheduled_task_store", None),
+                            fresh_parent,
+                            {child.id: child for child in children},
+                            refreshed_now,
+                            settings.drift_stale_hours,
+                            snapshot=fresh_snapshot,
+                            refresh_linked=True,
+                        )
+                        plan_snapshot = fresh_snapshot
+                        due_drift[:] = _filter_due_drift(
+                            fresh_parent.labels,
+                            fresh_snapshot.run_id,
+                            refreshed_drift,
+                            refreshed_now,
+                            settings.drift_stale_hours,
+                        )
+                if not previous and not previous_waits and not followups and not due_drift:
                     return None
                 delivered_ids = {sid for sid, _, _ in previous} | {
                     item.fresh.id for item, _, _ in previous_waits
@@ -2126,6 +2512,9 @@ class ChildIdleSweeper:
                             ensure_ascii=False,
                         )
                         for item in followups.values()
+                    ],
+                    plan_drift=[
+                        json.dumps(item.to_dict(), ensure_ascii=False) for item in due_drift
                     ],
                 )
                 extra_lines: list[str] = []
@@ -2216,11 +2605,21 @@ class ChildIdleSweeper:
                     new_state_raw=old_raw,
                     clear_on_stale=True,
                 )
-        elif followups:
-            await asyncio.to_thread(
-                settle_checkin_followups,
-                self._store,
-                parent_id,
-                {key: labels[key] for key in followups},
-                outcome,
-            )
+        else:
+            if followups:
+                await asyncio.to_thread(
+                    settle_checkin_followups,
+                    self._store,
+                    parent_id,
+                    {key: labels[key] for key in followups},
+                    outcome,
+                )
+            if due_drift and plan_snapshot is not None:
+                await asyncio.to_thread(
+                    _record_checkin_drift_sent,
+                    self._store,
+                    parent_id,
+                    plan_snapshot.run_id,
+                    due_drift,
+                    self._clock(),
+                )

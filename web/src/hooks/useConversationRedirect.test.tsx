@@ -17,6 +17,7 @@ afterEach(() => {
 describe.each(["", "/embedded/omnigent"])("session replacement under %s", (basename) => {
   it.each([
     ["/c/conv_old", "/c/conv_new", ""],
+    ["/c/conv_old?workStep=a&lineage=one&file=old", "/c/conv_new", "?workStep=a&lineage=one"],
     ["/canvas/c/conv_old?canvas=project&debug=1", "/canvas/c/conv_new", "?canvas=project&debug=1"],
   ])("keeps the conversation surface at %s", (entry, pathname, search) => {
     const routing = basenamedRouting(basename);

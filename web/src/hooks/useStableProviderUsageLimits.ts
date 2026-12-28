@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 
 import {
+  olderPoolReading,
   providerUsageLimitsMatchesSource,
   type ProviderUsageLimitsSnapshot,
 } from "@/lib/providerUsageLimits";
@@ -12,8 +13,8 @@ import {
 } from "@/lib/usageContextPreferences";
 
 /**
- * Prefer a fresh provider reading, otherwise retain the last user-synced
- * reading for this exact Host/agent/harness/model (and resolved pool) source.
+ * Only unscoped sources can reuse a reading on a miss. A pool can change
+ * members without changing its name, so keep only ordering evidence on a miss.
  */
 export function useStableProviderUsageLimits({
   preferences,
@@ -39,10 +40,18 @@ export function useStableProviderUsageLimits({
     providerUsageLimitsForSource(preferences, storageKey) ??
     (storageKey !== sourceKey ? providerUsageLimitsForSource(preferences, sourceKey) : null);
   const matchingCached = providerUsageLimitsMatchesSource(cached, source) ? cached : null;
+  const reading =
+    matchingFresh && olderPoolReading(matchingFresh, matchingCached)
+      ? matchingCached
+      : matchingFresh;
 
   useEffect(() => {
-    if (matchingFresh) writeLastProviderUsageLimits(preferences, storageKey, matchingFresh);
-  }, [matchingFresh, preferences, storageKey]);
+    if (reading) {
+      writeLastProviderUsageLimits(preferences, storageKey, reading);
+    } else if (pool && matchingCached?.windows.length) {
+      writeLastProviderUsageLimits(preferences, storageKey, { ...matchingCached, windows: [] });
+    }
+  }, [reading, preferences, storageKey, pool, matchingCached]);
 
-  return matchingFresh ?? matchingCached;
+  return pool !== undefined ? reading : (matchingFresh ?? matchingCached);
 }

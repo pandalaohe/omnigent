@@ -247,6 +247,13 @@ def register_mcp_routes(
             retained_id = (
                 retained_operation.get("id") if isinstance(retained_operation, dict) else None
             )
+            raw_permission_meta = body.get("_omnigent_permission")
+            raw_c2_binding = (
+                raw_permission_meta.get("c2_execution_binding")
+                if isinstance(raw_permission_meta, dict)
+                else None
+            )
+            c2_execution_binding = raw_c2_binding if isinstance(raw_c2_binding, dict) else None
             if not tool_name:
                 return JSONResponse(
                     status_code=200,
@@ -381,6 +388,7 @@ def register_mcp_routes(
                         permission_tiers=permission_tiers,
                         credential_turn=credential_turn,
                         invocation_id=retained_id if isinstance(retained_id, str) else None,
+                        c2_execution_binding=c2_execution_binding,
                     )
                 except Exception as exc:
                     _logger.exception(

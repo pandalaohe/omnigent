@@ -6,8 +6,10 @@
 import type { Comment } from "@/hooks/useComments";
 import type { Conversation } from "@/hooks/useConversations";
 import type { ElicitationRequest } from "./events";
-import { parseEvent } from "./sse";
+import { isBlindApprovalParams, parseEvent } from "./sse";
 import { showsUnreadFor } from "./sessionMute";
+
+export { isBlindApprovalParams };
 
 /** One pending approval prompt, paired with the session that owns it. */
 export interface InboxItem {
@@ -53,7 +55,11 @@ export function collectInboxItems(sources: InboxSource[]): InboxItem[] {
     for (const raw of pendingElicitations) {
       const evt = parseEvent("response.elicitation_request", raw);
       if (evt === null || evt.type !== "elicitation_request") continue;
-      if (evt.triage?.state === "offered") continue;
+      const rawParams =
+        typeof raw.params === "object" && raw.params !== null
+          ? (raw.params as Record<string, unknown>)
+          : undefined;
+      if (evt.triage?.state === "offered" && !isBlindApprovalParams(rawParams)) continue;
       if (actionable && !actionable.has(evt.elicitationId)) continue;
       if (seen.has(evt.elicitationId)) continue;
       seen.add(evt.elicitationId);

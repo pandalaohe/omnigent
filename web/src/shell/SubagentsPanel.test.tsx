@@ -151,6 +151,14 @@ function childRow(container: HTMLElement, childId: string): HTMLElement {
   return el;
 }
 
+function expectStatusAvatar(row: HTMLElement, label: string, reason: string) {
+  const avatar = within(row).getByRole("img", { name: `${label}: ${reason}` });
+  expect(avatar).toHaveAttribute("title", `${label}: ${reason}`);
+  expect(within(row).queryByText(label)).toBeNull();
+  expect(within(row).getByTestId("subagent-status-reason")).toHaveTextContent(reason);
+  return avatar;
+}
+
 function collapseToggleFor(container: HTMLElement, childId: string): HTMLElement {
   const row = childRow(container, childId);
   const toggle = row
@@ -1208,7 +1216,7 @@ describe("SubagentsPanel", () => {
     expect(rows[1].className.split(/\s+/)).not.toContain("bg-accent");
   });
 
-  it("renders a failed status avatar and visible label for a failed child", () => {
+  it("renders a failed status avatar without a visible label for a failed child", () => {
     mockChildTree({
       conv_parent: [
         {
@@ -1228,12 +1236,7 @@ describe("SubagentsPanel", () => {
     renderPanel();
 
     const row = screen.getByTestId("subagent-row");
-    const avatar = within(row).getByTestId("subagent-status-avatar");
-    expect(within(row).getByTestId("subagent-status-label")).toHaveTextContent("Failed");
-    expect(within(row).getByTestId("subagent-status-reason")).toHaveTextContent(
-      "Stopped with an error",
-    );
-    expect(avatar).toHaveAttribute("aria-label", "Failed: Stopped with an error");
+    const avatar = expectStatusAvatar(row, "Failed", "Stopped with an error");
     expect(avatar).toHaveAttribute("data-activity", "failed");
     expect(avatar.querySelector(".lucide-circle-alert")).not.toBeNull();
   });
@@ -1259,14 +1262,10 @@ describe("SubagentsPanel", () => {
     const { container } = renderPanel();
 
     const row = childRow(container, "conv_child");
-    const avatar = within(row).getByTestId("subagent-status-avatar");
-    expect(within(row).getByTestId("subagent-status-label")).toHaveTextContent("Failed");
-    expect(within(row).getByTestId("subagent-status-reason")).toHaveTextContent(
+    expectStatusAvatar(
+      row,
+      "Failed",
       "Required terminal exited unexpectedly; the session runtime is no longer available.",
-    );
-    expect(avatar).toHaveAttribute(
-      "aria-label",
-      "Failed: Required terminal exited unexpectedly; the session runtime is no longer available.",
     );
   });
 
@@ -1298,14 +1297,11 @@ describe("SubagentsPanel", () => {
     const { container } = renderPanel();
 
     const row = childRow(container, "conv_child");
-    const avatar = within(row).getByTestId("subagent-status-avatar");
-    expect(within(row).getByTestId("subagent-status-label")).toHaveTextContent("Disconnected");
-    expect(within(row).getByTestId("subagent-status-reason")).toHaveTextContent(message);
+    const avatar = expectStatusAvatar(row, "Disconnected", message);
     expect(row).not.toHaveTextContent(/Failed/);
     expect(avatar).toHaveAttribute("data-activity", "disconnected");
     expect(avatar).not.toHaveClass("text-warning", "text-destructive");
     expect(avatar.querySelector(".lucide-unplug")).not.toBeNull();
-    expect(avatar).toHaveAttribute("aria-label", `Disconnected: ${message}`);
   });
 
   it("keeps rendering red 'Failed' for a genuine task failure (non-disconnect code)", () => {
@@ -1328,8 +1324,7 @@ describe("SubagentsPanel", () => {
     const { container } = renderPanel();
 
     const row = childRow(container, "conv_child");
-    const avatar = within(row).getByTestId("subagent-status-avatar");
-    expect(within(row).getByTestId("subagent-status-label")).toHaveTextContent("Failed");
+    const avatar = expectStatusAvatar(row, "Failed", "Tool raised ValueError");
     expect(row).not.toHaveTextContent(/Disconnected/);
     expect(avatar).toHaveAttribute("data-activity", "failed");
     expect(avatar.querySelector(".lucide-circle-alert")).not.toBeNull();
@@ -1538,19 +1533,14 @@ describe("SubagentsPanel", () => {
     const { container } = renderPanel();
 
     const row = childRow(container, "c_await");
-    const avatar = within(row).getByTestId("subagent-status-avatar");
-    expect(within(row).getByTestId("subagent-status-label")).toHaveTextContent("Needs response");
-    expect(within(row).getByTestId("subagent-status-reason")).toHaveTextContent(
-      "Waiting for your reply",
-    );
-    expect(avatar).toHaveAttribute("aria-label", "Needs response: Waiting for your reply");
+    const avatar = expectStatusAvatar(row, "Needs response", "Waiting for your reply");
     expect(avatar).toHaveAttribute("data-activity", "awaiting");
     expect(avatar.querySelector(".lucide-circle-question-mark")).not.toBeNull();
     expect(avatar.querySelector("svg")).not.toHaveClass("motion-safe:animate-spin");
     expect(row.querySelector('[data-testid="running-dot"]')).toBeNull();
   });
 
-  it("shows localized status labels and reasons while preserving accessible labels", () => {
+  it("keeps localized status names on the icons and reasons below the titles", () => {
     mockChildTree({
       conv_parent: [
         childInfo({ id: "c_launch", tool: "researcher", current_task_status: "launching" }),
@@ -1572,13 +1562,7 @@ describe("SubagentsPanel", () => {
     const { container } = renderPanel();
 
     const expectStatus = (id: string, label: string, reason: string) => {
-      const row = childRow(container, id);
-      expect(within(row).getByTestId("subagent-status-label")).toHaveTextContent(label);
-      expect(within(row).getByTestId("subagent-status-reason")).toHaveTextContent(reason);
-      expect(within(row).getByTestId("subagent-status-avatar")).toHaveAttribute(
-        "aria-label",
-        `${label}: ${reason}`,
-      );
+      expectStatusAvatar(childRow(container, id), label, reason);
     };
     expectStatus("c_launch", "Launching", "Starting up");
     expectStatus("c_work", "Working", "Active work");
@@ -1611,13 +1595,9 @@ describe("SubagentsPanel", () => {
     const { container } = renderPanel();
 
     const parallel = childRow(container, "c_parallel");
-    expect(within(parallel).getByTestId("subagent-status-label")).toHaveTextContent("Working");
-    expect(within(parallel).getByTestId("subagent-status-reason")).toHaveTextContent(
-      "Needs response · Tests running",
-    );
+    expectStatusAvatar(parallel, "Working", "Needs response · Tests running");
     const tests = childRow(container, "c_tests");
-    expect(within(tests).getByTestId("subagent-status-label")).toHaveTextContent("Tests queued");
-    expect(within(tests).getByTestId("subagent-status-reason")).toHaveTextContent("#3");
+    expectStatusAvatar(tests, "Tests queued", "Waiting on tests · #3 ahead");
   });
 
   it("renders the status avatar before the title-line agent avatar", () => {

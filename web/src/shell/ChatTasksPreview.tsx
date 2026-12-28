@@ -12,6 +12,7 @@ import {
 } from "@/lib/sessionJournal";
 import { cn } from "@/lib/utils";
 import { StepGlyph } from "@/shell/TasksPanel";
+import { WorkStepTarget } from "@/shell/WorkBlockList";
 import { openTasksTab } from "@/store/sessionTasksActions";
 
 /** Whether the chat shows its task preview: the session has tasks to show. */
@@ -97,6 +98,9 @@ export function ChatTasksPreview({
     // chat-tasks-preview is the stylesheet hook: index.css folds the native
     // shells' safe-area header shift into this row's top margin.
     <div className={cn("chat-tasks-preview shrink-0 px-3 md:px-4", className)}>
+      {tasks.plan?.content.lineage_id != null && (
+        <WorkStepTarget session={conversationId} plan={tasks.plan} progress={progress} />
+      )}
       {name ? (
         <TooltipProvider delayDuration={300}>
           <Tooltip>

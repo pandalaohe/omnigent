@@ -289,6 +289,34 @@ def test_update_succession_is_a_phase_compare_and_set(
     assert conversation_store.update_succession("absent", expected_phase="moved") is False
 
 
+def test_rekeyed_opening_is_write_once_even_before_the_phase_changes(db_uri: str) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    old, new = (store.create_conversation().id for _ in range(2))
+    store.reassign_live_children(old, new, "rcpt", allow_empty=True)
+    assert store.update_succession("rcpt", expected_phase="moved", phase="rekeyed")
+    stale = store.get_succession_by_id("rcpt")
+    assert stale is not None
+    payload = {"text": "Frozen input ", "waking": True}
+    assert store.update_succession(
+        "rcpt", expected_phase="rekeyed", expected_snapshot=stale, opening=payload, questions=[]
+    )
+    reopened = SqlAlchemyConversationStore(db_uri)
+    assert not reopened.update_succession(
+        "rcpt", expected_phase="rekeyed", expected_snapshot=stale, phase="opened"
+    )
+    assert not reopened.update_succession(
+        "rcpt", expected_phase="rekeyed", opening={**payload, "text": "Frozen input"}
+    )
+    assert not reopened.update_succession(
+        "rcpt", expected_phase="rekeyed", questions=[{"elicitation_id": "stale"}]
+    )
+    current = reopened.get_succession_by_id("rcpt")
+    assert current and current.opening == payload and current.questions == []
+    assert reopened.update_succession(
+        "rcpt", expected_phase="rekeyed", expected_snapshot=current, phase="opened"
+    )
+
+
 def test_list_unfinished_successions_omits_done(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

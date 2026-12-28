@@ -1,3 +1,4 @@
+import type { ApprovalCommandReview } from "./approvalCommand";
 import type { AssistantMessagePhase, TerminalCommandSubmission } from "./conversationItems";
 import type { McpAppResource } from "./mcpAppResource";
 import type { Summary } from "@/discussion/api";
@@ -211,6 +212,7 @@ export interface ElicitationRequest {
   nativeDelivery?: NativePermissionDelivery;
   type: "elicitation_request";
   elicitationId: string;
+  interactionId?: string;
   /** False when the agent keeps working while the card waits, e.g. a Codex async question. */
   isBlocking?: false;
   /**
@@ -344,6 +346,8 @@ export interface ElicitationRequest {
   toolName?: string | null;
   /** Working directory the gated action would run in, when known. */
   cwd?: string | null;
+  /** Structured shell command review metadata (complete vs incomplete/missing). */
+  commandReview?: ApprovalCommandReview | null;
   /** Optional Antigravity action description and advertised persist pattern. */
   agyPermission?: AgyPermission | null;
   /** Server-stamped approval risk class C1..C5. */
@@ -355,6 +359,10 @@ export interface ElicitationRequest {
   createdAtS?: number;
   /** True when agent visibility is stripped for this card. */
   approvalBlind?: boolean;
+  /** Request binding for a detached approval that advertises guided decline v1. */
+  declineGuidanceFingerprint?: string;
+  /** True when the approval accepts structured v2 decline_reason + next_step payloads. */
+  declineGuidanceStructured?: boolean;
   /** True on a follow-up live SSE update carrying refreshed advice. */
   adviceUpdate?: boolean;
 }
@@ -370,6 +378,7 @@ export interface ElicitationResolved {
   answeredBy?: ApprovalAnswerer;
   type: "elicitation_resolved";
   elicitationId: string;
+  targetSessionId?: string;
   /**
    * Verdict the prompt was resolved with, when the server knows it
    * (answered on another surface: native terminal popup, another tab,
@@ -385,7 +394,7 @@ export interface ElicitationResolved {
    * the turn, so the card itself is replaced by a persisted notice. Never
    * present alongside `action`.
    */
-  reason?: "unanswered" | "timed_out";
+  reason?: "unanswered" | "timed_out" | "carried";
 }
 
 /** A provider-native tool output (web_search, mcp, etc.). */

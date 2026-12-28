@@ -1328,7 +1328,11 @@ def _server_event_to_sdk_event(event: object) -> object | None:
             message=params.message,
             requested_schema=params.requestedSchema or {},
             mode=params.mode,
-            phase=params.phase or "",
+            # Keep explicit policy ASK separate from ordinary tier grants in the REPL cache.
+            phase="policy_ask"
+            if params.phase == params.policy_name == "acp_permission"
+            and getattr(params, "acp_policy_ask", False) is True
+            else params.phase or "",
             policy_name=params.policy_name or "",
             content_preview=params.content_preview or "",
             url=params.url,
@@ -2738,19 +2742,52 @@ class _SessionsChatReplAdapter:
         self,
         session_id: str,
         event: object,
+        *,
+        source_params: object | None = None,
     ) -> None:
         """
         Route an elicitation through the hook and POST the verdict.
 
         :param session_id: Session to post the approval to.
         :param event: The translated :class:`ElicitationRequest`.
+        :param source_params: Original wire params, before SDK projection drops ACP metadata.
         """
         import inspect
 
         from omnigent_client._tool_handler import ElicitationRequestCtx
 
+        from omnigent.server.child_approvals import acp_once_choice, is_acp_card, valid_acp_card
+        from omnigent.server.schemas import ElicitationRequestParams
+
         elicitation_id = getattr(event, "elicitation_id", "")
         hook = self._hooks.on_elicitation_request
+        # An SDK projection alone cannot distinguish a missing schema from
+        # an empty one, or a policy ASK from an ordinary tier grant.
+        raw = (
+            source_params.model_dump()
+            if isinstance(source_params, ElicitationRequestParams)
+            else {}
+        )
+        acp = is_acp_card(raw) or "acp_permission" in (
+            getattr(event, "phase", None),
+            getattr(event, "policy_name", None),
+        )
+        once = None
+        if acp:
+            expected_phase = (
+                "policy_ask" if raw.get("acp_policy_ask") is True else "acp_permission"
+            )
+            if (
+                not valid_acp_card(raw)
+                or getattr(event, "policy_name", None) != "acp_permission"
+                or getattr(event, "phase", None) != expected_phase
+                or getattr(event, "requested_schema", None) != (raw.get("requestedSchema") or {})
+            ):
+                hook = None
+            else:
+                once = acp_once_choice(raw)
+                if once is None and raw.get("requestedSchema") is None:
+                    hook = None
         if hook is None:
             action = "decline"
         else:
@@ -2780,7 +2817,11 @@ class _SessionsChatReplAdapter:
         resolve_payload: dict[str, object] = {"action": action}
         if action == "accept":
             schema = getattr(event, "requested_schema", None) or {}
-            content = _build_elicitation_content_from_schema(schema)
+            if acp:
+                # No once label means only an explicit field selection can approve.
+                content = {"answer": once} if schema and once is not None else None
+            else:
+                content = _build_elicitation_content_from_schema(schema)
             if content is not None:
                 resolve_payload["content"] = content
             elif schema.get("properties"):
@@ -4159,7 +4200,11 @@ async def run_repl(
                 sdk_ev, getattr(session, "session_id", None) or ""
             )
             elicit_task = asyncio.create_task(
-                session._handle_elicitation(sid, sdk_ev),
+                session._handle_elicitation(
+                    sid,
+                    sdk_ev,
+                    source_params=getattr(event, "params", None),
+                ),
             )
             _background_event_tasks.add(elicit_task)
             elicit_task.add_done_callback(_background_event_tasks.discard)

@@ -379,8 +379,27 @@ class Conversation:
 # ── Conversation item data types ───────────────────────
 
 
+class PeerInputOrigin(BaseModel):
+    """Server-authenticated source retained across input queue handoffs."""
+
+    source_id: str
+    peer_id: str | None = None
+    attempt_reason: str | None = None
+    orchestration_user: str | None = None
+    first_task: bool = False
+
+
 class StartupInputOptions(BaseModel):
     """Request options retained only while a startup input awaits delivery."""
+
+    producer: SkipJsonSchema[Literal["peer", "human", "system"] | None] = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # Persist the internal model as JSON. FastAPI registers nested model
+    # components even when the enclosing field is omitted from the schema.
+    peer_origin: SkipJsonSchema[dict[str, Any] | None] = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     model_override: str | None = None
     tools: list[dict[str, Any]] | None = None
@@ -399,6 +418,13 @@ class StartupInputOptions(BaseModel):
     runtime_notice: SkipJsonSchema[bool] = Field(default=False, exclude_if=lambda value: not value)
     notice_item: SkipJsonSchema[bool] = Field(default=False, exclude_if=lambda value: not value)
     notice_turn: SkipJsonSchema[bool] = Field(default=False, exclude_if=lambda value: not value)
+
+    def restored_peer_origin(self) -> PeerInputOrigin | None:
+        return (
+            PeerInputOrigin.model_validate(self.peer_origin)
+            if self.peer_origin is not None
+            else None
+        )
 
 
 # Longest message phase or origin label kept, e.g. Codex ``"partial_answer"``.
@@ -474,6 +500,9 @@ class MessageData(BaseModel):
     phase: str | None = Field(default=None, exclude_if=lambda value: value is None)
     # The web send proved delivered by this native transcript item.
     web_stable_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    peer_claim_attempt: SkipJsonSchema[str | None] = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # Server-authored linkage on a persisted accepted workflow answer.
     workflow_receipt: dict[str, str] | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -1085,10 +1114,16 @@ class NewConversationItem(BaseModel):
         self.recovery_prompt_echo = None
         # Only the server can establish this link, after matching pending input.
         if isinstance(self.data, MessageData) and (
-            self.data.web_stable_id is not None or self.data.workflow_receipt is not None
+            self.data.web_stable_id is not None
+            or self.data.workflow_receipt is not None
+            or self.data.peer_claim_attempt is not None
         ):
             self.data = self.data.model_copy(
-                update={"web_stable_id": None, "workflow_receipt": None}
+                update={
+                    "web_stable_id": None,
+                    "workflow_receipt": None,
+                    "peer_claim_attempt": None,
+                }
             )
         if isinstance(self.data, ErrorData) and (
             self.data.delivery_attempt_id is not None or self.data.input_stable_id is not None
@@ -1133,10 +1168,10 @@ class ConversationItem(BaseModel):
         if self.type != incoming.type:
             return False
         old, new = self.data, incoming.data
-        if isinstance(old, MessageData) and old.web_stable_id is not None:
-            old = old.model_copy(update={"web_stable_id": None})
-        if isinstance(new, MessageData) and new.web_stable_id is not None:
-            new = new.model_copy(update={"web_stable_id": None})
+        if isinstance(old, MessageData) and (old.web_stable_id or old.peer_claim_attempt):
+            old = old.model_copy(update={"web_stable_id": None, "peer_claim_attempt": None})
+        if isinstance(new, MessageData) and (new.web_stable_id or new.peer_claim_attempt):
+            new = new.model_copy(update={"web_stable_id": None, "peer_claim_attempt": None})
         if old == new:
             return True
         if not (

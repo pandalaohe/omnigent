@@ -1529,7 +1529,13 @@ async def test_round2_native_c4_parity_sdk_form_budget_and_settled_grant_ttl(
     grant_exp_time = fixed_t + 60.0
     consume_calls = 0
 
-    async def _fake_consume_with_exp(_sid: str, _gk: Any, _st: Any) -> tuple[Any, float] | None:
+    async def _fake_consume_with_exp(
+        _sid: str,
+        _gk: Any,
+        _st: Any,
+        *,
+        runner_router: Any = None,
+    ) -> tuple[Any, float] | None:
         nonlocal consume_calls
         consume_calls += 1
         if consume_calls == 1:

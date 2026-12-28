@@ -7,6 +7,7 @@ import json
 import logging
 import secrets
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -42,6 +43,7 @@ class InspectedPermissionCall:
     binding: BoundToolCall | None
     decision: TierDecision
     origin_receipt: str | None = field(default=None, repr=False)
+    c2_execution_binding: dict[str, Any] | None = field(default=None, repr=False)
 
     def execution_binding(self) -> dict[str, object] | None:
         if self.binding is None:
@@ -53,6 +55,11 @@ class InspectedPermissionCall:
         }
         if self.origin_receipt is not None:
             result["pi_origin_receipt"] = self.origin_receipt
+        c2_meta = self.c2_execution_binding
+        if c2_meta is None:
+            c2_meta = _settled_c2_bindings.get(self.binding.approval_id())
+        if c2_meta is not None:
+            result["c2_execution_binding"] = dict(c2_meta)
         return result
 
 
@@ -161,10 +168,12 @@ async def inspect_permission_call(
 _active_approvals: WorkspaceScopedSet[str] = WorkspaceScopedSet()
 _consumed_approvals: WorkspaceScopedSet[str] = WorkspaceScopedSet()
 _SETTLED_AUTHORIZATIONS_MAX = 2048
+_TIMEOUT_APPROVED_REASON = "approval-wait:timeout-approved"
 _settled_authorizations: WorkspaceScopedCache[str, TierDecision] = WorkspaceScopedCache(
     lambda: LRUCache(maxsize=_SETTLED_AUTHORIZATIONS_MAX)
 )
 _settled_authorization_deadlines: WorkspaceScopedCache[str, float] = WorkspaceScopedCache()
+_settled_c2_bindings: WorkspaceScopedCache[str, dict[str, Any]] = WorkspaceScopedCache()
 _settled_approval_ids_by_call: WorkspaceScopedCache[tuple[str, str, int], set[str]] = (
     WorkspaceScopedCache()
 )
@@ -205,6 +214,9 @@ class _JoinedRequestGroup:
             self._active_count = max(0, self._active_count - 1)
             if self._active_count == 0:
                 self._all_disconnected.set()
+
+    def is_disconnected(self) -> bool:
+        return self._all_disconnected.is_set()
 
     async def receive(self) -> dict[str, str]:
         await self._all_disconnected.wait()
@@ -262,6 +274,7 @@ async def finish_permission_call(
             for aid in retired_ids:
                 _settled_authorizations.pop(aid, None)
                 _settled_authorization_deadlines.pop(aid, None)
+                _settled_c2_bindings.pop(aid, None)
         return finished
     except Exception:  # noqa: BLE001 - retain the fence when completion is unconfirmed
         return False
@@ -276,8 +289,10 @@ def _resolve_gate_card_policy(
     prefs_store: SqlAlchemyUserPreferencesStore | None,
     project_store: Any | None,
     owner_id: str | None,
-) -> Any:
-    """Resolve effective class handling + test-compatible approval_timeout overrides."""
+    tool_name: str | None = None,
+    tool_input: Mapping[str, Any] | None = None,
+) -> tuple[ResolvedClassDecision, str | None]:
+    """Verify effective class handling and honor legacy timeout overrides."""
     from omnigent.server.approval_card_policy import (
         parse_session_card_mode,
         resolve_approval_policy,
@@ -298,11 +313,18 @@ def _resolve_gate_card_policy(
         owner_id,
         project_store=project_store,
         project_id=project_id,
+        raise_on_error=True,
     )
     session_mode = parse_session_card_mode(conv.labels if conv is not None else None)
-    decision = resolve_class_decision(policy, approval_class, session_mode=session_mode)  # type: ignore[arg-type]
-    legacy_timeout = _sf.read_approval_timeout(prefs_store, owner_id)
+    decision = resolve_class_decision(
+        policy,
+        approval_class,  # type: ignore[arg-type]
+        session_mode=session_mode,
+        tool_name=tool_name,
+        tool_input=tool_input,
+    )
     if _sf.read_approval_timeout is not _real_read_approval_timeout:
+        legacy_timeout = _sf.read_approval_timeout(prefs_store, owner_id)
         decision = replace(
             decision,
             timeout_s=float(legacy_timeout.timeout_s),
@@ -317,7 +339,7 @@ def _prepare_gate_card_advice(
     *,
     session_id: str,
     decision: ResolvedClassDecision,
-    conversation_store: ConversationStore,
+    conversation_store: ConversationStore | None,
     is_async: bool,
     tool_input: dict[str, Any] | None,
 ) -> Any:
@@ -364,7 +386,6 @@ async def authorize_permission_call(
     from omnigent.agent_controls import effective_permission_concept
     from omnigent.server.approval_card_policy import classify_approval_class
     from omnigent.server.auth import RESERVED_USER_LOCAL
-    from omnigent.server.child_approvals import will_offer_to_mother
     from omnigent.server.permission_reviewer import (
         DEFAULT_CARD_WAIT_S,
         REVIEWER_CALLER_RESERVE_S,
@@ -379,6 +400,7 @@ async def authorize_permission_call(
         read_owner_reviewer_settings,
     )
     from omnigent.server.routes._sessions.orchestration import (
+        _get_relay_auto_rotation_app_state,
         _publish_and_wait_for_harness_elicitation,
     )
     from omnigent.server.schemas import ElicitationRequestParams
@@ -392,7 +414,13 @@ async def authorize_permission_call(
     app_state = (
         getattr(getattr(request, "app", None), "state", None) if request is not None else None
     )
-    project_store = getattr(app_state, "project_store", None)
+    project_store = getattr(
+        app_state
+        if app_state is not None
+        else _get_relay_auto_rotation_app_state(conversation_store),
+        "project_store",
+        None,
+    )
     prefs_store = (
         user_preferences_store
         if user_preferences_store is not None
@@ -449,7 +477,9 @@ async def authorize_permission_call(
 
     approval_id = binding.approval_id()
 
-    def _reviewer_still_authorized_by_policy() -> bool:
+    def _automatic_verdict_still_authorized(*, timeout_approved: bool = False) -> bool:
+        if prefs_store is None:
+            raise LookupError("Approval preference store is unavailable")
         fresh = conversation_store.get_conversation(binding.session_id)
         if fresh is None:
             return False
@@ -483,32 +513,20 @@ async def authorize_permission_call(
             prefs_store=prefs_store,
             project_store=project_store,
             owner_id=owner_now,
+            tool_name=binding.name,
+            tool_input=arguments if isinstance(arguments, Mapping) else None,
         )
-        if fresh_decision.degree != "auto":
-            return False
-        if fresh.parent_conversation_id is None:
-            return True
-        probe_params = {
-            "phase": "permission_tier",
-            "policy_name": "permission_tier_once",
-            "tool_name": binding.name,
-            "approval_class": {"code": cls_code},
-            "approval_blind": False,
-            "approval_mother_first": fresh_decision.mother_first_for_children,
-            "approval_policy_degree": fresh_decision.degree,
-        }
-        return (
-            will_offer_to_mother(
-                binding.session_id, probe_params, conversation_store, raise_on_error=True
-            )
-            is None
-        )
+        if timeout_approved:
+            return fresh_decision.timeout_action == "approve"
+        return fresh_decision.degree == "auto"
 
     prior_deadline = _settled_authorization_deadlines.get(approval_id)
     if prior_deadline is not None and time.time() >= prior_deadline:
         _settled_authorizations.pop(approval_id, None)
         _settled_authorization_deadlines.pop(approval_id, None)
+        _settled_c2_bindings.pop(approval_id, None)
 
+    cached_policy_unavailable = False
     prior_settled = _settled_authorizations.get(approval_id)
     if prior_settled is not None:
         if prior_settled.action == Verdict.ALLOW:
@@ -524,20 +542,23 @@ async def authorize_permission_call(
                     )
                 if not rev_match:
                     return False
+                if prior_settled.reason == _TIMEOUT_APPROVED_REASON:
+                    return _automatic_verdict_still_authorized(timeout_approved=True)
                 if prior_settled.rule_id == "auto_reviewer":
-                    return _reviewer_still_authorized_by_policy()
+                    return _automatic_verdict_still_authorized()
                 return True
 
             try:
                 rev_ok = await asyncio.to_thread(_revision_still_matches)
             except Exception:  # noqa: BLE001 - fail closed on store read error
                 rev_ok = False
+                cached_policy_unavailable = True
             if rev_ok:
                 return await _enforce_caller_access(prior_settled)
             _settled_authorizations.pop(approval_id, None)
         elif prior_settled.rule_id == "auto_reviewer":
             try:
-                still_allowed = await asyncio.to_thread(_reviewer_still_authorized_by_policy)
+                still_allowed = await asyncio.to_thread(_automatic_verdict_still_authorized)
             except Exception:  # noqa: BLE001
                 still_allowed = False
             if still_allowed:
@@ -564,14 +585,19 @@ async def authorize_permission_call(
         from omnigent.server.approval_card_policy import (
             HARD_LOCKED_NO_TIMEOUT_APPROVE,
             USER_ONLY_TOOLS,
+            ApprovalCardPolicy,
             classify_approval_class,
             format_expiry_window,
+            resolve_class_decision,
         )
         from omnigent.server.routes._sessions.approval_grants import (
             approval_grants,
             permission_gate_grant_key,
         )
-        from omnigent.server.routes._sessions.orchestration import HarnessTimeoutPolicy
+        from omnigent.server.routes._sessions.orchestration import (
+            HarnessTimeoutPolicy,
+            _harness_elicitation_request_fingerprint,
+        )
         from omnigent.server.routes.sessions import routes_hooks as _rh
         from omnigent.server.routes.sessions.routes_hooks import (
             _APPROVAL_PENDING_TEXT,
@@ -613,7 +639,10 @@ async def authorize_permission_call(
         if harness == "pi-native" and can_approve:
             if _consume_grant is _rh._consume_grant:
                 grant_bundle = await _rh._consume_grant_with_expiry(
-                    binding.session_id, grant_key, conversation_store
+                    binding.session_id,
+                    grant_key,
+                    conversation_store,
+                    runner_router=runner_router,
                 )
                 granted, grant_expires_at = (
                     grant_bundle if grant_bundle is not None else (None, None)
@@ -622,6 +651,13 @@ async def authorize_permission_call(
                 granted = await _consume_grant(binding.session_id, grant_key, conversation_store)
                 grant_expires_at = None
             if granted is not None:
+                raw_meta_candidate = getattr(granted, "meta", None)
+                raw_grant_meta = (
+                    raw_meta_candidate if isinstance(raw_meta_candidate, Mapping) else {}
+                )
+                grant_c2_exec = raw_grant_meta.get("omnigent_c2_execution_binding")
+                if isinstance(grant_c2_exec, Mapping):
+                    _settled_c2_bindings[approval_id] = dict(grant_c2_exec)
 
                 def _verify_grant_revision() -> bool:
                     fresh = conversation_store.get_conversation(binding.session_id)
@@ -662,51 +698,43 @@ async def authorize_permission_call(
                 await asyncio.to_thread(collab_owner_for, conv_row, conversation_store, perm_store)
                 or owner_resolved
             )
-        resolved_policy, resolved_owner_id = await asyncio.to_thread(
-            _resolve_gate_card_policy,
-            session_id=binding.session_id,
-            approval_class=approval_class,
-            conv_row=conv_row,
-            conversation_store=conversation_store,
-            prefs_store=prefs_store,
-            project_store=project_store,
-            owner_id=owner_resolved,
-        )
-        mother_offer: str | None = None
-        if resolved_policy.degree == "auto" and (
-            conv_row is None or conv_row.parent_conversation_id is not None
-        ):
-            probe_params = {
-                "phase": "permission_tier",
-                "policy_name": "permission_tier_once",
-                "tool_name": binding.name,
-                "approval_class": {"code": approval_class},
-                "approval_blind": False,
-                "approval_mother_first": resolved_policy.mother_first_for_children,
-                "approval_policy_degree": resolved_policy.degree,
-            }
-            try:
-                mother_offer = await asyncio.to_thread(
-                    will_offer_to_mother,
-                    binding.session_id,
-                    probe_params,
-                    conversation_store,
-                    raise_on_error=True,
-                )
-            except Exception:
-                _logger.warning(
-                    "Mother-first precheck failed for session=%s; skipping auto reviewer",
-                    binding.session_id,
-                    exc_info=True,
-                )
-                mother_offer = "note_only"
+
+        def _load_card_policy(
+            row: Conversation | None, owner_id: str | None
+        ) -> tuple[ResolvedClassDecision, str | None]:
+            return _resolve_gate_card_policy(
+                session_id=binding.session_id,
+                approval_class=approval_class,
+                conv_row=row,
+                conversation_store=conversation_store,
+                prefs_store=prefs_store,
+                project_store=project_store,
+                owner_id=owner_id,
+                tool_name=binding.name,
+                tool_input=arguments if isinstance(arguments, Mapping) else None,
+            )
+
+        require_human = cached_policy_unavailable
+        try:
+            resolved_policy, resolved_owner_id = await asyncio.to_thread(
+                _load_card_policy, conv_row, owner_resolved
+            )
+        except Exception:
+            _logger.warning(
+                "Approval policy unavailable for session=%s; requiring a human verdict",
+                binding.session_id,
+                exc_info=True,
+            )
+            resolved_policy = resolve_class_decision(ApprovalCardPolicy(), approval_class)
+            resolved_owner_id = owner_resolved
+            require_human = True
 
         try:
             if (
-                harness is not None
+                not require_human
+                and harness is not None
                 and harness in TIER_HARNESSES
                 and resolved_policy.degree == "auto"
-                and mother_offer is None
             ):
                 review_budget = min(
                     REVIEWER_MAX_BUDGET_S,
@@ -816,39 +844,9 @@ async def authorize_permission_call(
                                 != "omni-automatic"
                             ):
                                 return "stale"
-                            fresh_decision, _ = _resolve_gate_card_policy(
-                                session_id=binding.session_id,
-                                approval_class=approval_class,
-                                conv_row=fresh,
-                                conversation_store=conversation_store,
-                                prefs_store=prefs_store,
-                                project_store=project_store,
-                                owner_id=owner_now,
-                            )
+                            fresh_decision, _ = _load_card_policy(fresh, owner_now)
                             if fresh_decision.degree != "auto":
                                 return "stale"
-                            if fresh.parent_conversation_id is not None:
-                                fresh_probe = {
-                                    "phase": "permission_tier",
-                                    "policy_name": "permission_tier_once",
-                                    "tool_name": binding.name,
-                                    "approval_class": {"code": approval_class},
-                                    "approval_blind": False,
-                                    "approval_mother_first": (
-                                        fresh_decision.mother_first_for_children
-                                    ),
-                                    "approval_policy_degree": fresh_decision.degree,
-                                }
-                                if (
-                                    will_offer_to_mother(
-                                        binding.session_id,
-                                        fresh_probe,
-                                        conversation_store,
-                                        raise_on_error=True,
-                                    )
-                                    is not None
-                                ):
-                                    return "stale"
                             return "ok"
 
                         remaining_recheck = review_deadline - time.monotonic()
@@ -866,6 +864,7 @@ async def authorize_permission_call(
                                     exc_info=True,
                                 )
                                 recheck = "stale"
+                                require_human = True
                         if recheck == "ok":
                             _consumed_approvals.add(approval_id)
                             allow_decision = TierDecision(
@@ -892,32 +891,34 @@ async def authorize_permission_call(
                             outcome, forbidden_arguments=arguments
                         )
 
-            def _reload_fallback_policy() -> Any:
-                fresh_conv = conversation_store.get_conversation(binding.session_id) or conv_row
-                fresh_owner = (
-                    collab_owner_for(fresh_conv, conversation_store, perm_store)
-                    if fresh_conv is not None
-                    else None
-                ) or owner_resolved
-                return _resolve_gate_card_policy(
-                    session_id=binding.session_id,
-                    approval_class=approval_class,
-                    conv_row=fresh_conv,
-                    conversation_store=conversation_store,
-                    prefs_store=prefs_store,
-                    project_store=project_store,
-                    owner_id=fresh_owner,
-                )
+            def _reload_fallback_policy() -> tuple[ResolvedClassDecision, str | None]:
+                fresh_conv = conversation_store.get_conversation(binding.session_id)
+                if fresh_conv is None:
+                    raise LookupError("Approval session is unavailable")
+                fresh_owner = collab_owner_for(fresh_conv, conversation_store, perm_store)
+                return _load_card_policy(fresh_conv, fresh_owner)
 
-            try:
-                resolved_policy, resolved_owner_id = await asyncio.to_thread(
-                    _reload_fallback_policy
-                )
-            except Exception:
-                _logger.warning(
-                    "Fallback policy reload failed for session=%s; keeping initial policy",
-                    binding.session_id,
-                    exc_info=True,
+            if not require_human:
+                try:
+                    resolved_policy, resolved_owner_id = await asyncio.to_thread(
+                        _reload_fallback_policy
+                    )
+                except Exception:
+                    _logger.warning(
+                        "Fallback policy reload failed for session=%s; requiring a human verdict",
+                        binding.session_id,
+                        exc_info=True,
+                    )
+                    require_human = True
+            if require_human:
+                resolved_policy = replace(
+                    resolved_policy,
+                    degree="blind",
+                    effective_advice_source="off",
+                    mother_first_for_children=False,
+                    c4_redacted=False,
+                    async_approvals=False,
+                    timeout_action="deny",
                 )
             window_label = format_expiry_window(resolved_policy.timeout_s)
             blind = resolved_policy.degree == "blind"
@@ -930,10 +931,20 @@ async def authorize_permission_call(
                 and approval_class != "C5"
             )
             if can_defer_async:
+                from omnigent.server.approval_command_review import (
+                    command_sha256,
+                    extract_gate_shell_command,
+                )
+
                 deferred_id = f"elicit_{secrets.token_hex(16)}"
                 deferred_aid = "a" + deferred_id.removeprefix("elicit_")[:6]
-                preview_json = json.dumps(arguments, ensure_ascii=False)[:1024]
-                deferred_action = _approval_action_label(binding.name, preview_json)
+                full_json = json.dumps(arguments, ensure_ascii=False)
+                extracted_command = extract_gate_shell_command(
+                    binding.name, arguments if isinstance(arguments, Mapping) else None
+                )
+                safe_for_full_command = (not blind) and (approval_class != "C4")
+                preview_json = full_json[:4096] if safe_for_full_command else full_json[:1024]
+                deferred_action = _approval_action_label(binding.name, full_json)
                 provenance = {
                     "origin": "pi-permission-gate",
                     "tool_name": binding.name,
@@ -941,6 +952,10 @@ async def authorize_permission_call(
                     "cwd": ask_cwd_str,
                     "tier_revision": binding.tier_revision,
                 }
+                deferred_extras: dict[str, Any] = {}
+                if extracted_command is not None and safe_for_full_command:
+                    # Persist only the digest; raw full_command stays RAM-only.
+                    deferred_extras["command_sha256"] = command_sha256(extracted_command)
                 deferred_params = ElicitationRequestParams(
                     mode="form",
                     message=decision.reason or "Approve this tool call once?",
@@ -948,13 +963,22 @@ async def authorize_permission_call(
                     url=None,
                     phase="permission_tier",
                     policy_name="permission_tier_once",
-                    content_preview=preview_json[:4096],
+                    content_preview=preview_json,
                     permission_tier_revision=binding.tier_revision,
                     reviewer_reason=reviewer_card_reason,
                     async_kind="approval",
                     approval_ref=deferred_aid,
                     **provenance,
+                    **deferred_extras,
                 )
+                deferred_payload: dict[str, Any] = {
+                    "aid": deferred_aid,
+                    "action": deferred_action,
+                    "approval_class": approval_class,
+                    "timeout_action": resolved_policy.timeout_action,
+                    "window_label": window_label,
+                    **provenance,
+                }
                 advice_plan = await asyncio.to_thread(
                     _prepare_gate_card_advice,
                     deferred_params,
@@ -964,6 +988,47 @@ async def authorize_permission_call(
                     is_async=True,
                     tool_input=arguments if isinstance(arguments, dict) else None,
                 )
+                safe_live = safe_for_full_command and deferred_params.approval_blind is not True
+                if not safe_live:
+                    raw_deferred = deferred_params.model_dump(mode="json")
+                    raw_deferred.pop("command_sha256", None)
+                    raw_deferred["content_preview"] = full_json[:1024]
+                    deferred_params = ElicitationRequestParams.model_validate(raw_deferred)
+                live_deferred_params = (
+                    deferred_params.model_copy(update={"full_command": extracted_command})
+                    if safe_live and extracted_command is not None
+                    else deferred_params
+                )
+                if (
+                    approval_class == "C2"
+                    and deferred_params.approval_blind is not True
+                    and resolved_policy.degree != "blind"
+                    and binding.name.removeprefix("mcp__omnigent__") == "sys_os_shell"
+                ):
+                    from omnigent.runtime.c2_recoverability import is_file_removal_approval
+                    from omnigent.server import c2_recoverability as server_c2
+
+                    probe_map = {
+                        **live_deferred_params.model_dump(mode="json"),
+                        "approval_class": {"code": approval_class},
+                    }
+                    if is_file_removal_approval(probe_map):
+                        c2_summary, c2_binding = await server_c2.evaluate_card(
+                            binding.session_id,
+                            probe_map,
+                            conversation_store,
+                            runner_router,
+                            elicitation_id=deferred_id,
+                            ttl_s=float(resolved_policy.timeout_s),
+                        )
+                        deferred_params = deferred_params.model_copy(
+                            update={"c2_recoverability": c2_summary}
+                        )
+                        live_deferred_params = live_deferred_params.model_copy(
+                            update={"c2_recoverability": c2_summary}
+                        )
+                        if c2_binding is not None:
+                            deferred_payload["c2_recoverability_binding"] = c2_binding.to_dict()
                 expired_prior_aid = (
                     None
                     if blind
@@ -974,14 +1039,7 @@ async def authorize_permission_call(
                     deferred_params,
                     elicitation_id=deferred_id,
                     kind="approval",
-                    payload={
-                        "aid": deferred_aid,
-                        "action": deferred_action,
-                        "approval_class": approval_class,
-                        "timeout_action": resolved_policy.timeout_action,
-                        "window_label": window_label,
-                        **provenance,
-                    },
+                    payload=deferred_payload,
                     grant_key=grant_key,
                     mirror=True,
                     conversation_store=conversation_store,
@@ -989,13 +1047,14 @@ async def authorize_permission_call(
                     timeout_s=resolved_policy.timeout_s,
                     timeout_action=resolved_policy.timeout_action,
                     approval_class=approval_class,
+                    live_params=live_deferred_params,
                 )
                 if advice_plan.start_bg_mode != "none":
                     start_advice_background_task(
                         session_id=binding.session_id,
                         elicitation_id=deferred_id,
                         mode=advice_plan.start_bg_mode,
-                        params=deferred_params.model_dump(mode="json"),
+                        params=live_deferred_params.model_dump(mode="json"),
                         conversation_store=conversation_store,
                         prefs_store=prefs_store,
                         owner_id=resolved_owner_id,
@@ -1030,6 +1089,16 @@ async def authorize_permission_call(
                 timeout_action=resolved_policy.timeout_action,
                 approval_class=approval_class,
                 window_label=window_label,
+                require_human=require_human,
+            )
+            from omnigent.server.approval_command_review import (
+                command_sha256,
+                extract_gate_shell_command,
+            )
+
+            full_json = json.dumps(arguments, ensure_ascii=False)
+            extracted_command = extract_gate_shell_command(
+                binding.name, arguments if isinstance(arguments, Mapping) else None
             )
             blocking_params = ElicitationRequestParams(
                 mode="form",
@@ -1040,19 +1109,60 @@ async def authorize_permission_call(
                 policy_name="permission_tier_once",
                 tool_name=binding.name,
                 tool_input=arguments if isinstance(arguments, dict) else None,
-                content_preview=json.dumps(arguments, ensure_ascii=False)[:4096],
+                content_preview=full_json[:4096],
                 permission_tier_revision=binding.tier_revision,
                 reviewer_reason=reviewer_card_reason,
+                cwd=ask_cwd_str,
             )
+            # Card visibility can change on a re-park. Match the original tool request
+            # before adding the optional full-command projection and its digest.
+            request_fingerprint = _harness_elicitation_request_fingerprint(blocking_params)
             await asyncio.to_thread(
                 _prepare_gate_card_advice,
                 blocking_params,
                 session_id=binding.session_id,
                 decision=resolved_policy,
-                conversation_store=conversation_store,
+                conversation_store=None if require_human else conversation_store,
                 is_async=False,
                 tool_input=arguments if isinstance(arguments, dict) else None,
             )
+            safe_live = (
+                (not blind)
+                and (approval_class != "C4")
+                and (blocking_params.approval_blind is not True)
+            )
+            if safe_live and extracted_command is not None:
+                blocking_params = blocking_params.model_copy(
+                    update={
+                        "full_command": extracted_command,
+                        "command_sha256": command_sha256(extracted_command),
+                    }
+                )
+            if (
+                approval_class == "C2"
+                and blocking_params.approval_blind is not True
+                and resolved_policy.degree != "blind"
+                and binding.name.removeprefix("mcp__omnigent__") == "sys_os_shell"
+            ):
+                from omnigent.runtime.c2_recoverability import is_file_removal_approval
+                from omnigent.server import c2_recoverability as server_c2
+
+                probe_map = {
+                    **blocking_params.model_dump(mode="json"),
+                    "approval_class": {"code": approval_class},
+                }
+                if is_file_removal_approval(probe_map):
+                    c2_summary, _c2_binding = await server_c2.evaluate_card(
+                        binding.session_id,
+                        probe_map,
+                        conversation_store,
+                        runner_router,
+                        elicitation_id=approval_id,
+                        ttl_s=float(card_timeout_s) if card_timeout_s > 0 else 60.0,
+                    )
+                    blocking_params = blocking_params.model_copy(
+                        update={"c2_recoverability": c2_summary}
+                    )
             _active_approvals.add(approval_id)
             try:
                 result = await _publish_and_wait_for_harness_elicitation(
@@ -1065,41 +1175,94 @@ async def authorize_permission_call(
                     timeout_policy=timeout_policy,
                     user_preferences_store=prefs_store,
                     advice_owner_id=resolved_owner_id,
+                    request_fingerprint=request_fingerprint,
                 )
                 if result is None:
+                    disconnected = req_group.is_disconnected() if req_group is not None else False
                     _logger.warning(
-                        "Approval wait for %s ended without a verdict "
-                        "(timeout/disconnect); denying",
+                        "Approval wait for %s ended without a verdict (disconnected=%s); denying",
                         binding.name,
+                        disconnected,
                     )
+                    from omnigent.server.decline_guidance import format_blocking_denial_message
+
                     return TierDecision(
                         Verdict.DENY,
-                        f"Approval expired or disconnected after {window_label} without an answer "
-                        "and was denied.",
+                        format_blocking_denial_message(
+                            None,
+                            window_label=window_label,
+                            disconnected=disconnected,
+                        ),
                     )
                 get_default_breaker().card_answered(binding.session_id)
-                if (result.meta or {}).get("omnigent_timeout_approved"):
+                result_meta = result.meta or {}
+                if (
+                    require_human
+                    and result.action == "accept"
+                    and (
+                        result_meta.get("omnigent_timeout")
+                        or result_meta.get("omnigent_timeout_approved")
+                        or result_meta.get("omnigent_answered_by") is not None
+                    )
+                ):
+                    deny_decision = TierDecision(Verdict.DENY, "Human approval is required.")
+                    _settled_authorizations[approval_id] = deny_decision
+                    return deny_decision
+                if result_meta.get("omnigent_timeout_approved"):
                     if approval_class in HARD_LOCKED_NO_TIMEOUT_APPROVE:
                         return TierDecision(
                             Verdict.DENY,
                             "Approval expired and was denied (class cannot auto-approve).",
                         )
                     _consumed_approvals.add(approval_id)
-                    timeout_accept = TierDecision(Verdict.ALLOW, "approval-wait:timeout-approved")
+                    timeout_accept = TierDecision(Verdict.ALLOW, _TIMEOUT_APPROVED_REASON)
                     _settled_authorizations[approval_id] = timeout_accept
                     return timeout_accept
                 if result.action != "accept":
-                    reason = (
-                        result.content.get("reason")
-                        if isinstance(result.content, dict)
-                        and isinstance(result.content.get("reason"), str)
-                        and result.content.get("reason")
-                        else "This tool call was not approved"
+                    from omnigent.server import child_approvals as _child_approvals
+                    from omnigent.server.decline_guidance import format_blocking_denial_message
+                    from omnigent.server.parent_approval_preference import (
+                        read_effective_parent_guidance,
+                    )
+
+                    is_blind = bool(
+                        blocking_params.approval_blind
+                    ) or _child_approvals.was_narrowed_blind(binding.session_id, approval_id)
+                    decline_guidance_text: str | None = None
+                    if not is_blind:
+                        _, decline_guidance_text = await asyncio.to_thread(
+                            read_effective_parent_guidance, prefs_store, resolved_owner_id
+                        )
+                    reason = format_blocking_denial_message(
+                        result,
+                        window_label=window_label,
+                        blind=is_blind,
+                        continuation_guidance=decline_guidance_text,
                     )
                     deny_decision = TierDecision(Verdict.DENY, reason)
                     _settled_authorizations[approval_id] = deny_decision
                     return deny_decision
                 _consumed_approvals.add(approval_id)
+                raw_c2_exec = result_meta.get("omnigent_c2_execution_binding")
+                if isinstance(raw_c2_exec, Mapping):
+                    from omnigent.runtime.c2_recoverability import C2ExecutionBinding
+                    from omnigent.server import c2_recoverability as server_c2
+
+                    expected_c2 = C2ExecutionBinding.from_dict(raw_c2_exec)
+                    if expected_c2 is None:
+                        return TierDecision(Verdict.DENY, "c2_execution_binding_stale")
+                    ok, mismatch = await server_c2.revalidate_binding(
+                        binding.session_id,
+                        blocking_params.model_dump(mode="json"),
+                        expected_c2,
+                        conversation_store,
+                        runner_router,
+                    )
+                    if not ok:
+                        return TierDecision(
+                            Verdict.DENY, f"c2_execution_binding_stale:{mismatch or 'mismatch'}"
+                        )
+                    _settled_c2_bindings[approval_id] = expected_c2.to_dict()
             finally:
                 _active_approvals.discard(approval_id)
             accept_decision = TierDecision(Verdict.ALLOW)

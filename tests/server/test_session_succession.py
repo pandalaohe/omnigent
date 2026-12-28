@@ -26,12 +26,13 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 
+from omnigent.child_checkin import FOLLOWUP_PREFIX, FollowUp, decode_followup, encode_followup
 from omnigent.db.utils import generate_task_id
 from omnigent.entities import MessageData, NewConversationItem, SessionPeerMessage
 from omnigent.errors import OmnigentError
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runner.session_init_protocol import parse_runner_session_init_envelope
-from omnigent.runtime import pending_elicitations
+from omnigent.runtime import pending_elicitations, session_stream
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_live_state
 from omnigent.server import session_succession as succession_module
@@ -50,8 +51,10 @@ from omnigent.server.permission_tiers import (
 )
 from omnigent.server.routes import sessions as sessions_facade
 from omnigent.server.routes._sessions import orchestration
+from omnigent.server.routes._sessions.helpers import _publish_elicitation_request_to_ancestors
 from omnigent.server.routes.sessions import routes_hooks
-from omnigent.server.schemas import ElicitationResult
+from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+from omnigent.server.standing_approval import StandingApprovalService
 from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -242,9 +245,14 @@ def _clean_pending_elicitations() -> Iterator[None]:
 
 
 @pytest.fixture()
-def store(db_uri: str) -> SqlAlchemyConversationStore:
-    """A conversation store backed by the per-test SQLite database."""
-    return SqlAlchemyConversationStore(db_uri)
+def store(
+    db_uri: str, tmp_path: Path, request: pytest.FixtureRequest
+) -> SqlAlchemyConversationStore:
+    """A conversation store backed by per-test SQLite."""
+    conversation_uri = (
+        f"sqlite:///{tmp_path}/conversations.db" if getattr(request, "param", False) else None
+    )
+    return SqlAlchemyConversationStore(db_uri, conversation_uri)
 
 
 class _FakeRunnerPool:
@@ -294,14 +302,15 @@ def wake(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
 def published(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict[str, Any]]]:
     """Capture every SSE event published on a session stream."""
     events: list[tuple[str, dict[str, Any]]] = []
+    publish = sessions_facade.session_stream.publish
 
     def _capture(
         conversation_id: str,
         event: dict[str, Any],
         track_pending: bool = True,
-    ) -> None:
-        del track_pending
+    ) -> int:
         events.append((conversation_id, event))
+        return publish(conversation_id, event, track_pending=track_pending)
 
     monkeypatch.setattr(sessions_facade.session_stream, "publish", _capture)
     return events
@@ -312,13 +321,15 @@ def succession_app(
     runtime_init: None,
     db_uri: str,
     tmp_path: Any,
+    request: pytest.FixtureRequest,
+    store: SqlAlchemyConversationStore,
 ) -> FastAPI:
     """App with real stores plus a durable peer-message store."""
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
-        conversation_store=SqlAlchemyConversationStore(db_uri),
+        conversation_store=store,
         artifact_store=artifact_store,
         agent_cache=AgentCache(
             artifact_store=artifact_store,
@@ -326,7 +337,10 @@ def succession_app(
         ),
         comment_store=SqlAlchemyCommentStore(db_uri),
         peer_message_store=SqlAlchemyPeerMessageStore(db_uri),
-        scheduled_task_store=SqlAlchemyScheduledTaskStore(db_uri),
+        scheduled_task_store=SqlAlchemyScheduledTaskStore(
+            db_uri, store.conversation_storage_location
+        ),
+        server_config=getattr(request, "param", None),
     )
 
 
@@ -344,9 +358,12 @@ def _create(
     parent: str | None = None,
     title: str | None = None,
     runner_id: str = RUNNER_ID,
+    agent_id: str | None = None,
 ) -> str:
     """Create a conversation, bound to a test runner, and return its id."""
-    conversation = store.create_conversation(parent_conversation_id=parent, title=title)
+    conversation = store.create_conversation(
+        parent_conversation_id=parent, title=title, agent_id=agent_id
+    )
     store.set_runner_id(conversation.id, runner_id)
     return conversation.id
 
@@ -1344,6 +1361,7 @@ async def test_committed_claude_handover_releases_child_and_delivers_saved_answe
     opening = wake.await_args.args[1]
     assert "timer_one" in opening
     assert "Which database?" not in opening
+    assert pending_elicitations.snapshot_for(new) == []
     assert not any(path.endswith("/events") for path, _ in runner.posts)
     launch.assert_not_awaited()
 
@@ -1555,8 +1573,9 @@ async def test_succession_lists_moved_timers_apart_from_stopped_work(
     ]
     assert (
         "Timers moved to this session (same schedule; they fire here):\n"
-        "- timer timer_check: every 900s, next 2027-01-15 08:00:00 UTC; note: 'check children'\n"
-        "- timer timer_resume: next 2027-01-15 08:00:00 UTC\n\n"
+        "- timer timer_check: every 900s, next 2027-01-15 08:00:00 UTC; "
+        f"note: 'check children'; target /c/{new}\n"
+        f"- timer timer_resume: next 2027-01-15 08:00:00 UTC; target /c/{new}\n\n"
         "Stopped and not carried over:\n"
         "- flow flow_watch: watch CI\n"
         "- timer timer_old: timer-timer_old"
@@ -2065,6 +2084,77 @@ async def test_succession_retry_that_fails_again_keeps_retrying(
     assert receipt is not None and receipt.phase == "done"
 
 
+async def test_answer_lands_before_move_while_detached_callback_is_outstanding(
+    client: httpx.AsyncClient,
+    store: SqlAlchemyConversationStore,
+    runner: _FakeRunnerClient,
+    wake: AsyncMock,
+) -> None:
+    old, new = _create(store), _create(store)
+    _create(store, parent=old)
+    question = _question_event()
+    pending_elicitations.record_publish(old, question)
+    # Only the transcript is visible to the resuming server, which has
+    # cached the unanswered question and has no local verdict observer.
+    await orchestration._persist_elicitation_answer(
+        old,
+        QUESTION_ID,
+        question["params"],
+        ElicitationResult.model_validate(
+            {"action": "accept", "content": {"Postgres or SQLite?": "SQLite"}}
+        ),
+        store,
+    )
+    response = await client.post(f"/v1/sessions/{old}/succession", json={"target_session_id": new})
+    assert response.json()["status"] == "done", response.text
+    [notice] = _succession_notices(store, new)
+    assert "Postgres or SQLite?" not in notice.data.message
+    assert pending_elicitations.snapshot_for(new) == []
+    assert not any(card.session_id == new for card in store.list_detached_cards())
+    wake.assert_not_awaited()
+
+
+async def test_opening_retry_reuses_wake_identity_after_lost_phase_write(
+    client: httpx.AsyncClient,
+    store: SqlAlchemyConversationStore,
+    runner: _FakeRunnerClient,
+    wake: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old, new = _create(store), _create(store)
+    _create(store, parent=old)
+    pending_elicitations.record_publish(old, _question_event())
+    monkeypatch.setattr(succession_module, "_schedule_retry", lambda *args, **kwargs: None)
+    advance = succession_module._advance
+
+    async def fail_opened(receipt, phase, **kwargs):
+        if phase == "opened":
+            raise ConnectionError("opening wake reached the runner before the phase write")
+        return await advance(receipt, phase, **kwargs)
+
+    url = f"/v1/sessions/{old}/succession"
+    with monkeypatch.context() as fault:
+        # A pre-existing frozen payload can differ from the stripped display notice.
+        render = succession_module._opening_text
+        fault.setattr(succession_module, "_opening_text", lambda **kw: render(**kw) + " ")
+        fault.setattr(succession_module, "_advance", fail_opened)
+        first = await client.post(url, json={"target_session_id": new})
+    assert first.json()["phase"] == "rekeyed"
+    wake.assert_awaited_once()
+    monkeypatch.setattr(succession_module, "_session_status_from_cache", lambda *_: "changed")
+    second = await client.post(url, json={"target_session_id": new})
+    assert second.json()["status"] == "done"
+    [notice] = _succession_notices(store, new)
+    assert wake.await_count == 2
+    keys = {call.kwargs["pending_notice_id"] for call in wake.await_args_list}
+    assert len(keys) == 1 and notice.id not in keys
+    frozen = wake.await_args_list[0].args[1]
+    assert frozen == notice.data.message + " "
+    assert [call.args[1] for call in wake.await_args_list] == [frozen] * 2
+    completed = store.get_succession(old, new)
+    assert completed and completed.opening and completed.opening["text"] == frozen
+
+
 async def test_succession_resumes_from_opened_without_second_notice(
     client: httpx.AsyncClient,
     store: SqlAlchemyConversationStore,
@@ -2157,8 +2247,130 @@ async def test_succession_questions_are_stored_before_cards_close(
         json={"target_session_id": new},
     )
     assert response.status_code == 200
-    assert observed == [[_question_event()]]
+    assert len(observed) == 1 and observed[0] is not None
+    [stored] = observed[0]
+    assert {key: stored[key] for key in _question_event()} == _question_event()
+    assert stored["carried_to"] != QUESTION_ID
     assert pending_elicitations.count_for(old) == 0
+
+
+@pytest.mark.parametrize("first_status", [204, 202, 503])
+@pytest.mark.parametrize("mode", ["answer", "note_only"])
+async def test_succession_lists_and_restores_the_pending_child_approval(
+    client: httpx.AsyncClient,
+    store: SqlAlchemyConversationStore,
+    runner: _FakeRunnerClient,
+    wake: AsyncMock,
+    mode: str,
+    first_status: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server import child_approvals
+    from tests.server.helpers import create_test_agent
+
+    agent = await create_test_agent(client, "child-approval-agent")
+    old = _create(store, title="mother", agent_id=agent["id"])
+    new = _create(store, title="successor", agent_id=agent["id"])
+    child = _create(store, parent=old, title="worker", agent_id=agent["id"])
+    elicitation_id = "elicit_child_approval"
+    source = store.get_conversation(old)
+    assert source is not None
+    StandingApprovalService(store).change(
+        source, "grant", [child_approvals.APPROVAL_KIND], "approval:test"
+    )
+    monkeypatch.setattr(child_approvals.OfferTicket, "deliver", Mock())
+    await child_approvals.publish_request(
+        child,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": elicitation_id,
+            "params": {
+                "message": "Run the check?",
+                "phase": "pre_tool_use",
+                "policy_name": "claude_native_permission",
+                "tool_name": "Bash",
+                "command": "echo ready",
+                "requestedSchema": {},
+                "approval_policy_degree": "advise" if mode == "note_only" else "approval",
+            },
+        },
+        store,
+    )
+    [pending_child] = pending_elicitations.snapshot_for(child)
+    assert pending_child["params"]["triage"]["mode"] == mode
+    _publish_elicitation_request_to_ancestors(store, child, pending_child)
+
+    response = await client.post(f"/v1/sessions/{old}/succession", json={"target_session_id": new})
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "done"
+    receipt = store.get_succession(old, new)
+    assert receipt is not None and receipt.opening is not None
+    offer_line = next(
+        (line for line in receipt.opening["text"].splitlines() if elicitation_id in line), ""
+    )
+    assert all(value in offer_line for value in (child, elicitation_id, mode))
+    wake.assert_awaited_once()
+    assert elicitation_id in wake.await_args.args[1]
+
+    assert receipt.opening["child_approval_offers"] == [
+        {"child_session_id": child, "elicitation_id": elicitation_id, "mode": mode}
+    ]
+    successor = store.get_conversation(new)
+    assert successor is not None
+    assert child_approvals._inherits_offer(
+        successor, old, store, announced_prompt=(child, elicitation_id)
+    )
+    assert not child_approvals._inherits_offer(
+        successor, old, store, announced_prompt=(child, "elicit_unannounced")
+    )
+    # An old browser may still have a stale copy targeting the child.
+    resolve_paths = [f"/v1/sessions/{child}/elicitations/{elicitation_id}/resolve"]
+    for segment in (old, new):
+        snapshot = await client.get(f"/v1/sessions/{segment}")
+        assert snapshot.status_code == 200, snapshot.text
+        mirrors = [
+            event
+            for event in snapshot.json()["pending_elicitations"]
+            if event["elicitation_id"] == elicitation_id
+        ]
+        if segment == old:
+            assert not mirrors
+            assert pending_elicitations.lookup(elicitation_id, conversation_id=old) is None
+            continue
+        [mirror] = mirrors
+        target = mirror["params"]["target_session_id"]
+        assert target == child
+        resolve_paths.append(f"/v1/sessions/{target}/elicitations/{elicitation_id}/resolve")
+    assert pending_elicitations.count_for(child) == 1
+    actions: list[str] = []
+    original_post = runner.post
+
+    async def post(path: str, **kwargs: Any) -> httpx.Response:
+        body = kwargs.get("json")
+        if path == f"/v1/sessions/{child}/events" and body and body["type"] == "approval":
+            actions.append(body["data"]["action"])
+            return httpx.Response(first_status if len(actions) == 1 else 204)
+        return await original_post(path, **kwargs)
+
+    monkeypatch.setattr(runner, "post", post)
+    if first_status != 204:
+        responses = [
+            await client.post(resolve_paths[0], json={"action": "accept"}),
+            await client.post(resolve_paths[1], json={"action": "decline"}),
+        ]
+    else:
+        responses = await asyncio.gather(
+            *(client.post(path, json={"action": "accept"}) for path in resolve_paths)
+        )
+    assert all(response.status_code == 202 for response in responses)
+    retry = await client.post(resolve_paths[0], json={"action": "decline"})
+    assert retry.status_code == 202
+    assert actions == (["accept"] if first_status == 204 else ["accept", "accept"])
+    state = await client.get(f"/v1/sessions/{child}/elicitations/{elicitation_id}")
+    assert state.json() == {"status": "resolved", "approval_action": "accept"}
+    for segment in (old, new):
+        snapshot = await client.get(f"/v1/sessions/{segment}")
+        assert snapshot.json()["pending_elicitations"] == []
 
 
 @pytest.mark.parametrize(
@@ -2235,9 +2447,9 @@ async def test_ordinary_succession_opening_keeps_question_answered_while_runner_
 
     finished = store.get_succession(old, new)
     assert finished is not None and finished.phase == "done" and finished.opening is not None
-    assert "Postgres or SQLite?" in finished.opening["text"]
-    wake.assert_awaited_once()
-    assert wake.await_args is not None and wake.await_args.args == (new, finished.opening["text"])
+    assert "Postgres or SQLite?" not in finished.opening["text"]
+    assert pending_elicitations.snapshot_for(new) == []
+    wake.assert_not_awaited()
 
 
 async def test_succession_undo_flips_links_and_children(
@@ -2360,12 +2572,22 @@ async def test_succession_retargets_queued_peer_mail(
     assert untouched.receiver_session_id == old
 
 
-async def test_succession_retargets_owned_continuing_automations(
+@pytest.mark.parametrize(
+    ("store", "interrupt_capture"),
+    [(False, False), (True, False), (True, True)],
+    indirect=["store"],
+    ids=["single-db", "split-db", "split-db-interrupted"],
+)
+async def test_succession_reports_only_work_retargeted_in_the_rotation(
     client: httpx.AsyncClient,
     store: SqlAlchemyConversationStore,
     runner: _FakeRunnerClient,
     db_uri: str,
+    wake: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+    interrupt_capture: bool,
 ) -> None:
+    monkeypatch.setattr(succession_module, "_RETRY_BACKOFFS_S", ())
     task_id, agent_id = uuid4().hex, uuid4().hex
     automation_labels = {
         SCHEDULED_TASK_ORIGIN_LABEL_KEY: task_id,
@@ -2380,12 +2602,12 @@ async def test_succession_retargets_owned_continuing_automations(
         labels=automation_labels,
     ).id
     _create(store, parent=old, title="child")
-    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    tasks = SqlAlchemyScheduledTaskStore(db_uri, store.conversation_storage_location)
 
     continuing = tasks.create(
         task_id,
         "Continue",
-        "Prompt",
+        "Private automation prompt",
         "FREQ=HOURLY",
         None,
         agent_id,
@@ -2417,12 +2639,84 @@ async def test_succession_retargets_owned_continuing_automations(
         session_id=old,
     )
 
+    timer = tasks.create(
+        uuid4().hex,
+        "Timer: recheck",
+        "Private timer prompt",
+        "FREQ=SECONDLY;INTERVAL=300",
+        None,
+        agent_id,
+        "UTC",
+        session_mode="continue",
+        session_id=old,
+        first_run_at=1_800_000_000,
+        kind="timer",
+    )
     prepared = await client.post(f"/v1/sessions/{old}/successor")
     assert prepared.status_code == 200, prepared.text
     new = prepared.json()["id"]
-    response = await client.post(f"/v1/sessions/{old}/succession", json={"target_session_id": new})
+    unrelated = tasks.create(
+        uuid4().hex,
+        "Existing at successor",
+        "Prompt",
+        "FREQ=DAILY",
+        None,
+        agent_id,
+        "UTC",
+        session_mode="continue",
+        session_id=new,
+    )
+    collision_id = "1234abcd"
+    followup_key = f"{FOLLOWUP_PREFIX}{collision_id}"
+    store.set_labels(
+        old,
+        {followup_key: encode_followup(FollowUp(collision_id, 1_800_000_000, "check release"))},
+    )
+    store.set_labels(
+        new,
+        {
+            followup_key: encode_followup(
+                FollowUp(collision_id, 1_800_000_100, "existing follow-up")
+            )
+        },
+    )
+    runner.moved_timers = [
+        {
+            "kind": "timer",
+            "id": "timer_live",
+            "seconds": 90.0,
+            "repeat": True,
+            "note": "poll runner",
+            "due_at": 1_800_000_000.0,
+        }
+    ]
+    # A failed wake must not lose the moved work or repeat the visible opening.
+    pending_elicitations.record_publish(old, _question_event())
+    wake.side_effect = [False, True]
+    path, body = f"/v1/sessions/{old}/succession", {"target_session_id": new}
+    if interrupt_capture:
+        update = store.update_succession
 
-    assert response.status_code == 200 and response.json()["status"] == "done"
+        def disconnect_before_receipt_write(receipt_id: str, **fields: Any) -> bool:
+            if (fields.get("opening") or {}).get("tasks_captured"):
+                raise ConnectionError("AP connection lost before recording task moves")
+            return update(receipt_id, **fields)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(store, "update_succession", disconnect_before_receipt_write)
+            interrupted = await client.post(path, json=body)
+        assert interrupted.status_code == 200 and interrupted.json()["phase"] == "rekeyed"
+        saved = store.get_succession(old, new)
+        assert saved is not None and not (saved.opening or {}).get("tasks_captured")
+        rebound = tasks.get(continuing.id)
+        assert rebound is not None and rebound.session_id == new
+        wake.assert_not_awaited()
+
+    first = await client.post(path, json=body)
+    assert first.status_code == 200 and first.json()["phase"] == "rekeyed"
+    resumed = await client.post(path, json=body)
+    assert resumed.status_code == 200 and resumed.json()["status"] == "done"
+
     old_row = store.get_conversation(old)
     assert old_row is not None and old_row.archived
     moved = tasks.get(continuing.id)
@@ -2431,11 +2725,185 @@ async def test_succession_retargets_owned_continuing_automations(
     successor = store.get_conversation(new)
     assert successor is not None
     assert automation_labels.items() <= successor.labels.items()
+    carried_followup_ids = [
+        key.removeprefix(FOLLOWUP_PREFIX)
+        for key, value in successor.labels.items()
+        if key.startswith(FOLLOWUP_PREFIX)
+        and (item := decode_followup(value)) is not None
+        and item.text == "check release"
+    ]
+    [carried_followup_id] = carried_followup_ids
+    assert carried_followup_id != collision_id
+    [opening] = _succession_notices(store, new)
+    text = opening.data.message
+    assert wake.await_args is not None and wake.await_args.args == (new, text)
+    assert (
+        "- timer timer_live: every 90s, next 2027-01-15 08:00:00 UTC; "
+        f"note: 'poll runner'; target /c/{new}"
+    ) in text
+    assert text.count("timer_live") == 1
+    assert text.count("poll runner") == 1
+    assert f"{continuing.id}" in text and "Continue" in text and "FREQ=HOURLY" in text
+    assert text.count(continuing.id) == 1
+    assert f"{timer.id}" in text and "recheck" in text and "2027-01-15 08:00:00 UTC" in text
+    assert text.count(timer.id) == 1
+    assert carried_followup_id in text and "check release" in text
+    assert text.count(carried_followup_id) == 1
+    assert f"/c/{new}" in text
+    for omitted in (
+        unrelated.id,
+        copying.id,
+        foreign.id,
+        collision_id,
+        "existing follow-up",
+        "Private automation prompt",
+        "Private timer prompt",
+    ):
+        assert omitted not in text
     copy = tasks.get(copying.id)
     assert copy is not None
     assert (copy.session_id, copy.source_session_id) == (old, old)
     foreign_row = tasks.get(foreign.id)
     assert foreign_row is not None and foreign_row.session_id == old
+    moved_timer = tasks.get(timer.id)
+    assert moved_timer is not None and moved_timer.session_id == new
+    if interrupt_capture:
+        from omnigent.db.db_models import SqlPreference, current_workspace_id
+        from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
+            _SUCCESSION_MOVE_RECEIPT_OWNER,
+        )
+
+        receipt = store.get_succession(old, new)
+        assert receipt is not None
+        with tasks._session("test_succession_move_cleanup") as session:
+            assert (
+                session.get(
+                    SqlPreference,
+                    (current_workspace_id(), _SUCCESSION_MOVE_RECEIPT_OWNER, receipt.id),
+                )
+                is None
+            )
+
+
+@pytest.mark.parametrize("store", [True], indirect=["store"], ids=["split-db"])
+async def test_succession_stale_recovery_worker_keeps_single_carried_list_and_no_snapshot(
+    client: httpx.AsyncClient,
+    store: SqlAlchemyConversationStore,
+    runner: _FakeRunnerClient,
+    wake: AsyncMock,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.db.db_models import SqlPreference, current_workspace_id
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
+        _SUCCESSION_MOVE_RECEIPT_OWNER,
+    )
+
+    monkeypatch.setattr(succession_module, "_RETRY_BACKOFFS_S", ())
+    agent_id = uuid4().hex
+    old = store.create_conversation(
+        title="mother",
+        runner_id=RUNNER_ID,
+        agent_id=agent_id,
+        harness_override="codex-native",
+        reasoning_effort="high",
+    ).id
+    _create(store, parent=old, title="child")
+    tasks = SqlAlchemyScheduledTaskStore(db_uri, store.conversation_storage_location)
+    continuing = tasks.create(
+        uuid4().hex,
+        "Continue",
+        "Private automation prompt",
+        "FREQ=HOURLY",
+        None,
+        agent_id,
+        "UTC",
+        session_mode="continue",
+        session_id=old,
+        state="paused",
+    )
+    prepared = await client.post(f"/v1/sessions/{old}/successor")
+    assert prepared.status_code == 200, prepared.text
+    new = prepared.json()["id"]
+    followup_id = "abcd1234"
+    store.set_labels(
+        old,
+        {
+            f"{FOLLOWUP_PREFIX}{followup_id}": encode_followup(
+                FollowUp(followup_id, 1_800_000_000, "check release")
+            )
+        },
+    )
+
+    update = store.update_succession
+
+    def disconnect_before_receipt_write(receipt_id: str, **fields: Any) -> bool:
+        if (fields.get("opening") or {}).get("tasks_captured"):
+            raise ConnectionError("AP connection lost before recording task moves")
+        return update(receipt_id, **fields)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store, "update_succession", disconnect_before_receipt_write)
+        interrupted = await client.post(
+            f"/v1/sessions/{old}/succession", json={"target_session_id": new}
+        )
+    assert interrupted.status_code == 200 and interrupted.json()["phase"] == "rekeyed"
+    stale_receipt = store.get_succession(old, new)
+    assert stale_receipt is not None
+    assert not (stale_receipt.opening or {}).get("tasks_captured")
+
+    def fail_ack(_receipt_id: str) -> None:
+        raise ConnectionError("Task DB connection lost before acknowledging snapshot")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(tasks, "acknowledge_continued_task_moves", fail_ack)
+        with pytest.raises(ConnectionError, match="acknowledging snapshot"):
+            succession_module._capture_scheduled_task_moves(stale_receipt, store, tasks)
+    after_worker_one = store.get_succession(old, new)
+    assert after_worker_one is not None
+    assert (after_worker_one.opening or {}).get("tasks_captured") is True
+    expected_opening = after_worker_one.opening
+    with tasks._session("test_stale_recovery_snapshot_kept") as session:
+        assert (
+            session.get(
+                SqlPreference,
+                (current_workspace_id(), _SUCCESSION_MOVE_RECEIPT_OWNER, stale_receipt.id),
+            )
+            is not None
+        )
+
+    second_done = succession_module._capture_scheduled_task_moves(stale_receipt, store, tasks)
+    assert second_done.opening == expected_opening
+    stored = store.get_succession(old, new)
+    assert stored is not None and stored.opening == expected_opening
+    carried = (stored.opening or {}).get("carried", [])
+    assert [item["id"] for item in carried if item["kind"] == "automation"] == [continuing.id]
+    assert [item["id"] for item in carried if item["kind"] == "follow-up"] == [followup_id]
+    assert len(carried) == 2
+    with tasks._session("test_stale_recovery_no_snapshot") as session:
+        assert (
+            session.get(
+                SqlPreference,
+                (current_workspace_id(), _SUCCESSION_MOVE_RECEIPT_OWNER, stale_receipt.id),
+            )
+            is None
+        )
+
+    resumed = await client.post(f"/v1/sessions/{old}/succession", json={"target_session_id": new})
+    assert resumed.status_code == 200 and resumed.json()["status"] == "done"
+    [opening] = _succession_notices(store, new)
+    assert opening.data.message.count(continuing.id) == 1
+    assert opening.data.message.count(followup_id) == 1
+    assert runner.posts
+    wake.assert_not_awaited()
+    with tasks._session("test_stale_recovery_final_no_snapshot") as session:
+        assert (
+            session.get(
+                SqlPreference,
+                (current_workspace_id(), _SUCCESSION_MOVE_RECEIPT_OWNER, stale_receipt.id),
+            )
+            is None
+        )
 
 
 async def test_succession_auth_requires_edit_on_target(
@@ -2498,8 +2966,30 @@ async def test_succession_undelivered_wake_stays_rekeyed_and_keeps_old_cards(
     monkeypatch.setattr(succession_module, "_RETRY_BACKOFFS_S", ())
     old = _create(store, title="mother")
     new = _create(store, title="successor")
+    latest = _create(store, title="latest")
     _create(store, parent=old, title="A")
-    pending_elicitations.record_publish(old, _question_event())
+    question = _question_event()
+    question["params"]["interaction_id"] = "elicit_other_interaction"
+    now = int(time.time())
+    store.add_detached_card(
+        DetachedCard(
+            elicitation_id=QUESTION_ID,
+            session_id=old,
+            kind="question",
+            state="pending",
+            mirror=False,
+            params=question["params"],
+            payload={**question["params"]["ask_user_question"], "qid": "qq1"},
+            grant_key=None,
+            verdict=None,
+            delivery_text=None,
+            created_at=now,
+            expires_at=now + 60,
+        )
+    )
+    pending_elicitations.record_publish(old, question)
+    publish = Mock(wraps=session_stream.publish)
+    monkeypatch.setattr(session_stream, "publish", publish)
     wake.return_value = False
 
     first = await client.post(
@@ -2517,7 +3007,118 @@ async def test_succession_undelivered_wake_stays_rekeyed_and_keeps_old_cards(
     )
     assert second.json()["status"] == "done"
     assert len(_succession_notices(store, new)) == 1
+    assert wake.await_count == 2
+    first_key, second_key = [call.kwargs["pending_notice_id"] for call in wake.await_args_list]
+    assert first_key == second_key and len(first_key) == 32
     assert pending_elicitations.count_for(old) == 0
+    assert any(
+        call.args[0] == old
+        and call.args[1].get("elicitation_id") == QUESTION_ID
+        and call.args[1].get("reason") == "carried"
+        for call in publish.call_args_list
+    )
+    [carried] = pending_elicitations.snapshot_for(new)
+    assert carried["elicitation_id"] != QUESTION_ID
+    expected_params = ElicitationRequestParams.model_validate(
+        {**question["params"], "interaction_id": QUESTION_ID}
+    ).model_dump()
+    assert carried["params"] == expected_params
+    assert (
+        sum(
+            card.session_id == new and card.state == "pending"
+            for card in store.list_detached_cards()
+        )
+        == 1
+    )
+    assert wake.await_args is not None
+    assert "already open" in wake.await_args.args[1].lower()
+
+    third = await client.post(
+        f"/v1/sessions/{new}/succession",
+        json={"target_session_id": latest},
+    )
+    assert third.status_code == 200, third.text
+    assert third.json()["status"] == "done"
+    assert pending_elicitations.snapshot_for(new) == []
+    [carried_again] = pending_elicitations.snapshot_for(latest)
+    assert carried_again["elicitation_id"] not in {QUESTION_ID, carried["elicitation_id"]}
+    assert carried_again["params"] == expected_params
+
+    submit = {"action": "accept", "content": {"Postgres or SQLite?": "SQLite"}, "revision": 3}
+    old_path = f"/v1/sessions/{old}/elicitations/{QUESTION_ID}"
+    refused = await client.post(f"{old_path}/resolve", json=submit)
+    assert refused.status_code == 409
+    assert (await client.get(old_path)).json() == {"status": "resolved", "reason": "carried"}
+    delivery = AsyncMock(return_value=True)
+    monkeypatch.setattr(routes_hooks, "_deliver_with_retry", delivery)
+    final_id = carried_again["elicitation_id"]
+    final_path = f"/v1/sessions/{latest}/elicitations/{final_id}/resolve"
+    # A stale replica may still have the old prompt indexed after both moves.
+    pending_elicitations.record_publish(old, question)
+    try:
+        assert (await client.get(old_path)).json() == {"status": "resolved", "reason": "carried"}
+        replay, ack = await asyncio.gather(
+            client.post(f"{old_path}/resolve", json=submit),
+            client.post(final_path, json=submit),
+        )
+        assert replay.status_code == 409, replay.text
+        assert not any(
+            "SQLite" in str(item.data)
+            for item in store.list_items(old, type="message", limit=20).data
+        )
+    finally:
+        pending_elicitations.resolve(old, QUESTION_ID)
+    assert ack.status_code == 202, ack.text
+    assert ack.json() == {"queued": False, "interaction_id": QUESTION_ID, "revision": 3}
+    assert (await client.post(final_path, json=submit)).status_code == 409
+    # A legacy client retry without a revision cannot re-forward the detached verdict.
+    before_retry = list(runner.posts)
+    retry = await client.post(final_path, json={"action": "decline"})
+    assert retry.status_code == 202, retry.text
+    assert runner.posts == before_retry
+    answered = store.list_items(latest, type="message", limit=20)
+    assert sum("SQLite" in str(item.data) for item in answered.data) == 1
+
+
+@pytest.mark.parametrize(
+    "succession_app", [{"succession": {"carry_question_cards": False}}], indirect=True
+)
+async def test_succession_carry_questions_disabled_survives_opening_retry(
+    client: httpx.AsyncClient,
+    succession_app: FastAPI,
+    store: SqlAlchemyConversationStore,
+    runner: _FakeRunnerClient,
+    wake: AsyncMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(succession_module, "_RETRY_BACKOFFS_S", ())
+    old = _create(store, title="mother")
+    new = _create(store, title="successor")
+    _create(store, parent=old, title="worker")
+    pending_elicitations.record_publish(old, _question_event())
+    wake.return_value = False
+    path = f"/v1/sessions/{old}/succession"
+
+    response = await client.post(path, json={"target_session_id": new})
+    assert response.json()["phase"] == "rekeyed"
+    assert pending_elicitations.count_for(old) == 1
+    parked = store.get_succession(old, new)
+    assert parked is not None and parked.opening is not None
+    assert parked.opening["carry_question_cards"] is False
+
+    succession_app.state.succession_carry_question_cards = True
+    wake.return_value = True
+    response = await client.post(path, json={"target_session_id": new})
+    assert response.json()["status"] == "done"
+    completed = store.get_succession(old, new)
+    assert completed is not None and completed.opening is not None
+    assert completed.opening["carry_question_cards"] is False
+    assert "ask again" in completed.opening["text"]
+    assert "Postgres or SQLite?" in completed.opening["text"]
+    assert wake.await_args is not None and "ask again" in wake.await_args.args[1]
+    assert pending_elicitations.snapshot_for(old) == []
+    assert pending_elicitations.snapshot_for(new) == []
+    assert not store.list_detached_cards()
 
 
 @pytest.mark.parametrize("failure", ["offline", "unreachable", "server_error"])

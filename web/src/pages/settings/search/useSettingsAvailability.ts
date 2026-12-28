@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState } from "react";
 
 import { useAdminViewSwitchShown } from "@/hooks/useAdminViewSwitchShown";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { useBrowserDraftScope } from "@/lib/browserDrafts";
 import { desktopAppHandoffSupported } from "@/lib/desktopAppHandoff";
 import {
   customAgentsSettingsEnabled,
@@ -56,6 +57,7 @@ export function useSettingsAvailability(): SettingsAvailability {
   const databricks = providers.includes("databricks");
   const projectKanban = isFeatureEnabled(info, "project_kanban");
   const sessionTitleInstructions = loaded?.session_title_instructions === true;
+  const browserDraftScope = !!useBrowserDraftScope();
   const proactiveAgent = loaded?.proactive_agent_available === true;
   const taskBoardAttention = taskBoardAvailable(info) && taskBoardNativeAttentionAvailable(info);
   const taskBoardTestNotices = taskBoardAvailable(info);
@@ -78,6 +80,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       integrationProviders: { github, databricks },
       projectKanban,
       sessionTitleInstructions,
+      browserDraftScope,
       proactiveAgent,
       taskBoardAttention,
       taskBoardTestNotices,
@@ -101,6 +104,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       databricks,
       projectKanban,
       sessionTitleInstructions,
+      browserDraftScope,
       proactiveAgent,
       taskBoardAttention,
       taskBoardTestNotices,

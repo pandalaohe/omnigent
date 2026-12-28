@@ -116,7 +116,8 @@ import {
   writeInboxFilter,
   type InboxFilter,
 } from "@/lib/inboxFilterPreferences";
-import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
+import { captureQuestionDraftAck, clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
+import { browserDraftScope } from "@/lib/browserDrafts";
 import {
   acknowledgeLocalElicitationResolution,
   affectedSessionIds,
@@ -132,6 +133,7 @@ import { insertComposerText } from "@/lib/composerText";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { latestOutput } from "@/lib/lastAssistantText";
 import { isEditorLevel } from "@/lib/permissionsApi";
+import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { randomUUID } from "@/lib/randomUUID";
 import { describeSendFailure } from "@/lib/sendFailure";
 import { newSessionLocation } from "@/lib/newSessionHandoff";
@@ -183,6 +185,7 @@ function approvalRequestKey(item: InboxItem): string {
     item.resolveSessionId,
     item.elicitation.nativeDelivery?.attempt,
     item.elicitation.codexCommand?.requestFingerprint,
+    item.elicitation.declineGuidanceFingerprint,
   ]);
 }
 /**
@@ -325,7 +328,7 @@ export function InboxPage() {
   const [markingAll, setMarkingAll] = useState(false);
   const [responded, setResponded] = useState<RespondedMap>({});
   const pendingSubmissions = useRef(
-    new Map<string, { verdict: RespondedMap[string]; holdToken: number }>(),
+    new Map<string, { verdict: RespondedMap[string]; holdToken?: number }>(),
   );
   // Manual expand/collapse toggles keyed by entry key. Anything not in
   // the map falls back to the default: expanded only for the newest
@@ -614,12 +617,13 @@ export function InboxPage() {
       const id = item.elicitation.elicitationId;
       const pending = pendingSubmissions.current.get(id);
       if (
-        item.elicitation.codexCommand &&
         pending &&
+        (item.elicitation.codexCommand || pending.holdToken === undefined) &&
         pending.verdict.requestKey !== approvalRequestKey(item)
       ) {
         pendingSubmissions.current.delete(id);
-        cancelLocalElicitationResolution(id, pending.holdToken);
+        if (pending.holdToken !== undefined)
+          cancelLocalElicitationResolution(id, pending.holdToken);
       }
     }
     setResponded((prev) => {
@@ -666,10 +670,56 @@ export function InboxPage() {
   // rollback on error. Success invalidates the session list so the row's
   // count (and the sidebar badge) drop without waiting for the socket.
   const makeSubmit = (item: InboxItem): SubmitApprovalFn => {
-    return async (elicitationId, action, content, meta) => {
+    return async (elicitationId, action, content, meta, question) => {
+      const scope = browserDraftScope();
+      const interactionId = item.elicitation.interactionId ?? elicitationId;
       const requestKey = approvalRequestKey(item);
       const previous = pendingSubmissions.current.get(elicitationId);
       if (previous?.verdict.requestKey === requestKey) return false;
+      if (
+        action === "decline" &&
+        (content?.decline_guidance_version === 1 || content?.decline_guidance_version === 2)
+      ) {
+        if (
+          item.elicitation.asyncKind !== "approval" ||
+          item.elicitation.nativeDelivery ||
+          item.elicitation.approvalBlind ||
+          item.elicitation.triage?.state === "offered" ||
+          !item.elicitation.declineGuidanceFingerprint ||
+          content.request_fingerprint !== item.elicitation.declineGuidanceFingerprint
+        )
+          return false;
+        // Keep the draft in the editor until a fresh server view settles the request.
+        const submission = { verdict: { action, requestKey } };
+        pendingSubmissions.current.set(elicitationId, submission);
+        try {
+          await approve(item.resolveSessionId, elicitationId, {
+            action,
+            content,
+            ...(meta === undefined ? {} : { _meta: meta }),
+          });
+        } catch (error) {
+          if (
+            error instanceof ApiError &&
+            (error.code === "approval_not_submitted" || [400, 401, 403, 422].includes(error.status))
+          )
+            return false;
+          throw error;
+        } finally {
+          if (pendingSubmissions.current.get(elicitationId) === submission) {
+            pendingSubmissions.current.delete(elicitationId);
+            const queryKey = ["inbox-elicitations", item.row.id];
+            void queryClient
+              .cancelQueries({ queryKey })
+              .then(() => queryClient.invalidateQueries({ queryKey }));
+            void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+          }
+        }
+        return true;
+      }
+      const acknowledgeDraft =
+        question?.acknowledgeDraft ??
+        captureQuestionDraftAck(interactionId, question?.revision, scope);
       const verdict = {
         requestKey,
         action,
@@ -690,15 +740,16 @@ export function InboxPage() {
       const submission = { verdict, holdToken };
       pendingSubmissions.current.set(elicitationId, submission);
       try {
-        await approve(item.resolveSessionId, elicitationId, {
+        const ack = await approve(item.resolveSessionId, elicitationId, {
           action,
           ...(content === undefined ? {} : { content }),
           ...(meta === undefined ? {} : { _meta: meta }),
+          ...(question ? { revision: question.revision } : {}),
         });
         if (pendingSubmissions.current.get(elicitationId) !== submission) return false;
         pendingSubmissions.current.delete(elicitationId);
         acknowledgeLocalElicitationResolution(elicitationId, holdToken);
-        clearAskUserQuestionDraft(elicitationId);
+        await acknowledgeDraft(ack);
         if (asyncQuestion) setResponded((prev) => ({ ...prev, [elicitationId]: verdict }));
         void queryClient.invalidateQueries({ queryKey: ["conversations"] });
         if (item.elicitation.nativeDelivery) {
@@ -716,6 +767,9 @@ export function InboxPage() {
         // renders nothing — restoring the buttons would offer a retry
         // the server can never accept.
         if (error instanceof ApiError && error.code === "elicitation_timed_out") {
+          if (JSON.stringify(scope) === JSON.stringify(browserDraftScope())) {
+            await clearAskUserQuestionDraft(interactionId, undefined, undefined, scope);
+          }
           setResponded((prev) => ({
             ...prev,
             [elicitationId]: { requestKey, action: "auto_resolved", reason: "timed_out" },
@@ -1040,7 +1094,14 @@ export function InboxPage() {
             approvalExpiry={item.elicitation.approvalExpiry}
             createdAtS={item.elicitation.createdAtS}
             approvalBlind={item.elicitation.approvalBlind}
+            declineGuidanceFingerprint={item.elicitation.declineGuidanceFingerprint}
+            declineGuidanceStructured={item.elicitation.declineGuidanceStructured}
+            guidanceReadOnly={
+              !isEditorLevel(item.row.permission_level) ||
+              readOnlyReasonForSessionLabels(null, item.row) !== null
+            }
             elicitationId={elicitationId}
+            interactionId={item.elicitation.interactionId}
             message={item.elicitation.message}
             phase={item.elicitation.phase}
             policyName={item.elicitation.policyName}
@@ -1076,6 +1137,7 @@ export function InboxPage() {
             source={item.elicitation.source}
             toolName={item.elicitation.toolName}
             cwd={item.elicitation.cwd}
+            commandReview={item.elicitation.commandReview}
             agyPermission={item.elicitation.agyPermission}
             onSubmit={makeSubmit(item)}
             requester={

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import math
 import secrets
@@ -27,6 +28,11 @@ from starlette.datastructures import State
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import Agent, Conversation
+from omnigent.entities.session_journal import (
+    InvalidJournalEntryError,
+    is_cleared_plan,
+    normalize_step_id,
+)
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError
 from omnigent.harness_plugins import harness_display_name
 from omnigent.harnesses.codex_native.elicitation import codex_elicitation_id
@@ -49,6 +55,7 @@ from omnigent.runtime import (
     pending_inputs,
 )
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.runtime.c2_recoverability import C2ExecutionBinding, is_file_removal_approval
 from omnigent.runtime.caps import RuntimeCaps
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.runtime.policies.builder import (
@@ -57,6 +64,8 @@ from omnigent.runtime.policies.builder import (
     policy_specs_cache_age,
 )
 from omnigent.runtime.policies.engine import PolicyEngine
+from omnigent.server import c2_recoverability as server_c2
+from omnigent.server import decline_guidance
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -72,11 +81,11 @@ from omnigent.server.approval_advice import (
     start_advice_background_task,
 )
 from omnigent.server.approval_card_policy import (
-    HARD_LOCKED_NO_TIMEOUT_APPROVE,
     USER_ONLY_TOOLS,
     ApprovalClass,
     ResolvedClassDecision,
     classify_approval_class,
+    effective_timeout_action_for_card,
     format_expiry_window,
     resolve_class_decision,
     resolve_session_approval_policy,
@@ -91,6 +100,7 @@ from omnigent.server.browser_approval import (
     BROWSER_APPROVAL_UNAVAILABLE_REASON,
     browser_approval_unavailable_for_tool,
 )
+from omnigent.server.json_labels import decode_json_labels, encode_json_labels
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
@@ -159,6 +169,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _answer_delivery_notice_id,
     _CardAnswerWake,
     _CardDeliveryOptions,
+    _CardDeliveryRetryOptions,
     _deliver_with_retry,
     _hold_native_ask_gate,
     _native_ask_timeout_reasons,
@@ -175,6 +186,8 @@ from omnigent.server.schemas import (
     ElicitationRequestParams,
     ElicitationResult,
 )
+from omnigent.server.session_journal import append_user_card_dispatch
+from omnigent.server.session_journal import open_store as open_journal_store
 from omnigent.server.user_preferences_store import (
     ApprovalTimeout,
     SqlAlchemyUserPreferencesStore,
@@ -184,7 +197,7 @@ from omnigent.spec.types import (
     PolicyAction,
 )
 from omnigent.stores import AgentStore, ConversationStore
-from omnigent.stores.conversation_store import DetachedCard
+from omnigent.stores.conversation_store import DetachedCard, LabelGroupChange
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.policy_store import PolicyStore
 
@@ -259,9 +272,7 @@ def _agy_policy_allows_reviewer(
     project_store: Any = None,
     review_arguments: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Return True only when class degree is 'auto' and mother-first does not claim the card."""
-    from omnigent.server.child_approvals import will_offer_to_mother
-
+    """Return True when class degree is 'auto'; undecided/unavailable routes to mother or human."""
     raw_cls = (
         classify_approval_class(params, tool_name="run_command", tool_input=review_arguments)
         or "C2"
@@ -275,19 +286,7 @@ def _agy_policy_allows_reviewer(
         project_store=project_store,
     )
     decision = resolve_class_decision(policy, raw_cls, session_mode=session_mode)
-    if decision.degree != "auto":
-        return False
-    probe_params = {
-        **params.model_dump(mode="json"),
-        "approval_class": {"code": raw_cls},
-        "approval_blind": False,
-        "approval_mother_first": decision.mother_first_for_children,
-        "approval_policy_degree": decision.degree,
-    }
-    return (
-        will_offer_to_mother(session_id, probe_params, conversation_store, raise_on_error=True)
-        is None
-    )
+    return decision.degree == "auto"
 
 
 def _agy_recheck_state_before_allow(
@@ -498,7 +497,14 @@ async def _settle_agy_elicitation_request(
                     user_preferences_store=prefs_store,
                     project_store=project_store,
                 )
-                dec = resolve_class_decision(pol, agy_cls, session_mode=s_mode)
+                dec = resolve_class_decision(
+                    pol,
+                    agy_cls,
+                    session_mode=s_mode,
+                    params=card_params.model_dump(mode="json"),
+                    tool_name="run_command",
+                    tool_input=_agy_review_arguments_from_params(card_params),
+                )
                 prepare_card_advice_for_decision(
                     card_params,
                     session_id=session_id,
@@ -553,10 +559,19 @@ async def _settle_agy_elicitation_request(
         if card_result is None:
             return None, False
         is_timeout_verdict = bool((card_result.meta or {}).get("omnigent_timeout"))
+        # Only the server stamps this actor. Its audit reason stays on the server.
+        actor = (card_result.meta or {}).get("omnigent_answered_by")
+        guided_decline = isinstance(actor, Mapping) and actor.get("decline_guidance") == "post"
+        if actor is not None:
+            meta = dict(card_result.meta or {})
+            meta.pop("omnigent_answered_by")
+            card_result = card_result.model_copy(update={"meta": meta or None})
         if not is_timeout_verdict:
             get_default_breaker().card_answered(session_id)
+        # A parent decline rejects this step and posts guidance independently.
+        # A session-wide interrupt could cancel the continuation already in flight.
         if card_result.action == "decline" and (
-            not is_timeout_verdict or effective_stop_on_timeout
+            effective_stop_on_timeout if is_timeout_verdict else not guided_decline
         ):
             remaining_post = effective_deadline - time.monotonic()
             if remaining_post <= 0:
@@ -689,7 +704,15 @@ async def _settle_agy_elicitation_request(
             if not controls_loaded:
                 return await _open_manual_card()
 
-            verdict = answer_native_permission(conv, owner_doc, params)
+            try:
+                verdict = answer_native_permission(conv, owner_doc, params)
+            except Exception:
+                _logger.warning(
+                    "AG native permission evaluator failed for session=%s; falling back to card",
+                    session_id,
+                    exc_info=True,
+                )
+                return await _open_manual_card()
             if verdict.decision == "allow_once":
                 if time.monotonic() >= effective_deadline:
                     return None, False
@@ -936,7 +959,8 @@ def _format_async_question_answers(
     answers = content or {}
     for question in questions:
         text = question["question"]
-        answer = answers.get(text)
+        key = question.get("id")
+        answer = answers.get(key, answers.get(text)) if isinstance(key, str) else answers.get(text)
         if isinstance(answer, list):
             rendered = "; ".join(str(item) for item in answer)
         elif answer is None:
@@ -1329,6 +1353,28 @@ _resolving_answers: dict[str, tuple[DetachedCard, int, int]] = {}
 _last_answer_stamp = 0
 
 
+class QuestionVerdictCommit(NamedTuple):
+    interaction_id: str
+    saved: asyncio.Future[bool]
+
+
+_question_verdict_commits: WorkspaceScopedCache[tuple[str, str], QuestionVerdictCommit] = (
+    WorkspaceScopedCache()
+)
+
+
+def question_verdict_commit(session_id: str, elicitation_id: str) -> QuestionVerdictCommit | None:
+    return _question_verdict_commits.get((session_id, elicitation_id))
+
+
+def detached_question_interaction_id(card: DetachedCard) -> str:
+    """Only the succession engine may give a card its predecessor's interaction id."""
+    carried = card.params.get("interaction_id")
+    if isinstance(card.payload.get("succession_receipt_id"), str) and isinstance(carried, str):
+        return carried
+    return card.elicitation_id
+
+
 def _observe_card_answer(card: DetachedCard, result: ElicitationResult | None) -> None:
     global _last_answer_stamp
     if result is None:
@@ -1355,7 +1401,14 @@ def _expired_approval_text(card: DetachedCard) -> str:
     )
 
 
-def _render_card_verdict(kind: str, payload: dict[str, Any], result: ElicitationResult) -> str:
+def _render_card_verdict(
+    kind: str,
+    payload: dict[str, Any],
+    result: ElicitationResult,
+    *,
+    continuation_guidance: str | None = None,
+    blind: bool = False,
+) -> str:
     """
     Render the ``[System: …]`` message one detached card's verdict owes.
 
@@ -1391,13 +1444,27 @@ def _render_card_verdict(kind: str, payload: dict[str, Any], result: Elicitation
             window=payload.get("window_label", "1h"),
             action=payload["action"],
         )
+    if blind:
+        return f"[System: approval #{payload['aid']} was denied. Do not retry this operation.]"
     text = _APPROVAL_DENIED_TEXT.format(
         aid=payload["aid"],
         action=payload["action"],
         feedback=_approval_feedback_clause(result),
     )
-    if meta.get("omnigent_answered_by") is not None:
+    from_parent = meta.get("omnigent_answered_by") is not None
+    if from_parent:
         text = text.replace("denied by the user", "denied by the parent session")
+    if from_parent or continuation_guidance is not None:
+        from omnigent.server.parent_approval_preference import (
+            DEFAULT_DECLINE_CONTINUATION_GUIDANCE,
+            format_guidance_instructions_block,
+        )
+
+        block = format_guidance_instructions_block(
+            continuation_guidance, default=DEFAULT_DECLINE_CONTINUATION_GUIDANCE
+        )
+        if block:
+            text += block
     return text
 
 
@@ -1416,6 +1483,21 @@ async def _write_card_record(write: Callable[..., Any], *args: Any, **kwargs: An
         _logger.warning("Detached card record write failed (%s)", write.__name__, exc_info=True)
         return False
     return True
+
+
+async def _write_expired_verdict(
+    store: ConversationStore, card: DetachedCard, **fields: Any
+) -> bool:
+    """An expiry cannot overwrite the verdict selected at the end of the wait."""
+    if card.params.get(decline_guidance.CAP_DECLINE_GUIDANCE) is not True:
+        return await _write_card_record(store.update_detached_card, card.elicitation_id, **fields)
+    try:
+        return await asyncio.to_thread(
+            store.update_detached_card, card.elicitation_id, expected_state="pending", **fields
+        )
+    except Exception:
+        _logger.warning("Expired detached approval write failed", exc_info=True)
+        return False
 
 
 def _has_terminal_answer_notice(
@@ -1437,6 +1519,7 @@ async def _deliver_card_verdict(
     runner_router: RunnerRouter | None,
     result: ElicitationResult | None = None,
     wake_app_state: State | None = None,
+    app_state: State | None = None,
 ) -> None:
     """
     Deliver an answered card's message, then drop what is no longer owed.
@@ -1450,14 +1533,72 @@ async def _deliver_card_verdict(
     :param conversation_store: Store for the delivery and the record.
     :param runner_router: Router used to reach the runner.
     :param wake_app_state: Host recovery context for a saved question answer.
+    :param app_state: Live approval policy context when restoring a detached card.
     :returns: None.
     """
     if result is None and card.verdict is not None:
         result = ElicitationResult.model_validate(card.verdict)
     image_ids = _question_card_image_ids(result) if result is not None else []
-    delivery_options: _CardDeliveryOptions = {}
+    delivery_options: _CardDeliveryRetryOptions = {}
     if image_ids:
         delivery_options["image_ids"] = image_ids
+    receipt_visible = True
+    if (
+        card.kind == "approval"
+        and result is not None
+        and result.action == "decline"
+        and not (result.meta or {}).get("omnigent_timeout")
+    ):
+        decline = result
+
+        async def refresh_decline_text() -> tuple[str | None, bool]:
+            nonlocal text, receipt_visible
+            try:
+                current = await asyncio.to_thread(
+                    conversation_store.get_detached_card, card.elicitation_id
+                )
+                if (
+                    current is None
+                    or current.state != "answered"
+                    or current.verdict != card.verdict
+                ):
+                    return None, False
+                if receipt_visible:
+                    receipt_visible = not await asyncio.to_thread(
+                        decline_guidance.detached_decline_is_blind,
+                        current,
+                        conversation_store,
+                        app_state=app_state or wake_app_state,
+                    )
+                if not receipt_visible:
+                    text = _render_card_verdict(card.kind, card.payload, decline, blind=True)
+                    if (
+                        current.payload.get("approval_blind") is not True
+                        or current.delivery_text != text
+                    ):
+                        if not await asyncio.to_thread(
+                            conversation_store.update_detached_card,
+                            current.elicitation_id,
+                            expected_state="answered",
+                            expected_verdict=current.verdict,
+                            payload={**current.payload, "approval_blind": True},
+                            delivery_text=text,
+                        ):
+                            return None, False
+            except Exception:
+                _logger.warning("Could not refresh an owed approval decline", exc_info=True)
+                return None, False
+            return text, receipt_visible
+
+        delivery_options["refresh_text"] = refresh_decline_text
+
+    async def can_show_receipt() -> bool:
+        refresh = delivery_options.get("refresh_text")
+        if refresh is None:
+            return True
+        _, visible = await refresh()
+        return visible
+
     delivery_key = (card.session_id, card.elicitation_id)
     accepted_question = (
         card.kind == "question" and result is not None and result.action == "accept"
@@ -1479,9 +1620,8 @@ async def _deliver_card_verdict(
     try:
         while True:
             try:
-                records = await asyncio.to_thread(conversation_store.list_detached_cards)
-                current = next(
-                    (row for row in records if row.elicitation_id == card.elicitation_id), None
+                current = await asyncio.to_thread(
+                    conversation_store.get_detached_card, card.elicitation_id
                 )
                 if current is None or current.state not in {"answered", "settled"}:
                     return
@@ -1535,9 +1675,10 @@ async def _deliver_card_verdict(
                         granted = False
                         lapsed = True
                     continue
-                await _persist_answer_delivery_notice(
-                    card.session_id, text, conversation_store, status="undelivered"
-                )
+                if await can_show_receipt():
+                    await _persist_answer_delivery_notice(
+                        card.session_id, text, conversation_store, status="undelivered"
+                    )
                 while not await _write_card_record(
                     conversation_store.delete_detached_card, card.elicitation_id
                 ):
@@ -1574,9 +1715,10 @@ async def _deliver_card_verdict(
                     await asyncio.sleep(_CARD_RETRY_INTERVAL_S)
                 return
             if not delivered:
-                await _persist_answer_delivery_notice(
-                    card.session_id, text, conversation_store, status="waiting"
-                )
+                if await can_show_receipt():
+                    await _persist_answer_delivery_notice(
+                        card.session_id, text, conversation_store, status="waiting"
+                    )
                 await asyncio.sleep(min(_CARD_RETRY_INTERVAL_S, max(remaining, 0)))
                 continue
             if accepted_question:
@@ -1617,7 +1759,22 @@ async def _deliver_card_verdict(
                 fields = {}
             while not await _write_card_record(write, *args, **fields):
                 await asyncio.sleep(_CARD_RETRY_INTERVAL_S)
-            if not lapsed and not accepted_question:
+            if (
+                not lapsed
+                and not accepted_question
+                and (
+                    "refresh_text" not in delivery_options
+                    or (
+                        receipt_visible
+                        and not await asyncio.to_thread(
+                            decline_guidance.detached_decline_is_blind,
+                            card,
+                            conversation_store,
+                            app_state=app_state or wake_app_state,
+                        )
+                    )
+                )
+            ):
                 await _persist_answer_delivery_notice(
                     card.session_id, text, conversation_store, status="delivered"
                 )
@@ -1634,6 +1791,7 @@ def _detached_card_callback(
     conversation_store: ConversationStore,
     runner_router: RunnerRouter | None,
     wake_app_state: State | None,
+    commit: QuestionVerdictCommit | None = None,
 ) -> Callable[[ElicitationResult | None], Awaitable[None]]:
     """
     Build the verdict handler for one detached card.
@@ -1657,121 +1815,243 @@ def _detached_card_callback(
         :returns: None.
         """
         answer = _resolving_answers.get(card.elicitation_id)
-        if result is not None and answer is None:
-            _observe_card_answer(card, result)
-            answer = _resolving_answers[card.elicitation_id]
-        pending_task = _pending_delivery_tasks.pop(card.elicitation_id, None)
-        if pending_task is not None:
-            pending_task.cancel()
-            await asyncio.gather(pending_task, return_exceptions=True)
-        if card.kind == "discussion_ask":
-            from omnigent.server.discussions.asks import consume_discussion_ask_card_result
+        try:
+            if result is not None and answer is None:
+                _observe_card_answer(card, result)
+                answer = _resolving_answers[card.elicitation_id]
+            pending_task = _pending_delivery_tasks.pop(card.elicitation_id, None)
+            if pending_task is not None:
+                pending_task.cancel()
+                await asyncio.gather(pending_task, return_exceptions=True)
+            if card.kind == "discussion_ask":
+                from omnigent.server.discussions.asks import consume_discussion_ask_card_result
 
-            await consume_discussion_ask_card_result(
-                card,
-                result,
-                conversation_store=conversation_store,
-                wake_app_state=wake_app_state,
-            )
-            return
-        if result is None:
-            if card.kind == "approval":
-                aid = str(card.payload.get("aid", ""))
-                action_label = str(card.payload.get("action", "requested operation"))
-                window_label = str(card.payload.get("window_label") or "1h")
-                expired_text = _APPROVAL_EXPIRED_DENIED_TEXT.format(
-                    aid=aid, window=window_label, action=action_label
-                )
-                if card.grant_key is not None:
-                    approval_grants.note_expired(card.session_id, tuple(card.grant_key), aid)
-                await _persist_approval_timeout_notice(
-                    card.session_id,
-                    card.elicitation_id,
-                    conversation_store,
-                    outcome="denied",
-                    window_label=window_label,
-                )
-                _start_background_delivery(
-                    card.session_id,
-                    expired_text,
+                await consume_discussion_ask_card_result(
+                    card,
+                    result,
                     conversation_store=conversation_store,
-                    runner_router=runner_router,
-                    elicitation_id=card.elicitation_id,
+                    wake_app_state=wake_app_state,
                 )
-            await _write_card_record(conversation_store.delete_detached_card, card.elicitation_id)
-            return
-        text = _render_card_verdict(card.kind, card.payload, result)
-        granted = card.grant_key is not None and result.action == "accept"
-        assert answer is not None
-        _, answered_at, expires_at = answer
-        verdict = {**result.model_dump(mode="json"), "answer_stamp": answered_at}
-        superseded_ids = (
-            [
-                source_id
-                for source_id, (other, stamp, _) in _resolving_answers.items()
-                if other.session_id == card.session_id
-                and other.grant_key == card.grant_key
-                and stamp < answered_at
-            ]
-            if card.grant_key is not None
-            else []
-        )
-        while not await _write_card_record(
-            conversation_store.update_detached_card,
-            card.elicitation_id,
-            state="answered",
-            verdict=verdict,
-            delivery_text=text,
-            expires_at=expires_at,
-            superseded_ids=superseded_ids,
-        ):
-            await asyncio.sleep(_CARD_RETRY_INTERVAL_S)
-        while True:
+                return
+            guarded = card.params.get(decline_guidance.CAP_DECLINE_GUIDANCE) is True
+            if result is None and guarded:
+                # Do not tear down a decision another resolver already committed.
+                await _write_card_record(
+                    conversation_store.delete_detached_card,
+                    card.elicitation_id,
+                    expected_state="pending",
+                )
+                return
+            if result is None:
+                if card.kind == "approval":
+                    aid = str(card.payload.get("aid", ""))
+                    action_label = str(card.payload.get("action", "requested operation"))
+                    window_label = str(card.payload.get("window_label") or "1h")
+                    expired_text = _APPROVAL_EXPIRED_DENIED_TEXT.format(
+                        aid=aid, window=window_label, action=action_label
+                    )
+                    if card.grant_key is not None:
+                        approval_grants.note_expired(card.session_id, tuple(card.grant_key), aid)
+                    await _persist_approval_timeout_notice(
+                        card.session_id,
+                        card.elicitation_id,
+                        conversation_store,
+                        outcome="denied",
+                        window_label=window_label,
+                    )
+                    _start_background_delivery(
+                        card.session_id,
+                        expired_text,
+                        conversation_store=conversation_store,
+                        runner_router=runner_router,
+                        elicitation_id=card.elicitation_id,
+                    )
+                await _write_card_record(
+                    conversation_store.delete_detached_card, card.elicitation_id
+                )
+                return
+            fresh_card = None
             try:
-                stored = next(
-                    (
-                        row
-                        for row in await asyncio.to_thread(conversation_store.list_detached_cards)
-                        if row.elicitation_id == card.elicitation_id
-                    ),
-                    None,
+                fresh_card = await asyncio.to_thread(
+                    conversation_store.get_detached_card, card.elicitation_id
                 )
-                break
             except Exception:
-                _logger.warning("Could not read an answered detached card", exc_info=True)
-                await asyncio.sleep(_CARD_RETRY_INTERVAL_S)
-        if stored is None or stored.state != "answered" or stored.expires_at <= time.time():
-            return
-        # Armed only once its record is answered: a consume racing the write
-        # would otherwise find no record to drop, and a restart would re-arm it.
-        if granted:
-            assert card.grant_key is not None
-            approval_grants.put(
-                card.session_id,
-                tuple(card.grant_key),
+                fresh_card = None
+            card_blind = decline_guidance.detached_card_is_blind(fresh_card or card)
+            card_decline_guidance: str | None = None
+            if (
+                card.kind == "approval"
+                and result.action != "accept"
+                and not (result.meta or {}).get("omnigent_timeout")
+                and not card_blind
+            ):
+                from omnigent.server.parent_approval_preference import (
+                    read_effective_parent_guidance,
+                )
+                from omnigent.server.routes._sessions.orchestration import (
+                    _get_relay_auto_rotation_app_state,
+                )
+
+                app_state = _get_relay_auto_rotation_app_state(conversation_store)
+                if app_state is not None:
+                    owner_id: str | None = None
+                    try:
+                        from omnigent.server.auth import RESERVED_USER_LOCAL
+                        from omnigent.server.routes._sessions.common import (
+                            get_server_auth_provider,
+                        )
+
+                        if get_server_auth_provider() is None:
+                            owner_id = RESERVED_USER_LOCAL
+                        else:
+                            conv = await asyncio.to_thread(
+                                conversation_store.get_conversation, card.session_id
+                            )
+                            if conv is not None:
+                                from omnigent.server.routes.sessions.routes_peer import (
+                                    effective_owner_id,
+                                )
+
+                                owner_id = await asyncio.to_thread(
+                                    effective_owner_id,
+                                    conv,
+                                    conversation_store,
+                                    getattr(app_state, "permission_store", None),
+                                )
+                    except Exception:
+                        owner_id = None
+                    _, card_decline_guidance = await asyncio.to_thread(
+                        read_effective_parent_guidance,
+                        getattr(app_state, "user_preferences_store", None),
+                        owner_id,
+                    )
+            text = _render_card_verdict(
+                card.kind,
+                card.payload,
                 result,
-                stored.expires_at - time.time(),
-                source_id=card.elicitation_id,
-                answered_at=answered_at,
+                continuation_guidance=card_decline_guidance,
+                blind=card_blind,
             )
-        elif card.grant_key is not None:
-            # The durable supersession committed before changing the cache.
-            approval_grants.discard_older(card.session_id, tuple(card.grant_key), answered_at)
-            if (result.meta or {}).get("omnigent_timeout"):
-                approval_grants.note_expired(
+            granted = card.grant_key is not None and result.action == "accept"
+            assert answer is not None
+            _, answered_at, expires_at = answer
+            verdict = {**result.model_dump(mode="json"), "answer_stamp": answered_at}
+            superseded_ids = (
+                [
+                    source_id
+                    for source_id, (other, stamp, _) in _resolving_answers.items()
+                    if other.session_id == card.session_id
+                    and other.grant_key == card.grant_key
+                    and stamp < answered_at
+                ]
+                if card.grant_key is not None
+                else []
+            )
+            while not await _write_card_record(
+                conversation_store.update_detached_card,
+                card.elicitation_id,
+                state="answered",
+                verdict=verdict,
+                delivery_text=text,
+                expires_at=expires_at,
+                superseded_ids=superseded_ids,
+                **({"expected_state": "pending"} if guarded else {}),
+            ):
+                await asyncio.sleep(_CARD_RETRY_INTERVAL_S)
+            while True:
+                try:
+                    stored = await asyncio.to_thread(
+                        conversation_store.get_detached_card, card.elicitation_id
+                    )
+                    break
+                except Exception:
+                    _logger.warning("Could not read an answered detached card", exc_info=True)
+                    await asyncio.sleep(_CARD_RETRY_INTERVAL_S)
+            if stored is None or stored.state != "answered":
+                return
+            if guarded and stored.verdict is not None and decline_guidance.has_intent(stored):
+                if card.grant_key is not None:
+                    approval_grants.discard_older(
+                        card.session_id, tuple(card.grant_key), stored.verdict["answer_stamp"]
+                    )
+                await decline_guidance.deliver(stored, conversation_store, runner_router)
+                return
+            if stored.expires_at <= time.time():
+                return
+            if commit is not None:
+                saved = stored.session_id == card.session_id and stored.verdict == verdict
+                if not commit.saved.done():
+                    commit.saved.set_result(saved)
+                if not saved:
+                    return
+            if guarded and stored.verdict is not None:
+                answered_at = stored.verdict["answer_stamp"]
+                # The record is authoritative even when a local timeout raced
+                # a committed verdict on another resolver.
+                result = ElicitationResult.model_validate(stored.verdict)
+                granted = card.grant_key is not None and result.action == "accept"
+                text = stored.delivery_text or _render_card_verdict(
+                    card.kind, card.payload, result, blind=card_blind
+                )
+            if granted and _is_delegated_c2_file_removal_verdict(
+                card.params, card.payload.get("approval_class"), stored.verdict
+            ):
+                supported = await asyncio.to_thread(
+                    server_c2.adapter_supports_execution_binding_for_session,
+                    conversation_store,
+                    card.session_id,
+                    card.params,
+                    runner_router,
+                )
+                if not supported or server_c2.is_grant_invalidated(
+                    card.session_id, card.elicitation_id
+                ):
+                    await _discard_stale_c2_grant(
+                        conversation_store,
+                        card.session_id,
+                        tuple(card.grant_key) if card.grant_key is not None else (),
+                        card.elicitation_id,
+                        stored.verdict or {},
+                    )
+                    return
+            # Armed only once its record is answered: a consume racing the write
+            # would otherwise find no record to drop, and a restart would re-arm it.
+            if granted:
+                assert card.grant_key is not None
+                approval_grants.put(
                     card.session_id,
                     tuple(card.grant_key),
-                    str(card.payload.get("aid", "")),
+                    result,
+                    stored.expires_at - time.time(),
+                    source_id=card.elicitation_id,
+                    answered_at=answered_at,
                 )
-        await _deliver_card_verdict(
-            card,
-            text,
-            granted=granted,
-            conversation_store=conversation_store,
-            runner_router=runner_router,
-            result=result,
-            wake_app_state=wake_app_state,
-        )
+            elif card.grant_key is not None:
+                # The durable supersession committed before changing the cache.
+                approval_grants.discard_older(card.session_id, tuple(card.grant_key), answered_at)
+                if (result.meta or {}).get("omnigent_timeout"):
+                    approval_grants.note_expired(
+                        card.session_id,
+                        tuple(card.grant_key),
+                        str(card.payload.get("aid", "")),
+                    )
+            await _deliver_card_verdict(
+                stored,
+                text,
+                granted=granted,
+                conversation_store=conversation_store,
+                runner_router=runner_router,
+                result=result,
+                wake_app_state=wake_app_state,
+            )
+        finally:
+            if commit is not None:
+                key = (card.session_id, card.elicitation_id)
+                if _question_verdict_commits.get(key) is commit:
+                    _question_verdict_commits.pop(key)
+                if not commit.saved.done():
+                    commit.saved.set_result(False)
+            server_c2.forget_binding(card.session_id, card.elicitation_id)
 
     return _on_result
 
@@ -1785,6 +2065,7 @@ def _park_detached_card(
     published: asyncio.Event | None = None,
     wake_app_state: State | None = None,
     restored: bool = False,
+    live_params: ElicitationRequestParams | None = None,
 ) -> None:
     """
     Park one recorded card under its own id.
@@ -1795,9 +2076,36 @@ def _park_detached_card(
     :param runner_router: Router used to deliver the verdict.
     :param published: Set once the card is published, mirrors included.
     :param restored: Whether the card is being re-parked on server startup.
+    :param live_params: Optional RAM-only params carrying verified ``full_command``.
     :returns: None.
     """
-    params = dict(card.params)
+    key = (card.session_id, card.elicitation_id)
+    if key in _question_verdict_commits:
+        # Startup restoration and unfinished succession replay can both find this row.
+        if published is not None:
+            published.set()
+        return
+    params = live_params.model_dump(mode="json") if live_params is not None else dict(card.params)
+    if restored and live_params is None:
+        from omnigent.server.approval_command_review import rehydrate_restored_safe_command
+
+        params = rehydrate_restored_safe_command(params)
+    commit = None
+    if card.kind == "question":
+        interaction_id = detached_question_interaction_id(card)
+        params.pop("interaction_id", None)
+        if interaction_id != card.elicitation_id:
+            params["interaction_id"] = interaction_id
+        commit = QuestionVerdictCommit(interaction_id, asyncio.get_running_loop().create_future())
+
+    def observe_result(result: ElicitationResult | None) -> None:
+        _observe_card_answer(card, result)
+        if result is None and commit is not None:
+            if _question_verdict_commits.get(key) is commit:
+                _question_verdict_commits.pop(key)
+            if not commit.saved.done():
+                commit.saved.set_result(False)
+
     payload_advice = card.payload.get("approval_advice")
     if isinstance(payload_advice, dict):
         params["approval_advice"] = dict(payload_advice)
@@ -1822,11 +2130,11 @@ def _park_detached_card(
     if card.kind == "approval":
         raw_action = card.payload.get("timeout_action")
         raw_class = card.payload.get("approval_class")
-        effective_action = (
-            raw_action if raw_action in {"deny", "keep_waiting", "approve"} else "deny"
+        effective_action = effective_timeout_action_for_card(
+            raw_action if raw_action in {"deny", "keep_waiting", "approve"} else "deny",
+            raw_class if isinstance(raw_class, str) else None,
+            card.params,
         )
-        if effective_action == "approve" and raw_class in HARD_LOCKED_NO_TIMEOUT_APPROVE:
-            effective_action = "deny"
         raw_window = card.payload.get("window_label")
         window_label = (
             raw_window
@@ -1839,23 +2147,27 @@ def _park_detached_card(
             approval_class=raw_class if isinstance(raw_class, str) else None,
             window_label=window_label,
         )
+    validated = ElicitationRequestParams.model_validate(params)
     start_detached_elicitation(
         card.session_id,
-        ElicitationRequestParams.model_validate(params),
+        validated,
         conversation_store=conversation_store if card.mirror else None,
         on_result=_detached_card_callback(
             card,
             conversation_store=conversation_store,
             runner_router=runner_router,
             wake_app_state=wake_app_state,
+            commit=commit,
         ),
-        on_resolved=lambda result: _observe_card_answer(card, result),
+        on_resolved=observe_result,
         timeout_s=timeout_s,
         timeout_policy=timeout_policy,
         elicitation_id=card.elicitation_id,
         created_at=card.created_at,
         published=published,
     )
+    if commit is not None:
+        _question_verdict_commits[key] = commit
     advice_block = params.get("approval_advice")
     if (
         restored
@@ -1891,6 +2203,7 @@ async def _open_detached_card(
     timeout_s: float | None = None,
     timeout_action: str = "deny",
     approval_class: str | None = None,
+    live_params: ElicitationRequestParams | None = None,
     ttl_s: float | None = None,
     published: asyncio.Event | None = None,
 ) -> None:
@@ -1915,9 +2228,14 @@ async def _open_detached_card(
     card_payload = dict(payload)
     if kind == "approval":
         ttl = float(timeout_s) if timeout_s is not None else _DETACHED_CARD_TTL_S
-        if timeout_action == "approve" and approval_class not in HARD_LOCKED_NO_TIMEOUT_APPROVE:
+        clamped_action = effective_timeout_action_for_card(
+            timeout_action,
+            approval_class,
+            params.model_dump(mode="json"),
+        )
+        if clamped_action == "approve":
             effective_timeout_action = "approve"
-        elif timeout_action == "keep_waiting":
+        elif clamped_action == "keep_waiting":
             effective_timeout_action = "keep_waiting"
         else:
             effective_timeout_action = "deny"
@@ -1943,6 +2261,9 @@ async def _open_detached_card(
         expires_at=now + max(1, math.ceil(ttl)),
     )
     if not await _write_card_record(conversation_store.add_detached_card, card):
+        existing = await asyncio.to_thread(conversation_store.get_detached_card, elicitation_id)
+        if existing is not None and existing.session_id == session_id:
+            return
         raise RuntimeError("Could not persist detached card")
     published_evt = published if published is not None else asyncio.Event()
     _park_detached_card(
@@ -1952,6 +2273,7 @@ async def _open_detached_card(
         runner_router=runner_router,
         published=published_evt,
         wake_app_state=wake_app_state,
+        live_params=live_params,
     )
     with contextlib.suppress(TimeoutError):
         await asyncio.wait_for(published_evt.wait(), timeout=2.0)
@@ -1976,10 +2298,100 @@ def _prepare_hook_card_advice(
     )
 
 
+def _strip_c2_recoverability(params: ElicitationRequestParams) -> ElicitationRequestParams:
+    raw = params.model_dump(mode="json")
+    if "c2_recoverability" not in raw:
+        return params
+    raw.pop("c2_recoverability", None)
+    return ElicitationRequestParams.model_validate(raw)
+
+
+def _is_c2_file_removal_params(params: Mapping[str, Any], approval_class: Any) -> bool:
+    return approval_class == "C2" and is_file_removal_approval(
+        {**params, "approval_class": {"code": "C2"}}
+    )
+
+
+def _is_invalidated_c2_verdict(verdict: Mapping[str, Any] | None) -> bool:
+    if not isinstance(verdict, Mapping):
+        return False
+    meta = verdict.get("_meta")
+    return isinstance(meta, Mapping) and meta.get("omnigent_c2_invalidated") is True
+
+
+def _is_delegated_c2_file_removal_verdict(
+    params: Mapping[str, Any], approval_class: Any, verdict: Mapping[str, Any] | None
+) -> bool:
+    if not isinstance(verdict, Mapping) or verdict.get("action") != "accept":
+        return False
+    meta = verdict.get("_meta")
+    if not isinstance(meta, Mapping):
+        return False
+    if meta.get("omnigent_c2_execution_binding") is not None:
+        return True
+    if not _is_c2_file_removal_params(params, approval_class):
+        return False
+    return (
+        isinstance(meta.get("omnigent_answered_by"), Mapping)
+        or meta.get("omnigent_timeout_approved") is True
+    )
+
+
+async def _discard_stale_c2_grant(
+    conversation_store: ConversationStore,
+    session_id: str,
+    grant_key: tuple[str, ...],
+    source_id: str | None,
+    expected_verdict: Mapping[str, Any],
+) -> bool:
+    if source_id is None:
+        return False
+    server_c2.mark_grant_invalidated(session_id, source_id)
+    if grant_key:
+        approval_grants.discard_if_source(session_id, grant_key, source_id)
+    server_c2.forget_binding(session_id, source_id)
+    verdict_dict = dict(expected_verdict)
+    try:
+        deleted = await asyncio.to_thread(
+            conversation_store.delete_detached_card,
+            source_id,
+            expected_verdict=verdict_dict,
+        )
+        if deleted:
+            return True
+        current = await asyncio.to_thread(conversation_store.get_detached_card, source_id)
+        if current is None:
+            return True
+        if current.verdict == verdict_dict:
+            if await asyncio.to_thread(conversation_store.delete_detached_card, source_id):
+                return True
+            raw_meta = verdict_dict.get("_meta")
+            invalidated_meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+            invalidated_meta["omnigent_c2_invalidated"] = True
+            return bool(
+                await asyncio.to_thread(
+                    conversation_store.update_detached_card,
+                    source_id,
+                    state="settled",
+                    grant_key=None,
+                    verdict={**verdict_dict, "action": "decline", "_meta": invalidated_meta},
+                    expected_verdict=verdict_dict,
+                )
+            )
+        return False
+    except Exception:
+        _logger.warning("Could not discard stale C2 grant record", exc_info=True)
+        return False
+
+
 async def _consume_grant_with_expiry(
     session_id: str,
     grant_key: tuple[str, ...],
     conversation_store: ConversationStore,
+    *,
+    runner_router: RunnerRouter | None = None,
+    request_params: Mapping[str, Any] | None = None,
+    supports_execution_binding: bool = False,
 ) -> tuple[ElicitationResult, float] | None:
     """
     Consume a live grant for a re-issued call, durably, returning its deadline.
@@ -1998,6 +2410,16 @@ async def _consume_grant_with_expiry(
     if grant is None:
         return None
     granted, source_id = grant
+    if source_id is not None and server_c2.is_grant_invalidated(session_id, source_id):
+        try:
+            stale = await asyncio.to_thread(conversation_store.get_detached_card, source_id)
+        except Exception:
+            stale = None
+        if stale is not None and stale.verdict is not None:
+            await _discard_stale_c2_grant(
+                conversation_store, session_id, grant_key, source_id, stale.verdict
+            )
+        return None
     try:
         records = await asyncio.to_thread(conversation_store.list_detached_cards)
     except Exception:
@@ -2023,9 +2445,56 @@ async def _consume_grant_with_expiry(
         or record.grant_key != list(grant_key)
         or record.verdict is None
         or record.verdict.get("action") != "accept"
-        or record.expires_at <= time.time()
     ):
         return None
+    needs_c2_binding = _is_delegated_c2_file_removal_verdict(
+        record.params, record.payload.get("approval_class"), record.verdict
+    )
+    if _is_invalidated_c2_verdict(record.verdict) or record.expires_at <= time.time():
+        if needs_c2_binding:
+            await _discard_stale_c2_grant(
+                conversation_store, session_id, grant_key, source_id, record.verdict
+            )
+        return None
+    if needs_c2_binding:
+        if not supports_execution_binding:
+            await _discard_stale_c2_grant(
+                conversation_store, session_id, grant_key, source_id, record.verdict
+            )
+            return None
+        verdict_meta = (
+            record.verdict.get("_meta") if isinstance(record.verdict.get("_meta"), Mapping) else {}
+        )
+        raw_c2_binding = verdict_meta.get("omnigent_c2_execution_binding")
+        expected_binding = C2ExecutionBinding.from_dict(
+            raw_c2_binding
+            if raw_c2_binding is not None
+            else record.payload.get("c2_recoverability_binding")
+        )
+        if expected_binding is None or runner_router is None:
+            await _discard_stale_c2_grant(
+                conversation_store, session_id, grant_key, source_id, record.verdict
+            )
+            return None
+        binding_ok, _mismatch = await server_c2.revalidate_binding(
+            session_id,
+            request_params if request_params is not None else record.params,
+            expected_binding,
+            conversation_store,
+            runner_router,
+        )
+        if not binding_ok:
+            await _discard_stale_c2_grant(
+                conversation_store, session_id, grant_key, source_id, record.verdict
+            )
+            return None
+        if record.expires_at <= time.time() or server_c2.is_grant_invalidated(
+            session_id, source_id
+        ):
+            await _discard_stale_c2_grant(
+                conversation_store, session_id, grant_key, source_id, record.verdict
+            )
+            return None
     if any(
         (
             other.session_id == session_id
@@ -2040,17 +2509,39 @@ async def _consume_grant_with_expiry(
     if delivery_task is not None:
         delivery_task.cancel()
         await asyncio.gather(delivery_task, return_exceptions=True)
+    if record.expires_at <= time.time() or (
+        needs_c2_binding and server_c2.is_grant_invalidated(session_id, source_id)
+    ):
+        if needs_c2_binding:
+            await _discard_stale_c2_grant(
+                conversation_store, session_id, grant_key, source_id, record.verdict
+            )
+        return None
     try:
-        if not await asyncio.to_thread(
+        deleted = await asyncio.to_thread(
             conversation_store.delete_detached_card,
             source_id,
             expected_verdict=record.verdict,
-        ):
-            return None
+        )
     except Exception:
         # An allowance fails closed: the call is asked again instead.
         _logger.warning("Could not drop a consumed grant's record", exc_info=True)
+        if needs_c2_binding:
+            await _discard_stale_c2_grant(
+                conversation_store, session_id, grant_key, source_id, record.verdict
+            )
         return None
+    if not deleted:
+        if needs_c2_binding:
+            await _discard_stale_c2_grant(
+                conversation_store, session_id, grant_key, source_id, record.verdict
+            )
+        return None
+    if record.expires_at <= time.time():
+        if needs_c2_binding:
+            server_c2.mark_grant_invalidated(session_id, source_id)
+        return None
+    server_c2.forget_binding(session_id, source_id)
     return granted, float(record.expires_at)
 
 
@@ -2058,9 +2549,20 @@ async def _consume_grant(
     session_id: str,
     grant_key: tuple[str, ...],
     conversation_store: ConversationStore,
+    *,
+    runner_router: RunnerRouter | None = None,
+    request_params: Mapping[str, Any] | None = None,
+    supports_execution_binding: bool = False,
 ) -> ElicitationResult | None:
     """Consume a live grant for a re-issued call, returning only its verdict."""
-    consumed = await _consume_grant_with_expiry(session_id, grant_key, conversation_store)
+    consumed = await _consume_grant_with_expiry(
+        session_id,
+        grant_key,
+        conversation_store,
+        runner_router=runner_router,
+        request_params=request_params,
+        supports_execution_binding=supports_execution_binding,
+    )
     return consumed[0] if consumed is not None else None
 
 
@@ -2087,6 +2589,7 @@ async def restore_detached_cards(
     :returns: None.
     """
     global _last_answer_stamp
+    decline_guidance.attach_app_state(app_state)
     cards = await asyncio.to_thread(conversation_store.list_detached_cards)
     _last_answer_stamp = max(
         _last_answer_stamp, *((card.verdict or {}).get("answer_stamp", 0) for card in cards), 0
@@ -2119,6 +2622,13 @@ async def restore_detached_cards(
         ):
             await asyncio.sleep(_CARD_RETRY_INTERVAL_S)
     for card in cards:
+        if decline_guidance.has_intent(card):
+            task = asyncio.create_task(
+                decline_guidance.deliver(card, conversation_store, runner_router)
+            )
+            _detached_elicitation_tasks.add(task)
+            task.add_done_callback(_detached_elicitation_tasks.discard)
+            continue
         if (
             card.grant_key is not None
             and card.verdict is not None
@@ -2134,6 +2644,26 @@ async def restore_detached_cards(
             continue
         remaining = card.expires_at - time.time()
         conv = await asyncio.to_thread(conversation_store.get_conversation, card.session_id)
+        if card.kind == "question" and card.state == "pending" and conv is not None:
+            from omnigent.server.session_succession import question_was_carried
+
+            if await asyncio.to_thread(
+                question_was_carried, conversation_store, conv, card.elicitation_id
+            ):
+                # The unfinished receipt owns removing the predecessor row.
+                continue
+            receipt_id = card.payload.get("succession_receipt_id")
+            if isinstance(receipt_id, str):
+                receipt = await asyncio.to_thread(
+                    conversation_store.get_succession_by_id, receipt_id
+                )
+                if receipt is None or receipt.phase == "void":
+                    await _write_card_record(
+                        conversation_store.delete_detached_card, card.elicitation_id
+                    )
+                    continue
+                if receipt.phase not in {"cards_closed", "archived", "done"}:
+                    continue  # Succession publishes after closing the predecessor.
         if card.kind == "discussion_ask":
             if conv is None or card.state != "pending" or remaining <= 0:
                 await _write_card_record(
@@ -2173,9 +2703,22 @@ async def restore_detached_cards(
             and not recover_question
             and card.delivery_text
         ):
-            await _persist_answer_delivery_notice(
-                card.session_id, card.delivery_text, conversation_store, status="undelivered"
+            blind_decline = (
+                card.kind == "approval"
+                and verdict is not None
+                and verdict.action == "decline"
+                and not (verdict.meta or {}).get("omnigent_timeout")
+                and await asyncio.to_thread(
+                    decline_guidance.detached_decline_is_blind,
+                    card,
+                    conversation_store,
+                    app_state=app_state,
+                )
             )
+            if not blind_decline:
+                await _persist_answer_delivery_notice(
+                    card.session_id, card.delivery_text, conversation_store, status="undelivered"
+                )
         if (
             conv is not None
             and card.state == "pending"
@@ -2199,7 +2742,8 @@ async def restore_detached_cards(
             if (
                 raw_action == "approve"
                 and raw_class in {"C1", "C2", "C3"}
-                and raw_class not in HARD_LOCKED_NO_TIMEOUT_APPROVE
+                and effective_timeout_action_for_card(raw_action, raw_class, card.params)
+                == "approve"
                 and card.grant_key is not None
             ):
                 accept_verdict = ElicitationResult(
@@ -2225,9 +2769,9 @@ async def restore_detached_cards(
                     outcome="approved",
                     window_label=window_label,
                 )
-                if await _write_card_record(
-                    conversation_store.update_detached_card,
-                    card.elicitation_id,
+                if await _write_expired_verdict(
+                    conversation_store,
+                    card,
                     state="answered",
                     verdict=verdict_payload,
                     delivery_text=approved_text,
@@ -2264,9 +2808,9 @@ async def restore_detached_cards(
                 outcome="denied",
                 window_label=window_label,
             )
-            if await _write_card_record(
-                conversation_store.update_detached_card,
-                card.elicitation_id,
+            if await _write_expired_verdict(
+                conversation_store,
+                card,
                 state="answered",
                 grant_key=None,
                 verdict={
@@ -2298,7 +2842,20 @@ async def restore_detached_cards(
             await _write_card_record(conversation_store.delete_detached_card, card.elicitation_id)
             continue
         wake_app_state = app_state if conv.host_id is not None else None
+        if _is_invalidated_c2_verdict(card.verdict) or (
+            granted
+            and _is_delegated_c2_file_removal_verdict(
+                card.params, card.payload.get("approval_class"), card.verdict
+            )
+        ):
+            # Invalidate delegated C2 removal grants across restart; never re-arm.
+            server_c2.mark_grant_invalidated(card.session_id, card.elicitation_id)
+            server_c2.forget_binding(card.session_id, card.elicitation_id)
+            await _write_card_record(conversation_store.delete_detached_card, card.elicitation_id)
+            continue
         if card.state == "pending":
+            if _is_c2_file_removal_params(card.params, card.payload.get("approval_class")):
+                server_c2.forget_binding(card.session_id, card.elicitation_id)
             published.append(asyncio.Event())
             _park_detached_card(
                 card,
@@ -2329,6 +2886,7 @@ async def restore_detached_cards(
                     conversation_store=conversation_store,
                     runner_router=runner_router,
                     wake_app_state=wake_app_state,
+                    app_state=app_state,
                 )
             )
             _detached_elicitation_tasks.add(task)
@@ -2347,6 +2905,7 @@ def _start_background_delivery(
     conversation_store: ConversationStore,
     runner_router: RunnerRouter | None,
     elicitation_id: str | None = None,
+    pending_notice_id: str | None = None,
 ) -> None:
     """
     Post one system message after the current response, off its path.
@@ -2362,6 +2921,9 @@ def _start_background_delivery(
     :param runner_router: Router used to resolve the runner.
     :returns: None.
     """
+    options: _CardDeliveryOptions = {}
+    if pending_notice_id is not None:
+        options["pending_notice_id"] = pending_notice_id
     task = asyncio.create_task(
         _deliver_with_retry(
             session_id,
@@ -2369,6 +2931,7 @@ def _start_background_delivery(
             conversation_store=conversation_store,
             runner_router=runner_router,
             persist_failure=False,
+            **options,
         )
     )
     _detached_elicitation_tasks.add(task)
@@ -2391,6 +2954,8 @@ def _permission_decision(
     tool_input: Any,
     permission_mode: str | None,
     permission_directories: list[str] | None = None,
+    continuation_guidance: str | None = None,
+    blind: bool = False,
 ) -> dict[str, Any]:
     """
     Build Claude Code's PermissionRequest ``decision`` from a web verdict.
@@ -2410,18 +2975,32 @@ def _permission_decision(
     """
     behavior = "allow" if result.action == "accept" else "deny"
     decision: dict[str, Any] = {"behavior": behavior}
-    if is_claude and result.action == "cancel" and (result.meta or {}).get("interrupt") is True:
+    meta = result.meta or {}
+    if is_claude and result.action == "cancel" and meta.get("interrupt") is True:
         decision["interrupt"] = True
-    # A decline can carry feedback typed into the web card (the
-    # ExitPlanMode "Reject with feedback" flow). Claude's
-    # PermissionRequest decision contract surfaces it via
-    # ``decision.message`` — the model sees it as the denial
-    # reason, so for a rejected plan Claude stays in plan mode
-    # and revises toward the feedback instead of guessing why
-    # the plan was refused.
-    if behavior == "deny" and isinstance(result.content, dict):
-        feedback = result.content.get("feedback") or result.content.get("reason")
-        if isinstance(feedback, str) and feedback.strip():
+    if behavior == "deny":
+        raw_content = result.content if isinstance(result.content, dict) else {}
+        raw_feedback = raw_content.get("feedback") or raw_content.get("reason")
+        feedback = raw_feedback if isinstance(raw_feedback, str) and raw_feedback.strip() else None
+        if meta.get("omnigent_timeout") is True:
+            if feedback is not None:
+                decision["message"] = feedback.strip()
+        elif result.action == "cancel":
+            if feedback is not None:
+                decision["message"] = feedback
+        elif meta.get("omnigent_answered_by") is not None or (
+            is_claude
+            and not blind
+            and tool_name != "ExitPlanMode"
+            and isinstance(continuation_guidance, str)
+            and continuation_guidance.strip()
+        ):
+            decision["message"] = decline_guidance.format_blocking_denial_message(
+                result,
+                blind=blind,
+                continuation_guidance=continuation_guidance,
+            )
+        elif feedback is not None and not blind:
             decision["message"] = feedback
     if not is_claude:
         # These bridges consume the verdict without Claude's input/permission updates.
@@ -2595,6 +3174,7 @@ async def _defer_codex_command_approval(
     card_decision: ResolvedClassDecision | None = None,
     user_preferences_store: SqlAlchemyUserPreferencesStore | None = None,
     owner_id: str | None = None,
+    app_state: State | None = None,
 ) -> Response:
     """
     Park a Codex command approval detached and decline the request now.
@@ -2646,12 +3226,52 @@ async def _defer_codex_command_approval(
             is_async=True,
             tool_input=dict(codex_request.codex_params),
         )
+    payload = {"aid": aid, "action": action, **provenance}
+    params = _strip_c2_recoverability(params)
+    if (
+        approval_class == "C2"
+        and is_file_removal_approval(
+            {**params.model_dump(mode="json"), "approval_class": {"code": approval_class}}
+        )
+        and params.approval_blind is not True
+        and (card_decision is None or card_decision.degree != "blind")
+    ):
+        c2_summary, c2_binding = await server_c2.evaluate_card(
+            session_id,
+            {**params.model_dump(mode="json"), "approval_class": {"code": approval_class}},
+            conversation_store,
+            runner_router,
+            elicitation_id=elicitation_id,
+            ttl_s=float(timeout_s) if timeout_s is not None else _DETACHED_CARD_TTL_S,
+        )
+        params = params.model_copy(update={"c2_recoverability": c2_summary})
+        if c2_binding is not None:
+            payload["c2_recoverability_binding"] = c2_binding.to_dict()
+    binding = await asyncio.to_thread(
+        decline_guidance.prepare_binding,
+        session_id,
+        params,
+        approval_class,
+        conversation_store,
+        runner_router,
+        app_state,
+    )
+    if binding is not None:
+        decline_guidance.attach_app_state(app_state)
+        payload["decline_guidance_binding"] = binding
+        params = params.model_copy(
+            update={
+                decline_guidance.CAP_DECLINE_GUIDANCE: True,
+                decline_guidance.CAP_DECLINE_GUIDANCE_STRUCTURED: True,
+                "decline_guidance_fingerprint": binding["request_fingerprint"],
+            }
+        )
     await _open_detached_card(
         session_id,
         params,
         elicitation_id=elicitation_id,
         kind="approval",
-        payload={"aid": aid, "action": action, **provenance},
+        payload=payload,
         grant_key=grant_key,
         mirror=True,
         conversation_store=conversation_store,
@@ -2693,6 +3313,7 @@ async def _defer_codex_command_approval(
         conversation_store=conversation_store,
         runner_router=runner_router,
         elicitation_id=elicitation_id,
+        pending_notice_id=binding.get("notice_id") if binding else None,
     )
     body = codex_request.build_response(ElicitationResult(action="decline"))
     return Response(
@@ -2791,6 +3412,11 @@ def register_hooks_routes(
     async def _resolve_hook_card_decision(
         session_id: str,
         approval_class: ApprovalClass | None,
+        *,
+        prefs_store: SqlAlchemyUserPreferencesStore | None = None,
+        params: Mapping[str, Any] | None = None,
+        tool_name: str | None = None,
+        tool_input: Mapping[str, Any] | None = None,
     ) -> tuple[ResolvedClassDecision | None, ApprovalTimeout]:
         """Resolve effective approval card policy + legacy test monkeypatch compatibility."""
         from omnigent.server.routes import sessions as _sf
@@ -2798,6 +3424,7 @@ def register_hooks_routes(
             read_approval_timeout as _real_read_approval_timeout,
         )
 
+        effective_prefs = prefs_store if prefs_store is not None else user_preferences_store
         legacy_override = _sf.read_approval_timeout is not _real_read_approval_timeout
         if approval_class is None:
             legacy = await _approval_timeout_for_session(session_id)
@@ -2809,10 +3436,30 @@ def register_hooks_routes(
                 conversation_store=conversation_store,
                 permission_store=permission_store,
                 auth_provider=auth_provider,
-                user_preferences_store=user_preferences_store,
+                user_preferences_store=effective_prefs,
                 project_store=project_store,
             )
-            decision = resolve_class_decision(policy, approval_class, session_mode=session_mode)
+            decision = resolve_class_decision(
+                policy,
+                approval_class,
+                session_mode=session_mode,
+                params=params,
+                tool_name=tool_name,
+                tool_input=tool_input,
+            )
+            clamped_timeout = effective_timeout_action_for_card(
+                decision.timeout_action,
+                decision.approval_class,
+                params,
+                tool_name=tool_name,
+                tool_input=tool_input,
+            )
+            if clamped_timeout != decision.timeout_action and clamped_timeout in {
+                "deny",
+                "keep_waiting",
+                "approve",
+            }:
+                decision = replace(decision, timeout_action=clamped_timeout)  # type: ignore[arg-type]
             if legacy_override:
                 legacy_owner = (
                     _approval_timeout_owner(
@@ -2822,7 +3469,7 @@ def register_hooks_routes(
                     )
                     or owner_id
                 )
-                patched = _sf.read_approval_timeout(user_preferences_store, legacy_owner)
+                patched = _sf.read_approval_timeout(effective_prefs, legacy_owner)
                 decision = replace(
                     decision,
                     timeout_s=float(patched.timeout_s),
@@ -2931,57 +3578,374 @@ def register_hooks_routes(
                 "async-questions 'context' must be a string when present.",
                 code=ErrorCode.INVALID_INPUT,
             )
+        raw_plan_step = payload.get("plan_step")
+        norm_step: str | None = None
+        if raw_plan_step is not None:
+            if not isinstance(raw_plan_step, str):
+                raise OmnigentError(
+                    "async-questions 'plan_step' must be a string when present.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            try:
+                norm_step = normalize_step_id(raw_plan_step)
+            except InvalidJournalEntryError as exc:
+                raise OmnigentError(f"invalid_entry: {exc}", code=ErrorCode.INVALID_INPUT) from exc
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)
-        harness = await asyncio.to_thread(
-            _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
-        )
-        native_agent = native_coding_agent_for_harness(harness) or (
-            native_coding_agent_for_wrapper_label(conv.labels.get("omnigent.wrapper"))
-        )
-        asking_name = (
-            native_agent.display_name
-            if native_agent is not None
-            else harness_display_name(harness) or "Agent"
-        )
-        vendor = (
-            _NATIVE_POLICY_VENDORS.get(native_agent.key, native_agent.key)
-            if native_agent is not None
-            else "omnigent"
-        )
-        extras: dict[str, Any] = {
-            "ask_user_question": {"questions": questions},
-            "async_kind": "question",
-        }
-        if context:
-            extras["context"] = context
-        params = ElicitationRequestParams(
-            mode="form",
-            message=f"{asking_name} has questions",
-            requestedSchema=None,
-            url=None,
-            phase="async_question",
-            policy_name=f"{vendor}_async_question",
-            **extras,
-        )
-        elicitation_id = f"elicit_{secrets.token_hex(16)}"
-        qid = "q" + elicitation_id.removeprefix("elicit_")[:6]
-        # Question cards stay in their own session: no ancestor mirror.
-        await _open_detached_card(
-            session_id,
-            params,
-            elicitation_id=elicitation_id,
-            kind="question",
-            payload={"questions": questions, "qid": qid},
-            grant_key=None,
-            mirror=False,
-            conversation_store=conversation_store,
-            runner_router=runner_router,
-            wake_app_state=request.app.state if conv.host_id is not None else None,
-        )
+        canonical_session_id = conv.id
+        if norm_step is not None:
+            journal_store = open_journal_store(conversation_store)
+            if journal_store is None:
+                raise OmnigentError(
+                    "invalid_entry: session journals are unavailable",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            current_plan = await asyncio.to_thread(
+                journal_store.current_plan, canonical_session_id
+            )
+            if current_plan is None or is_cleared_plan(current_plan.content):
+                raise OmnigentError(
+                    "invalid_entry: the session has no plan; write one first",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            if not any(
+                item.get("id") == norm_step for item in current_plan.content.get("steps", [])
+            ):
+                raise OmnigentError(
+                    f"invalid_entry: step {norm_step!r} isn't in the current plan",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+        raw_idempotency_key = request.headers.get("Idempotency-Key")
+        existing_card: DetachedCard | None = None
+        idem_prefix = "omnigent.aq_idem"
+        idem_stale_s = 30
+        idem_label_key: str | None = None
+        idem_pending_raw: str | None = None
+        idem_done_raw: str | None = None
+        reserved_here = False
+        should_open_card = True
+
+        if raw_idempotency_key is not None:
+            idempotency_key = raw_idempotency_key.strip()
+            if not 1 <= len(idempotency_key) <= 128:
+                raise OmnigentError(
+                    "Idempotency-Key header must be 1 to 128 characters.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            digest = hashlib.sha256(
+                f"{canonical_session_id}:{idempotency_key}".encode()
+            ).hexdigest()
+            idem_slot = digest[:16]
+            idem_label_key = f"{idem_prefix}.{idem_slot}"
+            elicitation_id = f"elicit_{digest[:32]}"
+            qid = "q" + digest[:6]
+            req_hash = hashlib.sha256(
+                json.dumps(
+                    {
+                        "questions": questions,
+                        "context": context or None,
+                        "plan_step": norm_step,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode()
+            ).hexdigest()[:32]
+            idem_done_raw = json.dumps(
+                {
+                    "e": elicitation_id,
+                    "q": qid,
+                    "h": req_hash,
+                    "s": norm_step,
+                    "ok": 1,
+                    "at": int(time.time()),
+                },
+                separators=(",", ":"),
+            )
+            for attempt in range(2):
+                # Include a per-attempt nonce so same-second concurrent callers cannot match.
+                idem_pending_raw = json.dumps(
+                    {
+                        "e": elicitation_id,
+                        "q": qid,
+                        "h": req_hash,
+                        "s": norm_step,
+                        "ok": 0,
+                        "at": int(time.time()),
+                        "r": secrets.token_hex(8),
+                    },
+                    separators=(",", ":"),
+                )
+                stored_raw = await asyncio.to_thread(
+                    conversation_store.insert_label_if_absent,
+                    canonical_session_id,
+                    idem_label_key,
+                    idem_pending_raw,
+                )
+                if stored_raw == idem_pending_raw:
+                    reserved_here = True
+                    existing_card = await asyncio.to_thread(
+                        conversation_store.get_detached_card, elicitation_id
+                    )
+                    if (
+                        existing_card is not None
+                        and existing_card.session_id != canonical_session_id
+                    ):
+                        await asyncio.to_thread(
+                            conversation_store.compare_and_set_label,
+                            canonical_session_id,
+                            idem_label_key,
+                            idem_pending_raw,
+                            None,
+                        )
+                        raise OmnigentError(
+                            "Idempotency-Key is already used by another session.",
+                            code=ErrorCode.CONFLICT,
+                        )
+                    should_open_card = existing_card is None
+                    break
+                try:
+                    existing_rec = json.loads(stored_raw)
+                except (ValueError, TypeError):
+                    existing_rec = {}
+                if (
+                    not isinstance(existing_rec, dict)
+                    or existing_rec.get("h") != req_hash
+                    or existing_rec.get("s") != norm_step
+                ):
+                    raise OmnigentError(
+                        "Idempotency-Key was already used with a different payload or plan_step.",
+                        code=ErrorCode.CONFLICT,
+                    )
+                stored_eid = existing_rec.get("e")
+                stored_qid = existing_rec.get("q")
+                if isinstance(stored_eid, str) and stored_eid:
+                    elicitation_id = stored_eid
+                if isinstance(stored_qid, str) and stored_qid:
+                    qid = stored_qid
+                idem_done_raw = json.dumps(
+                    {
+                        "e": elicitation_id,
+                        "q": qid,
+                        "h": req_hash,
+                        "s": norm_step,
+                        "ok": 1,
+                        "at": (
+                            existing_rec["at"]
+                            if type(existing_rec.get("at")) is int
+                            else int(time.time())
+                        ),
+                    },
+                    separators=(",", ":"),
+                )
+                if existing_rec.get("ok") == 1:
+                    should_open_card = False
+                    break
+                latest_raw = stored_raw
+                latest_rec = existing_rec
+                confirmed = False
+                retry_reserve = False
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                    refreshed_conv = await asyncio.to_thread(
+                        conversation_store.get_conversation, canonical_session_id
+                    )
+                    cur_raw = (
+                        refreshed_conv.labels.get(idem_label_key)
+                        if refreshed_conv is not None
+                        else None
+                    )
+                    if cur_raw is None:
+                        retry_reserve = attempt == 0
+                        break
+                    latest_raw = cur_raw
+                    try:
+                        parsed = json.loads(cur_raw)
+                    except (ValueError, TypeError):
+                        parsed = {}
+                    if isinstance(parsed, dict):
+                        latest_rec = parsed
+                        if parsed.get("ok") == 1:
+                            confirmed = True
+                            break
+                    card_now = await asyncio.to_thread(
+                        conversation_store.get_detached_card, elicitation_id
+                    )
+                    if card_now is not None and card_now.session_id == canonical_session_id:
+                        await asyncio.to_thread(
+                            conversation_store.compare_and_set_label,
+                            canonical_session_id,
+                            idem_label_key,
+                            cur_raw,
+                            idem_done_raw,
+                        )
+                        confirmed = True
+                        break
+                if retry_reserve:
+                    continue
+                if confirmed:
+                    should_open_card = False
+                    break
+                # Check once more before refusing or taking over a stale reservation.
+                card_now = await asyncio.to_thread(
+                    conversation_store.get_detached_card, elicitation_id
+                )
+                if card_now is not None and card_now.session_id == canonical_session_id:
+                    await asyncio.to_thread(
+                        conversation_store.compare_and_set_label,
+                        canonical_session_id,
+                        idem_label_key,
+                        latest_raw,
+                        idem_done_raw,
+                    )
+                    should_open_card = False
+                    break
+                if card_now is not None:
+                    raise OmnigentError(
+                        "Idempotency-Key is already used by another session.",
+                        code=ErrorCode.CONFLICT,
+                    )
+                reserved_at = latest_rec.get("at") if isinstance(latest_rec, dict) else None
+                if type(reserved_at) is int and int(time.time()) - reserved_at >= idem_stale_s:
+                    fresh_pending_raw = json.dumps(
+                        {
+                            "e": elicitation_id,
+                            "q": qid,
+                            "h": req_hash,
+                            "s": norm_step,
+                            "ok": 0,
+                            "at": int(time.time()),
+                            "r": secrets.token_hex(8),
+                        },
+                        separators=(",", ":"),
+                    )
+                    if await asyncio.to_thread(
+                        conversation_store.compare_and_set_label,
+                        canonical_session_id,
+                        idem_label_key,
+                        latest_raw,
+                        fresh_pending_raw,
+                    ):
+                        idem_pending_raw = fresh_pending_raw
+                        reserved_here = True
+                        should_open_card = True
+                        break
+                raise OmnigentError(
+                    "Idempotent async question request is still in progress; retry shortly.",
+                    code=ErrorCode.CONFLICT,
+                )
+            else:
+                raise OmnigentError(
+                    "Idempotent async question request is still in progress; retry shortly.",
+                    code=ErrorCode.CONFLICT,
+                )
+        else:
+            elicitation_id = f"elicit_{secrets.token_hex(16)}"
+            qid = "q" + elicitation_id.removeprefix("elicit_")[:6]
+        if should_open_card:
+            harness = await asyncio.to_thread(
+                _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+            )
+            native_agent = native_coding_agent_for_harness(harness) or (
+                native_coding_agent_for_wrapper_label(conv.labels.get("omnigent.wrapper"))
+            )
+            asking_name = (
+                native_agent.display_name
+                if native_agent is not None
+                else harness_display_name(harness) or "Agent"
+            )
+            vendor = (
+                _NATIVE_POLICY_VENDORS.get(native_agent.key, native_agent.key)
+                if native_agent is not None
+                else "omnigent"
+            )
+            extras: dict[str, Any] = {
+                "ask_user_question": {"questions": questions},
+                "async_kind": "question",
+            }
+            if context:
+                extras["context"] = context
+            if norm_step is not None:
+                extras["journal_step"] = norm_step
+            params = ElicitationRequestParams(
+                mode="form",
+                message=f"{asking_name} has questions",
+                requestedSchema=None,
+                url=None,
+                phase="async_question",
+                policy_name=f"{vendor}_async_question",
+                **extras,
+            )
+            # Question cards stay in their own session: no ancestor mirror.
+            try:
+                await _open_detached_card(
+                    canonical_session_id,
+                    params,
+                    elicitation_id=elicitation_id,
+                    kind="question",
+                    payload={"questions": questions, "qid": qid},
+                    grant_key=None,
+                    mirror=False,
+                    conversation_store=conversation_store,
+                    runner_router=runner_router,
+                    wake_app_state=request.app.state if conv.host_id is not None else None,
+                )
+            except Exception:
+                if (
+                    idem_label_key is not None
+                    and idem_pending_raw is not None
+                    and await asyncio.to_thread(
+                        conversation_store.get_detached_card, elicitation_id
+                    )
+                    is None
+                ):
+                    await asyncio.to_thread(
+                        conversation_store.compare_and_set_label,
+                        canonical_session_id,
+                        idem_label_key,
+                        idem_pending_raw,
+                        None,
+                    )
+                raise
+        if (
+            idem_label_key is not None
+            and idem_pending_raw is not None
+            and idem_done_raw is not None
+            and reserved_here
+        ):
+            await asyncio.to_thread(
+                conversation_store.compare_and_set_label,
+                canonical_session_id,
+                idem_label_key,
+                idem_pending_raw,
+                idem_done_raw,
+            )
+        response_body: dict[str, Any] = {"elicitation_id": elicitation_id, "qid": qid}
+        if norm_step is not None:
+            try:
+                await append_user_card_dispatch(
+                    conversation_store,
+                    conv,
+                    step=norm_step,
+                    elicitation_id=elicitation_id,
+                    qid=qid,
+                    user_id=user_id,
+                )
+            except Exception as exc:
+                _logger.warning(
+                    "Could not link async question %s to plan step %s in %s",
+                    elicitation_id,
+                    norm_step,
+                    canonical_session_id,
+                    exc_info=True,
+                )
+                response_body["plan_step_linked"] = False
+                response_body["plan_step_link_warning"] = str(exc)
+            else:
+                response_body["plan_step_linked"] = True
         return Response(
-            content=json.dumps({"elicitation_id": elicitation_id, "qid": qid}),
+            content=json.dumps(response_body),
             media_type="application/json",
         )
 
@@ -3147,7 +4111,17 @@ def register_hooks_routes(
         approval_timeout: ApprovalTimeout | None = None
         if is_claude or prelim_approval_class is not None:
             card_decision, approval_timeout = await _resolve_hook_card_decision(
-                session_id, prelim_approval_class
+                session_id,
+                prelim_approval_class,
+                params={
+                    "phase": "pre_tool_use",
+                    "policy_name": f"{hook_vendor}_native_permission",
+                    "tool_name": tool_name,
+                    "tool_input": tool_input,
+                    "cwd": cwd,
+                },
+                tool_name=tool_name,
+                tool_input=tool_input if isinstance(tool_input, Mapping) else None,
             )
         # Validate early before grant consumption; registration enforces ownership atomically.
         elicitation_id = _client_supplied_hook_elicitation_id(payload, session_id)
@@ -3483,6 +4457,33 @@ def register_hooks_routes(
             # defers to its built-in TUI prompt (fail-ask).
             return Response(status_code=status.HTTP_200_OK)
 
+        from omnigent.server import child_approvals as _child_approvals
+
+        blocking_blind = bool(params.approval_blind) or (
+            elicitation_id is not None
+            and _child_approvals.was_narrowed_blind(session_id, elicitation_id)
+        )
+        blocking_decline_guidance: str | None = None
+        if (
+            result.action == "decline"
+            and not (result.meta or {}).get("omnigent_timeout")
+            and not blocking_blind
+            and (is_claude or (result.meta or {}).get("omnigent_answered_by") is not None)
+        ):
+            from omnigent.server.parent_approval_preference import read_effective_parent_guidance
+
+            blocking_owner = await asyncio.to_thread(
+                _approval_timeout_owner,
+                session_id,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            )
+            _, blocking_decline_guidance = await asyncio.to_thread(
+                read_effective_parent_guidance,
+                user_preferences_store
+                or getattr(request.app.state, "user_preferences_store", None),
+                blocking_owner,
+            )
         decision = _permission_decision(
             result,
             is_claude=is_claude,
@@ -3490,6 +4491,8 @@ def register_hooks_routes(
             tool_input=tool_input,
             permission_mode=permission_mode,
             permission_directories=permission_directories,
+            continuation_guidance=blocking_decline_guidance,
+            blind=blocking_blind,
         )
         return _permission_hook_response(decision, is_claude=is_claude)
 
@@ -4343,7 +5346,17 @@ def register_hooks_routes(
                                 tool_input=eval_tool_args,
                             )
                             opencode_decision, _ = await _resolve_hook_card_decision(
-                                session_id, opencode_class
+                                session_id,
+                                opencode_class,
+                                params={
+                                    "phase": "opencode_permission",
+                                    "tool_name": eval_tool_name,
+                                    "tool_input": eval_tool_args or {},
+                                },
+                                tool_name=eval_tool_name,
+                                tool_input=eval_tool_args
+                                if isinstance(eval_tool_args, Mapping)
+                                else None,
                             )
                             if opencode_decision is not None and opencode_decision.async_approvals:
                                 oc_raw_cwd = (
@@ -4714,6 +5727,9 @@ def register_hooks_routes(
                 session_id,
                 codex_command_grant_key(codex_request.codex_params.get("command"), cwd),
                 conversation_store,
+                runner_router=runner_router,
+                request_params=codex_request.params.model_dump(mode="json"),
+                supports_execution_binding=False,
             )
             if granted is not None:
                 try:
@@ -4737,8 +5753,15 @@ def register_hooks_routes(
             codex_class: ApprovalClass | None = None
         else:
             codex_class = classify_approval_class(codex_request.params, cwd=cwd)
+            effective_prefs = user_preferences_store or getattr(
+                request.app.state, "user_preferences_store", None
+            )
             codex_decision, timeout_setting = await _resolve_hook_card_decision(
-                session_id, codex_class
+                session_id,
+                codex_class,
+                prefs_store=effective_prefs,
+                params=codex_request.params.model_dump(mode="json"),
+                tool_input=dict(codex_request.codex_params),
             )
             stop_fn = (
                 _codex_timeout_stop(
@@ -4750,10 +5773,15 @@ def register_hooks_routes(
                 else None
             )
             if codex_decision is not None:
+                effective_timeout_action = effective_timeout_action_for_card(
+                    codex_decision.timeout_action,
+                    codex_decision.approval_class,
+                    codex_request.params.model_dump(mode="json"),
+                )
                 timeout_policy = HarnessTimeoutPolicy(
                     timeout_s=codex_decision.timeout_s,
                     stop=stop_fn,
-                    timeout_action=codex_decision.timeout_action,
+                    timeout_action=effective_timeout_action,
                     approval_class=codex_decision.approval_class,
                     window_label=format_expiry_window(codex_decision.timeout_s),
                 )
@@ -4776,11 +5804,22 @@ def register_hooks_routes(
                 runner_router=runner_router,
                 timeout_s=timeout_s,
                 timeout_action=(
-                    codex_decision.timeout_action if codex_decision is not None else "deny"
+                    "deny"
+                    if codex_decision is None
+                    else (
+                        effective_timeout_action_for_card(
+                            codex_decision.timeout_action,
+                            codex_decision.approval_class,
+                            codex_request.params.model_dump(mode="json"),
+                        )
+                        or "deny"
+                    )
                 ),
                 approval_class=codex_class,
                 card_decision=codex_decision,
-                user_preferences_store=user_preferences_store,
+                user_preferences_store=user_preferences_store
+                or getattr(request.app.state, "user_preferences_store", None),
+                app_state=request.app.state,
                 owner_id=await asyncio.to_thread(
                     _approval_timeout_owner,
                     session_id,
@@ -4788,30 +5827,59 @@ def register_hooks_routes(
                     permission_store=permission_store,
                 ),
             )
+        publish_params = _strip_c2_recoverability(codex_request.params)
+        sync_eid = codex_elicitation_id(
+            session_id,
+            codex_request.method,
+            codex_request.request_id,
+        )
         if codex_decision is not None:
             await asyncio.to_thread(
                 _prepare_hook_card_advice,
-                codex_request.params,
+                publish_params,
                 session_id=session_id,
                 decision=codex_decision,
                 conversation_store=conversation_store,
                 is_async=False,
                 tool_input=dict(codex_request.codex_params),
             )
-        result = await _publish_and_wait_for_harness_elicitation(
-            request,
-            session_id=session_id,
-            params=codex_request.params,
-            timeout_s=timeout_s,
-            # Async cards stay in their own session: no ancestor mirror.
-            conversation_store=None if is_async_question else conversation_store,
-            elicitation_id=codex_elicitation_id(
+        has_sync_c2 = False
+        if (
+            is_command_approval
+            and codex_class == "C2"
+            and is_file_removal_approval(
+                {**publish_params.model_dump(mode="json"), "approval_class": {"code": codex_class}}
+            )
+            and publish_params.approval_blind is not True
+            and (codex_decision is None or codex_decision.degree != "blind")
+        ):
+            c2_summary, _c2_binding = await server_c2.evaluate_card(
                 session_id,
-                codex_request.method,
-                codex_request.request_id,
-            ),
-            timeout_policy=timeout_policy,
-        )
+                {
+                    **publish_params.model_dump(mode="json"),
+                    "approval_class": {"code": codex_class},
+                },
+                conversation_store,
+                runner_router,
+                elicitation_id=sync_eid,
+                ttl_s=timeout_s,
+            )
+            publish_params = publish_params.model_copy(update={"c2_recoverability": c2_summary})
+            has_sync_c2 = True
+        try:
+            result = await _publish_and_wait_for_harness_elicitation(
+                request,
+                session_id=session_id,
+                params=publish_params,
+                timeout_s=timeout_s,
+                # Async cards stay in their own session: no ancestor mirror.
+                conversation_store=None if is_async_question else conversation_store,
+                elicitation_id=sync_eid,
+                timeout_policy=timeout_policy,
+            )
+        finally:
+            if has_sync_c2:
+                server_c2.forget_binding(session_id, sync_eid)
         if result is None:
             return Response(status_code=status.HTTP_200_OK)
         if result.action == "decline":
@@ -4830,6 +5898,18 @@ def register_hooks_routes(
                     codex_params=codex_request.codex_params,
                     conversation_store=conversation_store,
                 )
+        if (
+            is_command_approval
+            and codex_class == "C2"
+            and _is_delegated_c2_file_removal_verdict(
+                publish_params.model_dump(mode="json"),
+                codex_class,
+                result.model_dump(mode="json"),
+            )
+        ):
+            # Refuse plain accept for delegated C2 removals; Codex cannot enforce binding.
+            _logger.warning("Refused delegated plain accept for C2 removal in %s", session_id)
+            result = ElicitationResult(action="decline")
         body = codex_request.build_response(result)
         meta = body.get("_meta")
         raw_question_files = (
@@ -4972,7 +6052,9 @@ def register_hooks_routes(
                 code=ErrorCode.INVALID_INPUT,
             )
         try:
-            params = ElicitationRequestParams.model_validate(raw_params)
+            params = ElicitationRequestParams.model_validate(
+                {key: value for key, value in raw_params.items() if key != "interaction_id"}
+            )
         except Exception as exc:
             raise OmnigentError(
                 f"Invalid 'params' in antigravity elicitation hook body: {exc}",
@@ -4981,7 +6063,9 @@ def register_hooks_routes(
         from omnigent.server.routes import sessions as _sf
 
         agy_class = classify_approval_class(params)
-        agy_decision, _ = await _resolve_hook_card_decision(session_id, agy_class)
+        agy_decision, _ = await _resolve_hook_card_decision(
+            session_id, agy_class, params=params.model_dump(mode="json")
+        )
         agy_timeout_policy: HarnessTimeoutPolicy | None = None
         if agy_decision is not None:
             await asyncio.to_thread(
@@ -5361,7 +6445,9 @@ def register_hooks_routes(
         from omnigent.server.routes import sessions as _sf
 
         cursor_class = classify_approval_class(params)
-        cursor_decision, _ = await _resolve_hook_card_decision(session_id, cursor_class)
+        cursor_decision, _ = await _resolve_hook_card_decision(
+            session_id, cursor_class, params=params.model_dump(mode="json")
+        )
         if cursor_decision is not None:
             await asyncio.to_thread(
                 _prepare_hook_card_advice,
@@ -5526,7 +6612,9 @@ def register_hooks_routes(
         from omnigent.server.routes import sessions as _sf
 
         native_class = classify_approval_class(params)
-        native_decision, _ = await _resolve_hook_card_decision(session_id, native_class)
+        native_decision, _ = await _resolve_hook_card_decision(
+            session_id, native_class, params=params.model_dump(mode="json")
+        )
         if native_decision is not None:
             await asyncio.to_thread(
                 _prepare_hook_card_advice,
@@ -5642,7 +6730,9 @@ def register_hooks_routes(
         from omnigent.server.routes import sessions as _sf
 
         pi_ui_class = classify_approval_class(params)
-        pi_ui_decision, _ = await _resolve_hook_card_decision(session_id, pi_ui_class)
+        pi_ui_decision, _ = await _resolve_hook_card_decision(
+            session_id, pi_ui_class, params=params.model_dump(mode="json")
+        )
         if pi_ui_decision is not None:
             await asyncio.to_thread(
                 _prepare_hook_card_advice,

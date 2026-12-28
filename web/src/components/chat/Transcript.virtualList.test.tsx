@@ -745,6 +745,28 @@ it("keeps the pending elicitation card after the working indicator", () => {
   ).toBe(false);
 });
 
+it("shows one answerable child mirror and removes its controls after resolution", () => {
+  const mirror = { ...pendingElicitation, targetSessionId: "conv-child" };
+  const duplicate = {
+    ...mirror,
+    ctx: { ...mirror.ctx, turn: 1, responseId: "resp_2" },
+  };
+  renderTranscript([mirror, duplicate]);
+
+  const pending = screen.getAllByTestId("bottom-elicitation");
+  expect(pending).toHaveLength(1);
+  expect(screen.getAllByRole("button", { name: "Approve" })).toHaveLength(1);
+
+  act(() => {
+    useChatStore.setState({
+      blocks: [mirror, { ...duplicate, status: "responded", response: { action: "accept" } }],
+    });
+  });
+  expect(screen.queryByTestId("bottom-elicitation")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+  expect(screen.getAllByText("Approved").length).toBeGreaterThan(0);
+});
+
 it("does not restore the previous transcript position when a deep-linked request is answered", async () => {
   const el = document.createElement("div");
   const scrollIntoView = vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(() => {});

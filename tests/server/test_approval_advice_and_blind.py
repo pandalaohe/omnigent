@@ -1600,3 +1600,645 @@ async def test_round2_agent_session_header_nested_c4_blind_answer_and_error_tigh
     session_stream.close(top.id)
     await cancel_all_advice_tasks()
     await orchestration.cancel_detached_elicitation_tasks()
+
+
+async def test_model_advisor_long_safe_command_c4_redaction_and_incomplete_refusal(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Model advisor gets complete <=16384 commands, scrubs C4 past 2000, refuses incomplete."""
+    from omnigent.server.approval_command_review import command_sha256
+
+    prefs_store = SqlAlchemyUserPreferencesStore(db_uri)
+    conn = ResolvedConnection(
+        base_url="http://gateway.invalid",
+        api_key="test-placeholder",
+        wire_api="responses",
+    )
+    monkeypatch.setattr(permission_reviewer, "_load_model_connections", lambda: {"proxy": {}})
+    monkeypatch.setattr(
+        permission_reviewer,
+        "resolve_reviewer_models",
+        lambda *_a, **_kw: ("row1", "advisor-small-model", None, None),
+    )
+    monkeypatch.setattr(permission_reviewer, "resolve_connection", lambda *_a, **_kw: conn)
+
+    seen_prompts: list[str] = []
+
+    async def _capture_post(_client, _conn, *, user_prompt: str, **_kw: Any) -> str:
+        seen_prompts.append(user_prompt)
+        return json.dumps(
+            {"recommendation": "approve", "explanation": "Inspected complete command."}
+        )
+
+    monkeypatch.setattr(permission_reviewer, "_post_gateway_text", _capture_post)
+    settings = ReviewerSettings(connection="proxy", row="row1", model="advisor-small-model")
+
+    # Complete >1024 and >4096 safe commands pass full command with command_complete=True.
+    for pad, marker in ((1200, "TAIL_1024"), (4500, "TAIL_4096")):
+        cmd = "echo '准备启动另一个程序'\n" + ("a" * pad) + f"\necho {marker}"
+        res = await permission_reviewer.advise_with_model(
+            prefs_store=prefs_store,
+            owner_id=RESERVED_USER_LOCAL,
+            params={
+                "phase": "permission_tier",
+                "policy_name": "permission_tier_once",
+                "tool_name": "sys_os_shell",
+                "content_preview": json.dumps({"command": cmd})[:1024],
+                "full_command": cmd,
+                "command_sha256": command_sha256(cmd),
+            },
+            approval_class="C1",
+            settings_override=settings,
+        )
+        assert res["status"] == "ready"
+        parsed_prompt = json.loads(seen_prompts[-1])
+        assert parsed_prompt["command_complete"] is True
+        assert parsed_prompt["command"] == cmd
+        assert marker in parsed_prompt["command"]
+
+    # C4 secret past char 2000 is scrubbed before dispatch.
+    fake_secret = "sk" + "_test_" + "abcdef1234567890"
+    c4_cmd = "echo " + ("z" * 2100) + f" API_KEY={fake_secret}"
+    c4_res = await permission_reviewer.advise_with_model(
+        prefs_store=prefs_store,
+        owner_id=RESERVED_USER_LOCAL,
+        params={
+            "phase": "permission_tier",
+            "policy_name": "permission_tier_once",
+            "tool_name": "sys_os_shell",
+            "content_preview": json.dumps({"command": c4_cmd})[:1024],
+            "full_command": c4_cmd,
+            "command_sha256": command_sha256(c4_cmd),
+        },
+        approval_class="C4",
+        c4_redacted=True,
+        settings_override=settings,
+    )
+    assert c4_res["status"] == "ready"
+    assert fake_secret not in seen_prompts[-1]
+    assert "[REDACTED]" in seen_prompts[-1]
+
+    # Incomplete, >16384, missing shell command, truncated JSON, and blind refuse without LLM call.
+    calls_before = len(seen_prompts)
+    refused_cases = [
+        (
+            {
+                "phase": "permission_tier",
+                "policy_name": "permission_tier_once",
+                "tool_name": "sys_os_shell",
+                "content_preview": json.dumps({"command": "echo " + ("q" * 1200)})[:1024],
+            },
+            False,
+        ),
+        (
+            {
+                "phase": "permission_tier",
+                "policy_name": "permission_tier_once",
+                "tool_name": "sys_os_shell",
+                "command_incomplete": True,
+                "content_preview": json.dumps({"command": "echo ok"}),
+            },
+            False,
+        ),
+        (
+            {
+                "phase": "permission_tier",
+                "policy_name": "permission_tier_once",
+                "tool_name": "sys_os_shell",
+                "full_command": "echo " + ("m" * 16500),
+                "command_sha256": command_sha256("echo " + ("m" * 16500)),
+                "content_preview": "",
+            },
+            False,
+        ),
+        (
+            {
+                "phase": "permission_tier",
+                "policy_name": "permission_tier_once",
+                "tool_name": "sys_os_shell",
+                "content_preview": "",
+            },
+            False,
+        ),
+        (
+            {
+                "phase": "tool_call",
+                "tool_name": "write_to_file",
+                "tool_input": {"truncated": True, "preview": '{"content": "abc'},
+                "content_preview": '{"content": "abc',
+            },
+            False,
+        ),
+        (
+            {
+                "phase": "permission_tier",
+                "policy_name": "permission_tier_once",
+                "tool_name": "sys_os_shell",
+                "approval_blind": True,
+                "full_command": "echo hidden",
+                "command_sha256": command_sha256("echo hidden"),
+            },
+            False,
+        ),
+    ]
+    for params, c4_flag in refused_cases:
+        out = await permission_reviewer.advise_with_model(
+            prefs_store=prefs_store,
+            owner_id=RESERVED_USER_LOCAL,
+            params=params,
+            approval_class="C1",
+            c4_redacted=c4_flag,
+            settings_override=settings,
+        )
+        assert out["status"] == "unavailable", params
+    assert len(seen_prompts) == calls_before
+
+
+async def test_get_elicitation_exposes_safe_command_fields_and_respects_privacy(
+    client: httpx.AsyncClient,
+) -> None:
+    """Human GET receives safe command fields; blind and C4 agent GETs redact/strip them."""
+    from omnigent.server.approval_command_review import command_sha256
+
+    pending_elicitations.reset_for_tests()
+    agent = await create_test_agent(client, "get-elicitation-cmd-agent")
+    sid = await create_session_for_agent(client, agent["id"])
+    agent_headers = {RUNNER_TUNNEL_TOKEN_HEADER: "tok_test_runner"}
+
+    safe_cmd = "echo '准备启动另一个程序'\n" + ("a" * 1200) + "\necho SAFE_TAIL"
+    safe_eid = f"elicit_{uuid.uuid4().hex}"
+    session_stream.publish(
+        sid,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": safe_eid,
+            "params": {
+                "mode": "form",
+                "message": "Run safe command",
+                "phase": "permission_tier",
+                "policy_name": "permission_tier_once",
+                "tool_name": "sys_os_shell",
+                "cwd": "/opt/work/project",
+                "content_preview": json.dumps({"command": safe_cmd})[:1024],
+                "full_command": safe_cmd,
+                "command_sha256": command_sha256(safe_cmd),
+                "approval_class": {"code": "C1", "key": "routine"},
+            },
+        },
+    )
+
+    blind_eid = f"elicit_{uuid.uuid4().hex}"
+    session_stream.publish(
+        sid,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": blind_eid,
+            "params": {
+                "mode": "form",
+                "message": "Blind op",
+                "phase": "permission_tier",
+                "policy_name": "permission_tier_once",
+                "tool_name": "sys_os_shell",
+                "cwd": "/opt/work/project",
+                "content_preview": "secret",
+                "full_command": "echo secret",
+                "command_sha256": command_sha256("echo secret"),
+                "approval_blind": True,
+                "approval_class": {"code": "C4", "key": "secrets"},
+            },
+        },
+    )
+
+    secret_val = "sk" + "_test_" + "9876543210fedcba"
+    c4_eid = f"elicit_{uuid.uuid4().hex}"
+    session_stream.publish(
+        sid,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": c4_eid,
+            "params": {
+                "mode": "form",
+                "message": f"C4 op API_KEY={secret_val}",
+                "phase": "permission_tier",
+                "policy_name": "permission_tier_once",
+                "tool_name": "sys_os_shell",
+                "cwd": "/opt/work/project",
+                "command": f"echo API_KEY={secret_val}",
+                "full_command": f"echo API_KEY={secret_val}",
+                "command_sha256": command_sha256(f"echo API_KEY={secret_val}"),
+                "content_preview": f"echo API_KEY={secret_val}",
+                "approval_class": {"code": "C4", "key": "secrets"},
+                "approval_advice": {"source": "self", "status": "fallback", "c4_redacted": True},
+            },
+        },
+    )
+    try:
+        human_safe = await client.get(f"/v1/sessions/{sid}/elicitations/{safe_eid}")
+        assert human_safe.status_code == 200
+        body = human_safe.json()
+        assert body["full_command"] == safe_cmd
+        assert body["command_sha256"] == command_sha256(safe_cmd)
+        assert body["tool_name"] == "sys_os_shell"
+        assert body["cwd"] == "/opt/work/project"
+
+        agent_blind = await client.get(
+            f"/v1/sessions/{sid}/elicitations/{blind_eid}",
+            headers=agent_headers,
+        )
+        assert agent_blind.status_code == 200
+        blind_body = agent_blind.json()
+        assert blind_body["content_preview"] == ""
+        assert "full_command" not in blind_body
+        assert "command_sha256" not in blind_body
+        assert "cwd" not in blind_body
+
+        agent_c4 = await client.get(
+            f"/v1/sessions/{sid}/elicitations/{c4_eid}",
+            headers=agent_headers,
+        )
+        assert agent_c4.status_code == 200
+        c4_body = agent_c4.json()
+        assert secret_val not in json.dumps(c4_body)
+        assert "full_command" not in c4_body
+        assert "command_sha256" not in c4_body
+        assert c4_body["cwd"] == "[redacted-path]"
+    finally:
+        pending_elicitations.resolve(sid, safe_eid)
+        pending_elicitations.resolve(sid, blind_eid)
+        pending_elicitations.resolve(sid, c4_eid)
+
+
+async def test_advice_only_blind_offered_redacted_across_advice_routes_and_notifier(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """Advice-only blind+offered cards resist overwrite and redact on advice, HTTP, notifier."""
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+
+    pending_elicitations.reset_for_tests()
+    agent = await create_test_agent(client, "advice-only-blind-agent")
+    session_id = await create_session_for_agent(client, agent["id"])
+    store = SqlAlchemyConversationStore(db_uri)
+    root = store.create_conversation(
+        conversation_id=uuid.uuid4().hex,
+        title="Mother",
+        host_id=None,
+        workspace="/opt/work/project",
+    )
+    child = store.create_conversation(
+        conversation_id=uuid.uuid4().hex,
+        title="Child",
+        host_id=None,
+        workspace="/opt/work/project",
+        parent_conversation_id=root.id,
+    )
+    secret_val = "example_advice_blind_secret_9012"
+    cases = (
+        ("elicit_adv_src", {"source": "blind", "explanation": secret_val}),
+        ("elicit_adv_sts", {"status": "blind"}),
+    )
+    control_eid = "elicit_adv_control"
+    events: list[dict[str, Any]] = []
+    for eid, advice_payload in cases:
+        ev = {
+            "type": "response.elicitation_request",
+            "elicitation_id": eid,
+            "created_at": 1700000000.0,
+            "extra_meta": secret_val,
+            "params": {
+                "mode": "form",
+                "message": f"Secret op TOKEN={secret_val}",
+                "content_preview": f"curl --token {secret_val}",
+                "command": f"echo {secret_val}",
+                "file_edit": {"path": f"/opt/work/{secret_val}.txt"},
+                "permission_directories": [f"/opt/work/{secret_val}"],
+                "requestedSchema": {"properties": {secret_val: {"type": "string"}}},
+                "cwd": f"/opt/work/{secret_val}",
+                "phase": "pre_tool_use",
+                "policy_name": "claude_native_permission",
+                "approval_class": {"code": "C4", "key": "secrets"},
+                "approval_advice": advice_payload,
+                "triage": {
+                    "offer_id": f"off-{eid}",
+                    "root_session_id": root.id,
+                    "mode": "answer",
+                    "state": "offered",
+                },
+            },
+        }
+        events.append(ev)
+        pending_elicitations.record_publish(session_id, ev)
+
+    control_event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": control_eid,
+        "params": {
+            "mode": "form",
+            "message": "Plain approval",
+            "phase": "pre_tool_use",
+            "policy_name": "claude_native_permission",
+            "approval_advice": {"source": "self", "status": "awaiting_self"},
+        },
+    }
+    pending_elicitations.record_publish(session_id, control_event)
+
+    try:
+        # 1. publish_advice_update refuses to overwrite advice-only blind cards; control updates.
+        for eid, original_advice in cases:
+            updated = await approval_advice.publish_advice_update(
+                session_id,
+                eid,
+                {"source": "self", "status": "ready", "explanation": "overwrite"},
+                conversation_store=store,
+            )
+            assert updated is False
+            stored = pending_elicitations.lookup(eid, conversation_id=session_id)
+            assert stored is not None
+            assert stored[1]["params"]["approval_advice"] == original_advice
+
+        control_updated = await approval_advice.publish_advice_update(
+            session_id,
+            control_eid,
+            {"source": "self", "status": "ready", "explanation": "safe update"},
+            conversation_store=store,
+        )
+        assert control_updated is True
+
+        # 2. Redaction helpers and block notifier hide all details from agents.
+        for ev in events:
+            for projected in (
+                approval_advice.redact_blind_elicitation_event(ev),
+                approval_advice.project_elicitation_for_caller(ev, is_agent=True),
+            ):
+                assert secret_val not in json.dumps(projected)
+                assert "created_at" not in projected
+                assert "extra_meta" not in projected
+                params = projected["params"]
+                assert params["approval_blind"] is True
+                assert params["approval_advice"] == {"source": "blind", "status": "blind"}
+                for hidden_key in (
+                    "content_preview",
+                    "command",
+                    "file_edit",
+                    "requestedSchema",
+                    "cwd",
+                    "triage",
+                ):
+                    assert hidden_key not in params
+
+            notice = _format_block_notice(child, ev)
+            assert "hidden from agents" in notice
+            assert secret_val not in notice
+            assert "/opt/work/project" not in notice
+
+        # 3. HTTP elicitation GET & session snapshot redact for agent callers, keep human details.
+        agent_header_sets = (
+            {RUNNER_TUNNEL_TOKEN_HEADER: "tok_test_runner"},
+            {ORCHESTRATION_SOURCE_HEADER: root.id},
+        )
+        for eid, _ in cases:
+            for agent_headers in agent_header_sets:
+                agent_card = await client.get(
+                    f"/v1/sessions/{session_id}/elicitations/{eid}",
+                    headers=agent_headers,
+                )
+                assert agent_card.status_code == 200
+                body = agent_card.json()
+                assert body["status"] == "pending"
+                assert body["policy_name"] == ""
+                assert body["content_preview"] == ""
+                assert body["approval_blind"] is True
+                assert secret_val not in json.dumps(body)
+                for hidden_key in (
+                    "created_at",
+                    "approval_advice",
+                    "file_edit",
+                    "permission_directories",
+                ):
+                    assert hidden_key not in body
+
+            human_card = await client.get(f"/v1/sessions/{session_id}/elicitations/{eid}")
+            assert human_card.status_code == 200
+            assert secret_val in human_card.json()["message"]
+
+        for agent_headers in agent_header_sets:
+            snap = await client.get(f"/v1/sessions/{session_id}", headers=agent_headers)
+            assert snap.status_code == 200
+            blind_items = [
+                item
+                for item in snap.json()["pending_elicitations"]
+                if item["elicitation_id"] in {cases[0][0], cases[1][0]}
+            ]
+            assert len(blind_items) == 2
+            assert secret_val not in json.dumps(blind_items)
+            for item in blind_items:
+                assert "created_at" not in item
+                assert "extra_meta" not in item
+    finally:
+        for eid, _ in cases:
+            pending_elicitations.resolve(session_id, eid)
+        pending_elicitations.resolve(session_id, control_eid)
+        await cancel_all_advice_tasks()
+        await orchestration.cancel_detached_elicitation_tasks()
+
+
+async def test_source_and_status_only_blind_redaction_in_child_approvals_and_orchestration(
+    db_uri: str,
+) -> None:
+    """Source/status-only blind cards stay non-offered and redacted in child_approvals & orch."""
+    from dataclasses import replace
+
+    from omnigent.server.schemas import ElicitationResult
+
+    pending_elicitations.reset_for_tests()
+    store = SqlAlchemyConversationStore(db_uri)
+    mother = store.create_conversation(
+        conversation_id=uuid.uuid4().hex,
+        title="Mother",
+        host_id=None,
+        workspace="/opt/work/project",
+    )
+    StandingApprovalService(store).change(
+        mother, "grant", ["answer-child-approvals"], source="test"
+    )
+    child = store.create_conversation(
+        conversation_id=uuid.uuid4().hex,
+        title="Child",
+        host_id=None,
+        workspace="/opt/work/project",
+        parent_conversation_id=mother.id,
+    )
+    secret_val = "example_partial_blind_secret_5678"
+    cases = (
+        ("src", {"source": "blind"}),
+        ("sts", {"status": "blind"}),
+    )
+    control_advice = {"source": "self", "status": "ready"}
+    control_eid = "elicit_ctrl_nonblind"
+    eids_to_clean: list[str] = [control_eid]
+
+    def _base_params(advice_payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "mode": "form",
+            "message": f"Sensitive op {secret_val}",
+            "phase": "pre_tool_use",
+            "policy_name": "claude_native_permission",
+            "tool_name": "Bash",
+            "command": f"echo {secret_val}",
+            "approval_advice": dict(advice_payload),
+        }
+
+    def _acp_params(advice_payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "mode": "form",
+            "message": f"ACP op {secret_val}",
+            "phase": "acp_permission",
+            "policy_name": "acp_permission",
+            "approval_advice": dict(advice_payload),
+        }
+
+    try:
+        ctrl_params = _base_params(control_advice)
+        assert child_approvals._effective_offer_mode(ctrl_params) == "answer"
+        assert child_approvals.will_offer_to_mother(child.id, ctrl_params, store) == "answer"
+        assert child_approvals._supports_inline_decline_feedback(ctrl_params) is True
+        assert (
+            child_approvals._supports_post_decline_continuation(_acp_params(control_advice))
+            is True
+        )
+
+        ctrl_ev = {
+            "type": "response.elicitation_request",
+            "elicitation_id": control_eid,
+            "params": ctrl_params,
+        }
+        pending_elicitations.record_publish(child.id, ctrl_ev)
+        assert child_approvals.was_narrowed_blind(child.id, control_eid) is False
+        await orchestration._persist_elicitation_answer(
+            child.id,
+            control_eid,
+            ctrl_ev["params"],
+            ElicitationResult(action="accept", content={"answer": "control_visible"}),
+            store,
+        )
+        ctrl_items = json.dumps(
+            [item.data.model_dump() for item in store.list_items(child.id).data]
+        )
+        assert "control_visible" in ctrl_items
+        assert secret_val in ctrl_items
+        ctrl_notice = _format_block_notice(child, ctrl_ev)
+        assert "/opt/work/project" in ctrl_notice
+        child_with_wt = replace(
+            child,
+            worktree="/opt/work/secret-wt",
+            workspace="/opt/work/project",
+        )
+
+        for tag, advice_payload in cases:
+            eid = f"elicit_partial_blind_{tag}"
+            eid_prep = f"elicit_partial_prep_{tag}"
+            eids_to_clean.extend([eid, eid_prep])
+
+            base_params = _base_params(advice_payload)
+            assert child_approvals._effective_offer_mode(base_params) is None
+            assert child_approvals.will_offer_to_mother(child.id, base_params, store) is None
+            assert child_approvals._supports_inline_decline_feedback(base_params) is False
+            assert (
+                child_approvals._supports_post_decline_continuation(_acp_params(advice_payload))
+                is False
+            )
+
+            prep_params = {
+                **base_params,
+                "triage": {
+                    "offer_id": f"off-prep-{tag}",
+                    "root_session_id": mother.id,
+                    "mode": "answer",
+                    "state": "offered",
+                },
+                "c2_recoverability": {"status": "verified"},
+            }
+            assert (
+                await child_approvals.prepare_offer(child.id, eid_prep, prep_params, store) is None
+            )
+            assert "triage" not in prep_params
+            assert "c2_recoverability" not in prep_params
+
+            child_isolated = store.create_conversation(
+                conversation_id=uuid.uuid4().hex,
+                title=f"Child-{tag}",
+                host_id=None,
+                workspace="/opt/work/project",
+                parent_conversation_id=mother.id,
+            )
+            ev = {
+                "type": "response.elicitation_request",
+                "elicitation_id": eid,
+                "params": {
+                    **base_params,
+                    "triage": {
+                        "offer_id": f"off-{tag}",
+                        "root_session_id": mother.id,
+                        "mode": "answer",
+                        "state": "offered",
+                    },
+                },
+            }
+            pending_elicitations.record_publish(child_isolated.id, ev)
+            try:
+                assert child_approvals.was_narrowed_blind(child_isolated.id, eid) is True
+                blind_notice = _format_block_notice(
+                    child_with_wt,
+                    {**ev, "params": {**ev["params"], "cwd": f"/opt/work/{secret_val}"}},
+                )
+                assert "hidden from agents" in blind_notice
+                assert secret_val not in blind_notice
+                assert "/opt/work/secret-wt" not in blind_notice
+                assert "/opt/work/project" not in blind_notice
+                ans_res = await child_approvals.answer(
+                    mother,
+                    child_isolated.id,
+                    eid,
+                    ApprovalAnswer.model_construct(decision="approve", reason="try"),
+                    store,
+                )
+                assert ans_res == {"status": "refused", "reason": "blind"}
+
+                await orchestration._persist_elicitation_answer(
+                    child_isolated.id,
+                    eid,
+                    ev["params"],
+                    ElicitationResult(action="accept", content={"answer": secret_val}),
+                    store,
+                )
+                persisted_blob = json.dumps(
+                    [item.data.model_dump() for item in store.list_items(child_isolated.id).data]
+                )
+                assert "Approval request (hidden from agent)." in persisted_blob
+                assert "[hidden]" in persisted_blob
+                assert secret_val not in persisted_blob
+
+                decline_data: dict[str, Any] = {
+                    "elicitation_id": eid,
+                    "action": "decline",
+                    "content": {"reason": secret_val, "feedback": secret_val},
+                }
+                await orchestration._resolve_elicitation_locked(
+                    child_isolated.id,
+                    decline_data,
+                    None,
+                    store,
+                    answered_by={"session_id": mother.id, "reason": "mother_note"},
+                )
+                assert "reason" not in decline_data["content"]
+                assert "feedback" not in decline_data["content"]
+                assert "omnigent_answered_by" not in (decline_data.get("_meta") or {})
+                assert child_approvals.was_narrowed_blind(child_isolated.id, eid) is True
+            finally:
+                pending_elicitations.resolve(child_isolated.id, eid)
+    finally:
+        for eid in eids_to_clean:
+            pending_elicitations.resolve(child.id, eid)
+        await cancel_all_advice_tasks()
+        await orchestration.cancel_detached_elicitation_tasks()

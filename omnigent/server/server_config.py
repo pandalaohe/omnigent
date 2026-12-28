@@ -157,6 +157,12 @@ def task_board_enabled(config: Mapping[str, Any]) -> bool:
     return not isinstance(raw, Mapping) or raw.get("enabled", True) is not False
 
 
+def succession_carry_question_cards(config: Mapping[str, Any]) -> bool:
+    """Whether rotation opens the predecessor's questions on the successor."""
+    section = config.get("succession")
+    return not isinstance(section, Mapping) or section.get("carry_question_cards") is not False
+
+
 def task_board_native_attention_enabled(config: Mapping[str, Any]) -> bool:
     raw = config.get("task_board")
     return task_board_enabled(config) and (

@@ -379,6 +379,54 @@ describe("usage/context preferences", () => {
     expect(queueUserPreferencePatch).toHaveBeenCalledTimes(1);
   });
 
+  it("orders pool changes separately from window age and ignores retries", () => {
+    const key = usageContextProviderUsageKey(source, "router");
+    const stale = readUsageContextPreferences();
+    const publish = (
+      groupObservedAt: number,
+      capturedAt: number,
+      used: number | null,
+      groupSnapshotAt = groupObservedAt,
+    ) =>
+      writeLastProviderUsageLimits(stale, key, {
+        provider: "Codex",
+        pool: "router",
+        groupObservedAt,
+        groupSnapshotAt,
+        capturedAt,
+        windows: used === null ? [] : [{ label: "5h", ariaLabel: "5 hour", usedPercent: used }],
+      });
+    const read = () => providerUsageLimitsForSource(readUsageContextPreferences(), key);
+    publish(1001, 1001, 70);
+    publish(1001, 1001, 70);
+    publish(1000, 1000, 20);
+    expect(read()?.windows[0]?.usedPercent).toBe(70);
+    publish(1002, 1002, null);
+    publish(1001, 1001, 70);
+    expect(read()?.windows).toEqual([]);
+    publish(1003, 990, 20);
+    expect(read()).toMatchObject({
+      groupObservedAt: 1003,
+      capturedAt: 990,
+      windows: [{ usedPercent: 20 }],
+    });
+    expect(queueUserPreferencePatch).toHaveBeenCalledTimes(3);
+    publish(1003, 985, 70, 1010);
+    expect(read()?.windows[0]?.usedPercent).toBe(70);
+    publish(1003, 1003, null, 1012);
+    publish(1003, 1005, 20, 1011);
+    expect(read()?.windows).toEqual([]);
+    publish(1003, 985, 70, 1013);
+    expect(read()?.windows[0]?.usedPercent).toBe(70);
+    // A host visibility miss copies only the last known order. A stale sibling
+    // still holding that exact response must not restore its windows.
+    publish(1003, 985, null, 1013);
+    publish(1003, 985, 70, 1013);
+    expect(read()?.windows).toEqual([]);
+    publish(1003, 985, 70, 1014);
+    expect(read()?.windows[0]?.usedPercent).toBe(70);
+  });
+
   it("does not sync provider changes that render identically", () => {
     const first = {
       provider: "Claude",

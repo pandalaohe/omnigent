@@ -1,7 +1,7 @@
 """Tools an agent uses to read and write its session's journal.
 
 * ``sys_journal_read`` reads a journal: the plan, step statuses and notes.
-* ``sys_journal_write_plan`` sets the session's plan, the whole graph each time.
+* ``sys_journal_write_plan`` sets a plan or edits its work blocks.
 * ``sys_journal_write_status`` records where one plan step stands.
 * ``sys_journal_write_note`` adds a Markdown note.
 * ``sys_workflow_request_input`` asks the user about a task and waits for the
@@ -84,7 +84,10 @@ class SysJournalReadTool(Tool):
             "journal's newest entries; page.next_cursor pages back to older ones. Read it "
             "first when you resume work, so you don't redo finished steps. kind='plan' "
             "returns plan entries with their full graphs; step limits the read to one "
-            "step. conversation_id reads another session you can read, such as a worker."
+            "step. conversation_id reads another session you can read, such as a worker. "
+            "kind='work_blocks' returns the current revision and authorized groups. "
+            "Pass next as cursor for more or reuse the final cursor to check for changes. "
+            "On reset_required discard prior results and read again without cursor."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -99,8 +102,13 @@ class SysJournalReadTool(Tool):
                 },
                 "kind": {
                     "type": "string",
-                    "enum": list(JOURNAL_KINDS),
+                    "enum": [*JOURNAL_KINDS, "work_blocks"],
                     "description": "Only entries of this kind.",
+                },
+                "block_id": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{32}$",
+                    "description": "One group, only with kind='work_blocks'.",
                 },
                 "step": {
                     "type": "string",
@@ -138,7 +146,7 @@ class SysJournalWritePlanTool(Tool):
         """:returns: Human-readable description of the tool."""
         return (
             "Set your session's plan: its name and the whole graph of steps and their "
-            "dependencies, on every call. It becomes the current plan; earlier versions stay "
+            "dependencies. It becomes the current plan; earlier versions stay "
             "in the journal, and the user watches its steps in the session's Tasks tab, under "
             "its name. A single goal is a one-step plan. Replan when the goal grows or "
             "changes; keep the name while the goal is the same. A step that keeps its ID "
@@ -148,7 +156,14 @@ class SysJournalWritePlanTool(Tool):
             "leave it out when you replan. Pass clear=true alone when all remaining items are "
             "cancelled to clear the current plan while keeping earlier revisions in the journal. "
             "Returns the plan's version, plus dropped_unfinished_steps and a warning if any "
-            "unfinished steps from the previous plan were omitted."
+            "unfinished steps from the previous plan were omitted. "
+            "To group existing steps instead, pass only work_ops, require_plan_id from "
+            "the work_blocks read revision and an optional request_id for retries. "
+            "Use create with project_id, series_id, title, outcome and ordered step IDs. "
+            "Edit only changed fields. Move steps by editing both groups in one request. "
+            "Remove only removes a group. remove_step removes a step and its group link. "
+            "Transfer changes owner_session. "
+            "A hold_reference records a pause and cannot release it."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -157,6 +172,9 @@ class SysJournalWritePlanTool(Tool):
             self.name(),
             self.description(),
             {
+                "require_plan_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+                "request_id": {"type": "string", "minLength": 1, "maxLength": 96},
+                "work_ops": _work_ops_schema(),
                 "name": {
                     "type": "string",
                     "minLength": 1,
@@ -197,6 +215,74 @@ class SysJournalWritePlanTool(Tool):
             },
             [],
         )
+
+
+def _work_ops_schema() -> dict[str, Any]:
+    identifier = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
+    text = {"type": "string", "minLength": 1, "maxLength": 128}
+    return {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 200,
+        "items": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["op"],
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": [
+                        "create",
+                        "edit",
+                        "reorder",
+                        "transfer",
+                        "remove",
+                        "remove_step",
+                        "hold_reference",
+                    ],
+                },
+                "step": {"type": "string", "pattern": _STEP_ID_PATTERN},
+                "block_id": identifier,
+                "owner_session": identifier,
+                "project_id": text,
+                "series_id": text,
+                "title": text,
+                "outcome": {"type": "string", "maxLength": 512},
+                "kind": {"type": "string", "enum": ["delivery", "management"]},
+                "steps": {
+                    "type": "array",
+                    "items": {"type": "string", "pattern": _STEP_ID_PATTERN},
+                },
+                "order": {"type": "array", "items": identifier},
+                "reference": text,
+                "members": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["session_id", "role", "scope"],
+                        "properties": {"session_id": identifier, "role": text, "scope": text},
+                    },
+                },
+                "task_refs": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["source_id", "uid"],
+                        "properties": {
+                            "source_id": text,
+                            "uid": text,
+                            "relation": {
+                                "type": "string",
+                                "enum": ["primary", "required", "reference"],
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
 
 
 def _steps_schema(description: str) -> dict[str, Any]:
@@ -287,6 +373,14 @@ class SysJournalWriteStatusTool(Tool):
             self.description(),
             {
                 "status": {"type": "string", "enum": list(STEP_STATUSES)},
+                "result_plan_id": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{32}$",
+                    "description": (
+                        "For done or failed with step and text, the revision used to start work. "
+                        "Late results go to history."
+                    ),
+                },
                 "step": {
                     "type": "string",
                     "pattern": _STEP_ID_PATTERN,

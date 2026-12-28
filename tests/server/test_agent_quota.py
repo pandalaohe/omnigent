@@ -5466,6 +5466,119 @@ async def test_round2_fixes_router_pick_archival_cap_and_cycle(db_uri, monkeypat
         )
 
 
+def test_codex_footer_orders_group_changes_without_borrowing_other_hosts(service):
+    from unittest.mock import patch
+
+    other = "b" * 32
+    service.preferences.replace_session_choice(
+        OWNER,
+        {"codexRoutePools": {"r": "router"}, "limits": {"router": {"scope": {"mode": "shared"}}}},
+        service.preferences.session_choice(OWNER)["revision"],
+    )
+
+    def publish(offset, pick, *, missing=False, **fields):
+        members = [
+            {
+                "inline_id": member,
+                "windows": []
+                if missing and member == "y"
+                else [
+                    {
+                        "id": "5h",
+                        "kind": "other",
+                        "percent_used": used,
+                        "window_minutes": 300,
+                        "resets_at": NOW + 14000,
+                    }
+                ],
+            }
+            for member, used in [("x", 20), ("y", 70)]
+        ]
+        group = (
+            {
+                "members": members,
+                "hosts": [HOST, other],
+                "pick": pick,
+                "host_picks": {HOST: pick, other: "y" if pick == "x" else "x"},
+            }
+            if pick
+            else None
+        )
+        service.report_account(
+            OWNER,
+            "router",
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": NOW + offset,
+                    "product": "codex",
+                    "account_group": group,
+                    **fields,
+                }
+            ),
+            now=NOW + 10,
+        )
+
+    samples = []
+
+    def read(host):
+        response = service.codex_rate_limits_for_session(
+            owner_id=OWNER, host_id=host, model="r/model", now=NOW + 20
+        )
+        if "group_observed_at" in response:
+            samples.append(response["group_snapshot_at"])
+        limits = response["provider_usage_limits"]
+        used = limits["windows"][0]["used_percent"] if limits else None
+        return response.get("group_observed_at"), used
+
+    publish(0, "y")
+    publish(-1, "x")
+    assert read(HOST) == (NOW, 70)
+    assert read(other) == (NOW, 20)
+    assert read("c" * 32) == (None, None)
+    publish(0, "x")
+    assert read(HOST) == (NOW, 20)
+    assert samples[-1] > samples[0]
+    resolve = service._resolve_quota_snapshot
+
+    def clear_before_projection(*args, **kwargs):
+        publish(1, None)
+        return resolve(*args, **kwargs)
+
+    with patch.object(service, "_resolve_quota_snapshot", clear_before_projection):
+        assert read(HOST) == (NOW + 1, None)
+    publish(1, "y")
+    assert read(HOST) == (NOW + 1, None)
+    publish(2, "y", missing=True)
+    assert read(HOST) == (NOW + 2, None)
+    assert read(other) == (NOW + 2, 20)
+    publish(3, "y")
+    assert read(HOST) == (NOW + 3, 70)
+
+    def replace_with_other_host(*args, **kwargs):
+        publish(
+            4,
+            None,
+            host_id=other,
+            status="available",
+            windows=[
+                {
+                    "id": "5h",
+                    "kind": "session",
+                    "percent_used": 33,
+                    "window_minutes": 300,
+                    "resets_at": NOW + 14000,
+                }
+            ],
+        )
+        return resolve(*args, **kwargs)
+
+    with patch.object(service, "_resolve_quota_snapshot", replace_with_other_host):
+        assert read(HOST) == (None, None)
+    assert read(HOST) == (None, None)
+    assert read(other) == (NOW + 4, 33)
+
+
 def test_pool_readings_delegates_through_overview_with_host_and_settings(db_uri, monkeypatch):
     service = service_with_store(db_uri)
     service.report_account(

@@ -50,8 +50,6 @@ describe("ParentSessionsSettings", () => {
     expect(queueAcknowledgedPatchMock).toHaveBeenCalledWith(
       "session_collab",
       expect.objectContaining({
-        autoRotationEnabled: false,
-        autoRotationCompactions: 8,
         continuousChatAcrossRotation: false,
       }),
       expect.any(AbortSignal),
@@ -118,8 +116,6 @@ describe("ParentSessionsSettings", () => {
     expect(queueAcknowledgedPatchMock).toHaveBeenLastCalledWith(
       "session_collab",
       expect.objectContaining({
-        childCap: 4,
-        relayDepthMax: 12,
         autoRotationEnabled: true,
         autoRotationCompactions: 6,
         autoRotationRemainingPct: 30,

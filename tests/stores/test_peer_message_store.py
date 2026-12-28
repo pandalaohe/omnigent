@@ -137,6 +137,115 @@ def test_transition_rejects_stale_native_attempt_reason(store: SqlAlchemyPeerMes
     assert (current.state, current.reason) == ("delivering", attempt_b)
 
 
+def test_acceptance_pins_receiver_attempt_and_links_only_first_reply(
+    store: SqlAlchemyPeerMessageStore,
+) -> None:
+    sender, receiver = _uid("accepted-sender"), _uid("accepted-receiver")
+    origin = store.create(
+        _record(
+            "accepted-origin",
+            sender_session_id=sender,
+            receiver_session_id=receiver,
+            state="delivered",
+            accepted_at=100,
+        )
+    )
+    attempt_a, attempt_b = "native_attempt:a", "native_attempt:b"
+    reply = store.create(
+        _record(
+            "accepted-reply",
+            sender_session_id=receiver,
+            receiver_session_id=sender,
+            in_reply_to=origin.id,
+            state="delivering",
+            reason=attempt_a,
+        )
+    )
+    assert not store.transition(
+        reply.id,
+        "delivered",
+        expected_states=("delivering",),
+        expected_receiver_id=receiver,
+        expected_reason=attempt_a,
+        accepted=True,
+    )
+    assert not store.transition(
+        reply.id,
+        "delivered",
+        expected_states=("delivering",),
+        expected_receiver_id=sender,
+        expected_reason=attempt_b,
+        accepted=True,
+    )
+    assert store.transition(reply.id, "pending", attempt_b, ("delivering",))
+    assert store.transition(reply.id, "delivering", expected_states=("pending",))
+    assert not store.transition(
+        reply.id,
+        "delivered",
+        expected_states=("delivering",),
+        expected_receiver_id=sender,
+        expected_reason=attempt_a,
+        accepted=True,
+    )
+    assert store.get(origin.id).reply_peer_id is None  # type: ignore[union-attr]
+    assert store.get(reply.id).accepted_at is None  # type: ignore[union-attr]
+    assert store.transition(
+        reply.id,
+        "delivered",
+        expected_states=("delivering",),
+        expected_receiver_id=sender,
+        expected_reason=attempt_b,
+        accepted=True,
+    )
+    accepted = store.get(reply.id)
+    linked = store.get(origin.id)
+    assert accepted is not None and accepted.accepted_at is not None
+    assert linked is not None and (linked.reply_peer_id, linked.replied_at) == (
+        reply.id,
+        accepted.accepted_at,
+    )
+    assert not store.transition(
+        reply.id,
+        "delivered",
+        expected_states=("delivered",),
+        expected_receiver_id=sender,
+        expected_reason=attempt_b,
+        accepted=True,
+    )
+    later = store.create(
+        _record(
+            "accepted-later",
+            sender_session_id=receiver,
+            receiver_session_id=sender,
+            in_reply_to=origin.id,
+            state="delivering",
+            reason=attempt_b,
+        )
+    )
+    assert store.transition(
+        later.id,
+        "delivered",
+        expected_states=("delivering",),
+        expected_receiver_id=sender,
+        expected_reason=attempt_b,
+        accepted=True,
+    )
+    assert store.get(origin.id).reply_peer_id == reply.id  # type: ignore[union-attr]
+    assert store.get(origin.id).replied_at == accepted.accepted_at  # type: ignore[union-attr]
+
+
+def test_generic_delivery_does_not_prove_acceptance_or_link_reply(
+    store: SqlAlchemyPeerMessageStore,
+) -> None:
+    origin = store.create(_record("unconfirmed-origin", state="delivered"))
+    reply = store.create(
+        _record("unconfirmed-reply", state="delivering", in_reply_to=origin.id, reason="attempt")
+    )
+    assert store.transition(reply.id, "delivered", expected_states=("delivering",))
+    assert store.get(reply.id).accepted_at is None  # type: ignore[union-attr]
+    assert store.get(origin.id).reply_peer_id is None  # type: ignore[union-attr]
+
+
 def test_notice_owed_at_round_trips(store: SqlAlchemyPeerMessageStore) -> None:
     """``create`` and ``get`` carry the owed mark."""
     seeded = store.create(_record("no", notice_owed_at=4321))
@@ -462,6 +571,115 @@ def test_concurrent_claims_reserve_only_oldest(store: SqlAlchemyPeerMessageStore
     assert store.get(second.id).state == "pending"  # type: ignore[union-attr]
 
 
+def test_retarget_preserves_destination_fifo_and_rejects_stale_claim(
+    store: SqlAlchemyPeerMessageStore,
+) -> None:
+    sender, old, new = map(_uid, ("move-sender", "move-old", "move-new"))
+    prior = store.create(_record("move-prior", sender_session_id=sender, receiver_session_id=new))
+    first = store.create(_record("move-first", sender_session_id=sender, receiver_session_id=old))
+    second = store.create(
+        _record("move-second", sender_session_id=sender, receiver_session_id=old)
+    )
+    claimed = store.create(
+        _record("move-claimed", receiver_session_id=old, reason="native_claimed:attempt")
+    )
+    assert store.retarget_receiver(old, new, ("pending", "queued", "delivering")) == [
+        first.id,
+        second.id,
+    ]
+    assert store.get(claimed.id).receiver_session_id == old  # type: ignore[union-attr]
+    assert not store.claim_oldest(first.id, "attempt", ("pending",), expected_receiver_id=old)
+    assert not store.claim_oldest(first.id, "attempt", ("pending",), expected_receiver_id=new)
+    assert store.claim_oldest(prior.id, "attempt", ("pending",), expected_receiver_id=new)
+    assert store.transition(prior.id, "delivered", expected_states=("delivering",))
+    assert store.claim_oldest(first.id, "attempt", ("pending",), expected_receiver_id=new)
+    assert not store.claim_oldest(second.id, "attempt", ("pending",), expected_receiver_id=new)
+
+
+def test_claim_checks_null_attempt_snapshot(store: SqlAlchemyPeerMessageStore) -> None:
+    record = store.create(_record("changed-attempt", reason="released"))
+    assert not store.claim_oldest(
+        record.id, "attempt", ("pending",), expected_receiver_id=record.receiver_session_id
+    )
+    assert store.claim_oldest(
+        record.id,
+        "attempt",
+        ("pending",),
+        expected_receiver_id=record.receiver_session_id,
+        expected_reason="released",
+    )
+
+
+def test_claim_and_retarget_race_has_one_receiver_owner(store: SqlAlchemyPeerMessageStore) -> None:
+    old, new = _uid("race-old"), _uid("race-new")
+    store.create(_record("race-seed", receiver_session_id=new, state="delivered"))
+    record = store.create(_record("race-peer", receiver_session_id=old, reason="ready"))
+    gate = Barrier(2)
+
+    def claim() -> bool:
+        gate.wait(timeout=10)
+        return store.claim_oldest(
+            record.id, "attempt", ("pending",), expected_receiver_id=old, expected_reason="ready"
+        )
+
+    def move() -> list[str]:
+        gate.wait(timeout=10)
+        return store.retarget_receiver(old, new, ("pending",))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claim_result, move_result = pool.submit(claim), pool.submit(move)
+        claimed, moved = claim_result.result(), move_result.result()
+    current = store.get(record.id)
+    assert current is not None
+    assert (claimed, bool(moved)) in ((True, False), (False, True))
+    assert (current.receiver_session_id, current.state) == (
+        (old, "delivering") if claimed else (new, "pending")
+    )
+    if moved:
+        assert not store.claim_oldest(
+            record.id, "attempt", ("pending",), expected_receiver_id=new, expected_reason="stale"
+        )
+        assert store.claim_oldest(
+            record.id, "attempt", ("pending",), expected_receiver_id=new, expected_reason="ready"
+        )
+
+
+def test_find_origins_limits_and_scopes_matches(store: SqlAlchemyPeerMessageStore) -> None:
+    sender, receiver = _uid("origin-sender"), _uid("origin-receiver")
+    original = store.create(
+        _record("origin-one", sender_session_id=sender, receiver_session_id=receiver, ref="topic")
+    )
+    reply = store.create(
+        _record(
+            "origin-reply",
+            sender_session_id=sender,
+            receiver_session_id=receiver,
+            ref="topic",
+            in_reply_to=original.id,
+        )
+    )
+    store.create(_record("origin-other", receiver_session_id=receiver, ref="topic"))
+    assert [row.id for row in store.find_origins((sender,), (receiver,), "topic", 1000)] == [
+        original.id
+    ]
+    assert store.get(reply.id).in_reply_to == original.id  # type: ignore[union-attr]
+    assert store.find_origins((sender,), (receiver,), "topic", 1001) == []
+    assert store.find_origins((), (receiver,), "topic", 0) == []
+    assert [row.id for row in store.find_origins((sender,), (receiver,), original.id, 0)] == [
+        original.id
+    ]
+    for index in range(3):
+        store.create(
+            _record(
+                f"origin-extra-{index}",
+                sender_session_id=sender,
+                receiver_session_id=receiver,
+                ref="topic",
+            )
+        )
+    assert len(store.find_origins((sender,), (receiver,), "topic", 0)) == 2
+
+
 def test_row_lock_backend_requires_receiver(store: SqlAlchemyPeerMessageStore) -> None:
     if store._engine.dialect.name == "sqlite":
         pytest.skip("SQLite uses the immediate transaction without a receiver row")
@@ -498,3 +716,14 @@ def test_excluded_reason_prefix_blocks_transition_and_claim(
     assert not store.claim_oldest(marked.id, None, ("pending",), exclude_reason_prefix=prefix)
     assert store.get(marked.id).state == "pending"  # type: ignore[union-attr]
     assert store.claim_oldest(marked.id, None, ("pending",))
+
+
+def test_get_many_batches_and_ignores_invalid_ids(store: SqlAlchemyPeerMessageStore) -> None:
+    first = store.create(_record("many-first"))
+    second = store.create(_record("many-second"))
+    found = store.get_many([first.id, "not-a-uuid", first.id, second.id, _uid("missing")])
+    assert set(found) == {first.id, second.id}
+    assert found[first.id].id == first.id
+    assert found[second.id].id == second.id
+    assert store.get_many([]) == {}
+    assert store.get_many(["not-a-uuid"]) == {}

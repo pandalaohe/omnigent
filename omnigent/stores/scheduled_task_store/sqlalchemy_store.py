@@ -8,7 +8,7 @@ import logging
 import uuid
 from collections.abc import Callable, Collection, Sequence
 from functools import partial
-from itertools import chain
+from itertools import batched, chain
 from typing import Any, TypeVar, cast
 from zoneinfo import ZoneInfo
 
@@ -46,6 +46,7 @@ from omnigent.db.db_models import (
     SqlScheduledTask,
     SqlScheduledTaskRun,
     SqlScheduledTaskShare,
+    SqlSessionSuccession,
     current_workspace_id,
     workspace_scope,
 )
@@ -89,11 +90,13 @@ from omnigent.errors import (
     SessionSupersededError,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS
 from omnigent.server.scheduled.run_reconciler import (
     STALE_RUN_ERROR_CODE,
     STALE_RUN_MAX_AGE_SECONDS,
 )
 from omnigent.server.scheduled.schedule import (
+    LOOP_TIMER_NAME,
     continued_sandbox_host_id,
     fits_reminder,
     is_queued_trigger_key,
@@ -105,6 +108,7 @@ from omnigent.server.scheduled.schedule import (
     retry_attempt,
     retry_trigger_key,
     scheduled_trigger_key,
+    timer_origin,
     trigger_kind,
 )
 from omnigent.stores.conversation_store import SUCCEEDED_BY_LABEL_KEY
@@ -131,6 +135,7 @@ from omnigent.stores.scheduled_task_store.dispatch import (
     DispatchCursor,
     TaskCursor,
 )
+from omnigent.util.uuid import parse_uuid
 
 _logger = logging.getLogger(__name__)
 
@@ -773,21 +778,48 @@ class _TargetNoLongerReplaceable(Exception):
     """The first-launch snapshot changed before the old binding was released."""
 
 
+_SUCCESSION_MOVE_RECEIPT_OWNER = "__session_succession__"
+
+
 def retarget_continued_tasks_in_session(
     session: Session, old_id: str, new_id: str, *, user_id: str | None, generation: str | None
-) -> None:
-    session.execute(
-        update(SqlScheduledTask)
+) -> builtins.list[dict[str, Any]]:
+    task = SqlScheduledTask
+    moved = session.execute(
+        select(task.id, task.kind, task.name, task.rrule, task.timezone, task.next_run_at)
         .where(
-            SqlScheduledTask.workspace_id == current_workspace_id(),
-            SqlScheduledTask.user_id == user_id,
-            SqlScheduledTask.account_generation == generation,
-            SqlScheduledTask.state != encode_scheduled_task_state("deleted"),
-            SqlScheduledTask.session_mode == encode_scheduled_task_session_mode("continue"),
-            SqlScheduledTask.session_id == old_id,
+            task.workspace_id == current_workspace_id(),
+            task.user_id == user_id,
+            task.account_generation == generation,
+            task.state != encode_scheduled_task_state("deleted"),
+            task.session_mode == encode_scheduled_task_session_mode("continue"),
+            task.session_id == old_id,
         )
-        .values(session_id=new_id, updated_at=now_epoch())
-    )
+        .order_by(task.id)
+        .with_for_update()
+    ).all()
+    if moved:
+        session.execute(
+            update(task)
+            .where(
+                task.workspace_id == current_workspace_id(), task.id.in_([row.id for row in moved])
+            )
+            .values(session_id=new_id, updated_at=now_epoch())
+        )
+    return [
+        {
+            "kind": decode_scheduled_task_kind(row.kind),
+            "id": row.id,
+            "name": LOOP_TIMER_NAME
+            if row.kind == encode_scheduled_task_kind("timer") and timer_origin(row.name) == "loop"
+            else row.name,
+            "rrule": row.rrule,
+            "timezone": row.timezone,
+            "due_at": row.next_run_at,
+            "target": new_id,
+        }
+        for row in moved
+    ]
 
 
 def _require_unsuperseded_target(session: Session, session_id: str) -> None:
@@ -1151,17 +1183,22 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             return _to_entity(row)
 
     def get_many(self, scheduled_task_ids: builtins.list[str]) -> dict[str, ScheduledTask]:
-        """Return the tasks with these ids by primary key, in one read. See base class."""
-        if not scheduled_task_ids:
+        """Return the tasks with these ids by primary key, in bounded reads. See base class."""
+        valid = sorted({cid for raw in scheduled_task_ids if (cid := parse_uuid(raw)) is not None})
+        if not valid:
             return {}
+        found: dict[str, ScheduledTask] = {}
         with self._session("select_tasks_by_ids") as session:
-            rows = session.scalars(
-                select(SqlScheduledTask).where(
-                    SqlScheduledTask.workspace_id == current_workspace_id(),
-                    SqlScheduledTask.id.in_(sorted(set(scheduled_task_ids))),
-                )
-            ).all()
-            return {row.id: _to_entity(row) for row in rows}
+            for chunk in batched(valid, 200):
+                rows = session.scalars(
+                    select(SqlScheduledTask).where(
+                        SqlScheduledTask.workspace_id == current_workspace_id(),
+                        SqlScheduledTask.id.in_(chunk),
+                    )
+                ).all()
+                for row in rows:
+                    found[row.id] = _to_entity(row)
+        return found
 
     def list(
         self,
@@ -1214,6 +1251,137 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         )
         with self._session("list_session_wakes") as session:
             return [_to_entity(row) for row in session.scalars(statement)]
+
+    def find_active_duplicate_id(self, task: ScheduledTask, /) -> str | None:
+        """Match only active items this task's owner can see."""
+        if task.workspace_id != current_workspace_id():
+            return None
+        if task.kind == "timer":
+            note = task.prompt.partition("\n")[2] if task.name.partition(": ")[2].strip() else ""
+            return self._find_active_timer_duplicate_id(
+                task.session_id,
+                task.user_id,
+                task.account_generation,
+                name=task.name,
+                note_line=note,
+                exclude_id=task.id,
+                rrule=task.rrule,
+            )
+        row = SqlScheduledTask
+        scope = (
+            row.workspace_id == current_workspace_id(),
+            row.user_id == task.user_id,
+            row.account_generation == task.account_generation,
+            row.state == encode_scheduled_task_state("active"),
+            row.kind == encode_scheduled_task_kind(task.kind),
+            row.id != task.id,
+            or_(row.agent_id.is_(None), row.agent_id.not_in(PROACTIVE_AGENT_IDS)),
+        )
+        agent_id, custom_agent_id = _binding_columns(task.agent_id)
+        same_target = (
+            row.session_id == task.session_id
+            if task.session_id is not None
+            else and_(
+                row.session_id.is_(None),
+                row.source_session_id == task.source_session_id,
+                row.project_id == task.project_id,
+                row.host_id == task.host_id,
+                row.workspace == task.workspace,
+                row.base_branch == task.base_branch,
+                row.agent_id == agent_id,
+                row.custom_agent_id == custom_agent_id,
+                row.execution_target
+                == encode_scheduled_task_execution_target(task.execution_target),
+                row.workflow_id == task.workflow_id,
+            )
+        )
+        with self._session("find_duplicate_scheduled_task") as session:
+            return session.scalar(
+                select(row.id)
+                .where(
+                    *scope,
+                    or_(
+                        row.name == task.name,
+                        and_(
+                            row.session_mode
+                            == encode_scheduled_task_session_mode(task.session_mode),
+                            row.rrule == task.rrule,
+                            row.timezone == task.timezone,
+                            same_target,
+                        ),
+                    ),
+                )
+                .order_by(row.created_at, row.id)
+                .limit(1)
+            )
+
+    def find_active_timer_by_note(
+        self, session_id: str, user_id: str | None, generation: str | None, note: str
+    ) -> str | None:
+        if not note.strip():
+            return None
+        return self._find_active_timer_duplicate_id(
+            session_id,
+            user_id,
+            generation,
+            name=f"Timer: {note}"[:256],
+            note_line=f"note: {note!r}",
+        )
+
+    def _find_active_timer_duplicate_id(
+        self,
+        session_id: str | None,
+        user_id: str | None,
+        generation: str | None,
+        *,
+        name: str,
+        note_line: str,
+        exclude_id: str | None = None,
+        rrule: str | None = None,
+    ) -> str | None:
+        row = SqlScheduledTask
+        scope = (
+            row.workspace_id == current_workspace_id(),
+            row.session_id == session_id,
+            row.user_id == user_id,
+            row.account_generation == generation,
+            row.state == encode_scheduled_task_state("active"),
+            row.kind == encode_scheduled_task_kind("timer"),
+            row.id != exclude_id,
+            or_(row.agent_id.is_(None), row.agent_id.not_in(PROACTIVE_AGENT_IDS)),
+            ~row.name.startswith(f"{LOOP_TIMER_NAME}: ", autoescape=True),
+        )
+        with self._session("find_duplicate_timer") as session:
+            if rrule is not None:
+                same_schedule = session.scalar(
+                    select(row.id)
+                    .where(*scope, row.rrule == rrule)
+                    .order_by(row.created_at, row.id)
+                    .limit(1)
+                )
+                if same_schedule is not None:
+                    return same_schedule
+            if not note_line:
+                return None
+            # Names are truncated and may use a case-insensitive collation.
+            # Stream only same-name candidates and check the full compressed prompt in Python.
+            candidates = session.execute(
+                select(row.id, row.prompt)
+                .where(*scope, row.name == name)
+                .order_by(row.created_at, row.id)
+                .execution_options(yield_per=32)
+            )
+            try:
+                return next(
+                    (
+                        candidate.id
+                        for candidate in candidates
+                        if candidate.prompt.partition("\n")[2] == note_line
+                    ),
+                    None,
+                )
+            finally:
+                candidates.close()
 
     def list_for_project_archive(
         self, project_id: str, *, owner_user_id: str | None, batch: str | None = None
@@ -1835,18 +2003,99 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
 
     def retarget_continued_sessions(
         self, old_id: str, new_id: str, *, user_id: str | None, generation: str | None
-    ) -> None:
-        def write(session: Session) -> None:
+    ) -> builtins.list[dict[str, Any]]:
+        def write(session: Session) -> builtins.list[dict[str, Any]]:
             require_active_account(session, user_id, generation=generation)
-            retarget_continued_tasks_in_session(
+            return retarget_continued_tasks_in_session(
                 session, old_id, new_id, user_id=user_id, generation=generation
             )
 
-        self._write_with_target_lock("retarget_continued_sessions", new_id, write)
+        moved = self._write_with_target_lock("retarget_continued_sessions", new_id, write)
         from omnigent.server.session_live_state import note_liveness_edge
 
         note_liveness_edge(old_id)
         note_liveness_edge(new_id)
+        return moved
+
+    def capture_continued_task_moves(
+        self,
+        receipt_id: str,
+        old_id: str,
+        new_id: str,
+        *,
+        user_id: str | None,
+        generation: str | None,
+    ) -> builtins.list[dict[str, Any]] | None:
+        if self._conversation_session_immediate is None:
+            return super().capture_continued_task_moves(
+                receipt_id, old_id, new_id, user_id=user_id, generation=generation
+            )
+
+        workspace_id = current_workspace_id()
+        scope = [old_id, user_id, generation]
+        receipt_pending = False
+
+        def lock_receipt(session: Session) -> None:
+            nonlocal receipt_pending
+            receipt = session.get(
+                SqlSessionSuccession, (workspace_id, receipt_id), with_for_update=True
+            )
+            receipt_pending = (
+                receipt is not None
+                and receipt.old_id == old_id
+                and receipt.phase == "rekeyed"
+                and not (receipt.opening and json.loads(receipt.opening).get("tasks_captured"))
+            )
+
+        def write(session: Session) -> builtins.list[dict[str, Any]] | None:
+            if not receipt_pending:
+                return None
+            require_active_account(session, user_id, generation=generation)
+            key = (workspace_id, _SUCCESSION_MOVE_RECEIPT_OWNER, receipt_id)
+            saved = session.get(SqlPreference, key)
+            if saved is not None:
+                snapshot = json.loads(saved.value)
+                return snapshot["moved"] if snapshot["scope"] == scope else []
+            moved = retarget_continued_tasks_in_session(
+                session, old_id, new_id, user_id=user_id, generation=generation
+            )
+            if moved:
+                # Commit the opening details in the same transaction as the rebinding.
+                # The AP receipt lock prevents stale workers recreating a removed snapshot.
+                session.add(
+                    SqlPreference(
+                        workspace_id=workspace_id,
+                        user_id=_SUCCESSION_MOVE_RECEIPT_OWNER,
+                        key=receipt_id,
+                        value=json.dumps({"scope": scope, "moved": moved}),
+                    )
+                )
+            return moved
+
+        moved = self._write_with_target_lock(
+            "capture_continued_task_moves", new_id, write, validate_target=lock_receipt
+        )
+        if moved:
+            from omnigent.server.session_live_state import note_liveness_edge
+
+            note_liveness_edge(old_id)
+            note_liveness_edge(new_id)
+        return moved
+
+    def acknowledge_continued_task_moves(self, receipt_id: str) -> None:
+        if self._conversation_session_immediate is None:
+            return
+
+        def clear(session: Session) -> None:
+            session.execute(
+                delete(SqlPreference).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == _SUCCESSION_MOVE_RECEIPT_OWNER,
+                    SqlPreference.key == receipt_id,
+                )
+            )
+
+        run_write_transaction(self._session_immediate, "acknowledge_continued_task_moves", clear)
 
     def delete(
         self,

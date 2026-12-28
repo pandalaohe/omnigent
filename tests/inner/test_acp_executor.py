@@ -6154,6 +6154,13 @@ async def test_agy_acp_interaction_routes_to_question_card(
         "id": 7,
         "result": {"outcome": {"outcome": "selected", "optionId": "2"}},
     }
+    await ex._respond_to_agent_request({**request, "id": 8})
+    assert len(captured_params) == 1
+    assert ex._send.await_args.args[0] == {
+        "jsonrpc": "2.0",
+        "id": 8,
+        "result": {"outcome": {"outcome": "cancelled"}},
+    }
 
 
 @pytest.mark.asyncio
@@ -6320,6 +6327,32 @@ async def test_agy_acp_interaction_edge_cases_and_anti_spoofing() -> None:
     )
     bypass_ex._form_elicitation_handler.assert_not_awaited()
     assert bypass_ex._send.await_args.args[0]["result"] == {"outcome": {"outcome": "cancelled"}}
+    for call_id in ("interaction_tainted", "interaction_finished"):
+        if call_id == "interaction_finished":
+            bypass_ex._note_agy_interaction_activity(
+                "s1",
+                {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": call_id,
+                    "status": "completed",
+                },
+            )
+            await bypass_ex._respond_to_agent_request(
+                _make_req(call_id, [{"optionId": "1", "name": "Yes", "kind": "allow_once"}])
+            )
+        bypass_ex._elicitation_handler = AsyncMock(return_value=True)
+        await bypass_ex._respond_to_agent_request(
+            _make_req(
+                call_id,
+                [{"optionId": "1", "name": "Yes", "kind": "allow_once"}],
+                kind="execute",
+                rawInput={"CommandLine": "git status"},
+            )
+        )
+        bypass_ex._elicitation_handler.assert_not_awaited()
+        assert bypass_ex._send.await_args.args[0]["result"] == {
+            "outcome": {"outcome": "cancelled"}
+        }
 
     # Without an active prompt, or during stale-queue drain even after a prior timeout left
     # _active_prompt_request_id populated, unmanaged questions cancel without opening a card.
@@ -12969,3 +13002,414 @@ def test_acp_executor_agy_threshold_reporting_and_spawn_env_isolation(
         usage = agy_ex._turn_usage({})
         assert usage is not None
         assert usage["auto_compact_token_limit"] is None
+
+
+@pytest.mark.asyncio
+async def test_acp_fail_closed_auto_first_and_alias_normalization() -> None:
+    """Managed ACP never infers allow on missing/unrecognized/errored evaluation."""
+    from omnigent.permission_tiers import TierDecision, Verdict
+
+    options = [
+        {"kind": "allow_once", "optionId": "once-1", "name": "Allow once"},
+        {"kind": "allow_always", "optionId": "always-1", "name": "Allow always"},
+        {"kind": "reject_once", "optionId": "deny-1", "name": "Reject"},
+    ]
+    params = {
+        "toolCall": {
+            "toolCallId": "tc-1",
+            "title": "run_command",
+            "kind": "execute",
+            "rawInput": {"CommandLine": "ls -la", "Cwd": "/opt/work/project"},
+        },
+        "options": options,
+    }
+
+    # Missing turn tier without elicitation handler denies instead of allowing.
+    ex = AcpExecutor(
+        AcpAgentConfig(command="agy acp --stdio", host_permission_tier=True, omnigent_mcp=False)
+    )
+    ex._turn_permission_tier = None
+    allowed, option_id, reason = await ex._evaluate_permission(params)
+    assert allowed is False and option_id is None and reason is not None
+
+    # Missing turn tier WITH handler routes to _ask_user with normalized aliases and allow_once.
+    captured: list[tuple[str, dict[str, object], str | None]] = []
+
+    async def fake_binary(tool_name: str, tool_input: dict[str, object], *, allow_once=None):
+        captured.append((tool_name, dict(tool_input), allow_once))
+        return True
+
+    ex._elicitation_handler = fake_binary
+    allowed, option_id, _ = await ex._evaluate_permission(params)
+    assert allowed is True and option_id == "once-1"
+    assert captured[0][1]["command"] == "ls -la"
+    assert captured[0][1]["cwd"] == "/opt/work/project"
+    assert captured[0][2] == "once-1"
+
+    # Unrecognized tier without handler denies; with handler routes to _ask_user.
+    ex._elicitation_handler = None
+    ex._turn_permission_tier = "mystery-tier"
+    allowed, option_id, reason = await ex._evaluate_permission(params)
+    assert allowed is False and option_id is None and reason is not None
+
+    # evaluate_host_tool raising never infers allow.
+    ex._turn_permission_tier = "auto"
+    with patch(
+        "omnigent.permission_tiers.host.evaluate_host_tool",
+        side_effect=RuntimeError("boom"),
+    ):
+        allowed, option_id, reason = await ex._evaluate_permission(params)
+        assert allowed is False and option_id is None and reason is not None
+
+    # Verdict.ASK without handler denies.
+    with patch(
+        "omnigent.permission_tiers.host.evaluate_host_tool",
+        return_value=TierDecision(Verdict.ASK, "needs-review"),
+    ):
+        allowed, option_id, reason = await ex._evaluate_permission(params)
+        assert allowed is False and option_id is None and reason is not None
+
+    # policy_eval raising under host_permission_tier denies without handler, asks with handler.
+    ex._policy_evaluator = AsyncMock(side_effect=RuntimeError("policy-down"))
+    allowed, option_id, reason = await ex._evaluate_permission(params)
+    assert allowed is False and option_id is None and reason is not None
+    ex._elicitation_handler = fake_binary
+    allowed, option_id, _ = await ex._evaluate_permission(params)
+    assert allowed is True and option_id == "once-1"
+
+    # POLICY_ACTION_ASK without handler under host_permission_tier denies.
+    ex._elicitation_handler = None
+
+    class _Ask:
+        action = "POLICY_ACTION_ASK"
+        reason = "ask-me"
+
+    ex._policy_evaluator = AsyncMock(return_value=_Ask())
+    allowed, option_id, reason = await ex._evaluate_permission(params)
+    assert allowed is False and option_id is None and reason is not None
+
+
+@pytest.mark.asyncio
+async def test_acp_inner_evaluator_errors_route_once_not_allow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Actual inner evaluator errors, missing tiers, and explicit denials never auto-allow."""
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    (workspace / "README.md").write_text("neutral fixture\n", encoding="utf-8")
+    options = [
+        {"kind": "allow_once", "optionId": "once-1", "name": "Allow once"},
+        {"kind": "allow_always", "optionId": "always-1", "name": "Allow always"},
+        {"kind": "reject_once", "optionId": "deny-1", "name": "Reject"},
+    ]
+
+    def _exec_params(command: str, call_id: str = "tc-err") -> dict[str, object]:
+        return {
+            "toolCall": {
+                "toolCallId": call_id,
+                "title": "run_command",
+                "kind": "execute",
+                "rawInput": {"CommandLine": command, "Cwd": str(workspace)},
+            },
+            "options": options,
+        }
+
+    ex = AcpExecutor(
+        AcpAgentConfig(command="agy acp --stdio", host_permission_tier=False, omnigent_mcp=False),
+        cwd=str(workspace),
+    )
+    ex._turn_permission_tier = "auto"
+
+    asked: list[tuple[str, dict[str, object]]] = []
+
+    async def fake_handler(tool_name: str, tool_input: dict[str, object], *, allow_once=None):
+        del allow_once
+        asked.append((tool_name, dict(tool_input)))
+        return True
+
+    def _boom(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("rules-io")
+
+    # 1. Actual inner exception inside permission_tiers/host.py (load_rules).
+    with monkeypatch.context() as ctx:
+        ctx.setattr("omnigent.permission_tiers.host.load_rules", _boom)
+        ex._elicitation_handler = None
+        allowed, option_id, reason = await ex._evaluate_permission(_exec_params("git status"))
+        assert allowed is False and option_id is None
+        assert reason is not None and "unclassified:error:RuntimeError" in reason
+
+        asked.clear()
+        ex._elicitation_handler = fake_handler
+        allowed, option_id, reason = await ex._evaluate_permission(_exec_params("git status"))
+        assert allowed is True and option_id == "once-1" and reason is None
+        assert len(asked) == 1
+
+        # Confirmed bridge tools must also route once instead of allowing on unclassified errors.
+        bridge_name = "mcp__omnigent__sys_session_list"
+        ex._bridge_tool_aliases = frozenset({bridge_name})
+        bridge_params: dict[str, object] = {
+            "toolCall": {
+                "toolCallId": "tc-bridge-err",
+                "name": bridge_name,
+                "title": bridge_name,
+                "kind": "other",
+                "rawInput": {},
+            },
+            "options": options,
+        }
+        ex._elicitation_handler = None
+        allowed, option_id, reason = await ex._evaluate_permission(bridge_params)
+        assert allowed is False and option_id is None
+        assert reason is not None and "unclassified:error:RuntimeError" in reason
+
+        asked.clear()
+        ex._elicitation_handler = fake_handler
+        allowed, option_id, reason = await ex._evaluate_permission(bridge_params)
+        assert allowed is True and option_id == "once-1" and reason is None
+        assert len(asked) == 1
+        ex._bridge_tool_aliases = frozenset()
+
+    # 2. Actual inner exception inside permission_tiers/__init__.py (_first_auto_shell_rule).
+    # Command also matches relaxed-auto:find-exec so apply_auto_floor must keep unclassified:error.
+    find_cmd = "find . -name '*.py' -exec echo {} +"
+    with monkeypatch.context() as ctx:
+        ctx.setattr(
+            "omnigent.permission_tiers._first_auto_shell_rule",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("regex-boom")),
+        )
+        from omnigent.permission_tiers import Verdict
+        from omnigent.permission_tiers.host import HostPermissionState, evaluate_host_tool
+
+        direct = evaluate_host_tool(
+            HostPermissionState("s1", "local", str(workspace), "auto", 1, "ready"),
+            "run_command",
+            {"CommandLine": find_cmd, "Cwd": str(workspace)},
+            control_paths=(),
+            auto_approval_floor="narrow",
+        )
+        assert direct.action == Verdict.ALLOW
+        assert direct.reason == "unclassified:error:RuntimeError"
+
+        ex._elicitation_handler = None
+        allowed, option_id, reason = await ex._evaluate_permission(_exec_params(find_cmd))
+        assert allowed is False and option_id is None
+        assert reason is not None and "unclassified:error:RuntimeError" in reason
+
+        asked.clear()
+        ex._elicitation_handler = fake_handler
+        allowed, option_id, reason = await ex._evaluate_permission(_exec_params(find_cmd))
+        assert allowed is True and option_id == "once-1" and reason is None
+        assert len(asked) == 1
+
+    # 3. Actual inner exception inside auto_floor_decision (_scan_lenient_statements).
+    with monkeypatch.context() as ctx:
+        ctx.setattr(
+            "omnigent.server.child_approvals._scan_lenient_statements",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("scanner-boom")),
+        )
+        ex._elicitation_handler = None
+        allowed, option_id, reason = await ex._evaluate_permission(_exec_params("git status"))
+        assert allowed is False and option_id is None
+        assert reason is not None and "unclassified:error:RuntimeError" in reason
+
+        asked.clear()
+        ex._elicitation_handler = fake_handler
+        allowed, option_id, reason = await ex._evaluate_permission(_exec_params("git status"))
+        assert allowed is True and option_id == "once-1" and reason is None
+        assert len(asked) == 1
+
+    # 4. Missing or unrecognized turn tier routes once when interactive, denies otherwise.
+    for bad_tier in (None, "unknown-mode"):
+        ex._turn_permission_tier = bad_tier
+        ex._elicitation_handler = None
+        allowed, option_id, reason = await ex._evaluate_permission(_exec_params("git status"))
+        assert allowed is False and option_id is None and reason is not None
+
+        asked.clear()
+        ex._elicitation_handler = fake_handler
+        allowed, option_id, reason = await ex._evaluate_permission(_exec_params("git status"))
+        assert allowed is True and option_id == "once-1" and reason is None
+        assert len(asked) == 1
+
+    # 5. Explicit denials never route to _ask_user or allow.
+    asked.clear()
+    ex._elicitation_handler = fake_handler
+    ex._turn_permission_tier = "plan"
+    write_params: dict[str, object] = {
+        "toolCall": {
+            "toolCallId": "tc-plan-deny",
+            "title": "write_to_file",
+            "kind": "edit",
+            "rawInput": {"path": str(workspace / "out.txt"), "content": "nope"},
+        },
+        "options": options,
+    }
+    allowed, option_id, reason = await ex._evaluate_permission(write_params)
+    assert allowed is False and option_id is None and reason is not None
+    assert asked == []
+
+    class _DenyPolicy:
+        action = "POLICY_ACTION_DENY"
+        reason = "Blocked by explicit policy"
+
+    ex._turn_permission_tier = "auto"
+    ex._policy_evaluator = AsyncMock(return_value=_DenyPolicy())
+    allowed, option_id, reason = await ex._evaluate_permission(_exec_params("git status"))
+    assert allowed is False and option_id is None
+    assert reason is not None and "Blocked by explicit policy" in reason
+    assert asked == []
+    ex._policy_evaluator = None
+
+    # 6. Ordinary known allows bypass _ask_user.
+    asked.clear()
+    ex._turn_permission_tier = "auto"
+    assert await ex._evaluate_permission(_exec_params("git status", "tc-ok-git")) == (
+        True,
+        "once-1",
+        None,
+    )
+    read_params: dict[str, object] = {
+        "toolCall": {
+            "toolCallId": "tc-ok-read",
+            "title": "read_file",
+            "kind": "read",
+            "rawInput": {"path": str(workspace / "README.md")},
+        },
+        "options": options,
+    }
+    assert await ex._evaluate_permission(read_params) == (True, "once-1", None)
+    assert asked == []
+
+
+@pytest.mark.asyncio
+async def test_acp_implicit_once_never_picks_always_keeps_explicit_choice(
+    tmp_path: Path,
+) -> None:
+    """An automatic/binary approval may only select a unique once-scoped ID."""
+    ex = AcpExecutor(
+        AcpAgentConfig(command="agy acp --stdio", host_permission_tier=True, omnigent_mcp=False),
+        cwd=str(tmp_path),
+    )
+    ex._active_prompt_request_id = 1
+    send = AsyncMock()
+    ex._send = send  # type: ignore[method-assign]
+    once, session, always, reject = _agent_options()
+    file = tmp_path / "README.md"
+    file.write_text("fixture", encoding="utf-8")
+
+    async def dispatch(options: list[dict[str, str]], *, read: bool = False) -> dict[str, object]:
+        request_id = send.await_count + 1
+        call = (
+            {"title": "read_file", "kind": "read", "rawInput": {"path": str(file)}}
+            if read
+            else {
+                "title": "run_command",
+                "kind": "execute",
+                "rawInput": {"CommandLine": "git status"},
+            }
+        )
+        call["toolCallId"] = f"operation-{request_id}"
+        await ex._respond_to_agent_request(
+            {
+                "id": request_id,
+                "method": "session/request_permission",
+                "params": {"toolCall": call, "options": options},
+            }
+        )
+        assert send.await_count == request_id
+        reply = send.await_args.args[0]
+        assert reply["id"] == request_id and "error" not in reply
+        return reply["result"]["outcome"]
+
+    ex._turn_permission_tier = "auto"
+    allowed = {"outcome": "selected", "optionId": "allow_once"}
+    cancelled = {"outcome": "cancelled"}
+    assert await dispatch([always, once, reject], read=True) == allowed
+    for unsafe in (
+        [always, reject],
+        [{**session, "kind": "allow_session"}, reject],
+        [once, {**once, "optionId": "another"}, always, reject],
+        [once, {**always, "optionId": "allow_once"}, reject],
+        [{**once, "optionId": " "}, reject],
+    ):
+        assert await dispatch(unsafe, read=True) == cancelled
+
+    ex._turn_permission_tier = "ask"
+    binary = AsyncMock(return_value=True)
+    ex._elicitation_handler = binary
+    assert await dispatch([once, always, reject]) == allowed
+    assert await dispatch([always, reject]) == cancelled
+    assert binary.await_count == 2
+    explicit = AsyncMock(return_value=always["name"])
+    ex._elicitation_choice_handler = explicit
+    assert await dispatch([always, reject]) == {
+        "outcome": "selected",
+        "optionId": "allow_always_global",
+    }
+    explicit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice,expected", [("Allow", "allow_once"), ("Reject", "reject_once")])
+async def test_acp_same_tool_call_id_retransmission_dedups_at_request_entry(
+    tmp_path: Path, choice: str, expected: str
+) -> None:
+    """A duplicate neither reopens the card nor repeats the decision, even while waiting."""
+    ex = AcpExecutor(
+        AcpAgentConfig(command="agy acp --stdio", host_permission_tier=True, omnigent_mcp=False),
+        cwd=str(tmp_path),
+    )
+    ex._session_id = "session"
+    ex._active_prompt_request_id = 1
+    ex._turn_permission_tier = "ask"
+    send = AsyncMock()
+    ex._send = send  # type: ignore[method-assign]
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def choose(*_args: object) -> str:
+        entered.set()
+        await release.wait()
+        return choice
+
+    handler = AsyncMock(side_effect=choose)
+    ex._elicitation_choice_handler = handler
+
+    async def dispatch(request_id: int, command: str) -> None:
+        await ex._respond_to_agent_request(
+            {
+                "id": request_id,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "session",
+                    "toolCall": {
+                        "toolCallId": "same-call",
+                        "name": "run_command",
+                        "title": "run_command",
+                        "kind": "execute",
+                        "rawInput": {"CommandLine": command},
+                    },
+                    "options": _agent_options(),
+                },
+            }
+        )
+
+    original = asyncio.create_task(dispatch(1, "git status"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        await asyncio.wait_for(dispatch(2, "git status"), timeout=5)
+    finally:
+        release.set()
+        await original
+    await dispatch(3, "git status")
+    await dispatch(4, "git diff")
+    handler.assert_awaited_once()
+    assert send.await_count == 4
+    replies = {
+        call.args[0]["id"]: call.args[0]["result"]["outcome"] for call in send.await_args_list
+    }
+    assert replies == {
+        1: {"outcome": "selected", "optionId": expected},
+        2: {"outcome": "cancelled"},
+        3: {"outcome": "cancelled"},
+        4: {"outcome": "cancelled"},
+    }

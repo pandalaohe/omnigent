@@ -4,7 +4,7 @@ import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { create } from "zustand";
 import { workflowQuestionStep } from "@/lib/blocks";
 import { indexWaits } from "@/lib/taskWaitFacts";
-import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
+import { authenticatedFetch, getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { journalMarkerId } from "@/lib/taskActivity";
 import type { SessionTasksView } from "./useSessionTasks";
 import { useConversationEntryValue } from "./useConversationEntryState";
@@ -62,6 +62,8 @@ function save(key: string, viewer: string | null, records: WaitRecords) {
 }
 
 export interface TaskWait {
+  original?: string;
+  retryNotification?: boolean;
   entry: string;
   target: string;
   form: boolean;
@@ -106,8 +108,23 @@ export function useTaskWaits(
     const answer = facts?.answers.get(id);
     const form = question !== undefined || record?.form === true || !!answer;
     const manual = !!tasks.plan && !form && content.user_action === "manual_receipt";
+    const source = content.carried_from as Record<string, unknown> | undefined;
+    const original =
+      source?.successor === session &&
+      source.step === step.id &&
+      typeof source.session_id === "string" &&
+      typeof source.message_id === "string"
+        ? `/c/${encodeURIComponent(source.session_id)}?message=${encodeURIComponent(source.message_id)}`
+        : undefined;
+    const planId = tasks.plan?.id;
+    const retryNotification =
+      !!original && content.retry_notification === true && record?.receipt !== "accepted";
+    const allowed = source
+      ? original && (content.response_owner === "successor" || retryNotification)
+      : !tasks.motherPlan;
     const stableId = manual ? receiptId(session, id) : "";
     const handled =
+      (!!content.pending_receipt && !retryNotification) ||
       record?.receipt === "accepted" ||
       (question?.status === "responded" && question.response?.action === "accept") ||
       (!!answer &&
@@ -120,6 +137,7 @@ export function useTaskWaits(
     if (handled) accepted.add(id);
     if (
       !handled &&
+      !original &&
       (form
         ? question?.status !== "pending" && !record?.anchor
         : !manual && content.user_action !== "reply_only")
@@ -131,6 +149,8 @@ export function useTaskWaits(
       record?.anchor ??
       (typeof content.message_id === "string" ? content.message_id : journalMarkerId(id));
     waits.set(step.id, {
+      original,
+      retryNotification,
       entry: id,
       target,
       form,
@@ -141,17 +161,26 @@ export function useTaskWaits(
         if (!handled) update(id, { ...current()[id], anchor: target, form, missing: false });
       },
       report:
-        manual && !tasks.motherPlan && send && !handled
+        manual && allowed && send && !handled && planId
           ? async () => {
               const before = current()[id];
               if (before?.receipt === "sending" || before?.receipt === "accepted") return;
               update(id, { ...before, receipt: "sending" });
               let ok = false;
               try {
-                ok = await send(
-                  `I have handled step ${JSON.stringify(step.id)}. Check evidence once for wait ${id} and record the result with recheck_of=${id}. This receipt grants no new authority.`,
-                  stableId,
-                );
+                if (source) {
+                  const params = new URLSearchParams({ step: step.id, plan_id: planId });
+                  const response = await authenticatedFetch(
+                    `/v1/sessions/${encodeURIComponent(session)}/journal/handled/${encodeURIComponent(id)}?${params}`,
+                    { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" },
+                  );
+                  ok = response.status === 204;
+                } else {
+                  ok = await send(
+                    `I have handled step ${JSON.stringify(step.id)}. Check evidence once for wait ${id} and record the result with recheck_of=${id}. This receipt grants no new authority.`,
+                    stableId,
+                  );
+                }
               } catch {
                 // A transport failure leaves this same receipt available for retry.
               }

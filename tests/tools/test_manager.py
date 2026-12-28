@@ -996,12 +996,8 @@ def test_both_grants_compose() -> None:
 
 def test_session_get_info_schema_has_optional_session_id() -> None:
     """
-    ``sys_session_get_info`` advertises two optional targets: ``session_id``
-    (omitting it defaults to the caller's own session) and ``session_ids``
-    (many sessions in one call, capped at 20), plus the batch form's
-    ``include_host_readiness`` opt-in. If either target became required,
-    an agent inspecting its own session would be forced to look up its own
-    id first.
+    Session targeting, host readiness, usage and guided-decline lookup
+    are opt-in. Omitting all fields still describes the caller's own session.
     """
     mgr = ToolManager(_make_spec([]))
     schema = next(
@@ -1013,10 +1009,14 @@ def test_session_get_info_schema_has_optional_session_id() -> None:
         "session_ids",
         "include_host_readiness",
         "include_usage",
+        "elicitation_id",
+        "decision_ref",
     }
     assert params["properties"]["session_ids"]["maxItems"] == 20
     assert params["properties"]["include_host_readiness"]["type"] == "boolean"
     assert params["properties"]["include_usage"]["type"] == "boolean"
+    assert params["properties"]["elicitation_id"]["type"] == "string"
+    assert params["properties"]["decision_ref"]["type"] == "string"
     # No required fields — session_id is optional by design.
     assert params["required"] == []
 

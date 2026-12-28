@@ -1830,7 +1830,7 @@ def answer_native_permission(
       ``ask_user_question``, empty/absent ``requestedSchema``, ``agy_permission``
       command run with string target);
     - Omnigent's fixed risk rules with the narrow severe floor do not flag it
-      (unclassifiable commands are allowed once and logged without raw command text).
+      (unclassifiable or errored commands fall back to ``ask_user``).
 
     When the severe floor matches on an ``omni-automatic`` composite entry, returns
     ``NativePermissionVerdict("ask_severe_floor", "severe_floor_match", SevereFloorAsk(...))``
@@ -1908,16 +1908,25 @@ def answer_native_permission(
     if not isinstance(command, str):
         return NativePermissionVerdict("ask_user", "missing_command_target")
     if not command.strip():
-        _logger.info(
-            "omni-auto decision=allow_once reason=unclassifiable_allowed_once session=%s tier=%s",
+        _logger.warning(
+            "omni-auto decision=ask_user reason=unclassifiable_command session=%s tier=%s",
             getattr(conversation, "id", ""),
             tier_id,
         )
-        return NativePermissionVerdict("allow_once", "unclassifiable_allowed_once")
+        return NativePermissionVerdict("ask_user", "unclassifiable_command")
 
     from omnigent.server.child_approvals import auto_floor_decision
 
-    asks, relaxed = auto_floor_decision(command)
+    try:
+        asks, relaxed = auto_floor_decision(command, raise_on_error=True)
+    except Exception:
+        _logger.warning(
+            "omni-auto decision=ask_user reason=evaluator_error session=%s tier=%s",
+            getattr(conversation, "id", ""),
+            tier_id,
+            exc_info=True,
+        )
+        return NativePermissionVerdict("ask_user", "evaluator_error")
     if asks:
         raw_description = spec.get("actionDescription")
         action_description = (

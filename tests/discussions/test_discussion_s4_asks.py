@@ -821,6 +821,160 @@ async def test_s4_approval_mirror_idempotent_resolve_and_clock_runs(tmp_path: Pa
         await asyncio.gather(task_b, task_c, return_exceptions=True)
 
 
+async def test_s4_blind_offered_visible_and_redacted_for_agents(tmp_path: Path) -> None:
+    """Blind+offered seat cards stay visible, non-blind offered stay hidden, agents redacted."""
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
+
+    clock = _Clock(6_500_000)
+    app, disc_store, conv_store, perm_store, _coord = _setup_app(tmp_path, clock=clock)
+    s_a = conv_store.create_conversation(title="Mod A").id
+    s_b = conv_store.create_conversation(title="Seat B").id
+    for sid in (s_a, s_b):
+        _grant_owner(perm_store, "alice", sid)
+
+    did = uuid.uuid4().hex
+    disc_store.create_discussion(
+        discussion_id=did,
+        starting_session_id=s_a,
+        owner_id="alice",
+        question="Check blind offered visibility",
+        settings=DiscussionSettings(max_rounds=3, max_minutes=5),
+        seats=[
+            {
+                "letter": "A",
+                "session_id": s_a,
+                "role": "moderator",
+                "origin": "reused",
+                "state": "ready",
+                "owes_round": False,
+                "focus_required": True,
+            },
+            {
+                "letter": "B",
+                "session_id": s_b,
+                "role": "member",
+                "origin": "reused",
+                "state": "speaking",
+                "owes_round": True,
+                "focus_required": True,
+            },
+        ],
+        now_ms=clock.now,
+        initial_status=DiscussionStatus.RUNNING,
+    )
+
+    secret_val = "example_blind_secret_1234"
+    eids = (
+        "elicit_blind_flag",
+        "elicit_blind_src",
+        "elicit_blind_sts",
+        "elicit_parent_owned",
+    )
+    events = [
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": eids[0],
+            "params": {
+                "mode": "form",
+                "message": f"Blind flag {secret_val}",
+                "content_preview": f"TOKEN={secret_val}",
+                "phase": "pre_tool_use",
+                "approval_blind": True,
+                "approval_advice": {"source": "blind", "status": "blind"},
+                "triage": {
+                    "offer_id": "off-bf",
+                    "root_session_id": s_a,
+                    "mode": "answer",
+                    "state": "offered",
+                },
+            },
+        },
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": eids[1],
+            "params": {
+                "mode": "form",
+                "message": f"Blind src {secret_val}",
+                "content_preview": f"TOKEN={secret_val}",
+                "phase": "pre_tool_use",
+                "approval_advice": {"source": "blind", "explanation": secret_val},
+                "triage": {
+                    "offer_id": "off-bs",
+                    "root_session_id": s_a,
+                    "mode": "answer",
+                    "state": "offered",
+                },
+            },
+        },
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": eids[2],
+            "params": {
+                "mode": "form",
+                "message": f"Blind sts {secret_val}",
+                "phase": "pre_tool_use",
+                "approval_advice": {"status": "blind"},
+                "triage": {
+                    "offer_id": "off-bt",
+                    "root_session_id": s_a,
+                    "mode": "answer",
+                    "state": "offered",
+                },
+            },
+        },
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": eids[3],
+            "params": {
+                "mode": "form",
+                "message": "Non-blind parent owned",
+                "phase": "pre_tool_use",
+                "triage": {
+                    "offer_id": "off-po",
+                    "root_session_id": s_a,
+                    "mode": "answer",
+                    "state": "offered",
+                },
+            },
+        },
+    ]
+    for ev in events:
+        pending_elicitations.record_publish(s_b, ev)
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            human_view = await client.get(
+                f"/v1/discussions/{did}", headers={"X-Test-User": "alice"}
+            )
+            assert human_view.status_code == 200
+            human_approvals = human_view.json()["pending_approvals"]
+            assert [a["elicitation_id"] for a in human_approvals] == list(eids[:3])
+            assert all(secret_val in a["event"]["params"]["message"] for a in human_approvals)
+
+            agent_view = await client.get(
+                f"/v1/discussions/{did}",
+                headers={
+                    "X-Test-User": "alice",
+                    RUNNER_TUNNEL_TOKEN_HEADER: "tok_test_runner",
+                },
+            )
+            assert agent_view.status_code == 200
+            agent_approvals = agent_view.json()["pending_approvals"]
+            assert [a["elicitation_id"] for a in agent_approvals] == list(eids[:3])
+            for item in agent_approvals:
+                assert secret_val not in json.dumps(item)
+                assert "created_at" not in item["event"]
+                params = item["event"]["params"]
+                assert params["approval_blind"] is True
+                assert "content_preview" not in params
+                assert "triage" not in params
+    finally:
+        for eid in eids:
+            pending_elicitations.resolve(s_b, eid)
+
+
 async def test_s4_summary_routing_starter_toggle_and_fresh_all(tmp_path: Path) -> None:
     """Summary card routes to starter, optionally to seats, and always to starter on fresh_all."""
     clock = _Clock(7_000_000)

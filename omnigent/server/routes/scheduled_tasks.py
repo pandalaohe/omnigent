@@ -161,6 +161,7 @@ from omnigent.server.scheduled.workflow_automations import (
     workflow_session_reuse_error,
     workflow_skill_prefix,
 )
+from omnigent.server.session_journal import settle_cancelled_timer_wait
 from omnigent.server.session_mcp_selection import (
     MAX_SESSION_MCP_SERVICES,
     SessionMcpSelection,
@@ -1656,6 +1657,18 @@ def create_scheduled_tasks_router(
             # The original error still reaches the client.
             _logger.exception("could not release the unused scheduled task ID %s", task_id)
 
+    async def _duplicate_creation_hint(task: ScheduledTask) -> dict[str, str]:
+        # The task is saved. A slow or failed advisory read must not hide that receipt.
+        try:
+            async with asyncio.timeout(1):
+                duplicate_id = await asyncio.to_thread(store.find_active_duplicate_id, task)
+        except Exception:
+            _logger.warning(
+                "Could not check for duplicates of scheduled task %s", task.id, exc_info=True
+            )
+            return {}
+        return {"possible_duplicate_id": duplicate_id} if duplicate_id is not None else {}
+
     async def _require_mode_fits_session(request: Request, task: ScheduledTask) -> None:
         """Reject a mode change that leaves *task*'s continued session unable to take prompts.
 
@@ -2409,14 +2422,19 @@ def create_scheduled_tasks_router(
             request.app.state, "scheduled_task_dispatch_enabled", False
         ):
             scheduler.add(task)
+        duplicate_hint = await _duplicate_creation_hint(task) if cloned_from is None else {}
         # A freshly created task has no runs (last_run_status is None); its
         # next_run_at comes from the legacy timer or the persisted schedule.
-        return _to_response(
-            task,
-            shareable=scheduled_task_shareable(permission_store, task.id),
-            hide_trigger_rrule=_hides_trigger_rrule(request),
-            next_run_at=_next_run_at(task, request),
-        ) | await _mutation_previews(request, task)
+        return (
+            _to_response(
+                task,
+                shareable=scheduled_task_shareable(permission_store, task.id),
+                hide_trigger_rrule=_hides_trigger_rrule(request),
+                next_run_at=_next_run_at(task, request),
+            )
+            | await _mutation_previews(request, task)
+            | duplicate_hint
+        )
 
     @router.put("/scheduled-tasks/default-timezone")
     async def set_default_timezone(
@@ -3567,6 +3585,32 @@ def create_scheduled_tasks_router(
             return None
         return task
 
+    @timers.post("/sessions/{session_id}/timers/duplicate-hint", include_in_schema=False)
+    async def session_timer_duplicate_hint(
+        request: Request, session_id: str, body: dict[str, Any]
+    ) -> dict[str, str]:
+        """Check a runner-kept timer's note against the caller's saved timers."""
+        if not getattr(request.app.state, "session_timers_enabled", False):
+            return {}
+        if body.keys() != {"seconds", "note"}:
+            raise OmnigentError("expected seconds and note", code=ErrorCode.INVALID_INPUT)
+        validated = validate_timer_set_args(body)
+        if isinstance(validated, str):
+            raise OmnigentError(validated, code=ErrorCode.INVALID_INPUT)
+        seconds, _repeat, note = validated
+        if seconds >= DURABLE_TIMER_MIN_SECONDS or not note or not note.strip():
+            return {}
+        user_id, conv = await _timer_session(request, session_id, label_keys=())
+        generation = account_generation(user_id or RESERVED_USER_LOCAL)
+        try:
+            async with asyncio.timeout(1):
+                duplicate_id = await asyncio.to_thread(
+                    store.find_active_timer_by_note, conv.id, user_id, generation, note
+                )
+        except TimeoutError:
+            return {}
+        return {"possible_duplicate_id": duplicate_id} if duplicate_id is not None else {}
+
     # Called by the runner's timer tools, so hidden from the public API reference.
     @timers.post(
         "/sessions/{session_id}/timers",
@@ -3767,7 +3811,7 @@ def create_scheduled_tasks_router(
             **(
                 {"replaced_timer_id": replaced.id if replaced is not None else None}
                 if origin
-                else {}
+                else await _duplicate_creation_hint(task)
             ),
         }
 
@@ -3870,6 +3914,15 @@ def create_scheduled_tasks_router(
                     conv.id,
                     exc_info=True,
                 )
+        try:
+            await settle_cancelled_timer_wait(conversation_store, conv, task.id, user_id=user_id)
+        except Exception:
+            _logger.warning(
+                "could not settle plan-step wait for cancelled timer %s in %s",
+                task.id,
+                conv.id,
+                exc_info=True,
+            )
         return {"timer_id": task.id, "status": "cancelled"}
 
     combined = APIRouter()

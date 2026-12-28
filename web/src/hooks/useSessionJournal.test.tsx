@@ -16,6 +16,7 @@ import { noteSessionStreamClosed, noteSessionStreamOpen } from "@/lib/sessionStr
 import { journalEntry, journalPage, journalPlan } from "@/test/journalFixtures";
 import {
   applyJournalEntry,
+  catchUpSessionJournal,
   JOURNAL_FALLBACK_REFETCH_MS,
   LINKED_SUMMARY_POLL_MS,
   useExternalLinkedSummaryPolling,
@@ -627,6 +628,56 @@ describe("useSessionJournal", () => {
     ]);
   });
 
+  it("keeps the newest page and retries a failed older cursor in place", async () => {
+    const newest = journalEntry(1);
+    respond(journalPage([newest], { has_more: true }));
+    const { result } = renderHook(() => useSessionJournal(SESSION, true), { wrapper });
+    await waitFor(() => expect(result.current.hydrated).toBe(true));
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce(new Response(null, { status: 503 }));
+    act(() => result.current.loadOlder());
+    await waitFor(() => expect(result.current.olderError).toBeInstanceOf(Error));
+    expect(result.current.entries).toEqual([newest]);
+    expect(result.current.error).toBeNull();
+    expect(result.current.olderCursor).toBe(newest.id);
+    respond(journalPage([journalEntry(0)]));
+    act(() => result.current.loadOlder());
+    await waitFor(() => expect(result.current.entries).toHaveLength(2));
+    expect(result.current.olderError).toBeNull();
+    expect(
+      requestedQueries()
+        .slice(-2)
+        .map((query) => query.get("after")),
+    ).toEqual([newest.id, newest.id]);
+  });
+
+  it("clears cached journal rows if an older page denies access", async () => {
+    respond(journalPage([journalEntry(1)], { has_more: true }));
+    const { result } = renderHook(() => useSessionJournal(SESSION, true), { wrapper });
+    await waitFor(() => expect(result.current.hydrated).toBe(true));
+    let resolve!: (response: Response) => void;
+    vi.mocked(authenticatedFetch).mockImplementationOnce(
+      () =>
+        new Promise<Response>((done) => {
+          resolve = done;
+        }),
+    );
+    const delayed = catchUpSessionJournal(queryClient, SESSION);
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce(new Response(null, { status: 403 }));
+    act(() => result.current.loadOlder());
+    await waitFor(() => expect(result.current.error).toBeInstanceOf(Error));
+    expect(queryClient.getQueryData(sessionJournalKey(SESSION))).toBeUndefined();
+    act(() => applyJournalEntry(queryClient, SESSION, journalEntry(2)));
+    expect(result.current.entries).toEqual([]);
+    respond(journalPage([journalEntry(3)]));
+    act(() => result.current.retry());
+    await waitFor(() => expect(result.current.entries).toEqual([journalEntry(3)]));
+    await act(async () => {
+      resolve(new Response(JSON.stringify(journalPage([journalEntry(2)]))));
+      await delayed;
+    });
+    expect(result.current.entries).toEqual([journalEntry(3)]);
+  });
+
   it("reads the newest plan and statuses when older pages exist", async () => {
     const workflowId = "0123456789abcdef0123456789abcdef";
     const boundary = journalEntry(0, {
@@ -1086,6 +1137,7 @@ describe("useSessionJournal", () => {
     const callsBeforePoll = vi.mocked(authenticatedFetch).mock.calls.length;
     respond(
       journalPage([journalEntry(5, { kind: "note", content: { body: "gap-note" } }), linkEntry], {
+        step_waits: { deploy: [{ kind: "timer", id: "new", active: true }] },
         linked_sessions: {
           "peer-ext": {
             id: "peer-ext",
@@ -1101,6 +1153,7 @@ describe("useSessionJournal", () => {
       expect(result.current.linkedSessions?.["peer-ext"]?.pending_elicitations_count).toBe(1),
     );
     expect(vi.mocked(authenticatedFetch).mock.calls.length).toBe(callsBeforePoll + 1);
+    expect(result.current.stepWaits).toEqual({});
 
     // Reopening stream catches up from e1 (not e5 from summary poll!).
     respond(journalPage([journalEntry(2, { kind: "note", content: { body: "recovered" } })]));
@@ -1310,5 +1363,167 @@ describe("useSessionJournal", () => {
       expect(resolveStepLinks(result.current.entries).get("quiet")).toEqual(["child-quiet"]),
     );
     expect(result.current.linkedSessions?.["child-quiet"]?.busy).toBe(true);
+  });
+
+  it("propagates stepWaits, replaces cleared maps, hydrates wait events, and polls active peer waits", async () => {
+    const plan = journalPlan(0, ["ask-peer"]);
+    const initialWaits = {
+      "ask-peer": [
+        {
+          kind: "peer_message" as const,
+          id: "peer-msg-1",
+          active: true,
+          peer_session_id: "peer-conv-1",
+        },
+      ],
+    };
+    respond({
+      ...journalPage([plan]),
+      step_waits: initialWaits,
+      linked_sessions: {
+        "peer-conv-1": {
+          id: "peer-conv-1",
+          title: "core",
+          busy: false,
+          pending_elicitations_count: 0,
+        },
+      },
+    });
+    const { result } = renderHook(() => useSessionJournal(SESSION, true), { wrapper });
+    await waitFor(() => expect(result.current.stepWaits?.["ask-peer"]?.[0]?.active).toBe(true));
+
+    // A live dispatch_result triggers hydration and replaces step_waits even when {}.
+    respond({ ...journalPage([plan]), step_waits: {} });
+    act(() => {
+      applyJournalEntry(
+        queryClient,
+        SESSION,
+        journalEntry(1, {
+          kind: "dispatch_result",
+          step: "ask-peer",
+          author: { type: "omnigent" },
+          content: { wait_kind: "timer", timer_id: "t1", outcome: "fired" },
+        }),
+      );
+    });
+    await waitFor(() => expect(result.current.stepWaits).toEqual({}));
+
+    // Active peer_message waits keep the 15s poller running and update step_waits.
+    vi.useFakeTimers();
+    const pollClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const pollKey = sessionJournalKey(SESSION);
+    pollClient.setQueryData(pollKey, {
+      pages: [{ ...journalPage([plan]), step_waits: initialWaits }],
+      pageParams: [null],
+    });
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      new Response(JSON.stringify({ ...journalPage([plan]), step_waits: {} })),
+    );
+    const pollWrapper = ({ children }: PropsWithChildren) => (
+      <QueryClientProvider client={pollClient}>{children}</QueryClientProvider>
+    );
+    renderHook(
+      () =>
+        useExternalLinkedSummaryPolling(
+          SESSION,
+          true,
+          [plan],
+          {},
+          false,
+          new Set(["peer-conv-1"]),
+          initialWaits,
+        ),
+      { wrapper: pollWrapper },
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(LINKED_SUMMARY_POLL_MS);
+    });
+    const updated = pollClient.getQueryData<{ pages: JournalPage[] }>(pollKey);
+    expect(updated?.pages[0]?.step_waits).toEqual({});
+    vi.useRealTimers();
+  });
+
+  it("clears cached step_waits on run boundary and refreshes on replacement plan", async () => {
+    const plan1 = journalPlan(0, ["s1"]);
+    const waits1 = {
+      s1: [
+        { kind: "timer" as const, id: "t1", active: true, durable: true, fire_at: 1_900_000_000 },
+      ],
+    };
+    respond({ ...journalPage([plan1]), step_waits: waits1 });
+    const { result } = renderHook(() => useSessionJournal(SESSION, true), { wrapper });
+    await waitFor(() => expect(result.current.stepWaits?.s1?.[0]?.id).toBe("t1"));
+
+    // A live cleared plan clears cached step_waits synchronously and triggers a refresh.
+    respond({ ...journalPage([plan1]), step_waits: {} });
+    act(() => {
+      applyJournalEntry(
+        queryClient,
+        SESSION,
+        journalEntry(1, { kind: "plan", content: { cleared: true } }),
+      );
+    });
+    expect(
+      queryClient.getQueryData<{ pages: JournalPage[] }>(sessionJournalKey(SESSION))?.pages[0]
+        ?.step_waits,
+    ).toEqual({});
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(2));
+
+    // A live plan_status boundary clears waits even before hydration finishes.
+    const waits2 = {
+      s1: [
+        { kind: "timer" as const, id: "t2", active: true, durable: true, fire_at: 1_900_000_100 },
+      ],
+    };
+    respond({ ...journalPage([plan1]), step_waits: waits2 });
+    act(() => {
+      applyJournalEntry(
+        queryClient,
+        SESSION,
+        journalEntry(2, { kind: "plan_status", content: { status: "started" } }),
+      );
+    });
+    expect(
+      queryClient.getQueryData<{ pages: JournalPage[] }>(sessionJournalKey(SESSION))?.pages[0]
+        ?.step_waits,
+    ).toEqual({});
+    await waitFor(() => expect(result.current.stepWaits?.s1?.[0]?.id).toBe("t2"));
+
+    // Consecutive live events (plan then timer dispatch) each trigger hydration even when
+    // the pending count returns to 1 after the first drain leaves step_waits unchanged.
+    const callsBeforeConsecutive = vi.mocked(authenticatedFetch).mock.calls.length;
+    respond({ ...journalPage([journalPlan(3, ["s1"])]), step_waits: {} });
+    act(() => {
+      applyJournalEntry(queryClient, SESSION, journalPlan(3, ["s1"]));
+    });
+    await waitFor(() =>
+      expect(vi.mocked(authenticatedFetch).mock.calls.length).toBe(callsBeforeConsecutive + 1),
+    );
+    const timerWaits = {
+      s1: [
+        { kind: "timer" as const, id: "t3", active: true, durable: true, fire_at: 1_900_000_200 },
+      ],
+    };
+    respond({ ...journalPage([journalPlan(3, ["s1"])]), step_waits: timerWaits });
+    act(() => {
+      applyJournalEntry(
+        queryClient,
+        SESSION,
+        journalEntry(4, {
+          kind: "dispatch",
+          step: "s1",
+          author: { type: "omnigent" },
+          content: {
+            wait_kind: "timer",
+            timer_id: "t3",
+            fire_at: 1_900_000_200,
+            repeat: false,
+            durable: true,
+          },
+        }),
+      );
+    });
+    await waitFor(() => expect(result.current.stepWaits?.s1?.[0]?.id).toBe("t3"));
+    expect(vi.mocked(authenticatedFetch).mock.calls.length).toBe(callsBeforeConsecutive + 2);
   });
 });

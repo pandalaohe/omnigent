@@ -3,6 +3,8 @@ import { useSessionCollabPreferences } from "@/hooks/useSessionCollabPreferences
 import { resolveLineage, type Lineage } from "@/lib/sessionLineage";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { ApiError } from "@/lib/sessionsApi";
+import { useBrowserDraftScope } from "@/lib/browserDrafts";
+import { carryConfirmedSessionDrafts } from "@/lib/sessionDrafts";
 import { useChatStore } from "@/store/chatStore";
 
 export interface OpenChat extends Lineage {
@@ -35,6 +37,7 @@ export const OpenChatContext = createContext<OpenChat | null>(null);
 
 export function useContinuousChat(openedId: string | undefined) {
   const enabled = useSessionCollabPreferences().continuousChatAcrossRotation;
+  const draftScope = useBrowserDraftScope();
   const [resolved, setResolved] = useState<OpenChat | null>(null);
   const [settledOpenedId, setSettledOpenedId] = useState<string | null>(null);
   const [redirect, setRedirect] = useState<string | null>(null);
@@ -92,7 +95,9 @@ export function useContinuousChat(openedId: string | undefined) {
       const controller = new AbortController();
       request = controller;
       void resolveLineage(openedId, controller.signal)
-        .then((page) => {
+        .then(async (page) => {
+          if (controller.signal.aborted) return;
+          if (draftScope) await carryConfirmedSessionDrafts(draftScope, page.segments);
           if (controller.signal.aborted) return;
           const next = page.segments[0]?.id;
           if (!next) {
@@ -160,7 +165,7 @@ export function useContinuousChat(openedId: string | undefined) {
       window.removeEventListener("online", focus);
       window.removeEventListener("session-stream-reconnected", reconnected);
     };
-  }, [eligible, openedId, hint]);
+  }, [eligible, openedId, hint, draftScope]);
 
   useEffect(() => {
     if (redirect) setRedirect(null);

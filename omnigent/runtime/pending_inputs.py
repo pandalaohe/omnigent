@@ -126,14 +126,14 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from cachetools import LRUCache, TTLCache
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
-from omnigent.entities.conversation import message_label
+from omnigent.entities.conversation import PeerInputOrigin, message_label
 from omnigent.inner.native_attachments import (
     ATTACHMENT_MARKER_STRIP_PATTERN,
     attachment_delivery_identity,
@@ -294,9 +294,11 @@ class DrainedInput:
     runner_claim_id: str | None = None
     sending_since_ms: int | None = None
     peer_message_id: str | None = None
+    peer_origin: PeerInputOrigin | None = None
     runtime_notice: bool = False
     # The persisted mirror is a runtime notice (``MessageData.runtime_notice``).
     notice_item: bool = False
+    claim_guard: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
     native_harness: str | None = None
     native_handoff_completed: bool = False
     dismissed: bool = False
@@ -391,8 +393,10 @@ class _Entry:
     admission_id: str | None = None
     injected_prefix: str | None = None
     peer_message_id: str | None = None
+    peer_origin: PeerInputOrigin | None = None
     runtime_notice: bool = False
     notice_item: bool = False
+    claim_guard: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
     # A claimed paste or Codex's turn RPC confirmed this exact attempt.
     agent_received: bool = False
     native_harness: str | None = None
@@ -635,8 +639,10 @@ def record(
     runner_managed: bool = False,
     native_harness: str | None = None,
     peer_message_id: str | None = None,
+    peer_origin: PeerInputOrigin | None = None,
     runtime_notice: bool = False,
     notice_item: bool = False,
+    claim_guard: Callable[[], bool] | None = None,
     origin: str | None = None,
     evicted_live_ids: list[str] | None = None,
 ) -> str:
@@ -696,8 +702,10 @@ def record(
             last_runner_renewal=_now() if runner_managed else None,
             native_harness=native_harness,
             peer_message_id=peer_message_id,
+            peer_origin=peer_origin,
             runtime_notice=runtime_notice,
             notice_item=notice_item,
+            claim_guard=claim_guard,
         )
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
@@ -741,10 +749,19 @@ def claim_runner_input(
     expected_attempt_id: str | None = None,
 ) -> bool:
     """Grant one runner attempt the right to paste while its lease is live."""
+    # Policy reads use the store, never hold the pending-input lock during I/O.
+    with _lock:
+        observed = _pending.get(conversation_id, {}).get(pending_id)
+        if observed is None or (
+            expected_attempt_id is not None and observed.delivery_attempt_id != expected_attempt_id
+        ):
+            return False
+    if observed.claim_guard is not None and not observed.claim_guard():
+        return False
     with _lock:
         entries = _pending.get(conversation_id, {})
         entry = entries.get(pending_id)
-        if entry is None or entry.held or entry.interrupted:
+        if entry is None or entry is not observed or entry.held or entry.interrupted:
             return False
         if expected_attempt_id is not None and entry.delivery_attempt_id != expected_attempt_id:
             return False
@@ -827,6 +844,13 @@ def holds_peer_message(conversation_id: str, peer_message_id: str) -> bool:
             and (entry.held or entry.last_runner_renewal is not None)
             for entry in _pending.get(conversation_id, {}).values()
         )
+
+
+def peer_origin_for(conversation_id: str, pending_id: str) -> PeerInputOrigin | None:
+    """Keep the authenticated ordinary sender through a native runner wait."""
+    with _lock:
+        entry = _pending.get(conversation_id, {}).get(pending_id)
+        return entry.peer_origin if entry is not None else None
 
 
 def peer_message_id_for(conversation_id: str, pending_id: str) -> str | None:
@@ -1542,8 +1566,10 @@ def restore(conversation_id: str, drained: DrainedInput) -> None:
         runner_claim_id=drained.runner_claim_id,
         sending_since_ms=drained.sending_since_ms,
         peer_message_id=drained.peer_message_id,
+        peer_origin=drained.peer_origin,
         runtime_notice=drained.runtime_notice,
         notice_item=drained.notice_item,
+        claim_guard=drained.claim_guard,
         native_harness=drained.native_harness,
         native_handoff_completed=drained.native_handoff_completed,
         dismissed=drained.dismissed,
@@ -2431,8 +2457,10 @@ def _drained_input(entry: _Entry) -> DrainedInput:
         admission_id=entry.admission_id,
         injected_prefix=entry.injected_prefix,
         peer_message_id=entry.peer_message_id,
+        peer_origin=entry.peer_origin,
         runtime_notice=entry.runtime_notice,
         notice_item=entry.notice_item,
+        claim_guard=entry.claim_guard,
         created_at=entry.created_at,
         retired=entry.retired,
     )

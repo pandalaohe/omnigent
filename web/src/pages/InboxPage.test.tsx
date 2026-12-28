@@ -124,6 +124,8 @@ vi.mock("@/components/blocks/ApprovalCard", async (importActual) => {
       props.codexCommand ||
       props.permissionDirectories ||
       props.triage ||
+      props.declineGuidanceFingerprint ||
+      props.requestedSchema.properties ||
       props.approvalBlind ||
       props.approvalAdvice ||
       props.approvalClass ||
@@ -205,6 +207,7 @@ function setInboxTestViewer(next: string | null) {
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
   getSession: vi.fn(),
+  getDeclineGuidanceStatus: vi.fn(),
   approve: vi.fn(),
   fetchSessionItemsPage: vi.fn(),
   postEvent: vi.fn(),
@@ -444,6 +447,134 @@ describe("InboxPage states", () => {
 });
 
 describe("InboxPage approval items", () => {
+  it("submits guidance to the child bound by the Inbox snapshot and keeps the draft on failure", async () => {
+    const row = conversation({
+      id: "conv_parent",
+      pending_elicitations_count: 0,
+      child_pending_elicitations_count: 1,
+      pending_approval_ids: ["elic_guided"],
+    });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [
+        rawElicitation("elic_guided", "Run cleanup?", {
+          target_session_id: "conv_child",
+          async_kind: "approval",
+          decline_guidance_v1: true,
+          decline_guidance_structured: true,
+          decline_guidance_fingerprint: "bound-child-request",
+          source: { session_id: "conv_child", label: "Verify cleanup" },
+        }),
+      ],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    vi.mocked(sessionsApi.approve)
+      .mockRejectedValueOnce(
+        new sessionsApi.ApiError("Rejection did not settle", 503, "approval_not_submitted"),
+      )
+      .mockRejectedValueOnce(new sessionsApi.ApiError("Service unavailable", 503, null));
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Reject with guidance" }));
+    const editor = screen.getByRole("region", { name: "Guidance for Verify cleanup (conv_child)" });
+    const why = within(editor).getByRole("textbox", { name: "Why are you rejecting this?" });
+    const next = within(editor).getByRole("textbox", { name: "What should the session do next?" });
+    const confirm = within(editor).getByRole("button", { name: "Confirm rejection with guidance" });
+    fireEvent.change(next, { target: { value: "Verify the test result." } });
+    expect(confirm).toBeDisabled();
+    expect(within(editor).getByText("Enter both a reason and a next step.")).toBeVisible();
+    fireEvent.change(why, { target: { value: "Target is not verified." } });
+    fireEvent.click(confirm);
+    expect(
+      await within(editor).findByText("Rejection was not submitted. Your draft is still here."),
+    ).toBeVisible();
+    expect(why).toHaveValue("Target is not verified.");
+    expect(next).toHaveValue("Verify the test result.");
+    expect(next).not.toHaveAttribute("readonly");
+    expect(confirm).toBeEnabled();
+    expect(sessionsApi.approve).toHaveBeenCalledExactlyOnceWith("conv_child", "elic_guided", {
+      action: "decline",
+      content: {
+        decline_reason: "Target is not verified.",
+        next_step: "Verify the test result.",
+        decline_guidance_version: 2,
+        request_fingerprint: "bound-child-request",
+      },
+    });
+
+    fireEvent.click(confirm);
+    expect(await within(editor).findByRole("status")).toHaveTextContent(
+      "Rejection is awaiting confirmation.",
+    );
+    expect(screen.getByTestId("approval-card")).toHaveAttribute("data-state", "pending");
+    expect(confirm).toBeDisabled();
+  });
+
+  it("falls back to v1 guided decline payload in Inbox for an older server", async () => {
+    const row = conversation({ id: "conv_child", title: "Verify cleanup" });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [
+        rawElicitation("elic_guided_v1", "Run cleanup?", {
+          target_session_id: "conv_child",
+          async_kind: "approval",
+          decline_guidance_v1: true,
+          decline_guidance_fingerprint: "bound-v1-request",
+          source: { session_id: "conv_child", label: "Verify cleanup" },
+        }),
+      ],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Reject with guidance" }));
+    const editor = screen.getByRole("region", { name: "Guidance for Verify cleanup (conv_child)" });
+    fireEvent.change(within(editor).getByRole("textbox", { name: "Why are you rejecting this?" }), {
+      target: { value: "Too broad." },
+    });
+    fireEvent.change(
+      within(editor).getByRole("textbox", { name: "What should the session do next?" }),
+      { target: { value: "Verify the test result." } },
+    );
+    fireEvent.click(
+      within(editor).getByRole("button", { name: "Confirm rejection with guidance" }),
+    );
+    expect(sessionsApi.approve).toHaveBeenCalledExactlyOnceWith("conv_child", "elic_guided_v1", {
+      action: "decline",
+      content: {
+        child_feedback: "Reason: Too broad.\nNext step: Verify the test result.",
+        decline_guidance_version: 1,
+        request_fingerprint: "bound-v1-request",
+      },
+    });
+  });
+
+  it("submits ordinary form fields named like guidance without using the decline flow", async () => {
+    const row = conversation();
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [
+        rawElicitation("elic_form", "Complete this form", {
+          requestedSchema: {
+            type: "object",
+            properties: {
+              child_feedback: { type: "string", title: "Feedback" },
+              decline_guidance_version: { type: "integer", title: "Version" },
+            },
+          },
+        }),
+      ],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    renderPage();
+    fireEvent.change(await screen.findByRole("textbox", { name: "Feedback" }), {
+      target: { value: "Form answer" },
+    });
+    fireEvent.change(screen.getByRole("spinbutton", { name: "Version" }), {
+      target: { value: "1" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(sessionsApi.approve).toHaveBeenCalledExactlyOnceWith(row.id, "elic_form", {
+      action: "accept",
+      content: { child_feedback: "Form answer", decline_guidance_version: 1 },
+    });
+  });
+
   it("shows the parent's passed note and recommendation in Inbox", async () => {
     const row = conversation({ id: "child", title: "Child check" });
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
@@ -674,6 +805,177 @@ describe("InboxPage approval items", () => {
     await waitFor(() =>
       expect(sessionsApi.approve).toHaveBeenCalledWith("child-1", "acp-1", { action: "accept" }),
     );
+  });
+
+  it("shows a blind approval with stale offered triage without triggering 1s refetch polling", async () => {
+    vi.useFakeTimers();
+    const row = conversation({
+      id: "child-blind-offered",
+      title: "Blind Worker",
+      pending_approval_ids: ["eli_bo"],
+    });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      pendingElicitations: [
+        rawElicitation("eli_bo", "Read secret?", {
+          approval_blind: true,
+          approval_advice: { source: "blind", status: "blind" },
+          triage: {
+            offer_id: "off_bo",
+            root_session_id: "parent",
+            mode: "answer",
+            state: "offered",
+          },
+        }),
+      ],
+    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 30_000, refetchOnWindowFocus: false } },
+    });
+    const flush = () =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+    const poll = () =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(1001);
+      });
+    try {
+      await act(async () => {
+        renderPage(queryClient);
+      });
+      await flush();
+      expect(screen.getAllByTestId("inbox-item")).toHaveLength(1);
+      expect(screen.getByTestId("approval-card-blind-banner")).toBeVisible();
+      expect(sessionsApi.getSession).toHaveBeenCalledTimes(1);
+      await poll();
+      await poll();
+      expect(sessionsApi.getSession).toHaveBeenCalledTimes(1);
+    } finally {
+      cleanup();
+      queryClient.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["approval_blind flag", { approval_blind: true }, false],
+    ["approval_blind flag", { approval_blind: true }, true],
+    ["raw source-only blind", { approval_advice: { source: "blind" } }, false],
+    ["raw source-only blind", { approval_advice: { source: "blind" } }, true],
+    ["raw status-only blind", { approval_advice: { status: "blind" } }, false],
+    ["raw status-only blind", { approval_advice: { status: "blind" } }, true],
+  ] as const)(
+    "redacts details and suppresses guidance for %s (offered=%s) while keeping ordinary controls",
+    async (_label, blindPatch, offered) => {
+      vi.useFakeTimers();
+      const row = conversation({
+        id: "child-blind-matrix",
+        title: "Blind Matrix",
+        pending_approval_ids: ["eli_bm"],
+      });
+      vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [
+          rawElicitation("eli_bm", "Inspect sensitive step?", {
+            async_kind: "approval",
+            decline_guidance_v1: true,
+            decline_guidance_structured: true,
+            decline_guidance_fingerprint: "fp-blind",
+            reviewer_reason: "Hidden reviewer detail",
+            ...blindPatch,
+            ...(offered
+              ? {
+                  triage: {
+                    offer_id: "off_bm",
+                    root_session_id: "parent",
+                    mode: "answer",
+                    state: "offered",
+                    note: "Hidden parent note",
+                    recommend: "approve",
+                  },
+                }
+              : {}),
+          }),
+        ],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      const queryClient = new QueryClient({
+        defaultOptions: {
+          queries: { retry: false, staleTime: 30_000, refetchOnWindowFocus: false },
+        },
+      });
+      try {
+        await act(async () => {
+          renderPage(queryClient);
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(screen.getAllByTestId("inbox-item")).toHaveLength(1);
+        expect(screen.getByTestId("approval-card-blind-banner")).toBeVisible();
+        expect(screen.queryByRole("button", { name: "Reject with guidance" })).toBeNull();
+        expect(screen.queryByText("Hidden reviewer detail")).toBeNull();
+        expect(screen.queryByText("Hidden parent note")).toBeNull();
+        expect(screen.queryByText("Parent recommends: approve")).toBeNull();
+        expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+        expect(screen.getByRole("button", { name: "Reject" })).toBeEnabled();
+        expect(sessionsApi.getSession).toHaveBeenCalledTimes(1);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1001);
+        });
+        expect(sessionsApi.getSession).toHaveBeenCalledTimes(1);
+      } finally {
+        cleanup();
+        queryClient.clear();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("keeps ordinary non-blind offered cards hidden while non-offered retains guidance", async () => {
+    const offeredRow = conversation({
+      id: "child-offered",
+      title: "Offered Worker",
+      pending_approval_ids: ["eli_off"],
+      updated_at: 200,
+    });
+    const visibleRow = conversation({
+      id: "child-visible",
+      title: "Visible Worker",
+      pending_approval_ids: ["eli_vis"],
+      updated_at: 100,
+    });
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(
+      conversationsStub([offeredRow, visibleRow]),
+    );
+    vi.mocked(sessionsApi.getSession).mockImplementation(async (sid: string) => {
+      return {
+        pendingElicitations: [
+          sid === "child-offered"
+            ? rawElicitation("eli_off", "Offered non-blind?", {
+                async_kind: "approval",
+                triage: {
+                  offer_id: "off_nb",
+                  root_session_id: "parent",
+                  mode: "answer",
+                  state: "offered",
+                },
+              })
+            : rawElicitation("eli_vis", "Ordinary non-blind?", {
+                async_kind: "approval",
+                decline_guidance_v1: true,
+                decline_guidance_structured: true,
+                decline_guidance_fingerprint: "fp-vis",
+              }),
+        ],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>;
+    });
+    renderPage();
+    expect(await screen.findByText("Ordinary non-blind?")).toBeVisible();
+    expect(screen.queryByText("Offered non-blind?")).toBeNull();
+    expect(screen.getAllByTestId("inbox-item")).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Reject with guidance" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
   });
   it("renders an approval card for a session with a pending prompt", async () => {
     // WHY: a row with a pending count fetches its snapshot, whose parsed
@@ -2438,25 +2740,47 @@ describe("agent suggestions", () => {
     expect(screen.getByTestId("inbox-suggestion-origin")).toHaveTextContent("Posted from");
   });
 
-  it("renders a system notice without a posting session", () => {
-    stub({
-      items: [
-        suggestion({
-          origin: "system",
-          agentId: "",
-          sourceSessionId: null,
-          links: [],
-          actions: [],
-        }),
-      ],
-      unreadCount: 1,
+  it("shows the current projected guidance outcome without a session link or status action", () => {
+    const update = vi.fn().mockResolvedValue(true);
+    const notice = suggestion({
+      kind: "info",
+      title: "Approval guidance update",
+      bodyMd: "The original turn acknowledged the guidance. Task progress is unconfirmed.",
+      origin: "system",
+      agentId: "",
+      sourceSessionId: null,
+      links: [],
+      actions: [],
     });
-    renderPage();
+    stub({
+      items: [notice],
+      unreadCount: 1,
+      update,
+    });
+    const page = renderPage();
     fireEvent.click(
-      screen.getByRole("button", { name: "System · Suggested follow-up: Ramp up the flag" }),
+      screen.getByRole("button", {
+        name: "System · For your information: Approval guidance update",
+      }),
     );
+    const row = screen.getByTestId("inbox-suggestion");
+    expect(row).toHaveTextContent(notice.bodyMd);
     expect(screen.queryByTestId("inbox-suggestion-origin")).toBeNull();
-    expect(screen.getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
+    expect(within(row).queryByRole("link")).toBeNull();
+    expect(within(row).getByRole("button", { name: "Dismiss" })).toBeInTheDocument();
+    expect(update).toHaveBeenCalledExactlyOnceWith(notice.id, { status: "read" });
+
+    stub({
+      items: [{ ...notice, status: "read", bodyMd: "Approval guidance details are unavailable." }],
+      update,
+    });
+    page.rerenderPage();
+    expect(row).toHaveTextContent("Approval guidance details are unavailable.");
+    expect(row).not.toHaveTextContent(notice.bodyMd);
+    expect(within(row).queryByRole("link")).toBeNull();
+    expect(sessionsApi.getDeclineGuidanceStatus).not.toHaveBeenCalled();
+    expect(sessionsApi.approve).not.toHaveBeenCalled();
+    expect(sessionsApi.postEvent).not.toHaveBeenCalled();
   });
 
   it("has no Omni Advisor tab while it is off for the viewer", () => {

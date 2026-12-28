@@ -245,7 +245,9 @@ export function settingsNavGroups(
 }
 
 export function sessionCollabAvailable(info: ServerInfo | "loading"): boolean {
-  return isFeatureEnabled(info, "session_peer_messaging");
+  return (
+    isFeatureEnabled(info, "session_peer_messaging") || isFeatureEnabled(info, "session_peer_reach")
+  );
 }
 
 /**

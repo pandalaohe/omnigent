@@ -96,6 +96,291 @@ beforeEach(() => {
   vi.useRealTimers();
 });
 
+describe("session collaboration field patches", () => {
+  it("does not apply a stale refresh after an acknowledged reach write", async () => {
+    vi.useFakeTimers();
+    const initial = { childPeerReach: "owner", crossTreeInitiator: "both" };
+    const confirmed = { childPeerReach: "tree", crossTreeInitiator: "child" };
+    let finishRefresh!: (response: Response) => void;
+    const fetcher = vi
+      .fn()
+      .mockReturnValueOnce(
+        new Promise<Response>((resolve) => {
+          finishRefresh = resolve;
+        }),
+      )
+      .mockResolvedValueOnce(Response.json({ version: 1, settings: { session_collab: confirmed } }))
+      .mockResolvedValue(
+        Response.json({
+          user_id: "alice",
+          preferences: { version: 1, settings: { session_collab: confirmed } },
+        }),
+      );
+    await initializeUserPreferencesSync(
+      { version: 1, settings: { session_collab: initial } },
+      fetcher,
+      "alice",
+    );
+    const refresh = refreshUserPreferencesFromServer();
+    const save = queueAcknowledgedUserPreferencePatch("session_collab", confirmed);
+    await vi.advanceTimersByTimeAsync(251);
+    await save;
+    finishRefresh(
+      Response.json({
+        user_id: "alice",
+        preferences: { version: 1, settings: { session_collab: initial } },
+      }),
+    );
+    await refresh;
+    expect(JSON.parse(localStorage.getItem("omnigent:session-collab")!)).toEqual(confirmed);
+  });
+
+  it("isolates new operations from old dirty slots and imports an older pending delta", async () => {
+    vi.useFakeTimers();
+    localStorage.setItem(
+      USER_PREFERENCES_DIRTY_KEY,
+      JSON.stringify({ "__default__:alice": ["session_collab"] }),
+    );
+    localStorage.setItem(
+      "omnigent:user-preferences-dirty-values",
+      JSON.stringify({ "__default__:alice": { session_collab: { childCap: 3 } } }),
+    );
+    const confirmed = { childCap: 3, childPeerReach: "tree" };
+    const fetcher = vi
+      .fn()
+      .mockResolvedValue(Response.json({ version: 1, settings: { session_collab: confirmed } }));
+    await initializeUserPreferencesSync({ version: 1, settings: {} }, fetcher, "alice");
+    queueUserPreferencePatch("session_collab", { childPeerReach: "tree" });
+    expect(
+      JSON.parse(localStorage.getItem("omnigent:user-preferences-dirty-values") ?? "{}")[
+        "__default__:alice"
+      ]?.session_collab,
+    ).toBeUndefined();
+    expect(localStorage.getItem("omnigent:session-collab-edit-queue")).toContain("childCap");
+    await vi.advanceTimersByTimeAsync(251);
+    expect(JSON.parse(fetcher.mock.calls[0][1].body).value).toEqual(confirmed);
+  });
+
+  it.each(["offline", "rollout"])(
+    "retains ordinary edits on %s while rolling back reach",
+    async (failure) => {
+      vi.useFakeTimers();
+      const initial = { childPeerReach: "owner", childCap: 1 };
+      const confirmed = { childPeerReach: "owner", childCap: 3 };
+      const fetcher = vi
+        .fn()
+        .mockImplementationOnce(async () => {
+          if (failure === "offline") throw new Error("offline");
+          return new Response(null, { status: 409 });
+        })
+        .mockImplementation(async (url: string) =>
+          Response.json(
+            url === "/v1/me"
+              ? {
+                  user_id: "alice",
+                  preferences: { version: 1, settings: { session_collab: initial } },
+                }
+              : { version: 1, settings: { session_collab: confirmed } },
+          ),
+        );
+      await initializeUserPreferencesSync(
+        { version: 1, settings: { session_collab: initial } },
+        fetcher,
+        "alice",
+      );
+      const rejectedNamespace = vi.fn();
+      window.addEventListener(USER_PREFERENCES_PATCH_REJECTED_EVENT, rejectedNamespace);
+      const ordinary =
+        failure === "rollout"
+          ? queueAcknowledgedUserPreferencePatch("session_collab", { childCap: 3 })
+          : queueUserPreferencePatch("session_collab", { childCap: 3 });
+      const reach = queueAcknowledgedUserPreferencePatch("session_collab", {
+        childPeerReach: "tree",
+      });
+      const rejected = expect(reach).rejects.toThrow();
+      await vi.advanceTimersByTimeAsync(251);
+      await rejected;
+      window.removeEventListener(USER_PREFERENCES_PATCH_REJECTED_EVENT, rejectedNamespace);
+      if (failure === "rollout") expect(rejectedNamespace).not.toHaveBeenCalled();
+      expect(JSON.parse(localStorage.getItem("omnigent:session-collab")!)).toEqual(confirmed);
+      expect(localStorage.getItem("omnigent:session-collab-edit-queue")).toContain("childCap");
+      await vi.advanceTimersByTimeAsync(1001);
+      await ordinary;
+      const patchCalls = fetcher.mock.calls.filter(
+        ([url]) => url === "/v1/me/preferences/session_collab",
+      );
+      expect(JSON.parse(patchCalls.at(-1)![1]!.body as string).value).toEqual({ childCap: 3 });
+      expect(localStorage.getItem("omnigent:session-collab-edit-queue")).toBeNull();
+    },
+  );
+  it("refreshes before acknowledging a response without a canonical envelope", async () => {
+    vi.useFakeTimers();
+    const confirmed = { childPeerReach: "tree", crossTreeInitiator: "both" };
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { status: 200 }))
+      .mockResolvedValueOnce(
+        Response.json({
+          user_id: "alice",
+          preferences: { version: 1, settings: { session_collab: confirmed } },
+        }),
+      );
+    await initializeUserPreferencesSync({ version: 1, settings: {} }, fetcher, "alice");
+    const saving = queueAcknowledgedUserPreferencePatch("session_collab", {
+      childPeerReach: "tree",
+    });
+    await vi.advanceTimersByTimeAsync(251);
+    await saving;
+    expect(fetcher.mock.calls[1][0]).toBe("/v1/me");
+    expect(JSON.parse(localStorage.getItem("omnigent:session-collab")!)).toEqual(confirmed);
+  });
+
+  it("ignores an old account's delayed patch response", async () => {
+    vi.useFakeTimers();
+    let resolveOld!: (response: Response) => void;
+    const fetcher = vi.fn().mockReturnValue(
+      new Promise<Response>((resolve) => {
+        resolveOld = resolve;
+      }),
+    );
+    await initializeUserPreferencesSync({ version: 1, settings: {} }, fetcher, "alice");
+    const oldSave = queueAcknowledgedUserPreferencePatch("session_collab", {
+      childPeerReach: "tree",
+    });
+    const rejected = expect(oldSave).rejects.toThrow("account or server changed");
+    await vi.advanceTimersByTimeAsync(251);
+    const bob = { childPeerReach: "none", crossTreeInitiator: "child" };
+    await initializeUserPreferencesSync(
+      { version: 1, settings: { session_collab: bob } },
+      vi.fn(),
+      "bob",
+    );
+    resolveOld(
+      Response.json({ version: 1, settings: { session_collab: { childPeerReach: "tree" } } }),
+    );
+    await Promise.resolve();
+    await rejected;
+    expect(JSON.parse(localStorage.getItem("omnigent:session-collab")!)).toEqual(bob);
+  });
+  it("orders reset between object patches and retains protected values", async () => {
+    vi.useFakeTimers();
+    const initial = {
+      enabled: false,
+      childPeerReach: "tree",
+      crossTreeInitiator: "both",
+      sessionChoice: { mode: "x" },
+      relayDepthMax: 8,
+    };
+    const afterReset = {
+      enabled: false,
+      childPeerReach: "tree",
+      crossTreeInitiator: "both",
+      sessionChoice: { mode: "x" },
+    };
+    const final = { ...afterReset, childPeerReach: "project" };
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({ version: 1, settings: { session_collab: afterReset } }),
+      )
+      .mockResolvedValueOnce(Response.json({ version: 1, settings: { session_collab: final } }));
+    await initializeUserPreferencesSync(
+      { version: 1, settings: { session_collab: initial } },
+      fetcher,
+      "alice",
+    );
+    queueUserPreferencePatch("session_collab", null);
+    queueUserPreferencePatch("session_collab", { childPeerReach: "project" });
+    await vi.advanceTimersByTimeAsync(600);
+    expect(fetcher.mock.calls.map((call) => JSON.parse(call[1].body).value)).toEqual([
+      null,
+      { childPeerReach: "project" },
+    ]);
+    expect(JSON.parse(localStorage.getItem("omnigent:session-collab")!)).toEqual(final);
+  });
+
+  it("keeps a later generation with the same value after an earlier rejection", async () => {
+    vi.useFakeTimers();
+    let rejectFirst!: (response: Response) => void;
+    const initial = { childPeerReach: "owner", crossTreeInitiator: "both" };
+    const confirmed = { ...initial, childPeerReach: "tree" };
+    const fetcher = vi
+      .fn()
+      .mockReturnValueOnce(
+        new Promise<Response>((resolve) => {
+          rejectFirst = resolve;
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ version: 1, settings: { session_collab: confirmed } }),
+      );
+    await initializeUserPreferencesSync(
+      { version: 1, settings: { session_collab: initial } },
+      fetcher,
+      "alice",
+    );
+    const first = queueAcknowledgedUserPreferencePatch("session_collab", {
+      childPeerReach: "tree",
+    });
+    const rejected = expect(first).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(251);
+    const second = queueAcknowledgedUserPreferencePatch("session_collab", {
+      childPeerReach: "tree",
+    });
+    rejectFirst(Response.json({ detail: "invalid" }, { status: 422 }));
+    await vi.advanceTimersByTimeAsync(251);
+    await rejected;
+    await second;
+    expect(JSON.parse(localStorage.getItem("omnigent:session-collab")!)).toEqual(confirmed);
+  });
+  it("coalesces separate reach edits and applies the canonical response", async () => {
+    vi.useFakeTimers();
+    const initial = {
+      enabled: false,
+      childPeerReach: "owner",
+      crossTreeInitiator: "both",
+      sessionChoice: { mode: "x" },
+    };
+    const confirmed = { ...initial, childPeerReach: "tree", crossTreeInitiator: "child" };
+    const fetcher = vi
+      .fn()
+      .mockResolvedValue(Response.json({ version: 1, settings: { session_collab: confirmed } }));
+    await initializeUserPreferencesSync(
+      { version: 1, settings: { session_collab: initial } },
+      fetcher,
+      "alice",
+    );
+    queueUserPreferencePatch("session_collab", { childPeerReach: "tree" });
+    queueUserPreferencePatch("session_collab", { crossTreeInitiator: "child" });
+    await vi.advanceTimersByTimeAsync(251);
+    expect(JSON.parse(fetcher.mock.calls[0][1].body).value).toEqual({
+      childPeerReach: "tree",
+      crossTreeInitiator: "child",
+    });
+    expect(JSON.parse(localStorage.getItem("omnigent:session-collab")!)).toEqual(confirmed);
+  });
+
+  it("restores the confirmed value when the server rejects a reach edit", async () => {
+    vi.useFakeTimers();
+    const initial = { enabled: false, childPeerReach: "tree", crossTreeInitiator: "both" };
+    const fetcher = vi
+      .fn()
+      .mockResolvedValue(Response.json({ detail: "invalid" }, { status: 422 }));
+    await initializeUserPreferencesSync(
+      { version: 1, settings: { session_collab: initial } },
+      fetcher,
+      "alice",
+    );
+    const saving = queueAcknowledgedUserPreferencePatch("session_collab", {
+      childPeerReach: "owner",
+    });
+    const rejected = expect(saving).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(251);
+    await rejected;
+    expect(JSON.parse(localStorage.getItem("omnigent:session-collab")!)).toEqual(initial);
+  });
+});
+
 it("imports board preferences and pins once and hydrates another device's changes", async () => {
   vi.useFakeTimers();
   const display = JSON.stringify({ defaultMode: "order", defaultView: "routes", palette: "omni" });

@@ -122,6 +122,8 @@ const mocks = vi.hoisted(() => ({
   usageBoardEnabled: true,
   taskBoardEnabled: false,
   sessionCollabEnabled: false,
+  sessionReachEnabled: false,
+  sessionReachReady: undefined as boolean | undefined,
   archiveFails: false,
   archiveGate: null as Promise<void> | null,
 }));
@@ -153,6 +155,10 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
           features: {
             project_kanban: mocks.projectKanban,
             session_peer_messaging: mocks.sessionCollabEnabled,
+            session_peer_reach: mocks.sessionReachEnabled,
+            ...(mocks.sessionReachReady === undefined
+              ? {}
+              : { session_peer_reach_ready: mocks.sessionReachReady }),
             floating_composer: mocks.floatingComposer,
             workspace_sidebar_v2: mocks.workspaceSidebarV2,
           },
@@ -528,6 +534,8 @@ beforeEach(() => {
   mocks.enabledConnections = [];
   mocks.realContextUsage = false;
   mocks.sessionCollabEnabled = false;
+  mocks.sessionReachEnabled = false;
+  mocks.sessionReachReady = undefined;
   mocks.loginUrl = "/login";
   mocks.me = { id: "alice", is_admin: false };
   mocks.effectiveAdmin = undefined;
@@ -593,6 +601,53 @@ describe("Import sessions", () => {
     expect(mocks.importSessionsPanel).toHaveBeenCalled();
     expect(screen.queryByRole("heading", { name: "Harness imports" })).toBeNull();
   });
+});
+
+it("shows ordinary-message reach settings when durable messaging is unavailable", () => {
+  mocks.sessionReachEnabled = true;
+  mocks.sessionReachReady = true;
+  renderPage("/settings/general#session-collab");
+  expect(screen.getByRole("combobox", { name: "Between child sessions" })).toBeVisible();
+  expect(screen.getByRole("combobox", { name: "Between child sessions" })).toBeEnabled();
+  expect(screen.queryByLabelText("Relay depth limit")).not.toBeInTheDocument();
+});
+
+it("shows the wait message while ordinary-message reach is unready", () => {
+  mocks.sessionReachEnabled = true;
+  mocks.sessionReachReady = false;
+  renderPage("/settings/general#session-collab");
+  expect(
+    screen.getByRole("combobox", { name: "Parent and child sessions in different trees" }),
+  ).toBeDisabled();
+  expect(screen.getByRole("switch", { name: "Enable session collaboration" })).toBeEnabled();
+  expect(
+    screen.getByText("You can change the scope once earlier messages have been processed."),
+  ).toBeVisible();
+});
+
+it.each([false, undefined])(
+  "disables reach for durable-only services with readiness %s",
+  (ready) => {
+    mocks.sessionCollabEnabled = true;
+    mocks.sessionReachReady = ready;
+    renderPage("/settings/general#session-collab");
+    expect(screen.getByRole("combobox", { name: "Between child sessions" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Restore default scope" })).toBeDisabled();
+    expect(
+      screen.getByText("You can change the scope once earlier messages have been processed."),
+    ).toBeVisible();
+    expect(screen.getByLabelText("Relay depth limit")).toBeEnabled();
+  },
+);
+
+it("enables reach for a ready durable-only service", () => {
+  mocks.sessionCollabEnabled = true;
+  mocks.sessionReachReady = true;
+  renderPage("/settings/general#session-collab");
+  expect(screen.getByRole("combobox", { name: "Between child sessions" })).toBeEnabled();
+  expect(
+    screen.queryByText("You can change the scope once earlier messages have been processed."),
+  ).not.toBeInTheDocument();
 });
 
 it.each(["#child-sessions", "#child-idle"])(

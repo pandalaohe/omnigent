@@ -65,10 +65,21 @@ import {
   type AskUserQuestionDraft,
   type StagedCommentBlock,
   askUserQuestionSignature,
+  captureQuestionDraftAck,
   clearAskUserQuestionDraft,
-  getAskUserQuestionDraft,
+  getQuestionDraftConflict,
+  keepQuestionDraftConflict,
+  readAskUserQuestionDraft,
+  removeQuestionDraftConflict,
+  restoreQuestionDraftAttachments,
   saveAskUserQuestionDraft,
+  subscribeAskUserQuestionDraft,
 } from "@/lib/askUserQuestionDrafts";
+import {
+  browserDraftScope,
+  useBrowserDraftScope,
+  type BrowserDraftScope,
+} from "@/lib/browserDrafts";
 import { presentTaggedMentions, type SessionMention } from "@/lib/composerMentions";
 import {
   composerTargetOf,
@@ -87,19 +98,27 @@ import {
  */
 export type AskUserQuestionAnswers = Record<string, string | string[]>;
 
+export interface QuestionSubmission {
+  revision: number;
+  acknowledgeDraft?: ReturnType<typeof captureQuestionDraftAck>;
+  retarget?: (sessionId: string) => Promise<Record<string, unknown> | undefined>;
+}
+
 // The same File can return with the draft while its original upload is still running.
 const uploadedFileIds = new WeakMap<File, Map<string, Promise<string>>>();
 
 interface AskUserQuestionFormProps {
   /** Pending elicitation the questions belong to; keys the unsent draft. */
   elicitationId?: string;
+  interactionId?: string;
   keyboardActive?: boolean;
   questions: ClaudeQuestion[];
   onSubmit: (
     answers: AskUserQuestionAnswers,
     meta?: Record<string, unknown>,
+    submission?: QuestionSubmission,
   ) => void | boolean | Promise<void | boolean>;
-  onReject: () => void | boolean | Promise<void | boolean>;
+  onReject: (submission?: QuestionSubmission) => void | boolean | Promise<void | boolean>;
   /**
    * Free markdown the producer wants shown above the questions — the
    * async card's recap, report paths, or links. Rendered through the
@@ -116,7 +135,7 @@ interface AskUserQuestionFormProps {
    */
   onAbort?: () => void;
   /** Only detached questions can carry image answer blocks. */
-  asyncTarget?: { sessionId: string; cardId: string };
+  asyncTarget?: { sessionId: string; cardId: string; allowNewFiles?: boolean };
   /**
    * Give the context's code blocks the chat's send and open-in-shell actions,
    * acting on the session chat the card is shown in.
@@ -238,6 +257,7 @@ function plainEnterIsBoundToCardAction(): boolean {
 }
 
 export function AskUserQuestionForm(props: AskUserQuestionFormProps) {
+  const scope = useBrowserDraftScope();
   const keys = new Set(props.questions.map(questionKey));
   if (keys.size !== props.questions.length) {
     return (
@@ -249,7 +269,7 @@ export function AskUserQuestionForm(props: AskUserQuestionFormProps) {
           onClick={() => {
             if (props.elicitationId) {
               clearAskUserQuestionDraft(
-                props.elicitationId,
+                props.interactionId ?? props.elicitationId,
                 askUserQuestionSignature(props.questions),
               );
             }
@@ -261,11 +281,12 @@ export function AskUserQuestionForm(props: AskUserQuestionFormProps) {
       </div>
     );
   }
-  return <QuestionForm {...props} />;
+  return <QuestionForm key={JSON.stringify(scope ?? null)} {...props} scope={scope} />;
 }
 
 function QuestionForm({
   elicitationId: savedElicitationId,
+  interactionId,
   questions,
   onSubmit,
   onReject,
@@ -273,20 +294,38 @@ function QuestionForm({
   onAbort,
   asyncTarget,
   codeBlockActions = false,
-}: AskUserQuestionFormProps) {
+  scope,
+}: AskUserQuestionFormProps & { scope?: BrowserDraftScope }) {
   const serverInfo = useServerInfo();
   const localElicitationId = useId();
   const elicitationId = savedElicitationId ?? localElicitationId;
+  const draftId = interactionId ?? elicitationId;
   // Form state belongs to the first questions; ApprovalCard remounts the form for new ones.
   // The same question can show twice at once (in the chat and in a space's answer popover), so
   // input IDs and radio groups are scoped to this form.
   const formId = useId();
   const [draftQuestions] = useState(questions);
   const [signature] = useState(() => askUserQuestionSignature(questions));
-  const [draft] = useState(() => getAskUserQuestionDraft(elicitationId, signature));
-  const savedAttachments =
-    draft?.attachments?.sessionId === asyncTarget?.sessionId ? draft?.attachments : undefined;
+  const [opened] = useState(() => readAskUserQuestionDraft(draftId, scope));
+  const draft = opened.entry?.signature === signature ? opened.entry.draft : undefined;
+  const savedAttachments = asyncTarget ? draft?.attachments : undefined;
   const [initial] = useState(() => initialAnswers(questions));
+  const revision = useRef(opened.version);
+  const persistence = useRef(Promise.resolve());
+  const pendingWrites = useRef(0);
+  const conflictedWrite = useRef(false);
+  const syncDraft = useRef<() => void>(() => {});
+  const lastWritten = useRef(draft);
+  const skipDraftWrite = useRef(true);
+  const [storageUnavailable, setStorageUnavailable] = useState(false);
+  const [previousAnswers, setPreviousAnswers] = useState(draft ? undefined : opened.entry?.draft);
+  const [hasConflict, setHasConflict] = useState(() =>
+    Boolean(scope && getQuestionDraftConflict(scope, draftId)?.signature === signature),
+  );
+  const [missingAttachments, setMissingAttachments] = useState<string[]>([]);
+  const [restoringAttachments, setRestoringAttachments] = useState(
+    Boolean(draft && !savedAttachments && opened.stored?.attachments),
+  );
   const editorInputRef = useRef<ComposerTextTarget | null>(null);
   const radioArrowKeyRef = useRef(false);
   const isMobileViewport = useIsMobileViewport();
@@ -302,16 +341,20 @@ function QuestionForm({
 
   // Per-question option selection. Single-select stores a string;
   // multi-select stores a deduped array.
-  const [selections, setSelections] = useState(draft?.selections ?? initial.selections);
+  const [selections, setSelections] = useState({ ...initial.selections, ...draft?.selections });
 
   // Per-question custom-input state. ``customInputs`` is what the user
   // typed; ``customSelected`` is whether the custom row's radio/checkbox
   // is checked (which determines whether the typed text is part of
   // the answer).
-  const [customSelected, setCustomSelected] = useState(
-    draft?.customSelected ?? initial.customSelected,
-  );
-  const [customInputs, setCustomInputs] = useState(draft?.customInputs ?? initial.customInputs);
+  const [customSelected, setCustomSelected] = useState({
+    ...initial.customSelected,
+    ...draft?.customSelected,
+  });
+  const [customInputs, setCustomInputs] = useState({
+    ...initial.customInputs,
+    ...draft?.customInputs,
+  });
   const [clearedInputs, setClearedInputs] = useState<Record<string, string>>({});
 
   const customInputsRef = useRef(customInputs);
@@ -350,6 +393,7 @@ function QuestionForm({
   const activeQuestionKey = current ? questionKey(current) : null;
   const asyncSessionId = asyncTarget?.sessionId;
   const asyncCardId = asyncTarget?.cardId;
+  const canAddFiles = asyncTarget !== undefined && asyncTarget.allowNewFiles !== false;
   const attachmentPolicy =
     serverInfo !== "loading" ? (serverInfo.filesystem_attachments ?? null) : null;
   const attachmentLimits = serverInfo !== "loading" ? serverInfo.attachment_limits : undefined;
@@ -387,9 +431,9 @@ function QuestionForm({
   }, []);
 
   useEffect(() => {
-    if (!asyncSessionId || !asyncCardId) return;
+    if (!canAddFiles || !asyncSessionId || !asyncCardId) return;
     return () => clearQuestionCardInputTarget(asyncSessionId, asyncCardId);
-  }, [asyncSessionId, asyncCardId]);
+  }, [canAddFiles, asyncSessionId, asyncCardId]);
 
   useLayoutEffect(() => {
     const pending = pendingCaretRef.current;
@@ -418,7 +462,7 @@ function QuestionForm({
     insertedText = "",
     comment = false,
   ): File[] | null => {
-    if (submittingRef.current) return null;
+    if (submittingRef.current || !canAddFiles) return null;
     const { accepted, errors } = validateAttachments(incoming, attachmentPolicy, attachmentLimits);
     setAttachmentError(errors.length ? errors.join("\n") : null);
     if (errors.length) return null;
@@ -478,13 +522,13 @@ function QuestionForm({
     return true;
   };
   const rememberCommentTarget = useCommentInput(
-    current?.isSecret ? undefined : asyncSessionId,
+    current?.isSecret || !canAddFiles ? undefined : asyncSessionId,
     JSON.stringify([asyncCardId, activeQuestionKey]),
     insertAnswer,
   );
 
   const canAttachCurrent = Boolean(
-    asyncTarget && current && current.isOther !== false && !submitting,
+    canAddFiles && current && current.isOther !== false && !submitting,
   );
   const isDragActive = useFileDropTarget(canAttachCurrent ? rootElement : null, (dropped) => {
     if (activeQuestionKey) addAttachments(activeQuestionKey, dropped);
@@ -493,7 +537,7 @@ function QuestionForm({
   useLayoutEffect(() => {
     const key = activeQuestionKey;
     const element = customInputRef.current;
-    if (!asyncTarget || !key) return;
+    if (!canAddFiles || !asyncTarget || !key) return;
     if (!element || !customSelected[key] || resolvedRef.current) {
       clearQuestionCardInputTarget(asyncTarget.sessionId, asyncTarget.cardId);
       return;
@@ -532,6 +576,79 @@ function QuestionForm({
   const [sessionMentionsByKey, setSessionMentionsByKey] = useState<
     Record<string, SessionMention[]>
   >(draft?.sessionMentions ?? {});
+
+  const applyDraft = useCallback(
+    (incoming?: AskUserQuestionDraft) => {
+      setCurrentIndex(incoming?.currentIndex ?? 0);
+      setSelections({ ...initial.selections, ...incoming?.selections });
+      setCustomSelected({ ...initial.customSelected, ...incoming?.customSelected });
+      setCustomInputs({ ...initial.customInputs, ...incoming?.customInputs });
+      setSessionMentionsByKey(incoming?.sessionMentions ?? {});
+      setImages(incoming?.attachments?.files ?? {});
+      setStagedComments(incoming?.attachments?.comments ?? {});
+      setClearedInputs({});
+    },
+    [initial],
+  );
+
+  useEffect(() => {
+    if (!scope) return;
+    let mounted = true;
+    let attachmentStamp: string | undefined;
+    const hydrate = async (snapshot: ReturnType<typeof readAskUserQuestionDraft>) => {
+      const stored = snapshot.stored?.attachments;
+      const stamp = JSON.stringify(stored ?? null);
+      if (stamp === attachmentStamp) return;
+      attachmentStamp = stamp;
+      if (snapshot.entry?.signature !== signature || snapshot.entry.draft.attachments || !stored) {
+        setRestoringAttachments(false);
+        setMissingAttachments([]);
+        return;
+      }
+      setRestoringAttachments(true);
+      const { attachments, missing } = await restoreQuestionDraftAttachments(scope, stored);
+      if (!mounted || revision.current !== snapshot.version || stamp !== attachmentStamp) return;
+      skipDraftWrite.current = true;
+      setImages(attachments?.files ?? {});
+      setStagedComments(attachments?.comments ?? {});
+      setMissingAttachments(missing);
+      setRestoringAttachments(false);
+    };
+    void hydrate(opened);
+    syncDraft.current = () => {
+      if (!mounted || pendingWrites.current > 0) return;
+      const next = readAskUserQuestionDraft(draftId, scope);
+      if (next.version === revision.current) {
+        void hydrate(next);
+        return;
+      }
+      const local = lastWritten.current;
+      revision.current = next.version;
+      lastWritten.current = next.entry?.signature === signature ? next.entry.draft : undefined;
+      if (
+        !conflictedWrite.current &&
+        local &&
+        next.entry &&
+        JSON.stringify(local) !== JSON.stringify(next.entry.draft)
+      ) {
+        keepQuestionDraftConflict(scope, draftId, signature, local);
+        setHasConflict(true);
+      }
+      const matching = next.entry?.signature === signature;
+      setPreviousAnswers(matching ? undefined : next.entry?.draft);
+      skipDraftWrite.current = true;
+      applyDraft(matching ? next.entry?.draft : undefined);
+      attachmentStamp = undefined;
+      void hydrate(next);
+    };
+    const unsubscribe = subscribeAskUserQuestionDraft(scope, draftId, () =>
+      queueMicrotask(syncDraft.current),
+    );
+    return () => {
+      mounted = false;
+      unsubscribe();
+    };
+  }, [applyDraft, draftId, opened, scope, signature]);
   const rememberTextareaCaret = (element: HTMLTextAreaElement) => {
     textareaHandoffRef.current = {
       key: currentQuestionKey,
@@ -551,18 +668,26 @@ function QuestionForm({
   }, [useRichEditor, currentQuestionKey]);
 
   useEffect(() => {
+    if (skipDraftWrite.current) {
+      skipDraftWrite.current = false;
+      return;
+    }
+    if (resolvedRef.current || restoringAttachments) return;
     const files: Record<string, File[]> = {};
     const comments: Record<string, StagedCommentBlock[]> = {};
     const answers = {
-      selections: { ...selections },
-      customSelected: { ...customSelected },
-      customInputs: { ...customInputs },
+      selections: {} as AskUserQuestionDraft["selections"],
+      customSelected: {} as AskUserQuestionDraft["customSelected"],
+      customInputs: {} as AskUserQuestionDraft["customInputs"],
       sessionMentions: {} as Record<string, SessionMention[]>,
     };
     // Answers to a secret question are never kept past this mount, nor their session tags.
     for (const q of draftQuestions) {
       const key = questionKey(q);
       if (!q.isSecret) {
+        answers.selections[key] = selections[key]!;
+        answers.customSelected[key] = customSelected[key]!;
+        answers.customInputs[key] = customInputs[key]!;
         if (images[key]?.length) files[key] = images[key];
         if (stagedComments[key]?.length) comments[key] = stagedComments[key];
         // Only tags whose token still shows in their own answer are kept.
@@ -571,24 +696,67 @@ function QuestionForm({
           [customInputs[key] ?? ""],
         )?.sessions;
         if (kept) answers.sessionMentions[key] = kept;
-        continue;
       }
-      answers.selections[key] = initial.selections[key]!;
-      answers.customSelected[key] = initial.customSelected[key]!;
-      answers.customInputs[key] = initial.customInputs[key]!;
     }
     const attachments =
       asyncSessionId && (Object.keys(files).length || Object.keys(comments).length)
         ? { sessionId: asyncSessionId, files, comments }
         : undefined;
-    // Untouched cards keep no draft, so they cannot evict real ones.
-    if (!attachments && currentIndex === 0 && JSON.stringify(answers) === JSON.stringify(initial)) {
-      clearAskUserQuestionDraft(elicitationId, signature);
+    const index = draftQuestions.every((question) => question.isSecret) ? 0 : currentIndex;
+    const next = { currentIndex: index, ...answers, attachments };
+    const unchanged =
+      index === 0 &&
+      !attachments &&
+      !Object.keys(answers.sessionMentions).length &&
+      Object.keys(answers.selections).every(
+        (key) =>
+          JSON.stringify(answers.selections[key]) === JSON.stringify(initial.selections[key]) &&
+          answers.customSelected[key] === initial.customSelected[key] &&
+          answers.customInputs[key] === initial.customInputs[key],
+      );
+    if (!scope) {
+      if (unchanged && lastWritten.current) void clearAskUserQuestionDraft(draftId, signature);
+      else if (!unchanged) void saveAskUserQuestionDraft(draftId, signature, next);
+      lastWritten.current = unchanged ? undefined : next;
       return;
     }
-    saveAskUserQuestionDraft(elicitationId, signature, { currentIndex, ...answers, attachments });
+    if (pendingWrites.current === 0) conflictedWrite.current = false;
+    pendingWrites.current += 1;
+    persistence.current = persistence.current
+      .then(async () => {
+        if (unchanged) {
+          if (
+            lastWritten.current &&
+            (await clearAskUserQuestionDraft(draftId, signature, revision.current, scope))
+          ) {
+            revision.current += 1;
+            lastWritten.current = undefined;
+          }
+          return;
+        }
+        const result = await saveAskUserQuestionDraft(
+          draftId,
+          signature,
+          next,
+          revision.current,
+          scope,
+        );
+        if (mountedRef.current) setStorageUnavailable(result.status === "unavailable");
+        if (result.status === "conflict") {
+          conflictedWrite.current = true;
+          if (mountedRef.current) setHasConflict(true);
+          return;
+        }
+        lastWritten.current = next;
+        revision.current = result.version;
+      })
+      .finally(() => {
+        pendingWrites.current -= 1;
+        if (pendingWrites.current === 0 && mountedRef.current) syncDraft.current();
+      });
   }, [
-    elicitationId,
+    applyDraft,
+    draftId,
     draftQuestions,
     signature,
     initial,
@@ -599,6 +767,8 @@ function QuestionForm({
     sessionMentionsByKey,
     asyncSessionId,
     images,
+    restoringAttachments,
+    scope,
     stagedComments,
   ]);
   if (!current) return null;
@@ -689,12 +859,40 @@ function QuestionForm({
   const allAnswered = firstUnansweredIndex === -1;
   // Says which question keeps Submit disabled; it can be on another page.
   const firstUnanswered = questions[firstUnansweredIndex];
-  const submitBlockedReason = firstUnanswered
-    ? `Answer question ${firstUnansweredIndex + 1}${firstUnanswered.header ? ` (${firstUnanswered.header})` : ""} to submit`
-    : undefined;
+  const submitBlockedReason = restoringAttachments
+    ? interfaceText("draftRestoringAttachments")
+    : missingAttachments.length
+      ? interfaceText("draftMissingAttachmentsAction")
+      : firstUnanswered
+        ? `Answer question ${firstUnansweredIndex + 1}${firstUnanswered.header ? ` (${firstUnanswered.header})` : ""} to submit`
+        : undefined;
+
+  const captureSubmission = (): QuestionSubmission => ({
+    revision: revision.current,
+    acknowledgeDraft: captureQuestionDraftAck(draftId, revision.current, scope, {
+      draft: lastWritten.current,
+    }),
+  });
 
   const handleSubmit = async () => {
-    if (submittingRef.current) return;
+    if (submittingRef.current || restoringAttachments || missingAttachments.length > 0) return;
+    if (scope) {
+      submittingRef.current = true;
+      const revisionBeforeSave = revision.current;
+      const hasPendingWrite = pendingWrites.current > 0;
+      try {
+        await persistence.current;
+        if (
+          (hasPendingWrite && conflictedWrite.current) ||
+          (!hasPendingWrite && revisionBeforeSave !== revision.current) ||
+          JSON.stringify(scope) !== JSON.stringify(browserDraftScope())
+        )
+          return;
+      } finally {
+        submittingRef.current = false;
+      }
+    }
+    const submitted = scope ? captureSubmission() : undefined;
     const finalAnswers: AskUserQuestionAnswers = {};
     for (const q of questions) {
       const key = questionKey(q);
@@ -708,51 +906,57 @@ function QuestionForm({
       finalAnswers[key] = answer ?? "";
     }
     if (!asyncTarget) {
-      await onSubmit(finalAnswers);
+      if (submitted) await onSubmit(finalAnswers, undefined, submitted);
+      else await onSubmit(finalAnswers);
       return;
     }
     submittingRef.current = true;
     setSubmitting(true);
     setAttachmentError(null);
     try {
-      const imageIds: Record<string, string[]> = {};
-      for (const q of questions) {
-        const key = questionKey(q);
-        if (images[key]?.length) imageIds[key] = [];
-      }
-      await Promise.all(
-        questions.map(async (q) => {
+      const uploadImages = async (sessionId: string) => {
+        const imageIds: Record<string, string[]> = {};
+        for (const q of questions) {
           const key = questionKey(q);
-          const files = images[key] ?? [];
-          if (files.length) {
-            imageIds[key] = await Promise.all(
-              files.map((file) => {
-                let bySession = uploadedFileIds.get(file);
-                if (bySession === undefined) {
-                  bySession = new Map<string, Promise<string>>();
-                  uploadedFileIds.set(file, bySession);
-                }
-                let pending = bySession.get(asyncTarget.sessionId);
-                if (pending === undefined) {
-                  const sessionCache = bySession;
-                  pending = uploadFile(asyncTarget.sessionId, file).then(
-                    (uploaded) => uploaded.id,
-                    (error) => {
-                      if (sessionCache.get(asyncTarget.sessionId) === pending) {
-                        sessionCache.delete(asyncTarget.sessionId);
-                      }
-                      throw error;
-                    },
-                  );
-                  sessionCache.set(asyncTarget.sessionId, pending);
-                }
-                return pending;
-              }),
-            );
-          }
-        }),
-      );
-      if (!mountedRef.current) return;
+          if (images[key]?.length) imageIds[key] = [];
+        }
+        await Promise.all(
+          questions.map(async (q) => {
+            const key = questionKey(q);
+            const files = images[key] ?? [];
+            if (files.length) {
+              imageIds[key] = await Promise.all(
+                files.map((file) => {
+                  let bySession = uploadedFileIds.get(file);
+                  if (bySession === undefined) {
+                    bySession = new Map<string, Promise<string>>();
+                    uploadedFileIds.set(file, bySession);
+                  }
+                  let pending = bySession.get(sessionId);
+                  if (pending === undefined) {
+                    const sessionCache = bySession;
+                    pending = uploadFile(sessionId, file).then(
+                      (uploaded) => uploaded.id,
+                      (error) => {
+                        if (sessionCache.get(sessionId) === pending) {
+                          sessionCache.delete(sessionId);
+                        }
+                        throw error;
+                      },
+                    );
+                    sessionCache.set(sessionId, pending);
+                  }
+                  return pending;
+                }),
+              );
+            }
+          }),
+        );
+        return imageIds;
+      };
+      const imageIds = await uploadImages(asyncTarget.sessionId);
+      if (!mountedRef.current && !scope) return;
+      if (JSON.stringify(scope) !== JSON.stringify(browserDraftScope())) return;
       const ids = [
         ...new Set(
           questions.flatMap((q) => {
@@ -801,7 +1005,23 @@ function QuestionForm({
           ? answer.map((value) => (value === customText ? deliveredText : value))
           : deliveredText;
       }
-      const accepted = await onSubmit(finalAnswers, Object.keys(meta).length ? meta : undefined);
+      const submission = submitted
+        ? {
+            ...submitted,
+            ...(Object.keys(imageIds).length
+              ? {
+                  retarget: async (sessionId: string) => ({
+                    ...meta,
+                    omnigent_question_images: await uploadImages(sessionId),
+                  }),
+                }
+              : {}),
+          }
+        : undefined;
+      const answerMeta = Object.keys(meta).length ? meta : undefined;
+      const accepted = await (submission
+        ? onSubmit(finalAnswers, answerMeta, submission)
+        : onSubmit(finalAnswers, answerMeta));
       if (accepted === false) {
         // A deleted upload can make resolve fail repeatedly. Keep other upload
         // IDs after transient failures so retry does not make duplicate files.
@@ -848,15 +1068,26 @@ function QuestionForm({
 
   const reject = async () => {
     if (submittingRef.current) return;
+    if (scope) {
+      submittingRef.current = true;
+      try {
+        await persistence.current;
+      } finally {
+        submittingRef.current = false;
+      }
+      if (JSON.stringify(scope) !== JSON.stringify(browserDraftScope())) return;
+    }
+    const submitted = scope ? captureSubmission() : undefined;
     if (!asyncTarget) {
-      onReject();
+      if (submitted) onReject(submitted);
+      else onReject();
       return;
     }
     submittingRef.current = true;
     setSubmitting(true);
     setAttachmentError(null);
     try {
-      const accepted = await onReject();
+      const accepted = await (submitted ? onReject(submitted) : onReject());
       if (accepted === false) setAttachmentError("Could not cancel the question. Try again.");
       else {
         resolvedRef.current = true;
@@ -899,7 +1130,7 @@ function QuestionForm({
     // The fieldset is keyed by question, so the focused control unmounts with
     // it: move focus to the root, then seed the new question's highlight.
     if (focusRoot) rootRef.current?.focus({ preventScroll: true });
-    if (asyncTarget) clearQuestionCardInputTarget(asyncTarget.sessionId, asyncTarget.cardId);
+    if (canAddFiles) clearQuestionCardInputTarget(asyncTarget.sessionId, asyncTarget.cardId);
     setCurrentIndex(index);
     const key = questionKey(question);
     setHighlight(
@@ -1224,11 +1455,56 @@ function QuestionForm({
         </div>
       )}
 
+      {storageUnavailable && <p role="status">{interfaceText("draftStorageUnavailable")}</p>}
+      {missingAttachments.length > 0 && (
+        <div role="status" className="flex items-center gap-2">
+          <span>
+            {interfaceText("draftMissingAttachments", { files: missingAttachments.join(", ") })}
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => setMissingAttachments([])}
+          >
+            {interfaceText("draftRemoveMissingAttachments")}
+          </Button>
+        </div>
+      )}
+      {previousAnswers && (
+        <details className="text-sm">
+          <summary>{interfaceText("draftPreviousAnswers")}</summary>
+          <pre className="whitespace-pre-wrap">
+            {Object.entries(previousAnswers.selections)
+              .map(
+                ([key, selection]) =>
+                  `${key}\n${[...[selection].flat().filter(Boolean), previousAnswers.customInputs[key]].filter(Boolean).join("\n")}`,
+              )
+              .join("\n\n")}
+          </pre>
+        </details>
+      )}
+      {hasConflict && scope && (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          onClick={() => {
+            const saved = getQuestionDraftConflict(scope, draftId);
+            if (saved?.signature === signature) applyDraft(saved.draft);
+            removeQuestionDraftConflict(scope, draftId);
+            setHasConflict(false);
+          }}
+        >
+          {interfaceText("draftRestoreTab")}
+        </Button>
+      )}
+
       <fieldset
         key={currentKey}
         ref={questionSectionRef}
         aria-label={current.question}
-        disabled={submitting}
+        disabled={submitting || restoringAttachments}
         className="mb-2 flex min-w-0 flex-col gap-2 scroll-mt-[var(--chat-header-fade-end,0px)]"
         data-testid="ask-user-question-section"
         onKeyDown={(event) => {
@@ -1423,7 +1699,7 @@ function QuestionForm({
                     disabled={submitting}
                   />
                 )}
-                {asyncTarget && (
+                {canAddFiles && (
                   <TooltipProvider>
                     <Tooltip>
                       <TooltipTrigger asChild>
@@ -1444,18 +1720,20 @@ function QuestionForm({
               </div>
               {asyncTarget && (
                 <div className="flex flex-col gap-2 pl-6">
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept={attachmentAccept(attachmentPolicy)}
-                    multiple
-                    className="sr-only"
-                    aria-label="Choose answer files"
-                    onChange={(event) => {
-                      addAttachments(currentKey, Array.from(event.currentTarget.files ?? []));
-                      event.currentTarget.value = "";
-                    }}
-                  />
+                  {canAddFiles && (
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept={attachmentAccept(attachmentPolicy)}
+                      multiple
+                      className="sr-only"
+                      aria-label="Choose answer files"
+                      onChange={(event) => {
+                        addAttachments(currentKey, Array.from(event.currentTarget.files ?? []));
+                        event.currentTarget.value = "";
+                      }}
+                    />
+                  )}
                   <ComposerAttachments
                     files={images[currentKey] ?? []}
                     onRemove={(index) => {
@@ -1555,7 +1833,9 @@ function QuestionForm({
             <Button
               size="sm"
               onClick={(event) => void (event.detail === 0 ? submitAndLeave() : handleSubmit())}
-              disabled={!allAnswered || submitting}
+              disabled={
+                !allAnswered || submitting || restoringAttachments || missingAttachments.length > 0
+              }
               className="mobile-touch-target mobile-app:h-auto mobile-app:whitespace-normal"
               data-testid="ask-user-question-submit"
               componentId="question.submit"

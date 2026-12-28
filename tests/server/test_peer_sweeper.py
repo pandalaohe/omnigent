@@ -137,10 +137,21 @@ class _FakePeerStore(PeerMessageStore):
         expected_states: tuple[str, ...],
         *,
         exclude_reason_prefix: str | None = None,
+        expected_receiver_id: str | None = None,
+        expected_reason: str | None = None,
     ) -> bool:
         with self._lock:
             row = self._rows.get(peer_id)
             if row is None or row.state not in expected_states:
+                return False
+            if (
+                expected_receiver_id is not None
+                and row.receiver_session_id != expected_receiver_id
+            ):
+                return False
+            if (
+                expected_receiver_id is not None or expected_reason is not None
+            ) and row.reason != expected_reason:
                 return False
             if exclude_reason_prefix is not None and (row.reason or "").startswith(
                 exclude_reason_prefix
@@ -188,6 +199,8 @@ class _FakePeerStore(PeerMessageStore):
         expected_states: tuple[str, ...] | None = None,
         *,
         expected_reason: str | None = None,
+        expected_receiver_id: str | None = None,
+        accepted: bool = False,
         expires_at: int | None = None,
         relay_depth: int | None = None,
         notice: bool = False,
@@ -199,12 +212,27 @@ class _FakePeerStore(PeerMessageStore):
                 return False
             if expected_states is not None and row.state not in expected_states:
                 return False
-            if expected_reason is not None and row.reason != expected_reason:
+            if (
+                expected_receiver_id is not None
+                and row.receiver_session_id != expected_receiver_id
+            ):
+                return False
+            if (
+                expected_receiver_id is not None or expected_reason is not None
+            ) and row.reason != expected_reason:
                 return False
             if exclude_reason_prefix is not None and (row.reason or "").startswith(
                 exclude_reason_prefix
             ):
                 return False
+            if accepted:
+                if row.accepted_at is not None:
+                    return False
+                row.accepted_at = now_epoch()
+                origin = self._rows.get(row.in_reply_to) if row.in_reply_to else None
+                if origin and origin.accepted_at is not None and not origin.reply_peer_id:
+                    origin.reply_peer_id = peer_id
+                    origin.replied_at = row.accepted_at
             row.state = state
             if reason is not None:
                 row.reason = reason
@@ -268,6 +296,23 @@ class _FakePeerStore(PeerMessageStore):
                 row.receiver_session_id = new_receiver_id
                 moved.append(row.id)
         return moved
+
+    def find_origins(
+        self,
+        sender_ids: tuple[str, ...],
+        receiver_ids: tuple[str, ...],
+        ref: str,
+        created_after: int,
+    ) -> list[SessionPeerMessage]:
+        return [
+            row
+            for row in self._rows.values()
+            if row.sender_session_id in sender_ids
+            and row.receiver_session_id in receiver_ids
+            and ref in (row.id, row.ref)
+            and row.created_at >= created_after
+            and row.in_reply_to is None
+        ][:2]
 
     def find_sent(
         self,
@@ -910,6 +955,9 @@ async def test_native_ambiguous_attempt_waits_for_mirror_or_expiry(
     )
     harness.conv_store.items[mirror.id] = mirror
     await harness.sweeper._reconcile_stale_delivering(harness._now)
+    assert _row(harness.store, record.id).state == "delivering"
+    mirror.data.web_stable_id = attempt
+    await harness.sweeper._reconcile_stale_delivering(harness._now)
     assert _row(harness.store, record.id).state == "delivered"
 
 
@@ -950,6 +998,70 @@ async def test_codex_known_pre_submit_failure_requeues(harness: _Harness) -> Non
     )
     await harness.sweeper._reconcile_stale_delivering(harness._now)
     assert _row(harness.store, record.id).state == "queued"
+
+
+def test_mirror_binds_origin_and_attempt_on_the_same_item(harness: _Harness) -> None:
+    from omnigent.server.peer_sweeper import _bound_mirror
+
+    attempt = "a" * 32
+    record = harness.seed_record(
+        id="b" * 32, state="delivering", reason=f"native_attempt:{attempt}"
+    )
+    mirror = ConversationItem(
+        id=record.id,
+        type="message",
+        status="completed",
+        response_id="server_forwarded",
+        created_at=0,
+        data=MessageData(role="user", content=[{"type": "input_text", "text": _envelope(record)}]),
+    )
+    mirror.data.web_stable_id = attempt
+    assert not _bound_mirror(mirror, record)
+    mirror.response_id = "codex_turn_accepted"
+    assert _bound_mirror(mirror, record)
+    mirror.data.web_stable_id = record.id
+    assert not _bound_mirror(mirror, record)
+    record.reason = f"native_claimed:{attempt}"
+    assert not _bound_mirror(mirror, record)
+    mirror.data.peer_claim_attempt = "c" * 32
+    assert not _bound_mirror(mirror, record)
+    mirror.data.peer_claim_attempt = attempt
+    assert _bound_mirror(mirror, record)
+    mirror.status = "failed"
+    assert not _bound_mirror(mirror, record)
+
+
+async def test_late_paste_receipt_joins_only_its_own_waiting_mirror(harness: _Harness) -> None:
+    from omnigent.server.peer_sweeper import confirm_late_paste
+
+    attempt = "a" * 32
+    record = harness.seed_record(
+        id="b" * 32,
+        state="delivering",
+        reason=f"native_claimed:{attempt}",
+    )
+    mirror = ConversationItem(
+        id=record.id,
+        type="message",
+        status="completed",
+        response_id="terminal",
+        created_at=0,
+        data=MessageData(
+            role="user",
+            content=[{"type": "input_text", "text": _envelope(record)}],
+            web_stable_id=record.id,
+            peer_claim_attempt=f"waiting:{attempt}",
+        ),
+    )
+    harness.conv_store.items[mirror.id] = mirror
+    confirm_late_paste(harness.store, "other", record.id, attempt)
+    confirm_late_paste(harness.store, "receiver", record.id, "c" * 32)
+    assert record.reason == f"native_claimed:{attempt}"
+    assert record.accepted_at is None
+    confirm_late_paste(harness.store, "receiver", record.id, attempt)
+    assert record.accepted_at is None
+    await harness.sweeper._reconcile_one(dataclasses.replace(record), harness._now)
+    assert record.state == "delivered" and record.accepted_at is not None
 
 
 async def test_codex_native_mirror_after_many_failed_envelopes(db_uri: str) -> None:
@@ -1001,6 +1113,14 @@ async def test_codex_native_mirror_after_many_failed_envelopes(db_uri: str) -> N
                 type="message",
                 response_id="codex_turn_accepted",
                 data=MessageData(role="user", content=[{"type": "input_text", "text": envelope}]),
+            ).model_copy(
+                update={
+                    "data": MessageData(
+                        role="user",
+                        content=[{"type": "input_text", "text": envelope}],
+                        web_stable_id="d" * 32,
+                    )
+                }
             )
         ],
     )
@@ -1446,23 +1566,55 @@ async def test_deferred_recheck_exempts_a_correlated_reply() -> None:
     h.add_conv(_conv("sender", title="Sender"))
     h.add_conv(_conv("receiver", title="Receiver", labels={"peer_inbound": "refuse"}))
     h.seed_record(
-        id="peer_original",
+        id="a" * 32,
         sender_session_id="receiver",
         receiver_session_id="sender",
         ref="cid-1",
         state="delivered",
         created_at=h._now - 1000,
+        accepted_at=h._now - 900,
     )
     reply = h.seed_record(
         id="peer_reply",
         sender_session_id="sender",
         receiver_session_id="receiver",
         ref="cid-1",
+        in_reply_to="a" * 32,
         state="pending",
     )
     await h.sweeper._tick()
     assert _row(h.store, reply.id).state == "delivered"
     assert len(h.deliver.calls) == 1
+
+
+async def test_unmatched_deferred_topic_never_becomes_a_reply(harness: _Harness) -> None:
+    topic = harness.seed_record(state="queued", ref="later")
+    harness.seed_record(
+        id="a" * 32,
+        sender_session_id="receiver",
+        receiver_session_id="sender",
+        ref="later",
+        state="delivered",
+        accepted_at=harness._now,
+    )
+    harness.add_conv(_conv("receiver", labels={"peer_inbound": "refuse"}))
+    await harness.sweeper._tick()
+    assert topic.state == "refused_by_user"
+    assert not harness.deliver.calls
+
+
+@pytest.mark.parametrize("state", ["held", "queued", "pending"])
+async def test_tightening_rejects_unexecuted_input_once(harness: _Harness, state: str) -> None:
+    harness.add_conv(_conv("parent"))
+    harness.conv_store.convs["sender"].parent_conversation_id = "parent"
+    topic = harness.seed_record(state=state)
+    harness.sweeper._app = _app_with_collab(crossTreeInitiator="parent")
+    await harness.sweeper._tick()
+    await harness.sweeper._tick()
+    assert topic.state == "failed"
+    assert topic.reason == "outside_message_reach"
+    assert not harness.deliver.calls
+    assert len(harness.post_event.calls) == 1
 
 
 async def test_deferred_recheck_refuses_a_correlation_past_the_ttl() -> None:
@@ -1493,10 +1645,12 @@ async def test_deferred_recheck_refuses_a_correlation_past_the_ttl() -> None:
 
 async def test_deferred_rechecks_owner(harness: _Harness, monkeypatch: pytest.MonkeyPatch) -> None:
     from omnigent.server import peer_sweeper
+    from omnigent.server.routes.sessions import routes_peer
 
     record = harness.seed_record(state="pending")
     harness.sweeper._permission_store = cast(Any, object())
     monkeypatch.setattr(peer_sweeper, "effective_owner_id", lambda conv, *_: conv.id)
+    monkeypatch.setattr(routes_peer, "effective_owner_id", lambda conv, *_: conv.id)
     await harness.sweeper._tick()
     assert _row(harness.store, record.id).state == "failed"
     assert _row(harness.store, record.id).reason == "not_same_owner"
@@ -1525,6 +1679,7 @@ async def test_steerable_child_receiver_stays_queued(harness: _Harness) -> None:
         harness.add_conv(_conv("child", title="Child")), parent_conversation_id="parent"
     )
     harness.conv_store.convs["child"] = child
+    harness.add_conv(_conv("parent"))
     record = harness.seed_record(receiver_session_id="child", state="queued")
     harness.true_state.states["child"] = "steerable"
     await harness.sweeper._tick()
@@ -1547,6 +1702,7 @@ async def test_steerable_child_receiver_recheck_stays_queued(harness: _Harness) 
         harness.add_conv(_conv("child", title="Child")), parent_conversation_id="parent"
     )
     harness.conv_store.convs["child"] = child
+    harness.add_conv(_conv("parent"))
     record = harness.seed_record(receiver_session_id="child", state="queued")
     harness.true_state.sequences["child"] = ["idle", "steerable"]
     await harness.sweeper._tick()

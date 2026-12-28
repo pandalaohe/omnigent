@@ -969,6 +969,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
             ? ctx(state, null, `${ELICITATION_RESPONSE_PREFIX}${event.elicitationId}`)
             : ctx(state),
         elicitationId: event.elicitationId,
+        ...(event.interactionId ? { interactionId: event.interactionId } : {}),
         triage: event.triage,
         ...(event.reviewerReason ? { reviewerReason: event.reviewerReason } : {}),
         ...(event.nativeDelivery ? { nativeDelivery: event.nativeDelivery } : {}),
@@ -1001,12 +1002,17 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
         source: event.source,
         toolName: event.toolName,
         cwd: event.cwd,
+        ...(event.commandReview ? { commandReview: event.commandReview } : {}),
         agyPermission: event.agyPermission,
         ...(event.approvalClass !== undefined ? { approvalClass: event.approvalClass } : {}),
         ...(event.approvalAdvice !== undefined ? { approvalAdvice: event.approvalAdvice } : {}),
         ...(event.approvalExpiry !== undefined ? { approvalExpiry: event.approvalExpiry } : {}),
         ...(event.createdAtS !== undefined ? { createdAtS: event.createdAtS } : {}),
         ...(event.approvalBlind ? { approvalBlind: true } : {}),
+        ...(event.declineGuidanceFingerprint
+          ? { declineGuidanceFingerprint: event.declineGuidanceFingerprint }
+          : {}),
+        ...(event.declineGuidanceStructured ? { declineGuidanceStructured: true } : {}),
       } satisfies ElicitationBlock;
       return;
     }

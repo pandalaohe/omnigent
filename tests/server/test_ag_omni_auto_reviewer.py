@@ -1002,7 +1002,7 @@ async def test_ag_omni_auto_card_fallback_survives_overlapping_disconnect_and_in
 async def test_ag_omni_auto_child_session_ask_reaches_mother_with_reviewer_reason(
     tmp_path: Path, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Mother-first routes AG child ask to mother before reviewer; off routes to reviewer."""
+    """Auto-reviewer runs first even with mother_first=True; ask offers to mother or user."""
     from omnigent.server import child_approvals
     from omnigent.server.routes._sessions import orchestration
 
@@ -1061,7 +1061,7 @@ async def test_ag_omni_auto_child_session_ask_reaches_mother_with_reviewer_reaso
         monkeypatch.setattr(session_stream, "publish", _capture_stream)
 
         try:
-            # Part 1: mother_first=True -> mother offered before reviewer (0 gateway calls).
+            # Part 1: mother_first=True -> auto-reviewer runs first, ask offers to mother.
             params = _severe_permission_params(
                 step_index=9, command="rm -rf /", action_description="Run shell command"
             )
@@ -1076,7 +1076,8 @@ async def test_ag_omni_auto_child_session_ask_reaches_mother_with_reviewer_reaso
             )
             await asyncio.wait_for(offer_ready.wait(), timeout=5.0)
             assert len(offered_texts) == 1
-            assert gw_calls == 0
+            assert gw_calls == 1
+            assert "Confirm whether deleting system files is required." in offered_texts[0]
 
             passed = await child_approvals.answer(
                 mother_row,
@@ -1137,7 +1138,7 @@ async def test_ag_omni_auto_child_session_ask_reaches_mother_with_reviewer_reaso
                 ),
                 timeout_s=5.0,
             )
-            assert gw_calls == 1
+            assert gw_calls == 2
             assert len(offered_texts) == 1
             direct_card = next(
                 ev
@@ -1759,4 +1760,393 @@ async def test_ag_omni_auto_end_to_end_benign_replacement_step_still_opens_card(
             if not bridge_task.done():
                 bridge_task.cancel()
                 await asyncio.gather(bridge_task, return_exceptions=True)
+            await gw_client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ordering", ["hook_first", "continuation_first"])
+async def test_ag_omni_auto_parent_decline_continuation_ordering_vs_interrupt(
+    tmp_path: Path,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    ordering: str,
+) -> None:
+    """Parent-guided AGY native decline delivers continuation with no trailing interrupt."""
+    from omnigent.server import child_approvals
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.standing_approval import StandingApprovalService
+
+    app, prefs, convs = _make_app(tmp_path, db_uri)
+    _configure_reviewer(tmp_path, monkeypatch, prefs, mother_first=True)
+    initial_pref = prefs.get_parent_approval_preference(RESERVED_USER_LOCAL)
+    prefs.update_parent_approval_preference(
+        RESERVED_USER_LOCAL,
+        expected_revision=initial_pref["revision"],
+        levels=dict.fromkeys(("C1", "C2", "C3", "C4", "C5"), "approve"),
+        high_risk_categories=[],
+    )
+
+    decline_eid = f"elicit_agy_decline_order_{ordering}"
+    ctrl_eid = f"elicit_agy_human_ctrl_{ordering}"
+    timeline: list[tuple[str, str, Any]] = []
+    offer_ready = asyncio.Event()
+    allow_continuation = asyncio.Event()
+    continuation_entered = asyncio.Event()
+    hook_resumed = asyncio.Event()
+    allow_hook_after_wait = asyncio.Event()
+    orig_wait = routes_hooks._publish_and_wait_for_harness_elicitation
+
+    async def _gated_wait(*args: Any, **kwargs: Any) -> Any:
+        res = await orig_wait(*args, **kwargs)
+        if ordering == "continuation_first" and kwargs.get("elicitation_id") == decline_eid:
+            hook_resumed.set()
+            await allow_hook_after_wait.wait()
+        return res
+
+    async def _record_forward(session_id: str, router: Any, event: dict[str, Any]) -> bool:
+        del router
+        timeline.append(("interrupt", session_id, dict(event)))
+        return True
+
+    async def _record_post(session_id: str, text: str, **kwargs: Any) -> bool:
+        del text
+        notice_id = kwargs.get("approval_notice_id")
+        if notice_id is not None:
+            if ordering == "hook_first" and session_id == child_id:
+                continuation_entered.set()
+                await allow_continuation.wait()
+            timeline.append(("continuation", session_id, notice_id))
+        else:
+            timeline.append(("offer", session_id, None))
+            offer_ready.set()
+        return True
+
+    monkeypatch.setattr(routes_hooks, "_publish_and_wait_for_harness_elicitation", _gated_wait)
+    monkeypatch.setattr(routes_hooks, "_forward_session_change_to_runner", _record_forward)
+    monkeypatch.setattr(orchestration, "_post_system_message", _record_post)
+
+    gw_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _req: _chat_verdict("ask", "Needs review before running.")
+        )
+    )
+    monkeypatch.setattr(pr, "_get_shared_http_client", lambda: gw_client)
+
+    transport = httpx.ASGITransport(app=app)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=transport, base_url="http://test") as client,
+    ):
+        mother_id = await _create_confirmed_ag_omni_auto_session(client)
+        child_id = await _create_confirmed_ag_omni_auto_session(
+            client, parent_conversation_id=mother_id
+        )
+        convs.set_runner_id(mother_id, "runner-mother")
+        convs.touch_runner_liveness(["runner-mother"], int(time.time()))
+        mother_row = convs.get_conversation(mother_id)
+        assert mother_row is not None
+        StandingApprovalService(convs).change(
+            mother_row, "grant", ["answer-child-approvals"], source="test"
+        )
+
+        hook_task: asyncio.Task[Any] | None = None
+        answer_task: asyncio.Task[Any] | None = None
+        ctrl_task: asyncio.Task[Any] | None = None
+        try:
+            params = _severe_permission_params(
+                step_index=15,
+                command="git status && git diff | tee /dev/stderr",
+                action_description="Inspect status",
+            )
+            hook_task = asyncio.create_task(
+                client.post(
+                    f"/v1/sessions/{child_id}/hooks/antigravity-elicitation-request",
+                    json={
+                        "elicitation_id": decline_eid,
+                        "params": params.model_dump(mode="json"),
+                    },
+                )
+            )
+            await asyncio.wait_for(offer_ready.wait(), timeout=5.0)
+            answer_task = asyncio.create_task(
+                child_approvals.answer(
+                    mother_row,
+                    child_id,
+                    decline_eid,
+                    child_approvals.ApprovalAnswer(
+                        decision="decline",
+                        reason="Parent audit",
+                        decline_reason="Avoid tee redirection.",
+                        next_step="Run git status only and report back.",
+                    ),
+                    convs,
+                )
+            )
+            if ordering == "hook_first":
+                await asyncio.wait_for(continuation_entered.wait(), timeout=5.0)
+                resp = await asyncio.wait_for(hook_task, timeout=5.0)
+                timeline.append(("hook_done", child_id, None))
+                allow_continuation.set()
+                ans = await asyncio.wait_for(answer_task, timeout=5.0)
+            else:
+                await asyncio.wait_for(hook_resumed.wait(), timeout=5.0)
+                ans = await asyncio.wait_for(answer_task, timeout=5.0)
+                allow_hook_after_wait.set()
+                resp = await asyncio.wait_for(hook_task, timeout=5.0)
+
+            assert ans == {"status": "answered", "guidance": "delivered"}
+            assert resp.status_code == 200
+            assert resp.json() == {"action": "decline", "content": None}
+
+            cont_indices = [
+                idx
+                for idx, (kind, sid, notice_id) in enumerate(timeline)
+                if kind == "continuation" and sid == child_id and notice_id
+            ]
+            assert len(cont_indices) == 1
+            if ordering == "hook_first":
+                hook_done_indices = [
+                    idx
+                    for idx, (kind, sid, _payload) in enumerate(timeline)
+                    if kind == "hook_done" and sid == child_id
+                ]
+                assert len(hook_done_indices) == 1
+                assert hook_done_indices[0] < cont_indices[0]
+            assert not any(kind == "interrupt" and sid == child_id for kind, sid, _ in timeline)
+
+            # Control: direct human decline still forwards one interrupt and no continuation.
+            timeline.clear()
+            ctrl_params = _severe_permission_params(
+                step_index=16,
+                command="rm -rf /",
+                action_description="Destructive control",
+            )
+            ctrl_task = asyncio.create_task(
+                client.post(
+                    f"/v1/sessions/{child_id}/hooks/antigravity-elicitation-request",
+                    json={
+                        "elicitation_id": ctrl_eid,
+                        "params": ctrl_params.model_dump(mode="json"),
+                    },
+                )
+            )
+            await poll_until_async(
+                lambda: any(
+                    ev.get("elicitation_id") == ctrl_eid
+                    for ev in pending_elicitations.snapshot_for(child_id)
+                ),
+                timeout_s=5.0,
+            )
+            verdict = await client.post(
+                f"/v1/sessions/{child_id}/events",
+                json={
+                    "type": "approval",
+                    "data": {"elicitation_id": ctrl_eid, "action": "decline"},
+                },
+            )
+            assert verdict.status_code == 202, verdict.text
+            ctrl_resp = await asyncio.wait_for(ctrl_task, timeout=5.0)
+            assert ctrl_resp.status_code == 200
+            assert [e for e in timeline if e[0] == "interrupt" and e[1] == child_id] == [
+                ("interrupt", child_id, {"type": "interrupt"})
+            ]
+            assert [e for e in timeline if e[0] == "continuation"] == []
+        finally:
+            allow_continuation.set()
+            allow_hook_after_wait.set()
+            pending_tasks = [
+                task for task in (hook_task, answer_task, ctrl_task) if task is not None
+            ]
+            for task in pending_tasks:
+                if not task.done():
+                    task.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
+            pending_elicitations.resolve(child_id, decline_eid)
+            pending_elicitations.resolve(child_id, ctrl_eid)
+            await gw_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_ag_omni_auto_allow_once_inflight_join_and_block_settled_retry_dedup(
+    tmp_path: Path, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent allow_once retries coalesce once; reviewer block replays without re-call."""
+    import threading
+    from types import SimpleNamespace
+
+    from starlette.requests import Request
+
+    from omnigent import agent_controls as controls_mod
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.routes._sessions import orchestration
+
+    app, prefs, convs = _make_app(tmp_path, db_uri)
+    _configure_reviewer(tmp_path, monkeypatch, prefs, mother_first=True)
+    forwarded_interrupts = _record_interrupts(monkeypatch)
+    continuations: list[tuple[str, str | None]] = []
+
+    async def _record_post(session_id: str, text: str, **kwargs: Any) -> bool:
+        del text
+        if kwargs.get("approval_notice_id") is not None:
+            continuations.append((session_id, kwargs.get("approval_notice_id")))
+        return True
+
+    monkeypatch.setattr(orchestration, "_post_system_message", _record_post)
+
+    gw_calls = 0
+
+    async def _gw_block(_req: httpx.Request) -> httpx.Response:
+        nonlocal gw_calls
+        gw_calls += 1
+        return _chat_verdict("block", "Blocked unsafe deletion.")
+
+    gw_client = httpx.AsyncClient(transport=httpx.MockTransport(_gw_block))
+    monkeypatch.setattr(pr, "_get_shared_http_client", lambda: gw_client)
+
+    transport = httpx.ASGITransport(app=app)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=transport, base_url="http://test") as client,
+    ):
+        session_id = await _create_confirmed_ag_omni_auto_session(client)
+
+        def _make_req(path: str) -> Request:
+            queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+            scope = {
+                "type": "http",
+                "method": "POST",
+                "path": path,
+                "headers": [],
+                "query_string": b"",
+                "app": SimpleNamespace(state=app.state),
+            }
+            return Request(scope, receive=queue.get)
+
+        hook_path = f"/v1/sessions/{session_id}/hooks/antigravity-elicitation-request"
+        t1: asyncio.Task[Any] | None = None
+        t2: asyncio.Task[Any] | None = None
+        release = threading.Event()
+        try:
+            # 1. Concurrent allow_once retries join one in-flight settlement; mutation returns 409.
+            entered = threading.Event()
+            eval_calls = 0
+            orig_answer_native = controls_mod.answer_native_permission
+            orig_read_controls = prefs.read_agent_controls
+
+            def _gated_read(owner_id: str) -> tuple[dict[str, Any] | None, bool]:
+                entered.set()
+                release.wait(timeout=5.0)
+                return orig_read_controls(owner_id)
+
+            def _counting_native(*args: Any, **kwargs: Any) -> Any:
+                nonlocal eval_calls
+                eval_calls += 1
+                return orig_answer_native(*args, **kwargs)
+
+            safe_params = _severe_permission_params(
+                step_index=17, command="pwd", action_description="Print working directory"
+            )
+            mutated_params = _severe_permission_params(
+                step_index=17, command="ls", action_description="List directory"
+            )
+            with monkeypatch.context() as ctx:
+                ctx.setattr(prefs, "read_agent_controls", _gated_read)
+                ctx.setattr(controls_mod, "answer_native_permission", _counting_native)
+                t1 = asyncio.create_task(
+                    routes_hooks._settle_agy_elicitation_request(
+                        request=_make_req(hook_path),
+                        session_id=session_id,
+                        elicitation_id="elicit_agy_allow_dup",
+                        params=safe_params,
+                        hook_started=time.monotonic(),
+                        hook_timeout_s=30.0,
+                        user_id=RESERVED_USER_LOCAL,
+                        conversation_store=convs,
+                        permission_store=None,
+                    )
+                )
+                assert await asyncio.to_thread(entered.wait, 5.0)
+                t2 = asyncio.create_task(
+                    routes_hooks._settle_agy_elicitation_request(
+                        request=_make_req(hook_path),
+                        session_id=session_id,
+                        elicitation_id="elicit_agy_allow_dup",
+                        params=safe_params,
+                        hook_started=time.monotonic(),
+                        hook_timeout_s=30.0,
+                        user_id=RESERVED_USER_LOCAL,
+                        conversation_store=convs,
+                        permission_store=None,
+                    )
+                )
+                await poll_until_async(
+                    lambda: any(
+                        len(group._watchers) >= 2
+                        for group, _task, _fp in routes_hooks._agy_inflight_settlements.values()
+                        if group is not None
+                    ),
+                    timeout_s=5.0,
+                )
+                with pytest.raises(OmnigentError) as exc_info:
+                    await routes_hooks._settle_agy_elicitation_request(
+                        request=_make_req(hook_path),
+                        session_id=session_id,
+                        elicitation_id="elicit_agy_allow_dup",
+                        params=mutated_params,
+                        hook_started=time.monotonic(),
+                        hook_timeout_s=30.0,
+                        user_id=RESERVED_USER_LOCAL,
+                        conversation_store=convs,
+                        permission_store=None,
+                    )
+                assert exc_info.value.code == ErrorCode.CONFLICT
+                release.set()
+                res1, res2 = await asyncio.wait_for(asyncio.gather(t1, t2), timeout=5.0)
+            assert res1 is not None and res1.action == "accept"
+            assert res2 is not None and res2.action == "accept"
+            assert eval_calls == 1
+            assert pending_elicitations.snapshot_for(session_id) == []
+            assert forwarded_interrupts == []
+
+            # 2. Reviewer block caches settlement and replays decline with zero second call/notice.
+            block_params = _severe_permission_params(
+                step_index=18, command="rm -rf /", action_description="Unsafe delete"
+            )
+            first_block = await routes_hooks._settle_agy_elicitation_request(
+                request=_make_req(hook_path),
+                session_id=session_id,
+                elicitation_id="elicit_agy_block_dup",
+                params=block_params,
+                hook_started=time.monotonic(),
+                hook_timeout_s=30.0,
+                user_id=RESERVED_USER_LOCAL,
+                conversation_store=convs,
+                permission_store=None,
+            )
+            retry_block = await routes_hooks._settle_agy_elicitation_request(
+                request=_make_req(hook_path),
+                session_id=session_id,
+                elicitation_id="elicit_agy_block_dup",
+                params=block_params,
+                hook_started=time.monotonic(),
+                hook_timeout_s=30.0,
+                user_id=RESERVED_USER_LOCAL,
+                conversation_store=convs,
+                permission_store=None,
+            )
+            assert first_block is not None and first_block.action == "decline"
+            assert retry_block is not None and retry_block.action == "decline"
+            assert gw_calls == 1
+            assert pending_elicitations.snapshot_for(session_id) == []
+            assert forwarded_interrupts == []
+            assert continuations == []
+        finally:
+            release.set()
+            pending_tasks = [task for task in (t1, t2) if task is not None]
+            for task in pending_tasks:
+                if not task.done():
+                    task.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
             await gw_client.aclose()

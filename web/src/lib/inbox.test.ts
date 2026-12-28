@@ -69,6 +69,65 @@ describe("collectInboxItems", () => {
       expect(items).toHaveLength(state === "offered" ? 0 : 1);
     }
   });
+
+  it("keeps blind approvals visible even when stale triage state is offered", () => {
+    const row = makeRow({ id: "child_blind" });
+    const items = collectInboxItems([
+      {
+        row,
+        pendingElicitations: [
+          makeRawElicitation("blind_flag", {
+            approval_blind: true,
+            triage: {
+              offer_id: "offer_b1",
+              root_session_id: "parent",
+              mode: "answer",
+              state: "offered",
+            },
+          }),
+          makeRawElicitation("blind_source", {
+            approval_advice: { source: "blind" },
+            triage: {
+              offer_id: "offer_b2",
+              root_session_id: "parent",
+              mode: "answer",
+              state: "offered",
+            },
+          }),
+          makeRawElicitation("blind_status", {
+            approval_advice: { status: "blind" },
+            triage: {
+              offer_id: "offer_b3",
+              root_session_id: "parent",
+              mode: "answer",
+              state: "offered",
+            },
+          }),
+          makeRawElicitation("real_offer", {
+            triage: {
+              offer_id: "offer_r",
+              root_session_id: "parent",
+              mode: "answer",
+              state: "offered",
+            },
+          }),
+          makeRawElicitation("ordinary_visible"),
+        ],
+      },
+    ]);
+    expect(items.map((item) => item.elicitation.elicitationId)).toEqual([
+      "blind_flag",
+      "blind_source",
+      "blind_status",
+      "ordinary_visible",
+    ]);
+    for (const item of items.slice(0, 3)) {
+      expect(item.elicitation.approvalBlind).toBe(true);
+    }
+    expect(items[1].elicitation.approvalAdvice).toBeUndefined();
+    expect(items[2].elicitation.approvalAdvice).toBeUndefined();
+    expect(items[3].elicitation.approvalBlind).toBeUndefined();
+  });
   it("parses raw event dicts into items carrying the owning session's row", () => {
     const row = makeRow({
       id: "conv_a",

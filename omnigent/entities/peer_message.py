@@ -42,6 +42,7 @@ class SessionPeerMessage:
         notice is owed.
     :param workspace_id: Tenant partition key that owns this row.
     :param pair_sequence: Durable admission order within one sender/receiver pair.
+    :param in_reply_to: Verified original peer id, retained across delayed delivery.
     """
 
     id: str
@@ -62,3 +63,5 @@ class SessionPeerMessage:
     notice_owed_at: int | None = None
     workspace_id: int = 0
     pair_sequence: int | None = None
+    in_reply_to: str | None = None
+    accepted_at: int | None = None

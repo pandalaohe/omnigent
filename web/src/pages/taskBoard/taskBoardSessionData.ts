@@ -2,7 +2,7 @@ import { parseEvent } from "@/lib/sse";
 import { isOpenTask, readBoardJson, taskIdentity, type BoardTask } from "./taskBoardData";
 import { t } from "./taskBoardText";
 import { mergeDisplaySession, sessionObservation, type DisplaySession } from "./taskBoardDisplay";
-import { sessionHostId, sessionTree, type BoardSession } from "./taskBoardNative";
+import { isBlindRawPrompt, sessionHostId, sessionTree, type BoardSession } from "./taskBoardNative";
 import type { SourceCache } from "./taskBoardSnapshotData";
 import { boardColors } from "./taskBoardVisual";
 import { MAX_DISPLAY_COLUMNS, clipDisplayWidth } from "./taskBoardWidth";
@@ -52,7 +52,11 @@ function parseOfferedRawEvents(rawList?: Record<string, unknown>[]): Record<stri
   if (!rawList?.length) return [];
   return rawList.filter((raw) => {
     const parsed = parseEvent("response.elicitation_request", raw);
-    return parsed?.type === "elicitation_request" && parsed.triage?.state === "offered";
+    return (
+      parsed?.type === "elicitation_request" &&
+      parsed.triage?.state === "offered" &&
+      !isBlindRawPrompt(raw)
+    );
   });
 }
 
@@ -289,24 +293,33 @@ export function sessionWaitingState(
   if (session.status === "archived" || native?.archived || offline) {
     return { needsMe: false, offeredToParent: false, questions: [] };
   }
-  const pendingEvents = (native?.pending_elicitations ?? [])
-    .map((raw) => parseEvent("response.elicitation_request", raw))
-    .filter((event): event is ParsedElicitationEvent => event?.type === "elicitation_request");
+  const pendingEntries = (native?.pending_elicitations ?? []).flatMap((raw) => {
+    const event = parseEvent("response.elicitation_request", raw);
+    if (event?.type !== "elicitation_request") return [];
+    return [
+      {
+        event,
+        isParentOffered: event.triage?.state === "offered" && !isBlindRawPrompt(raw),
+      },
+    ];
+  });
 
   const hasAuthoritativeIndex = native?.pending_approval_ids !== undefined;
   const indexedIds = native?.pending_approval_ids ?? [];
   const indexedSet = new Set(indexedIds);
   // The authoritative pending_approval_ids index always wins over cached offered-to-parent events.
-  const offeredEvents = pendingEvents.filter(
-    (event) =>
-      event.triage?.state === "offered" &&
-      (!hasAuthoritativeIndex || !indexedSet.has(event.elicitationId)),
-  );
-  const userEvents = pendingEvents.filter(
-    (event) =>
-      event.triage?.state !== "offered" &&
-      (!hasAuthoritativeIndex || indexedSet.has(event.elicitationId)),
-  );
+  const offeredEvents = pendingEntries
+    .filter(
+      ({ event, isParentOffered }) =>
+        isParentOffered && (!hasAuthoritativeIndex || !indexedSet.has(event.elicitationId)),
+    )
+    .map(({ event }) => event);
+  const userEvents = pendingEntries
+    .filter(
+      ({ event, isParentOffered }) =>
+        !isParentOffered && (!hasAuthoritativeIndex || indexedSet.has(event.elicitationId)),
+    )
+    .map(({ event }) => event);
 
   const explicitQuestions = [
     ...userEvents.map((event) => ({ id: event.elicitationId, text: event.message })),

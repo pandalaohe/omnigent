@@ -1,3 +1,4 @@
+import type { ApprovalCommandReview } from "./approvalCommand";
 import type { SentViewingSource } from "./activeViewingTarget";
 import type { McpAppResource } from "./mcpAppResource";
 import type { Summary } from "@/discussion/api";
@@ -184,6 +185,7 @@ export type RenderItem =
       nativeDelivery?: NativePermissionDelivery;
       itemId: string | null;
       elicitationId: string;
+      interactionId?: string;
       targetSessionId?: string | null;
       message: string;
       phase: string;
@@ -192,13 +194,7 @@ export type RenderItem =
       requestedSchema: Record<string, unknown>;
       url?: string | null;
       status: "pending" | "responded";
-      response: {
-        answeredBy?: NonNullable<ElicitationBlock["response"]>["answeredBy"];
-        action: "accept" | "decline" | "cancel" | "auto_resolved";
-        reason?: "unanswered" | "timed_out";
-        content?: Record<string, unknown>;
-        _meta?: Record<string, unknown>;
-      } | null;
+      response: ElicitationBlock["response"];
       askUserQuestion?: Record<string, unknown> | null;
       exitPlanMode?: Record<string, unknown> | null;
       fileEdit?: FileEditRequest | null;
@@ -221,12 +217,15 @@ export type RenderItem =
       source?: ElicitationSource | null;
       toolName?: string | null;
       cwd?: string | null;
+      commandReview?: ApprovalCommandReview | null;
       agyPermission?: AgyPermission | null;
       approvalClass?: ApprovalClassStamp | null;
       approvalAdvice?: ApprovalAdvice | null;
       approvalExpiry?: ApprovalExpiryStamp | null;
       createdAtS?: number;
       approvalBlind?: boolean;
+      declineGuidanceFingerprint?: string;
+      declineGuidanceStructured?: boolean;
     };
 
 /** A bubble cluster. The page maps over these. */
@@ -2168,6 +2167,7 @@ function buildAssistantItems(
         ...(b.nativeDelivery ? { nativeDelivery: b.nativeDelivery } : {}),
         itemId: b.ctx.itemId,
         elicitationId: b.elicitationId,
+        ...(b.interactionId ? { interactionId: b.interactionId } : {}),
         targetSessionId: b.targetSessionId,
         message: b.message,
         phase: b.phase,
@@ -2194,12 +2194,17 @@ function buildAssistantItems(
         source: b.source,
         toolName: b.toolName,
         cwd: b.cwd,
+        ...(b.commandReview ? { commandReview: b.commandReview } : {}),
         agyPermission: b.agyPermission,
         ...(b.approvalClass !== undefined ? { approvalClass: b.approvalClass } : {}),
         ...(b.approvalAdvice !== undefined ? { approvalAdvice: b.approvalAdvice } : {}),
         ...(b.approvalExpiry !== undefined ? { approvalExpiry: b.approvalExpiry } : {}),
         ...(b.createdAtS !== undefined ? { createdAtS: b.createdAtS } : {}),
         ...(b.approvalBlind ? { approvalBlind: true } : {}),
+        ...(b.declineGuidanceFingerprint
+          ? { declineGuidanceFingerprint: b.declineGuidanceFingerprint }
+          : {}),
+        ...(b.declineGuidanceStructured ? { declineGuidanceStructured: true } : {}),
       });
       i += 1;
       continue;

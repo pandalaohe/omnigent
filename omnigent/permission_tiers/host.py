@@ -155,7 +155,11 @@ def apply_auto_floor(
     floor: Literal["narrow"] | None,
 ) -> TierDecision:
     """Apply the single narrow auto-tier floor after decide_tier returns ALLOW."""
-    if tier != "auto" or decision.action != Verdict.ALLOW:
+    if (
+        tier != "auto"
+        or decision.action != Verdict.ALLOW
+        or decision.reason.startswith("unclassified:")
+    ):
         return decision
     if floor is None:
         return _log_relaxed_auto(intent, decision)
@@ -188,6 +192,7 @@ def apply_auto_floor(
                 intent.command,
                 platform=intent.context.platform,
                 opaque=intent.command_opaque,
+                raise_on_error=True,
             )
             if asks:
                 return TierDecision(Verdict.ASK, "Command requires user approval")

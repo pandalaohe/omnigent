@@ -9,6 +9,7 @@ import {
 } from "react";
 
 import { SelectionPopupActions } from "@/components/chat/SelectionPopup";
+import { DeclineGuidanceOutcome } from "@/components/blocks/DeclineGuidance";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -20,16 +21,22 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { usePendingApprovalItems } from "@/components/approvals/pendingApprovals";
+import {
+  useApprovalVerdicts,
+  usePendingApprovalItems,
+} from "@/components/approvals/pendingApprovals";
 import { useAutomationsEnabled, type Conversation } from "@/hooks/useConversations";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { cn } from "@/lib/utils";
 import { withBasePath } from "@/lib/basePath";
 import { getOmnigentSpaceFrame } from "@/lib/host";
-import { collectInboxItems, type InboxItem } from "@/lib/inbox";
+import { collectInboxItems, pendingApprovalCount, type InboxItem } from "@/lib/inbox";
+import { interfaceText } from "@/lib/interfaceText";
+import { isEditorLevel } from "@/lib/permissionsApi";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { randomUUID } from "@/lib/randomUUID";
 import { useNavigate, useRebasePath } from "@/lib/routing";
+import { ApiError } from "@/lib/sessionsApi";
 import {
   noteSpaceFrameConnected,
   requestSpaceCreateSessionMenu,
@@ -54,6 +61,7 @@ import {
 } from "./spacePages";
 import { createPreviewRpc } from "./previewRpc";
 import {
+  canShowPendingInputRow,
   pendingInputTargets,
   retainedItemsBySession,
   spacePendingInputItems,
@@ -294,6 +302,8 @@ interface PendingApprovalsState {
   bySession: Record<string, InboxItem[]>;
   /** Sessions whose snapshot failed to load. */
   failed: string[];
+  /** Sessions whose snapshot no longer allows the viewer to answer. */
+  denied: string[];
   /** Whether a snapshot is still loading, so a session's kind may not be known yet. */
   loading: boolean;
   /** Changes when the snapshots refetch. */
@@ -305,6 +315,7 @@ interface PendingApprovalsState {
 const NO_PENDING_APPROVALS: PendingApprovalsState = {
   bySession: {},
   failed: [],
+  denied: [],
   loading: false,
   versionKey: "",
   reported: false,
@@ -321,20 +332,41 @@ function PendingApprovalsSource({
   rows: Conversation[];
   onChange: (state: PendingApprovalsState) => void;
 }) {
-  const { sources, snapshotQueries } = usePendingApprovalItems(rows);
+  const allowedRows = rows.filter(canShowPendingInputRow);
+  const { sources, snapshotQueries } = usePendingApprovalItems(allowedRows);
   // A snapshot with no data yet, neither loaded nor failed.
   const loading = snapshotQueries.some((query) => query.isPending);
   const versionKey = snapshotQueries.map((query) => query.dataUpdatedAt ?? 0).join(",");
-  const pendingRows = rows.filter((row) => (row.pending_elicitations_count ?? 0) > 0);
+  const pendingRows = allowedRows.filter((row) => pendingApprovalCount(row) > 0);
+  const deniedRows = useRef(new Set<string>());
+  // A denied snapshot stays denied while its replacement loads or the index stops listing it.
+  pendingRows.forEach((row, index) => {
+    const query = snapshotQueries[index];
+    const error = query?.error ?? query?.failureReason;
+    if (
+      (error instanceof ApiError && [401, 403, 404].includes(error.status)) ||
+      (query?.data && (query.data.archived || !isEditorLevel(query.data.permissionLevel)))
+    ) {
+      deniedRows.current.add(row.id);
+    } else if (query?.isSuccess && !query.isFetching) {
+      deniedRows.current.delete(row.id);
+    }
+  });
+  const loadedIds = new Set(rows.map((row) => row.id));
+  for (const id of deniedRows.current) {
+    if (!loadedIds.has(id)) deniedRows.current.delete(id);
+  }
+  const denied = [...deniedRows.current];
   const failed = pendingRows.filter((_row, index) => snapshotQueries[index]?.isError);
   const itemsKey = [
     ...sources.map(
       (source) => `${source.row.id}:${source.pendingElicitations.map(elicitationKey).join("|")}`,
     ),
     ...failed.map((row) => `!${row.id}`),
+    ...denied.map((id) => `-${id}`),
   ].join(",");
-  const latest = useRef({ sources, failed });
-  latest.current = { sources, failed };
+  const latest = useRef({ sources, failed, denied });
+  latest.current = { sources, failed, denied };
   useEffect(() => {
     const current = latest.current;
     onChange({
@@ -343,6 +375,7 @@ function PendingApprovalsSource({
         current.sources.map((source) => [source.row.id, collectInboxItems([source])]),
       ),
       failed: current.failed.map((row) => row.id),
+      denied: current.denied,
       loading,
       versionKey,
       reported: true,
@@ -603,12 +636,21 @@ export function SpaceFrame({
   const [pendingInputActive, setPendingInputActive] = useState(false);
   const [pendingApprovals, setPendingApprovals] =
     useState<PendingApprovalsState>(NO_PENDING_APPROVALS);
-  const pendingRows = sidebar?.inboxRows ?? NO_ROWS;
+  // Keep inaccessible rows as identities so a stale mirror can't take their place.
+  const withoutDeniedAccess = (rows: Conversation[]) =>
+    pendingApprovals.denied.length === 0
+      ? rows
+      : rows.map((row) =>
+          pendingApprovals.denied.includes(row.id) ? { ...row, permission_level: 0 } : row,
+        );
+  const pendingRows = withoutDeniedAccess(sidebar?.inboxRows ?? NO_ROWS);
+  // The server's counts, before answers in flight are subtracted: a confirmed answer.
+  const serverPendingRows = withoutDeniedAccess(sidebar?.serverInboxRows ?? NO_ROWS);
   // A row's prompts stay while its snapshot reloads or fails, so its children stay listed. They
   // follow the server's counts: an answer in flight doesn't erase what the server still mirrors.
   const retainedItemsRef = useRef<Record<string, readonly InboxItem[]>>({});
   const retainedItems = retainedItemsBySession(
-    sidebar?.serverInboxRows ?? NO_ROWS,
+    serverPendingRows,
     pendingApprovals.bySession,
     retainedItemsRef.current,
   );
@@ -617,8 +659,6 @@ export function SpaceFrame({
   const pendingInputKey = JSON.stringify(pendingInputItems);
   const pendingKindsLoading = !pendingApprovals.reported || pendingApprovals.loading;
   const snapshotVersionKey = pendingApprovals.versionKey;
-  // The server's counts, before answers in flight are subtracted: a confirmed answer.
-  const serverPendingRows = sidebar?.serverInboxRows ?? NO_ROWS;
   const pendingLatest = {
     items: pendingInputItems,
     rows: pendingRows,
@@ -654,7 +694,10 @@ export function SpaceFrame({
       const latest = pendingLatestRef.current;
       const rows = confirmed ? latest.serverRows : latest.rows;
       const row = rows.find((candidate) => candidate.id === waitingSessionId);
-      if (row) return (row.pending_elicitations_count ?? 0) > 0 ? "waiting" : "answered";
+      if (row) {
+        if (!canShowPendingInputRow(row)) return "unknown";
+        return (row.pending_elicitations_count ?? 0) > 0 ? "waiting" : "answered";
+      }
       const target = pendingInputTargets(rows, latest.bySession).get(waitingSessionId);
       if (target) {
         mirroredUnderRef.current.set(waitingSessionId, target.rowId);
@@ -663,8 +706,11 @@ export function SpaceFrame({
       const parentId = mirroredUnderRef.current.get(waitingSessionId);
       const parent =
         parentId === undefined ? undefined : rows.find((candidate) => candidate.id === parentId);
-      if (!parent || parentId === undefined) return "unknown";
-      if ((parent.pending_elicitations_count ?? 0) <= 0) return "answered";
+      if (!parent || parentId === undefined || !canShowPendingInputRow(parent)) return "unknown";
+      // A retained child with a still-actionable id already matched above. The fallback is
+      // for legacy servers that lack an index and must wait for the parent snapshot.
+      if (parent.pending_approval_ids != null || pendingApprovalCount(parent) === 0)
+        return "answered";
       const loaded =
         Object.hasOwn(latest.loadedBySession, parentId) && !latest.failed.includes(parentId);
       return loaded ? "answered" : "waiting";
@@ -986,10 +1032,11 @@ export function SpaceFrame({
       {pendingInputActive && !preview && sidebar && (
         <PendingApprovalsSource rows={sidebar.serverInboxRows} onChange={setPendingApprovals} />
       )}
-      {shownPendingInput && (
+      {pendingInputActive && !preview && sidebar && (
         <ShownPendingInputPopover
           shown={shownPendingInput}
-          rows={pendingRows}
+          rows={serverPendingRows}
+          itemsBySession={retainedItems}
           target={shownTarget}
           failed={pendingApprovals.failed}
           snapshotVersionKey={snapshotVersionKey}
@@ -1111,14 +1158,16 @@ export function SpaceFrame({
 function ShownPendingInputPopover({
   shown,
   rows,
+  itemsBySession,
   target,
   failed,
   snapshotVersionKey,
   areaRef,
   onClose,
 }: {
-  shown: ShownPendingInput;
+  shown: ShownPendingInput | null;
   rows: Conversation[];
+  itemsBySession: Readonly<Record<string, readonly InboxItem[]>>;
   /** Where the session's own waiting prompts are: its row, or the parent row mirroring them. */
   target: PendingInputTarget | undefined;
   /** The rows whose snapshots failed to load. */
@@ -1127,20 +1176,50 @@ function ShownPendingInputPopover({
   areaRef: RefObject<HTMLElement | null>;
   onClose: () => void;
 }) {
-  // A child session is titled by the row that mirrors its prompts.
-  const row =
-    rows.find((candidate) => candidate.id === shown.sessionId) ??
-    rows.find((candidate) => candidate.id === target?.rowId);
+  // The prompt can outlive a snapshot refresh. Use the current row for access checks.
+  const sourceRow = rows.find((candidate) => candidate.id === target?.rowId);
+  const items =
+    sourceRow && target ? target.items.map((item) => ({ ...item, row: sourceRow })) : [];
+  const verdicts = useApprovalVerdicts(items, snapshotVersionKey, {
+    rows,
+    itemsBySession,
+    surfaceKey: shown?.token ?? null,
+  });
+  const titleRow = rows.find((candidate) => candidate.id === shown?.sessionId) ?? sourceRow;
   return (
-    <SpacePendingInputPopover
-      key={shown.token}
-      title={row ? conversationDisplayLabel(row) : "Session"}
-      items={[...(target?.items ?? [])]}
-      failed={failed.includes(target?.rowId ?? shown.sessionId)}
-      snapshotVersionKey={snapshotVersionKey}
-      anchor={shown.rect}
-      areaRef={areaRef}
-      onClose={onClose}
-    />
+    <>
+      {verdicts.detachedGuidance.length > 0 && (
+        <div className="max-h-32 shrink-0 overflow-auto border-b px-3 py-2">
+          {verdicts.detachedGuidance.map(({ key, sourceRowId, state, ...binding }) => {
+            const row = rows.find((candidate) => candidate.id === sourceRowId);
+            return (
+              <div key={key} className="flex flex-wrap items-center gap-x-2 text-sm">
+                {row && <span>{conversationDisplayLabel(row)}</span>}
+                {state === "submitting" ? (
+                  <p role="status">{interfaceText("declineGuidanceSubmitting")}</p>
+                ) : (
+                  <DeclineGuidanceOutcome
+                    {...binding}
+                    awaitingConfirmation={state === "ambiguous"}
+                  />
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {shown && (
+        <SpacePendingInputPopover
+          key={shown.token}
+          title={titleRow ? conversationDisplayLabel(titleRow) : "Session"}
+          items={items}
+          failed={failed.includes(target?.rowId ?? shown.sessionId)}
+          verdicts={verdicts}
+          anchor={shown.rect}
+          areaRef={areaRef}
+          onClose={onClose}
+        />
+      )}
+    </>
   );
 }

@@ -94,6 +94,8 @@ from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
     execute_journal_tool,
     record_plan_step_dispatch,
+    record_plan_step_dispatch_result,
+    record_plan_step_wait_dispatch,
     server_workflows_enabled,
 )
 from omnigent.runner.session_requests import remember_session_host
@@ -2874,10 +2876,68 @@ async def _attach_plan_step_dispatch(
     conversation_id: str | None,
     publish_event: Callable[[str, _JsonObject], None] | None,
     call_id: str | None,
+    await_reply: bool = True,
 ) -> str:
     """Record a ``dispatch`` journal entry when *output* succeeded and *plan_step* is set."""
     if plan_step is None or server_client is None or conversation_id is None:
         return output
+    if output.startswith("Error:"):
+        return output
+    try:
+        payload = json.loads(output)
+    except ValueError:
+        return output
+    if not isinstance(payload, dict):
+        return output
+    if payload.get("peer") is True:
+        if payload.get("disposition") not in ("delivered", "queued", "pending", "held"):
+            return output
+        if not await_reply:
+            return output
+        peer_id = payload.get("peer_id")
+        receiver_sid = payload.get("conversation_id")
+        if (
+            not isinstance(peer_id, str)
+            or not peer_id
+            or not isinstance(receiver_sid, str)
+            or not receiver_sid
+            or receiver_sid == conversation_id
+        ):
+            return output
+        idem_raw = f"dispatch:peer:{peer_id}"
+        idem = (
+            idem_raw
+            if len(idem_raw) <= IDEMPOTENCY_KEY_MAX_CHARS and idem_raw.isascii()
+            else f"dispatch:sha256:{hashlib.sha256(idem_raw.encode()).hexdigest()}"
+        )
+        try:
+            entry, warn = await record_plan_step_wait_dispatch(
+                server_client,
+                conversation_id=conversation_id,
+                step=plan_step,
+                content={
+                    "wait_kind": "peer_message",
+                    "peer_id": peer_id,
+                    "receiver_session_id": receiver_sid,
+                },
+                idempotency_key=idem,
+                publish_event=publish_event,
+            )
+        except Exception as exc:
+            _logger.warning(
+                "Unexpected failure recording peer wait for %s[%s] -> %s: %s",
+                conversation_id,
+                plan_step,
+                receiver_sid,
+                exc,
+                exc_info=True,
+            )
+            entry, warn = None, str(exc)
+        if entry is not None:
+            payload["plan_step"] = plan_step
+        if warn is not None:
+            payload["plan_step_link_warning"] = warn
+        return json.dumps(payload)
     target_sid = _extract_dispatched_session_id(output, conversation_id)
     if target_sid is None:
         return output
@@ -2901,7 +2961,6 @@ async def _attach_plan_step_dispatch(
             exc_info=True,
         )
         entry, warn = None, str(exc)
-    payload = json.loads(output)
     if entry is not None:
         payload["plan_step"] = plan_step
     if warn is not None:
@@ -3763,6 +3822,7 @@ class _PeerSendOpts:
     """Validated peer-only options from ``sys_session_send`` arguments."""
 
     correlation_id: str | None = None
+    in_reply_to: str | None = None
     wait_seconds: int = 0
     wait_for_reply_seconds: int = 0
     present: bool = False
@@ -3851,6 +3911,12 @@ def _peer_send_opts_from_args(args: _JsonObject) -> _PeerSendOpts:
         if len(raw_correlation) > 64:
             raise ValueError("'correlation_id' must be at most 64 characters")
         opts.correlation_id = raw_correlation
+    original = args.get("in_reply_to")
+    if original is not None:
+        if not isinstance(original, str) or not re.fullmatch(r"[0-9a-f]{32}", original):
+            raise ValueError("'in_reply_to' must be an original peer message id")
+        opts.present = True
+        opts.in_reply_to = original
     raw_wait = args.get("wait_seconds")
     if raw_wait is not None:
         opts.present = True
@@ -4740,6 +4806,9 @@ async def _execute_subagent_tool(
         plan_step = _plan_step_from_args(args)
     except ValueError as exc:
         return f"Error: sys_session_send invalid 'plan_step': {exc}"
+    await_reply = args.get("await_reply", True)
+    if not isinstance(await_reply, bool):
+        return "Error: sys_session_send invalid 'await_reply': await_reply must be a boolean"
     output = await _execute_subagent_tool_impl(
         args,
         server_client=server_client,
@@ -4755,6 +4824,7 @@ async def _execute_subagent_tool(
         conversation_id=conversation_id,
         publish_event=publish_event,
         call_id=call_id,
+        await_reply=await_reply,
     )
 
 
@@ -4902,6 +4972,7 @@ async def _execute_subagent_tool_impl(
             created_by=dispatch_created_by,
             peer_messaging_enabled=_peer_messaging_enabled_for(conversation_id),
             correlation_id=peer_opts.correlation_id,
+            in_reply_to=peer_opts.in_reply_to,
             wait_seconds=peer_opts.wait_seconds,
             wait_for_reply_seconds=peer_opts.wait_for_reply_seconds,
             delivery=delivery,
@@ -5708,6 +5779,7 @@ async def _send_peer_message(
     server_client: httpx.AsyncClient,
     conversation_id: str,
     correlation_id: str | None = None,
+    in_reply_to: str | None = None,
     wait_seconds: int = 0,
     wait_for_reply_seconds: int = 0,
     delivery: Literal["queue", "steer"] | None = None,
@@ -5737,6 +5809,8 @@ async def _send_peer_message(
     }
     if correlation_id is not None:
         body["correlation_id"] = correlation_id
+    if in_reply_to is not None:
+        body["in_reply_to"] = in_reply_to
     if delivery is not None:
         body["delivery"] = delivery
     try:
@@ -5888,8 +5962,7 @@ async def _poll_peer_reply(
 ) -> _JsonObject | None:
     """Poll one peer record until it carries a reply or the wait elapses.
 
-    Reads ``GET /v1/peer-messages/{peer_id}`` every 2 s. A set
-    ``replied_at`` fetches the reply record for its text; a terminal
+    Reads the original record and its confirmed answer together. A terminal
     ``failed`` / ``expired`` / ``refused_by_user`` state returns that
     state; an exhausted budget returns a ``timed_out`` marker. The wait
     is capped at 600 s.
@@ -5914,7 +5987,7 @@ async def _poll_peer_reply(
             headers["X-Omnigent-Reply-Wait-Start"] = "1"
         try:
             resp = await server_client.get(
-                f"/v1/peer-messages/{peer_id}",
+                f"/v1/peer-messages/{peer_id}?wait_for_reply=true",
                 timeout=min(30.0, remaining),
                 headers=headers,
             )
@@ -5928,14 +6001,9 @@ async def _poll_peer_reply(
                 except (ValueError, json.JSONDecodeError):
                     body = None
                 if isinstance(body, dict):
-                    if body.get("replied_at") is not None:
-                        reply_id = body.get("reply_peer_id")
-                        if isinstance(reply_id, str) and reply_id:
-                            remaining = deadline - _time.monotonic()
-                            return await _fetch_peer_reply_text(
-                                server_client, reply_id, remaining=remaining
-                            )
-                        return None
+                    reply = body.get("confirmed_reply")
+                    if isinstance(reply, dict) and isinstance(reply.get("text"), str):
+                        return {"peer_id": reply.get("peer_id"), "text": reply["text"]}
                     state = body.get("state")
                     if state in ("failed", "expired", "refused_by_user"):
                         out: _JsonObject = {"state": state}
@@ -5947,49 +6015,6 @@ async def _poll_peer_reply(
         if remaining <= 0:
             return {"reply": None, "reply_wait": "timed_out"}
         await asyncio.sleep(min(_PEER_REPLY_POLL_S, remaining))
-
-
-async def _fetch_peer_reply_text(
-    server_client: httpx.AsyncClient,
-    reply_peer_id: str,
-    *,
-    remaining: float = 30.0,
-) -> _JsonObject | None:
-    """Fetch the reply record's text for a replied-to peer send.
-
-    Bounded by the caller's remaining poll budget so a reply detected near
-    the end of ``wait_for_reply_seconds`` cannot overshoot the deadline —
-    a request that times out inside that budget still reports the reply
-    as detected (only its text is unavailable) rather than block past the
-    deadline the caller already spent waiting.
-
-    :param server_client: HTTP client pointed at the Omnigent server.
-    :param reply_peer_id: The reply record's id.
-    :param remaining: Seconds left in the caller's poll budget.
-    :returns: ``{"peer_id", "text"}`` (``text`` ``None`` on a timeout), or
-        plain ``None`` for any other fetch failure.
-    """
-    if remaining <= 0:
-        return {"peer_id": reply_peer_id, "text": None}
-    try:
-        resp = await asyncio.wait_for(
-            server_client.get(f"/v1/peer-messages/{reply_peer_id}", timeout=min(30.0, remaining)),
-            timeout=remaining,
-        )
-    except (TimeoutError, httpx.TimeoutException):
-        return {"peer_id": reply_peer_id, "text": None}
-    except Exception:  # noqa: BLE001
-        return None
-    if resp.status_code != 200:
-        return None
-    try:
-        body = resp.json()
-    except (ValueError, json.JSONDecodeError):
-        return None
-    if not isinstance(body, dict):
-        return None
-    text = body.get("text")
-    return {"peer_id": reply_peer_id, "text": text if isinstance(text, str) else None}
 
 
 async def _is_descendant(
@@ -6165,6 +6190,7 @@ async def _send_to_existing_session(
     created_by: str | None = None,
     peer_messaging_enabled: bool = False,
     correlation_id: str | None = None,
+    in_reply_to: str | None = None,
     wait_seconds: int = 0,
     wait_for_reply_seconds: int = 0,
     delivery: Literal["queue", "steer"] | None = None,
@@ -6230,6 +6256,8 @@ async def _send_to_existing_session(
         if await _runner_app._collab_enabled_live(
             server_client, conversation_id
         ) and await _is_descendant(server_client, conversation_id, snap_data):
+            if in_reply_to is not None:
+                return "Error: 'in_reply_to' applies only to peer messages."
             return await _send_to_descendant_session(
                 target_session_id,
                 message,
@@ -6245,6 +6273,7 @@ async def _send_to_existing_session(
                 server_client=server_client,
                 conversation_id=conversation_id,
                 correlation_id=correlation_id,
+                in_reply_to=in_reply_to,
                 wait_seconds=wait_seconds,
                 wait_for_reply_seconds=wait_for_reply_seconds,
                 delivery=delivery,
@@ -6259,7 +6288,12 @@ async def _send_to_existing_session(
                 ),
             }
         )
-    if correlation_id is not None or wait_seconds or wait_for_reply_seconds:
+    if (
+        in_reply_to is not None
+        or correlation_id is not None
+        or wait_seconds
+        or wait_for_reply_seconds
+    ):
         # Only a direct child reaches here; the peer-only options are
         # meaningful solely on the peer route taken above.
         return (
@@ -9303,17 +9337,46 @@ async def _server_saves_timers(server_client: httpx.AsyncClient) -> bool:
         return False
 
 
+def _parse_timer_fire_at(raw: object, seconds: float) -> int:
+    """Parse an ISO-8601 or epoch ``fire_at`` value, falling back to ``now + seconds``."""
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+        return raw
+    if isinstance(raw, float) and math.isfinite(raw) and raw >= 0:
+        return math.ceil(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            return max(0, math.ceil(parsed.timestamp()))
+        except ValueError:
+            pass
+    return max(0, math.ceil(time.time() + seconds))
+
+
+def _timer_dispatch_idempotency_key(call_id: str | None, timer_id: str, suffix: str = "") -> str:
+    raw = (
+        f"dispatch:timer:{timer_id}{suffix}"
+        if not call_id
+        else f"dispatch:timer:{call_id}:{timer_id}{suffix}"
+    )
+    if len(raw) > IDEMPOTENCY_KEY_MAX_CHARS or not raw.isascii():
+        return f"dispatch:sha256:{hashlib.sha256(raw.encode()).hexdigest()}"
+    return raw
+
+
 async def _execute_timer_set(
     args: _JsonObject,
     *,
     server_client: httpx.AsyncClient | None = None,
     conversation_id: str | None = None,
+    publish_event: Callable[[str, _JsonObject], None] | None = None,
+    call_id: str | None = None,
 ) -> str:
     """
     Set a timer that wakes this session: on the server when it can save it, else here.
 
     :param args: Parsed arguments. Keys: ``seconds`` (number),
-        ``repeat`` (bool, default False), ``note`` (optional str).
+        ``repeat`` (bool, default False), ``note`` (optional str),
+        ``plan_step`` (optional str).
     :param server_client: HTTP client pointed at the Omnigent server.
     :param conversation_id: Session the timer wakes, e.g. ``"conv_abc123"``.
     :returns: JSON with ``timer_id``, ``status`` and ``durable``, plus a ``warning`` for a
@@ -9322,6 +9385,10 @@ async def _execute_timer_set(
     validated = validate_timer_set_args(args)
     if isinstance(validated, str):
         return json.dumps({"error": validated})
+    try:
+        plan_step = _plan_step_from_args(args)
+    except ValueError as exc:
+        return json.dumps({"error": f"invalid plan_step: {exc}"})
     seconds, repeat, note = validated
     if server_client is None or conversation_id is None:
         return json.dumps({"error": "timer requires server_client and conversation_id"})
@@ -9332,10 +9399,81 @@ async def _execute_timer_set(
         reason = "this server doesn't save timers, or couldn't be reached to save it"
     else:
         saved = await _save_server_timer(server_client, conversation_id, seconds, repeat, note)
-        if "error" in saved or saved.get("durable") is True:
+        if "error" in saved:
+            return json.dumps(saved)
+        if saved.get("durable") is True:
+            timer_id = saved.get("timer_id")
+            if plan_step is not None and isinstance(timer_id, str) and timer_id:
+                fire_at = _parse_timer_fire_at(saved.get("fire_at"), seconds)
+                entry, warn = await record_plan_step_wait_dispatch(
+                    server_client,
+                    conversation_id=conversation_id,
+                    step=plan_step,
+                    content={
+                        "wait_kind": "timer",
+                        "timer_id": timer_id,
+                        "fire_at": fire_at,
+                        "repeat": repeat,
+                        "durable": True,
+                    },
+                    idempotency_key=_timer_dispatch_idempotency_key(call_id, timer_id),
+                    publish_event=publish_event,
+                )
+                if entry is not None:
+                    saved["plan_step"] = plan_step
+                if warn is not None:
+                    saved["plan_step_link_warning"] = warn
+            if "possible_duplicate_id" not in saved:
+                if duplicate_id := _find_runner_timer_duplicate(
+                    conversation_id, seconds, repeat, note
+                ):
+                    saved["possible_duplicate_id"] = duplicate_id
             return json.dumps(saved)
         reason = str(saved.get("reason") or "the server didn't save it")
-    return _set_runner_timer(conversation_id, server_client, seconds, repeat, note, reason)
+    payload = _set_runner_timer(
+        conversation_id,
+        server_client,
+        seconds,
+        repeat,
+        note,
+        reason,
+        plan_step=plan_step,
+        publish_event=publish_event,
+    )
+    if (
+        seconds < DURABLE_TIMER_MIN_SECONDS
+        and note
+        and note.strip()
+        and "possible_duplicate_id" not in payload
+    ):
+        if duplicate_id := await _find_saved_timer_by_note(
+            server_client, conversation_id, seconds, note
+        ):
+            payload["possible_duplicate_id"] = duplicate_id
+    if plan_step is None:
+        return json.dumps(payload)
+    timer_id = payload.get("timer_id")
+    if isinstance(timer_id, str) and timer_id:
+        fire_at = max(0, math.ceil(time.time() + seconds))
+        entry, warn = await record_plan_step_wait_dispatch(
+            server_client,
+            conversation_id=conversation_id,
+            step=plan_step,
+            content={
+                "wait_kind": "timer",
+                "timer_id": timer_id,
+                "fire_at": fire_at,
+                "repeat": repeat,
+                "durable": False,
+            },
+            idempotency_key=_timer_dispatch_idempotency_key(call_id, timer_id),
+            publish_event=publish_event,
+        )
+        if entry is not None:
+            payload["plan_step"] = plan_step
+        if warn is not None:
+            payload["plan_step_link_warning"] = warn
+    return json.dumps(payload)
 
 
 async def _save_server_timer(
@@ -9369,6 +9507,43 @@ async def _save_server_timer(
     return {"error": error, "details": resp.text[:1000]}
 
 
+def _find_runner_timer_duplicate(
+    conversation_id: str, seconds: float, repeat: bool, note: str | None
+) -> str | None:
+    from omnigent.runner import app as _app
+
+    for timer_id, task in _app._session_timers.get(conversation_id, {}).items():
+        schedule = _app._timer_schedules.get(timer_id)
+        if (
+            not task.done()
+            and schedule is not None
+            and (
+                (note and note.strip() and schedule["note"] == note)
+                or (schedule["seconds"] == seconds and schedule["repeat"] is repeat)
+            )
+        ):
+            return timer_id
+    return None
+
+
+async def _find_saved_timer_by_note(
+    server_client: httpx.AsyncClient, conversation_id: str, seconds: float, note: str
+) -> str | None:
+    """Check an advisory hint without making an older or offline server block the timer."""
+    try:
+        async with asyncio.timeout(1):
+            response = await server_client.post(
+                f"{_session_url(conversation_id)}/timers/duplicate-hint",
+                json={"seconds": seconds, "note": note},
+                timeout=1.0,
+            )
+            response.raise_for_status()
+            payload = _string_object_dict(response.json())
+    except (TimeoutError, httpx.HTTPError, ValueError):
+        return None
+    return _optional_string(payload.get("possible_duplicate_id")) if payload is not None else None
+
+
 def _set_runner_timer(
     conversation_id: str,
     server_client: httpx.AsyncClient,
@@ -9376,17 +9551,23 @@ def _set_runner_timer(
     repeat: bool,
     note: str | None,
     reason: str,
-) -> str:
+    *,
+    plan_step: str | None = None,
+    publish_event: Callable[[str, _JsonObject], None] | None = None,
+) -> _JsonObject:
     """
     Start a timer in this runner's memory, which posts its wake to the session.
 
     :param reason: Why the server isn't keeping it, e.g. ``"this server doesn't save
         timers"``; the result's ``warning`` names it.
-    :returns: JSON with ``timer_id``, ``status``, ``durable`` false and the ``warning``.
+    :returns: Result with ``timer_id``, ``status``, ``durable`` false and the ``warning``.
     """
     from omnigent.runner import app as _app
 
+    duplicate_id = _find_runner_timer_duplicate(conversation_id, seconds, repeat, note)
     timer_id = f"timer_{uuid.uuid4().hex}"
+    if plan_step is not None:
+        _app.record_timer_plan_step(timer_id, plan_step, conversation_id=conversation_id)
     task = asyncio.create_task(
         _timer_loop(
             timer_id=timer_id,
@@ -9395,21 +9576,31 @@ def _set_runner_timer(
             repeat=repeat,
             note=note,
             server_client=server_client,
+            plan_step=plan_step,
+            publish_event=publish_event,
         ),
         name=f"timer-{timer_id}",
     )
     _app.register_timer(conversation_id, timer_id, task)
-    return json.dumps(
-        {
-            "timer_id": timer_id,
-            "status": "scheduled",
-            "durable": False,
-            "warning": _runner_timer_warning(reason),
-            "seconds": seconds,
-            "repeat": repeat,
-            "note": note,
-        }
-    )
+    # Two immediate tool calls can run before the first timer coroutine starts.
+    _app.record_timer_schedule(timer_id, seconds=seconds, repeat=repeat, note=note)
+
+    def discard_unstarted_timer(_task: asyncio.Task[None]) -> None:
+        if timer_id in _app._timer_schedules:
+            holder = _app.timer_session(timer_id, conversation_id)
+            _app.unregister_timer(holder, timer_id)
+
+    task.add_done_callback(discard_unstarted_timer)
+    return {
+        "timer_id": timer_id,
+        "status": "scheduled",
+        "durable": False,
+        "warning": _runner_timer_warning(reason),
+        "seconds": seconds,
+        "repeat": repeat,
+        "note": note,
+        **({"possible_duplicate_id": duplicate_id} if duplicate_id is not None else {}),
+    }
 
 
 # Delays before each timer firing retry (4 retries after the first
@@ -9465,6 +9656,8 @@ async def _timer_loop(
     repeat: bool,
     note: str | None,
     server_client: httpx.AsyncClient,
+    plan_step: str | None = None,
+    publish_event: Callable[[str, _JsonObject], None] | None = None,
 ) -> None:
     """
     Background loop: sleep then fire timer notifications.
@@ -9482,9 +9675,33 @@ async def _timer_loop(
     origin = conversation_id
     missing_holder: str | None = None
     deferred_fire = False
+    settlement_outcome: str | None = None
+    tick = 0
+    refresh_interval_s = max(seconds, 10.0)
+    next_refresh_at = time.monotonic() + refresh_interval_s
     try:
         while True:
             _app.record_timer_schedule(timer_id, seconds=seconds, repeat=repeat, note=note)
+            if tick > 0 and repeat and not deferred_fire and plan_step is not None:
+                now_mono = time.monotonic()
+                if seconds >= 10.0 or now_mono >= next_refresh_at:
+                    next_refresh_at = now_mono + refresh_interval_s
+                    await record_plan_step_wait_dispatch(
+                        server_client,
+                        conversation_id=origin,
+                        step=plan_step,
+                        content={
+                            "wait_kind": "timer",
+                            "timer_id": timer_id,
+                            "fire_at": max(0, math.ceil(time.time() + seconds)),
+                            "repeat": True,
+                            "durable": False,
+                        },
+                        idempotency_key=_timer_dispatch_idempotency_key(
+                            None, timer_id, f":tick:{tick}"
+                        ),
+                        publish_event=publish_event,
+                    )
             await asyncio.sleep(2.0 if deferred_fire else seconds)
             conversation_id, state = await _settle_timer_holder(
                 timer_id, conversation_id, origin=origin, server_client=server_client
@@ -9493,9 +9710,11 @@ async def _timer_loop(
             # before its next wake; the finally below drops the registry
             # entry.
             if state == "archived":
+                settlement_outcome = "cancelled"
                 break
             # A moved timer ends once its holder answers 404 on two ticks in a row.
             if state == "missing" and missing_holder == conversation_id:
+                settlement_outcome = "cancelled"
                 break
             missing_holder = conversation_id if state == "missing" else None
             deferred_fire = False
@@ -9534,6 +9753,7 @@ async def _timer_loop(
                             receipt.get("timer_delivery") if isinstance(receipt, dict) else None
                         )
                         if disposition == "dropped":
+                            settlement_outcome = "cancelled"
                             return
                         # A held firing was explicitly refused before any delivery.
                         deferred_fire = disposition == "held"
@@ -9549,6 +9769,7 @@ async def _timer_loop(
                                 timer_id, holder, origin=origin, server_client=server_client
                             )
                             if state == "archived":
+                                settlement_outcome = "cancelled"
                                 break
                             if state == "ok":
                                 missing_holder = None
@@ -9569,12 +9790,26 @@ async def _timer_loop(
                         extra={"session_id": conversation_id},
                     )
                 break
-            if not repeat and not deferred_fire:
+            if settlement_outcome is not None:
                 break
+            if not repeat and not deferred_fire:
+                settlement_outcome = "fired"
+                break
+            tick += 1
     except asyncio.CancelledError:
         return
     finally:
         _app.unregister_timer(_app.timer_session(timer_id, conversation_id), timer_id)
+        if plan_step is not None and settlement_outcome is not None:
+            await record_plan_step_dispatch_result(
+                server_client,
+                conversation_id=origin,
+                step=plan_step,
+                timer_id=timer_id,
+                outcome=settlement_outcome,
+                idempotency_key=f"dispatch-result:timer:{timer_id}:{settlement_outcome}",
+                publish_event=publish_event,
+            )
 
 
 async def _execute_flow_tool(
@@ -9624,6 +9859,8 @@ async def _execute_timer_cancel(
     *,
     server_client: httpx.AsyncClient | None = None,
     conversation_id: str | None = None,
+    publish_event: Callable[[str, _JsonObject], None] | None = None,
+    call_id: str | None = None,
 ) -> str:
     """
     Cancel one of this session's timers by ``timer_id``: this runner's own, or the server's.
@@ -9635,12 +9872,25 @@ async def _execute_timer_cancel(
     """
     from omnigent.runner import app as _app
 
+    del call_id
     timer_id = args.get("timer_id")
     if not isinstance(timer_id, str) or not timer_id:
         return json.dumps({"error": "timer_id is required"})
     if conversation_id is None:
         return json.dumps({"error": "timer_cancel requires conversation_id"})
+    binding = _app.timer_plan_step_binding(timer_id)
     if _app.cancel_timer(conversation_id, timer_id):
+        if binding is not None and server_client is not None:
+            origin_session_id, plan_step = binding
+            await record_plan_step_dispatch_result(
+                server_client,
+                conversation_id=origin_session_id,
+                step=plan_step,
+                timer_id=timer_id,
+                outcome="cancelled",
+                idempotency_key=f"dispatch-result:timer:{timer_id}:cancelled",
+                publish_event=publish_event,
+            )
         return json.dumps({"timer_id": timer_id, "status": "cancelled"})
     if server_client is None or not _SCHEDULED_TASK_ID_RE.fullmatch(timer_id):
         return json.dumps({"timer_id": timer_id, "status": "not_found"})
@@ -9961,6 +10211,7 @@ async def _ask_user_async_via_rest(
     args: _JsonObject,
     conversation_id: str | None,
     server_client: httpx.AsyncClient | None,
+    call_id: str | None = None,
 ) -> str:
     """Post a non-blocking question card to the session's own stream.
 
@@ -9977,14 +10228,27 @@ async def _ask_user_async_via_rest(
     questions = args.get("questions")
     if not isinstance(questions, list) or not questions:
         return json.dumps({"error": "ask_user_async requires a non-empty 'questions' list"})
+    try:
+        plan_step = _plan_step_from_args(args)
+    except ValueError as exc:
+        return json.dumps({"error": f"ask_user_async invalid 'plan_step': {exc}"})
     body: _JsonObject = {"questions": questions}
     context = args.get("context")
     if isinstance(context, str) and context:
         body["context"] = context
+    if plan_step is not None:
+        body["plan_step"] = plan_step
+    headers: dict[str, str] = {}
+    if isinstance(call_id, str) and call_id.strip():
+        raw_idem = call_id.strip()
+        if len(raw_idem) > 128 or not raw_idem.isascii():
+            raw_idem = f"sha256:{hashlib.sha256(raw_idem.encode()).hexdigest()}"
+        headers["Idempotency-Key"] = raw_idem
     try:
         response = await server_client.post(
             f"/v1/sessions/{conversation_id}/async-questions",
             json=body,
+            headers=headers or None,
             timeout=30.0,
         )
     except Exception as exc:  # noqa: BLE001
@@ -10005,10 +10269,14 @@ async def _ask_user_async_via_rest(
     qid = payload.get("qid")
     if not isinstance(qid, str) or not qid:
         return json.dumps({"error": "ask_user_async response omitted the question id"})
-    return (
+    message = (
         f"Question card #{qid} posted; the answer will arrive later as a "
         "new user message. Continue your work."
     )
+    if plan_step is not None and payload.get("plan_step_linked") is not True:
+        warn = payload.get("plan_step_link_warning") or ("server did not confirm plan_step link")
+        message += f" (plan_step_link_warning: {warn})"
+    return message
 
 
 async def _execute_discussion_tool(
@@ -10426,6 +10694,28 @@ async def _execute_standing_approval_tool(
         return json.dumps({"error": f"sys_standing_approval: {exc}"})
 
 
+def _safe_approval_error_details(response: httpx.Response) -> str:
+    if response.status_code != 422:
+        return response.text
+    try:
+        parsed = response.json()
+    except ValueError:
+        return "Validation failed."
+    detail = parsed.get("detail") if isinstance(parsed, dict) else None
+    if not isinstance(detail, list):
+        return "Validation failed."
+    safe_errors = [
+        {
+            "loc": err.get("loc"),
+            "msg": err.get("msg"),
+            "type": err.get("type"),
+        }
+        for err in detail
+        if isinstance(err, dict)
+    ]
+    return json.dumps({"detail": safe_errors})
+
+
 async def _execute_approval_answer_tool(
     arguments: str,
     *,
@@ -10441,6 +10731,8 @@ async def _execute_approval_answer_tool(
             "elicitation_id",
             "decision",
             "reason",
+            "decline_reason",
+            "next_step",
             "note",
             "recommend",
         }:
@@ -10452,7 +10744,10 @@ async def _execute_approval_answer_tool(
         response = await server_client.post(url, json=args, timeout=30.0)
         if response.status_code != 200:
             return json.dumps(
-                {"error": f"server returned {response.status_code}", "details": response.text}
+                {
+                    "error": f"server returned {response.status_code}",
+                    "details": _safe_approval_error_details(response),
+                }
             )
         return json.dumps(response.json())
     except (KeyError, ValueError, httpx.HTTPError) as exc:
@@ -11112,6 +11407,7 @@ async def _execute_reminder_set(
     mismatch = await _reminder_schedule_mismatch(server_client, task, when)
     if mismatch is not None:
         return mismatch
+    duplicate_id = task.get("possible_duplicate_id")
     return json.dumps(
         {
             "status": "scheduled",
@@ -11120,6 +11416,7 @@ async def _execute_reminder_set(
             "next_run_at": task.get("next_run_at"),
             "message": message,
             "cancel_with": "sys_scheduled_task_delete",
+            **({"possible_duplicate_id": duplicate_id} if isinstance(duplicate_id, str) else {}),
         }
     )
 
@@ -11372,7 +11669,14 @@ async def _execute_user_inbox_tool(
             }
             if cursor is not None:
                 params["after"] = cursor
-            resp = await server_client.get("/v1/inbox/items", params=params, timeout=30.0)
+            resp = await server_client.get(
+                "/v1/inbox/items",
+                params=params,
+                headers={ORCHESTRATION_SOURCE_HEADER: conversation_id}
+                if conversation_id is not None
+                else None,
+                timeout=30.0,
+            )
             if resp.status_code >= 400:
                 return _server_error(resp)
             page = resp.json()
@@ -12174,6 +12478,8 @@ async def _session_get_info_via_rest(
     :returns: JSON metadata object, or ``{"sessions": [item, ...]}``; a JSON
         error object on a bad argument combination.
     """
+    if "elicitation_id" in args or "decision_ref" in args:
+        return await _child_approval_status_via_rest(args, conversation_id, server_client)
     raw_single = args.get("session_id")
     raw_host_readiness = args.get("include_host_readiness")
     if raw_host_readiness is not None and not isinstance(raw_host_readiness, bool):
@@ -12243,6 +12549,34 @@ async def _session_get_info_via_rest(
         )
     )
     return json.dumps({"sessions": list(items)})
+
+
+async def _child_approval_status_via_rest(
+    args: _JsonObject, conversation_id: str, server_client: httpx.AsyncClient
+) -> str:
+    unavailable = json.dumps({"status": "unavailable"})
+    if args.keys() != {"session_id", "elicitation_id", "decision_ref"}:
+        return unavailable
+    try:
+        target_id = _route_identifier(args["session_id"], "Session")
+        elicitation_id = _route_identifier(args["elicitation_id"], "Elicitation")
+        decision_ref = args["decision_ref"]
+        if not isinstance(decision_ref, str) or not re.fullmatch(r"[0-9a-f]{32}", decision_ref):
+            return unavailable
+        response = await server_client.get(
+            f"{_session_url(conversation_id)}/child-approvals/{target_id}/{elicitation_id}",
+            params={"decision_ref": decision_ref},
+            timeout=8.0,
+        )
+        payload = _string_object_dict(response.json()) if response.status_code == 200 else None
+        status = payload.get("status") if payload is not None else None
+    except (ValueError, httpx.HTTPError):
+        return unavailable
+    if status == "blocked" and payload is not None and payload.get("reason") == "turn_failed":
+        return json.dumps({"status": "blocked", "reason": "turn_failed"})
+    if status in ("pending", "acknowledged", "uncertain", "undelivered", "continued"):
+        return json.dumps({"status": status})
+    return unavailable
 
 
 def _session_info_duration(as_of: int, value: object) -> int | None:
@@ -15507,6 +15841,7 @@ async def execute_tool(
     permission_tiers: PermissionTierRuntime | None = None,
     discussion_capability: _JsonObject | None = None,
     credential_turn: tuple[str, int, str | None] | None = None,
+    c2_execution_binding: Mapping[str, object] | None = None,
 ) -> str:
     """
     Execute a tool and return the output string.
@@ -15654,6 +15989,8 @@ async def execute_tool(
                     ),
                     effective_harness=effective_harness,
                     permission_tier=permission_tier,
+                    c2_execution_binding=c2_execution_binding,
+                    session_workspace=session_workspace,
                 )
         elif tool_name in _REST_TOOLS:
             output = await _execute_rest_tool(
@@ -15886,12 +16223,16 @@ async def execute_tool(
                     args,
                     server_client=server_client,
                     conversation_id=conversation_id,
+                    publish_event=publish_event,
+                    call_id=call_id,
                 )
             else:
                 output = await _execute_timer_cancel(
                     args,
                     server_client=server_client,
                     conversation_id=conversation_id,
+                    publish_event=publish_event,
+                    call_id=call_id,
                 )
         elif tool_name in _FLOW_TOOLS:
             if not _peer_messaging_enabled_for(conversation_id):
@@ -16067,6 +16408,7 @@ async def execute_tool(
                 args,
                 conversation_id,
                 server_client,
+                call_id=call_id,
             )
         elif tool_name in _DISCUSSION_TOOLS:
             output = await _execute_discussion_tool(
@@ -16206,6 +16548,7 @@ async def dispatch_tool_locally(
     invocation_id: str | None = None,
     discussion_capability: _JsonObject | None = None,
     credential_turn: tuple[str, int, str | None] | None = None,
+    c2_execution_binding: Mapping[str, object] | None = None,
 ) -> str:
     """Execute a tool once and POST its result to the harness.
 
@@ -16273,6 +16616,7 @@ async def dispatch_tool_locally(
         permission_tiers=permission_tiers,
         discussion_capability=discussion_capability,
         credential_turn=credential_turn,
+        c2_execution_binding=c2_execution_binding,
     )
 
     # A file-mutating tool just ran — nudge the web to refetch the
@@ -16497,6 +16841,8 @@ async def _execute_os_env_tool(
     bundle_dir: Path | None = None,
     effective_harness: str | None = None,
     permission_tier: PermissionTier | None = None,
+    c2_execution_binding: Mapping[str, object] | None = None,
+    session_workspace: Path | UnknownSessionWorkspace | None = None,
 ) -> str:
     """
     Execute sys_os_* through a runner-local OSEnvironment.
@@ -16723,20 +17069,74 @@ async def _execute_os_env_tool(
                     _path, "modified", conversation_id, lambda: _read_os_env_text(os_env, _path)
                 )
         elif tool_name == SysOsShellTool.name():
+            shell_command_str = cast("str", args.get("command", ""))
+            workspace_root = (
+                session_workspace if isinstance(session_workspace, Path) else runner_workspace
+            )
+            if c2_execution_binding is not None and conversation_id is not None:
+                from omnigent.runtime.c2_recoverability import (
+                    C2ExecutionBinding,
+                    session_disposable_registry,
+                    verify_c2_execution_binding,
+                )
+
+                expected_c2 = C2ExecutionBinding.from_dict(dict(c2_execution_binding))
+                if expected_c2 is None:
+                    return json_dumps_transport_safe(
+                        {"error": "c2_execution_binding_stale", "reason": "binding_mismatch"}
+                    )
+                workspace_path = str(workspace_root or os_env.cwd)
+                _report, matched, mismatch_reason = await asyncio.to_thread(
+                    verify_c2_execution_binding,
+                    expected_binding=expected_c2,
+                    workspace_root=workspace_path,
+                    cwd=str(os_env.cwd),
+                    command=shell_command_str,
+                    disposable_roots=session_disposable_registry.verified_roots(
+                        conversation_id, workspace_path
+                    ),
+                )
+                if not matched:
+                    return json_dumps_transport_safe(
+                        {
+                            "error": "c2_execution_binding_stale",
+                            "reason": mismatch_reason or "binding_mismatch",
+                        }
+                    )
             shell_env = {"PI_SESSION_ID": conversation_id} if effective_harness == "pi" else None
             if isolated_shell:
                 assert tool_lease is not None and tool_lease.shell_launcher is not None
                 result = await os_env.isolated_shell(
-                    command=cast("str", args.get("command", "")),
+                    command=shell_command_str,
                     timeout=cast("int | None", args.get("timeout")),
                     launcher=tool_lease.shell_launcher,
                     env_overrides=shell_env,
                 )
             else:
                 result = await os_env.shell(
-                    command=cast("str", args.get("command", "")),
+                    command=shell_command_str,
                     timeout=cast("int | None", args.get("timeout")),
                     env_overrides=shell_env,
+                )
+            if (
+                conversation_id is not None
+                and isinstance(result, dict)
+                and type(result.get("exit_code")) is int
+                and result["exit_code"] == 0
+                and isinstance(result.get("stdout"), str)
+            ):
+                from omnigent.runtime.c2_recoverability import (
+                    observe_shell_created_disposable_dirs,
+                )
+
+                await asyncio.to_thread(
+                    observe_shell_created_disposable_dirs,
+                    conversation_id,
+                    str(workspace_root or os_env.cwd),
+                    str(os_env.cwd),
+                    shell_command_str,
+                    result["stdout"],
+                    0,
                 )
         else:
             return f"Error: {tool_name} not implemented"

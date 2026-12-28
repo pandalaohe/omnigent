@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from itertools import batched
 from typing import Any, TypeVar
 
@@ -46,6 +47,7 @@ from omnigent.db.utils import (
     now_epoch,
     run_write_transaction,
 )
+from omnigent.entities import work_blocks
 from omnigent.entities.session_journal import (
     IDEMPOTENCY_KEY_MAX_CHARS,
     JOURNAL_KINDS,
@@ -66,11 +68,13 @@ from omnigent.entities.session_journal import (
     normalize_step_id,
 )
 from omnigent.errors import StaleCursorError
-from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
+from omnigent.util.uuid import InvalidUuidError, parse_uuid, uuid_to_bytes
 
 _PLAN_KIND = encode_journal_entry_kind("plan")
 _STATUS_KIND = encode_journal_entry_kind("status")
+_NOTE_KIND = encode_journal_entry_kind("note")
 _DISPATCH_KIND = encode_journal_entry_kind("dispatch")
+_DISPATCH_RESULT_KIND = encode_journal_entry_kind("dispatch_result")
 _PLAN_STATUS_KIND = encode_journal_entry_kind("plan_status")
 # A fork doesn't own the parent's workers, so their dispatches stay behind.
 _KINDS_A_FORK_LEAVES = frozenset(
@@ -108,6 +112,16 @@ def _page_index(*, kind: bool, step: bool) -> str:
 
 class JournalSessionNotFoundError(Exception):
     """The session doesn't exist, or was deleted while the append ran."""
+
+
+@dataclass(frozen=True)
+class CurrentRunJournalSnapshot:
+    """Active plan, latest per-step statuses, and wait entries for the current run."""
+
+    plan: JournalEntry
+    run_id: str
+    latest_statuses: dict[str, JournalEntry]
+    wait_entries: list[JournalEntry]
 
 
 def _set_next_position(session: Session, conversation_id: str, next_position: int) -> None:
@@ -397,6 +411,7 @@ class SessionJournalStore:
         step: str,
         *,
         start_position: int | None = None,
+        since: Mapping[str, int] | None = None,
     ) -> list[str]:
         """The steps *step* depends on whose newest status isn't ``done``, in plan order.
 
@@ -423,6 +438,7 @@ class SessionJournalStore:
             entry.step
             for entry in self._entries([row for row in newest if row is not None])
             if entry.content.get("status") == "done"
+            and entry.position >= (since or {}).get(entry.step or "", 0)
         }
         return [dependency for dependency in current["depends_on"] if dependency not in done]
 
@@ -485,7 +501,9 @@ class SessionJournalStore:
         return [
             sid
             for entry in self._entries(rows)
-            if isinstance((sid := entry.content.get("session_id")), str) and sid
+            if entry.content.get("wait_kind") in (None, "session")
+            and isinstance((sid := entry.content.get("session_id")), str)
+            and sid
         ]
 
     def _dropped_unfinished_steps(
@@ -553,6 +571,60 @@ class SessionJournalStore:
         if self._entries([latest])[0].content.get("status") != "needs_input":
             raise InvalidJournalEntryError("recheck_of must name a needs_input wait")
 
+    def _input_plan(self, session: Session, sid: str, base_id: str) -> JournalEntry:
+        entries = SqlSessionJournalEntry
+        row = session.scalar(
+            _using(
+                select(entries)
+                .where(
+                    entries.workspace_id == current_workspace_id(),
+                    entries.conversation_id == sid,
+                    entries.id == base_id,
+                    entries.kind == _PLAN_KIND,
+                )
+                .limit(1),
+                "ix_session_journal_entries_id",
+            )
+        )
+        if row is None:
+            raise work_blocks.WorkConflict("base unavailable")
+        return self._entries([row])[0]
+
+    def _work_plan(
+        self,
+        session: Session,
+        previous: SqlSessionJournalEntry,
+        current: dict[str, Any],
+        boundary: SqlSessionJournalEntry | None,
+        base_id: str,
+        ops: list[work_blocks.Operation],
+    ) -> dict[str, Any]:
+        """Resolve the caller's snapshot inside the locked journal and current run."""
+        sid = previous.conversation_id
+        start = boundary.position if boundary else -1
+        base = current
+        if previous.id != base_id:
+            original = self._input_plan(session, sid, base_id)
+            if original.position <= start or is_cleared_plan(original.content):
+                raise work_blocks.WorkConflict("base unavailable")
+            base = original.content
+        lineage = current.get("lineage_id")
+        if not lineage:
+            first = self._oldest_kind_row(session, sid, _PLAN_KIND, after_position=start)
+            assert first is not None
+            lineage = (
+                previous.id if is_cleared_plan(self._entries([first])[0].content) else first.id
+            )
+        blocks, steps = work_blocks.edit_layout(base, current, sid, ops)
+        return {
+            **{k: current[k] for k in ("name", "source", "description") if k in current},
+            "steps": steps,
+            work_blocks.KEY: blocks,
+            "work_session": sid,
+            "lineage_id": lineage,
+            "work_request": work_blocks.fingerprint(base_id, ops),
+        }
+
     def append(
         self,
         conversation_id: str,
@@ -565,6 +637,8 @@ class SessionJournalStore:
         workflow_id: str | None = None,
         start_run: bool = True,
         require_plan_id: str | None = None,
+        work_ops: list[work_blocks.Operation] | None = None,
+        result_plan_id: str | None = None,
     ) -> JournalAppend:
         """Append an entry to the session's journal.
 
@@ -595,7 +669,26 @@ class SessionJournalStore:
             the current plan aren't all done.
         :raises JournalSessionNotFoundError: If the session doesn't exist.
         """
-        fields = normalize_content(kind, content)
+        if work_ops is not None:
+            if kind != "plan" or content or not require_plan_id or workflow_id or not work_ops:
+                raise InvalidJournalEntryError(
+                    "work edits require only a base plan and operations"
+                )
+            require_plan_id = _entry_id(require_plan_id, "require_plan_id")
+            fields: dict[str, Any] = {}
+        else:
+            fields = normalize_content(kind, content)
+        if result_plan_id is not None:
+            if (
+                kind != "status"
+                or not step
+                or fields["status"] not in {"done", "failed"}
+                or set(fields) - {"status", "text"}
+            ):
+                raise InvalidJournalEntryError(
+                    "a work result needs a step, done or failed and text"
+                )
+            result_plan_id = _entry_id(result_plan_id, "result_plan_id")
         if not isinstance(idempotency_key, str) or not idempotency_key.strip():
             raise InvalidJournalEntryError("idempotency_key must not be empty")
         if len(idempotency_key) > IDEMPOTENCY_KEY_MAX_CHARS:
@@ -606,8 +699,8 @@ class SessionJournalStore:
             if kind == "plan":
                 raise InvalidJournalEntryError("a plan names no step; its steps are in the graph")
             step = normalize_step_id(step)
-        elif kind == "dispatch":
-            raise InvalidJournalEntryError("dispatch requires a step")
+        elif kind in ("dispatch", "dispatch_result"):
+            raise InvalidJournalEntryError(f"{kind} requires a step")
         recheck_of = fields.get("recheck_of") if kind == "status" else None
         if recheck_of is not None:
             # A resumed agent may retry the same evidence check with a new tool call ID.
@@ -649,10 +742,37 @@ class SessionJournalStore:
                 )
             ).scalar_one_or_none()
             if earlier is not None:
+                if kind == "status" and earlier.kind == encode_journal_entry_kind("note"):
+                    archived = self._entries([earlier])[0]
+                    if (
+                        "result_status" in archived.content
+                        and archived.content.get("result_plan_id") == result_plan_id
+                        and archived.content["result_status"] == fields["status"]
+                        and archived.content["body"] == fields["text"]
+                        and (step is None or step == archived.step)
+                    ):
+                        return earlier, False, archived.content, False, ()
+                if result_plan_id is not None:
+                    saved = self._entries([earlier])[0]
+                    if (
+                        saved.content.get("result_plan_id") != result_plan_id
+                        or saved.step != step
+                        or saved.content.get("result_status", saved.content.get("status"))
+                        != fields["status"]
+                        or saved.content.get("body", saved.content.get("text")) != fields["text"]
+                    ):
+                        raise work_blocks.WorkConflict("request_id")
+                    return earlier, False, saved.content, False, ()
                 if earlier.kind != code:
                     raise InvalidJournalEntryError(
                         "idempotency_key was already used for a different kind of entry"
                     )
+                if kind in ("dispatch", "dispatch_result"):
+                    saved = self._entries([earlier])[0]
+                    if saved.content != fields or saved.step != step:
+                        raise InvalidJournalEntryError(
+                            f"idempotency_key was already used for a different {kind} entry"
+                        )
                 if recheck_of is not None:
                     saved = self._entries([earlier])[0]
                     ignored_keys = {"graph_revision"}
@@ -671,6 +791,15 @@ class SessionJournalStore:
                         )
                 if kind == "plan":
                     saved = self._entries([earlier])[0]
+                    if work_ops is not None or "work_request" in saved.content:
+                        if (
+                            work_ops is None
+                            or require_plan_id is None
+                            or saved.content.get("work_request")
+                            != work_blocks.fingerprint(require_plan_id, work_ops)
+                        ):
+                            raise work_blocks.WorkConflict("request_id")
+                        return earlier, False, saved.content, False, ()
                     if not is_cleared_plan(saved.content):
                         prev_row = self._newest_kind_row(
                             session,
@@ -760,7 +889,7 @@ class SessionJournalStore:
             if require_plan_id is not None:
                 if not has_active_plan or previous is None or previous_content is None:
                     raise InvalidJournalEntryError("the session has no plan; write one first")
-                if previous.id != require_plan_id:
+                if previous.id != require_plan_id and work_ops is None:
                     raise InvalidJournalEntryError(
                         "the current plan changed before input was requested"
                     )
@@ -784,20 +913,85 @@ class SessionJournalStore:
             )
             dropped_steps: tuple[DroppedPlanStep, ...] = ()
             if kind == "plan":
+                plan_fields: dict[str, Any] = fields
+                if work_ops is not None:
+                    assert previous is not None and previous_content is not None
+                    assert require_plan_id is not None
+                    if starts_run:
+                        raise work_blocks.WorkConflict("run changed")
+                    plan_fields = self._work_plan(
+                        session, previous, previous_content, boundary, require_plan_id, work_ops
+                    )
+                elif previous_content and work_blocks.KEY in previous_content and not starts_run:
+                    blocks = work_blocks.layout(previous_content, conversation_id)
+                    retained = {item["id"] for item in fields["steps"]}
+                    if any(step not in retained for block in blocks for step in block["steps"]):
+                        raise work_blocks.WorkConflict(
+                            "unlink removed steps before replacing plan"
+                        )
+                    plan_fields = {
+                        **fields,
+                        work_blocks.KEY: blocks,
+                        "work_session": conversation_id,
+                        "lineage_id": previous_content["lineage_id"],
+                    }
+                if (
+                    previous_content
+                    and has_active_plan
+                    and not starts_run
+                    and workflow_id is None
+                    and previous is not None
+                    and previous.workflow_id is None
+                ):
+                    # An ungrouped step can also own a live timer or pending reply.
+                    boundaries = work_blocks.input_boundaries(
+                        previous_content, plan_fields, conversation_id, position
+                    )
+                    # An added ID only needs a fence if it could inherit earlier
+                    # progress or dispatches. Keep first-time completions valid
+                    # without accumulating removed IDs in every plan snapshot.
+                    added = boundaries.keys() - {item["id"] for item in previous_content["steps"]}
+                    if added:
+                        entries = SqlSessionJournalEntry
+                        reused = session.scalars(
+                            select(entries.step)
+                            .where(
+                                entries.workspace_id == current_workspace_id(),
+                                entries.conversation_id == conversation_id,
+                                entries.kind.in_(
+                                    (_STATUS_KIND, _DISPATCH_KIND, _DISPATCH_RESULT_KIND)
+                                ),
+                                entries.step.in_(added),
+                                entries.position > (boundary.position if boundary else -1),
+                            )
+                            .distinct()
+                        )
+                        for fresh in added.difference(reused):
+                            del boundaries[fresh]
+                    if boundaries or work_blocks.KEY in plan_fields:
+                        plan_fields = {**plan_fields, "work_session": conversation_id}
+                        plan_fields["work_since"] = boundaries
+                        plan_fields["work_transfers"] = work_blocks.transfer_boundaries(
+                            previous_content, plan_fields, conversation_id, position
+                        )
                 if not clearing and has_active_plan:
                     dropped_steps = self._dropped_unfinished_steps(
                         session,
                         conversation_id,
                         previous_content=previous_content,
-                        new_steps=fields["steps"],
+                        new_steps=plan_fields["steps"],
                         boundary_position=boundary.position if boundary is not None else None,
                     )
                 version = 1 if previous_content is None else previous_content["version"] + 1
                 graph_revision = uuid.uuid4().hex
                 if has_active_plan and previous_content is not None and not starts_run:
-                    if _plan_graph(fields) == _plan_graph(previous_content):
+                    if _plan_graph(plan_fields) == _plan_graph(previous_content):
                         graph_revision = previous_content.get("graph_revision")
-                entry_content = {"version": version, **fields, "graph_revision": graph_revision}
+                entry_content = {
+                    "version": version,
+                    **plan_fields,
+                    "graph_revision": graph_revision,
+                }
                 boundary_status = {"status": "cleared"} if clearing else {"status": "started"}
                 encoded = self._stored_contents(
                     [entry_content, *([boundary_status] if starts_run else [])]
@@ -809,7 +1003,11 @@ class SessionJournalStore:
                 copied_plan_text, run_started_text = self._stored_contents(
                     [
                         {
-                            **previous_content,
+                            **{
+                                k: v
+                                for k, v in previous_content.items()
+                                if k not in work_blocks.PRIVATE_FIELDS
+                            },
                             "version": previous_content["version"] + 1,
                             "graph_revision": graph_revision,
                         },
@@ -824,14 +1022,78 @@ class SessionJournalStore:
                 if previous is not None and has_active_plan
                 else None
             )
-            if kind == "status":
+            entry_code = code
+            since = work_blocks.since(previous_content or {}, conversation_id)
+            current = previous_content or {}
+            transfers = (
+                current.get("work_transfers", {})
+                if current.get("work_session") == conversation_id
+                else {}
+            )
+            if kind == "status" and entry_step is None:
+                entry_step = self._default_step(current.get("steps") if has_active_plan else None)
+            fence = max(since.get(entry_step or "", 0), transfers.get(entry_step or "", 0))
+            stale = False
+            if result_plan_id is not None:
+                assert step is not None
+                original = self._input_plan(session, conversation_id, result_plan_id)
+                if not any(item["id"] == step for item in original.content["steps"]):
+                    raise work_blocks.WorkConflict("step unavailable")
+                if starts_run:
+                    raise work_blocks.WorkConflict("run changed")
+                latest = self._newest_status_row(session, conversation_id, step)
+                stale = (
+                    (boundary is not None and original.position < boundary.position)
+                    or original.position < fence
+                    or not any(item["id"] == step for item in current.get("steps", []))
+                    # A removed step may have no prior status or dispatch. Compare
+                    # the submitted plan's inputs too, including its block outcome.
+                    or (
+                        previous is not None
+                        and previous.id != original.id
+                        and work_blocks.input_boundaries(
+                            original.content, current, conversation_id, position
+                        ).get(step)
+                        == position
+                    )
+                    or (
+                        latest is not None
+                        and latest.position > original.position
+                        and self._entries([latest])[0].content["status"] in {"done", "failed"}
+                    )
+                )
+            elif (
+                entry_step
+                and kind == "status"
+                and not starts_run
+                and fence
+                and fields["status"] in {"done", "failed"}
+                and not recheck_of
+            ):
+                # A later start cannot identify the writer of an unversioned
+                # completion. Keep the evidence until its input is confirmed.
+                stale = True
+            if stale:
+                # A note preserves attribution without becoming the newest status.
+                entry_code = encode_journal_entry_kind("note")
+                entry_content = {
+                    "body": fields["text"],
+                    "result_status": fields["status"],
+                    "result_plan_id": result_plan_id,
+                }
+                entry_text = self._stored_contents([entry_content])[0]
+            if entry_code == _STATUS_KIND:
                 steps = (
                     previous_content["steps"]
                     if has_active_plan and previous_content is not None
                     else None
                 )
-                if entry_step is None:
-                    entry_step = self._default_step(steps)
+                assert entry_step is not None
+                # Only waits and link snapshots for the current inputs can be inherited.
+                # A transfer alone preserves evidence held by the previous owner.
+                status_start = max(
+                    boundary.position if boundary is not None else 0, since.get(entry_step, 0)
+                )
                 if fields.get("user_action") and not any(
                     item["id"] == entry_step for item in steps or []
                 ):
@@ -850,7 +1112,7 @@ class SessionJournalStore:
                         step=entry_step,
                         scheduled_task_run_id=scheduled_task_run_id,
                         steps=steps,
-                        boundary_position=boundary.position if boundary is not None else None,
+                        boundary_position=status_start,
                     )
                 waiting = self._unfinished_dependencies(
                     session,
@@ -858,20 +1120,32 @@ class SessionJournalStore:
                     steps,
                     entry_step,
                     start_position=position if starts_run else None,
+                    since=since,
                 )
                 if waiting:
                     raise StepNotReadyError(entry_step, waiting)
                 carried_links: list[str] | None = None
-                if "linked_sessions" not in fields and not starts_run:
+                # Relinking or annotating a completed step does not restart its 48h window.
+                keep_completion = work_blocks.KEY in current and fields["status"] == "done"
+                completed_at = None
+                if not starts_run and ("linked_sessions" not in fields or keep_completion):
                     prior_status = self._newest_status_row(
                         session,
                         conversation_id,
                         entry_step,
-                        start_position=boundary.position if boundary is not None else None,
+                        start_position=status_start,
                     )
                     if prior_status is not None:
                         prior_content = self._entries([prior_status])[0].content
-                        if "linked_sessions" in prior_content:
+                        if (
+                            keep_completion
+                            and prior_content["status"] == "done"
+                            and prior_status.scheduled_task_run_id == scheduled_task_run_id
+                        ):
+                            completed_at = prior_content.get(
+                                "work_completed_at", prior_status.created_at
+                            )
+                        if "linked_sessions" not in fields and "linked_sessions" in prior_content:
                             raw_prior = prior_content["linked_sessions"]
                             prior_list = (
                                 [s for s in raw_prior if isinstance(s, str) and s]
@@ -889,6 +1163,8 @@ class SessionJournalStore:
                             ]
                 entry_content = {
                     **fields,
+                    **({"work_completed_at": completed_at} if completed_at is not None else {}),
+                    **({"result_plan_id": result_plan_id} if result_plan_id else {}),
                     **({"linked_sessions": carried_links} if carried_links is not None else {}),
                     **({"graph_revision": graph_revision} if graph_revision is not None else {}),
                 }
@@ -940,7 +1216,7 @@ class SessionJournalStore:
                 position=position,
                 created_at=stamp,
                 id=entry_id,
-                kind=code,
+                kind=entry_code,
                 scheduled_task_run_id=scheduled_task_run_id,
                 workflow_id=entry_workflow_id,
                 step=entry_step,
@@ -968,7 +1244,7 @@ class SessionJournalStore:
             conversation_id=row.conversation_id,
             position=row.position,
             created_at=row.created_at,
-            kind=kind,
+            kind=decode_journal_entry_kind(row.kind),
             step=row.step,
             scheduled_task_run_id=row.scheduled_task_run_id,
             content=entry_content,
@@ -1087,6 +1363,230 @@ class SessionJournalStore:
         with self._session("read_current_plan") as session:
             row = self._newest_kind_row(session, conversation_id, _PLAN_KIND)
         return None if row is None else self._entries([row])[0]
+
+    def work_statuses(self, plan: JournalEntry, steps: set[str]) -> dict[str, JournalEntry]:
+        """Read one newest status per requested step in a single bounded result set."""
+        if not steps:
+            return {}
+        entries = SqlSessionJournalEntry
+        with self._session("work_statuses") as session:
+            boundary = self._newest_kind_row(
+                session, plan.conversation_id, _PLAN_STATUS_KIND, before_position=plan.position
+            )
+            scope = (
+                entries.workspace_id == current_workspace_id(),
+                entries.conversation_id == plan.conversation_id,
+                entries.kind == _STATUS_KIND,
+            )
+            latest = (
+                select(func.max(entries.position))
+                .where(
+                    *scope,
+                    entries.step.in_(steps),
+                    entries.position > (boundary.position if boundary else -1),
+                )
+                .group_by(entries.step)
+                .correlate(None)
+            )
+            rows = session.scalars(
+                select(entries).where(*scope, entries.position.in_(latest))
+            ).all()
+            current = self._newest_kind_row(session, plan.conversation_id, _PLAN_KIND)
+            if current is None or current.id != plan.id:
+                raise work_blocks.WorkConflict("plan changed")
+        since = work_blocks.since(plan.content, plan.conversation_id)
+        return {
+            e.step: e for e in self._entries(rows) if e.step and e.position >= since.get(e.step, 0)
+        }
+
+    def _current_run_wait_rows(
+        self,
+        session: Session,
+        conversation_id: str,
+        *,
+        after_position: int | None,
+    ) -> list[SqlSessionJournalEntry]:
+        """Read current-run dispatch and dispatch_result rows using equality kind scans."""
+        rows: list[SqlSessionJournalEntry] = []
+        for kind_code in (_DISPATCH_KIND, _DISPATCH_RESULT_KIND):
+            statement = select(SqlSessionJournalEntry).where(
+                SqlSessionJournalEntry.workspace_id == current_workspace_id(),
+                SqlSessionJournalEntry.conversation_id == conversation_id,
+                SqlSessionJournalEntry.kind == kind_code,
+            )
+            if after_position is not None:
+                statement = statement.where(SqlSessionJournalEntry.position > after_position)
+            rows.extend(
+                session.execute(
+                    _using(
+                        statement.order_by(SqlSessionJournalEntry.position),
+                        "ix_session_journal_entries_kind",
+                    )
+                ).scalars()
+            )
+        rows.sort(key=lambda row: row.position)
+        return rows
+
+    def _wait_entries_for_plan(
+        self, rows: Sequence[SqlSessionJournalEntry], plan: JournalEntry | None
+    ) -> list[JournalEntry]:
+        if plan is None:
+            return self._entries(rows)
+        since = work_blocks.since(plan.content, plan.conversation_id)
+        steps = {step["id"] for step in plan.content.get("steps", [])}
+        return self._entries(
+            [
+                row
+                for row in rows
+                if row.step is not None
+                and row.step in steps
+                and row.position >= since.get(row.step, 0)
+            ]
+        )
+
+    def current_run_wait_entries(self, conversation_id: str) -> list[JournalEntry]:
+        """Current dispatches and settlements for the active inputs of each step."""
+        with self._session("read_current_run_waits") as session:
+            boundary = self._newest_kind_row(session, conversation_id, _PLAN_STATUS_KIND)
+            after_position = boundary.position if boundary is not None else None
+            rows = self._current_run_wait_rows(
+                session, conversation_id, after_position=after_position
+            )
+            if not rows:
+                return []
+            latest = self._newest_kind_row(session, conversation_id, _PLAN_KIND)
+            plan = self._entries([latest])[0] if latest is not None else None
+            return self._wait_entries_for_plan(rows, plan)
+
+    def entry_for_idempotency_key(
+        self, conversation_id: str, idempotency_key: str
+    ) -> JournalEntry | None:
+        """Return the entry written with *idempotency_key* in *conversation_id*, if any."""
+        with self._session("read_entry_by_idempotency_key") as session:
+            row = session.execute(
+                _using(
+                    select(SqlSessionJournalEntry)
+                    .where(
+                        SqlSessionJournalEntry.workspace_id == current_workspace_id(),
+                        SqlSessionJournalEntry.conversation_id == conversation_id,
+                        SqlSessionJournalEntry.idempotency_key == idempotency_key,
+                    )
+                    .order_by(SqlSessionJournalEntry.position)
+                    .limit(1),
+                    "ix_session_journal_entries_idempotency_key",
+                )
+            ).scalar_one_or_none()
+            return None if row is None else self._entries([row])[0]
+
+    def current_run_plan_snapshot(self, conversation_id: str) -> CurrentRunJournalSnapshot | None:
+        """Active non-cleared plan, latest step statuses, and current-run wait entries."""
+        with self._session("read_current_run_plan_snapshot") as session:
+            plan_row = self._newest_kind_row(session, conversation_id, _PLAN_KIND)
+            if plan_row is None:
+                return None
+            plan = self._entries([plan_row])[0]
+            if is_cleared_plan(plan.content):
+                return None
+            boundary = self._newest_kind_row(session, conversation_id, _PLAN_STATUS_KIND)
+            # Initial manual plans have no boundary until the first clear or run change.
+            run_id = boundary.id if boundary is not None else conversation_id
+            start_position = boundary.position if boundary is not None else None
+            step_ids = {
+                step_id
+                for step in plan.content.get("steps", [])
+                if isinstance((step_id := step.get("id")), str) and step_id
+            }
+            status_rows: list[SqlSessionJournalEntry] = []
+            if step_ids:
+                stmt = select(SqlSessionJournalEntry).where(
+                    SqlSessionJournalEntry.workspace_id == current_workspace_id(),
+                    SqlSessionJournalEntry.conversation_id == conversation_id,
+                    SqlSessionJournalEntry.kind == _STATUS_KIND,
+                )
+                if start_position is not None:
+                    stmt = stmt.where(SqlSessionJournalEntry.position > start_position)
+                latest_status_row: dict[str, SqlSessionJournalEntry] = {}
+                for row in session.execute(
+                    _using(
+                        stmt.order_by(SqlSessionJournalEntry.position),
+                        "ix_session_journal_entries_kind",
+                    )
+                ).scalars():
+                    if row.step is not None and row.step in step_ids:
+                        latest_status_row[row.step] = row
+                status_rows = list(latest_status_row.values())
+            wait_rows = self._current_run_wait_rows(
+                session, conversation_id, after_position=start_position
+            )
+            statuses = self._entries(status_rows)
+            waits = self._wait_entries_for_plan(wait_rows, plan)
+        since = work_blocks.since(plan.content, conversation_id)
+        latest_statuses = {
+            entry.step: entry
+            for entry in statuses
+            if entry.step and entry.position >= since.get(entry.step, 0)
+        }
+        return CurrentRunJournalSnapshot(
+            plan=plan, run_id=run_id, latest_statuses=latest_statuses, wait_entries=waits
+        )
+
+    def list_journal_head_conversation_ids(self) -> list[str]:
+        """Return conversation IDs that have a journal head row in the workspace."""
+        with self._session("list_journal_head_conversation_ids") as session:
+            return list(
+                session.scalars(
+                    select(SqlSessionJournalHead.conversation_id).where(
+                        SqlSessionJournalHead.workspace_id == current_workspace_id()
+                    )
+                ).all()
+            )
+
+    def list_active_plan_conversation_ids(
+        self, *, candidate_ids: Sequence[str] | None = None
+    ) -> list[str]:
+        """Return conversation IDs whose newest plan entry is active (not cleared)."""
+        if candidate_ids is None:
+            candidates = self.list_journal_head_conversation_ids()
+        else:
+            candidates = sorted(
+                {cid for raw in candidate_ids if (cid := parse_uuid(raw)) is not None}
+            )
+        if not candidates:
+            return []
+        active: list[str] = []
+        with self._session("list_active_plan_conversation_ids") as session:
+            workspace_id = current_workspace_id()
+            for chunk in batched(candidates, 200):
+                latest_positions = _using(
+                    select(
+                        SqlSessionJournalEntry.conversation_id.label("conversation_id"),
+                        func.max(SqlSessionJournalEntry.position).label("max_pos"),
+                    )
+                    .where(
+                        SqlSessionJournalEntry.workspace_id == workspace_id,
+                        SqlSessionJournalEntry.conversation_id.in_(chunk),
+                        SqlSessionJournalEntry.kind == _PLAN_KIND,
+                    )
+                    .group_by(SqlSessionJournalEntry.conversation_id),
+                    "ix_session_journal_entries_kind",
+                ).subquery()
+                plan_rows = list(
+                    session.execute(
+                        select(SqlSessionJournalEntry).join(
+                            latest_positions,
+                            (SqlSessionJournalEntry.workspace_id == workspace_id)
+                            & (
+                                SqlSessionJournalEntry.conversation_id
+                                == latest_positions.c.conversation_id
+                            )
+                            & (SqlSessionJournalEntry.position == latest_positions.c.max_pos),
+                        )
+                    ).scalars()
+                )
+                for entry in self._entries(plan_rows):
+                    if not is_cleared_plan(entry.content):
+                        active.append(entry.conversation_id)
+        return active
 
     def run_latest_plans(self, plans: Sequence[JournalEntry]) -> list[JournalEntry]:
         """Each run's latest plan before the next run starts, in input order.
@@ -1459,7 +1959,9 @@ class SessionJournalStore:
                         start_position=boundary.position if boundary is not None else None,
                         end_position=None if end is None else end.position,
                     )
-                    if row is not None:
+                    if row is not None and row.position >= work_blocks.since(
+                        plan.content, plan.conversation_id
+                    ).get(step["id"], 0):
                         found.append((index, step["id"], row))
             decoded = self._entries([row for _, _, row in found])
         statuses: list[dict[str, JournalEntry]] = [{} for _ in plans]
@@ -1573,6 +2075,7 @@ def copy_journal_for_fork(
 
     after = -1
     copied = 0
+    plan_positions: dict[int, int] = {}
 
     def copy_batch(session: Session) -> tuple[int, int, bool]:
         rows = session.scalars(
@@ -1595,8 +2098,10 @@ def copy_journal_for_fork(
                 raise JournalSessionNotFoundError(source_id)
             cursor = row.position
             if row.kind not in _KINDS_A_FORK_LEAVES:
+                if row.kind == _PLAN_KIND:
+                    plan_positions[row.position] = position + len(kept)
                 kept.append(row)
-        status_rows = [row for row in kept if row.kind == _STATUS_KIND]
+        status_rows = [row for row in kept if row.kind in (_STATUS_KIND, _PLAN_KIND, _NOTE_KIND)]
         rewritten_status: dict[str, bytes] = {}
         if status_rows:
             decode_fn = decode_contents or (
@@ -1610,8 +2115,25 @@ def copy_journal_for_fork(
             to_encode_texts: list[str] = []
             for row, raw_json in zip(status_rows, decoded, strict=True):
                 content_obj = json.loads(raw_json)
-                if isinstance(content_obj, dict) and "linked_sessions" in content_obj:
-                    stripped = {k: v for k, v in content_obj.items() if k != "linked_sessions"}
+                omit = (
+                    work_blocks.PRIVATE_FIELDS if row.kind == _PLAN_KIND else {"linked_sessions"}
+                )
+                if isinstance(content_obj, dict) and (
+                    omit.intersection(content_obj) or content_obj.get("result_plan_id")
+                ):
+                    stripped = {k: v for k, v in content_obj.items() if k not in omit}
+                    if row.kind == _PLAN_KIND and content_obj.get("work_session") == source_id:
+                        if boundaries := content_obj.get("work_since"):
+                            stripped["work_session"] = fork_id
+                            stripped["work_since"] = {
+                                key: plan_positions[pos] for key, pos in boundaries.items()
+                            }
+                    if row.kind in (_STATUS_KIND, _NOTE_KIND) and content_obj.get(
+                        "result_plan_id"
+                    ):
+                        stripped["result_plan_id"] = fork_journal_entry_id(
+                            fork_id, content_obj["result_plan_id"]
+                        )
                     to_encode_ids.append(row.id)
                     to_encode_texts.append(
                         json.dumps(stripped, ensure_ascii=False, separators=(",", ":"))

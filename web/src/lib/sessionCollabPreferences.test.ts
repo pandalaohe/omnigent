@@ -176,24 +176,24 @@ describe("session collab preferences", () => {
     expect(JSON.parse(localStorage.getItem(SESSION_COLLAB_STORAGE_KEY) ?? "null")).toEqual(
       expected,
     );
-    expect(queuePatchMock).toHaveBeenLastCalledWith("session_collab", expected);
+    expect(queuePatchMock).toHaveBeenLastCalledWith("session_collab", { relayDepthMax: 3 });
   });
 
-  it("clears storage and patches null when every value is back at its default", () => {
+  it("writes only the reset field when every value is back at its default", () => {
     writeSessionCollabPreferences({ ...SESSION_COLLAB_DEFAULTS, relayDepthMax: 3 });
     expect(localStorage.getItem(SESSION_COLLAB_STORAGE_KEY)).not.toBeNull();
 
     writeSessionCollabPreferences(SESSION_COLLAB_DEFAULTS);
 
-    expect(localStorage.getItem(SESSION_COLLAB_STORAGE_KEY)).toBeNull();
-    expect(queuePatchMock).toHaveBeenLastCalledWith("session_collab", null);
+    expect(readSessionCollabPreferences()).toEqual(SESSION_COLLAB_DEFAULTS);
+    expect(queuePatchMock).toHaveBeenLastCalledWith("session_collab", { relayDepthMax: 30 });
   });
 
   it("rejects an out-of-range patch by normalizing it to the default", () => {
     writeSessionCollabPreferences({ ...SESSION_COLLAB_DEFAULTS, relayDepthMax: 0 });
 
-    expect(localStorage.getItem(SESSION_COLLAB_STORAGE_KEY)).toBeNull();
-    expect(queuePatchMock).toHaveBeenLastCalledWith("session_collab", null);
+    expect(readSessionCollabPreferences()).toEqual(SESSION_COLLAB_DEFAULTS);
+    expect(queuePatchMock).not.toHaveBeenCalled();
   });
 
   it("round trips child quota settings alongside existing collaboration settings", () => {
@@ -209,7 +209,15 @@ describe("session collab preferences", () => {
     };
     writeSessionCollabPreferences(value);
     expect(readSessionCollabPreferences()).toEqual(value);
-    expect(queuePatchMock).toHaveBeenLastCalledWith("session_collab", value);
+    expect(queuePatchMock).toHaveBeenLastCalledWith("session_collab", {
+      relayDepthMax: 3,
+      childCap: 4,
+      quotaTightBelowPct: 45.5,
+      quotaLowBelowPct: 15,
+      quotaFloorPct: 0,
+      quotaPeriodDefault: "month",
+      quotaPeriods: { claude: "5h", codex: "7d", kite: "2d" },
+    });
 
     writeSessionCollabPreferences({ ...readSessionCollabPreferences(), openRateCount: 7 });
     expect(readSessionCollabPreferences()).toMatchObject({
@@ -259,7 +267,12 @@ describe("session collab preferences", () => {
     };
     writeSessionCollabPreferences(updated);
     expect(readSessionCollabPreferences()).toEqual(updated);
-    expect(queuePatchMock).toHaveBeenLastCalledWith("session_collab", updated);
+    expect(queuePatchMock).toHaveBeenLastCalledWith("session_collab", {
+      childCap: 3,
+      autoRotationEnabled: true,
+      autoRotationCompactions: 8,
+      autoRotationRemainingPct: 35,
+    });
 
     localStorage.setItem(
       SESSION_COLLAB_STORAGE_KEY,
@@ -306,7 +319,15 @@ describe("session collab preferences", () => {
       resolved = true;
     });
     expect(readSessionCollabPreferences()).toEqual(updated);
-    expect(queueAcknowledgedPatchMock).toHaveBeenCalledWith("session_collab", updated, undefined);
+    expect(queueAcknowledgedPatchMock).toHaveBeenCalledWith(
+      "session_collab",
+      {
+        autoRotationEnabled: true,
+        autoRotationCompactions: 6,
+        autoRotationRemainingPct: 30,
+      },
+      undefined,
+    );
     expect(resolved).toBe(false);
 
     resolvePatch();
@@ -327,7 +348,7 @@ describe("session collab preferences", () => {
     actualSync.queueUserPreferencePatch("session_collab", updated);
     const dirtySnapshot = localStorage.getItem(USER_PREFERENCES_DIRTY_STORAGE_KEY);
     expect(JSON.parse(dirtySnapshot ?? "{}")).toEqual({
-      "__default__:alice": ["sound_alerts", "session_collab"],
+      "__default__:alice": ["sound_alerts"],
     });
     expect(isSessionCollabPreferenceDirty()).toBe(true);
     expect(isSessionCollabPreferenceDirty(dirtySnapshot)).toBe(true);

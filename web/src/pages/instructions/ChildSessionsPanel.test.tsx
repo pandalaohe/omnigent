@@ -344,7 +344,7 @@ describe("ChildSessionsPanel", () => {
     });
     expect(queuePatchMock).toHaveBeenLastCalledWith(
       "session_collab",
-      expect.objectContaining({ relayDepthMax: 3, childCap: 4 }),
+      expect.objectContaining({ quotaTightBelowPct: 45.5, quotaLowBelowPct: 15 }),
     );
     expect(screen.getByRole("status")).toHaveTextContent("Saved preferences.");
   });

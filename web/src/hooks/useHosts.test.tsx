@@ -905,6 +905,41 @@ describe("useCodexRateLimits", () => {
     expect(result.current.data?.limits).toEqual([]);
     expect(result.current.data?.provider_usage_limits).toBeNull();
   });
+
+  it("keeps group order through an empty reading and a switch to an older window", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({ pool: "router", group_observed_at: 1004, group_snapshot_at: 1010.2 }),
+      )
+      .mockResolvedValueOnce(
+        mockResponse({
+          pool: "router",
+          group_observed_at: 1004.5,
+          group_snapshot_at: 1010.3,
+          provider_usage_limits: {
+            provider: "Codex",
+            captured_at: 990,
+            windows: [{ label: "5h", aria_label: "5 hour", used_percent: 20 }],
+          },
+        }),
+      );
+    const { result } = renderHook(() => useCodexRateLimits("host-a"), { wrapper });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(result.current.data?.provider_usage_limits).toMatchObject({
+      pool: "router",
+      groupObservedAt: 1004,
+      groupSnapshotAt: 1010.2,
+      windows: [],
+    });
+    const { data } = await result.current.refetch();
+    expect(data?.provider_usage_limits).toMatchObject({
+      pool: "router",
+      groupObservedAt: 1004.5,
+      groupSnapshotAt: 1010.3,
+      capturedAt: 990,
+      windows: [{ usedPercent: 20 }],
+    });
+  });
 });
 
 describe("Host CLI retention hooks", () => {

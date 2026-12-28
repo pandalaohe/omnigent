@@ -8,6 +8,7 @@ import {
   render,
   renderHook,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
@@ -29,6 +30,8 @@ import { buildBubbles, type RenderItem } from "@/lib/renderItems";
 import { parseEventLines } from "@/lib/sse";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import * as identity from "@/lib/identity";
+import { approve } from "@/lib/sessionsApi";
 import { useChatStore } from "@/store/chatStore";
 import { ApprovalCard, ElicitationCard } from "./ApprovalCard";
 
@@ -41,6 +44,329 @@ vi.mock("@/lib/uiLanguage", async (importOriginal) => ({
   },
 }));
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => terminalViewer.id }));
+const draftViewer = vi.hoisted(() => ({ id: null as string | null }));
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  getCurrentUserId: () => draftViewer.id,
+}));
+
+describe("guided decline outcome in Chat", () => {
+  const blocks = new BlockStream().reduceSync([
+    ...parseEventLines([
+      JSON.stringify({
+        event: "response.elicitation_request",
+        data: {
+          elicitation_id: "elic_guidance_status",
+          params: {
+            message: "Run the check?",
+            async_kind: "approval",
+            decline_guidance_v1: true,
+            decline_guidance_fingerprint: "bound-request",
+          },
+        },
+      }),
+    ]),
+  ]);
+  const [bubble] = buildBubbles(blocks, null);
+  const entry = bubble?.kind === "assistant" ? bubble.items[0] : undefined;
+  if (entry?.kind !== "elicitation") throw new Error("Expected a guided approval");
+  const item = entry;
+
+  let viewerId: string;
+  const identityListeners = new Set<() => void>();
+  let restoreChat: () => void;
+  const submit = vi.fn();
+
+  beforeEach(() => {
+    viewerId = "alice";
+    submit.mockReset();
+    submit.mockResolvedValue(true);
+    vi.spyOn(identity, "getCurrentUserId").mockImplementation(() => viewerId);
+    vi.spyOn(identity, "captureIdentityFence").mockImplementation(() => {
+      const owner = viewerId;
+      return () => viewerId === owner;
+    });
+    vi.spyOn(identity, "subscribeIdentity").mockImplementation((listener) => {
+      identityListeners.add(listener);
+      return () => identityListeners.delete(listener);
+    });
+    const { conversationId, blocks: originalBlocks, submitApproval } = useChatStore.getState();
+    restoreChat = () =>
+      useChatStore.setState({ conversationId, blocks: originalBlocks, submitApproval });
+    useChatStore.setState({
+      conversationId: "conv_guided_status",
+      blocks,
+      submitApproval: submit,
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    restoreChat();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  function card(
+    override: Partial<Extract<RenderItem, { kind: "elicitation" }>> = {},
+    key = "pending-tray",
+  ) {
+    return (
+      <MemoryRouter>
+        <TooltipProvider>
+          <ElicitationCard key={key} item={{ ...item, ...override }} />
+        </TooltipProvider>
+      </MemoryRouter>
+    );
+  }
+
+  async function submitGuide() {
+    fireEvent.click(screen.getByRole("button", { name: "Reject with guidance" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Why are you rejecting this?" }), {
+      target: { value: "Too broad." },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "What should the session do next?" }), {
+      target: { value: "Use the narrower check." },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Confirm rejection with guidance" }));
+    });
+  }
+
+  function submitThroughApi() {
+    submit.mockImplementationOnce(async (elicitationId, action, content) => {
+      await approve("conv_guided_status", elicitationId, { action, content });
+      return true;
+    });
+  }
+
+  // jsdom exercises interaction and focus at these configured widths, not layout.
+  it.each([390, 1280])("checks status only on demand at %d px", async (width) => {
+    vi.stubGlobal("innerWidth", width);
+    let respond!: (response: Response) => void;
+    const fetchStatus = vi.spyOn(identity, "authenticatedFetch").mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          respond = resolve;
+        }),
+    );
+    fetchStatus.mockResolvedValueOnce(Response.json({ status: "continued" }));
+    submit.mockRejectedValueOnce(new Error("submission was not confirmed"));
+    renderHook(() => useApproveHotkey(false));
+    render(card());
+    await submitGuide();
+    expect(fetchStatus).not.toHaveBeenCalled();
+    expect(screen.queryByText("Use the narrower check.")).toBeNull();
+    const check = screen.getByRole("button", { name: "Check guidance status" });
+    expect(check).toHaveClass("whitespace-normal", "mobile-app:min-h-11", "mobile-app:min-w-11");
+    check.focus();
+    expect(check).toHaveFocus();
+    fireEvent.click(check);
+    expect(check).toBeDisabled();
+    fireEvent.click(check);
+    fireEvent.keyDown(check, { key: "Escape" });
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(fetchStatus).toHaveBeenCalledExactlyOnceWith(
+      "/v1/sessions/conv_guided_status/elicitations/elic_guidance_status/guidance-status?request_fingerprint=bound-request",
+      { method: "GET", signal: expect.any(AbortSignal) },
+    );
+    await act(async () => respond(Response.json({ status: "acknowledged" })));
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Guidance was delivered. Continuation is unconfirmed.",
+    );
+    vi.useFakeTimers();
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(fetchStatus).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      fireEvent.click(check);
+    });
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "The session continued after receiving your guidance.",
+    );
+    expect(fetchStatus).toHaveBeenCalledTimes(2);
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps only the check action when the reconciled card remounts in the transcript", async () => {
+    const fetchStatus = vi
+      .spyOn(identity, "authenticatedFetch")
+      .mockResolvedValueOnce(
+        Response.json({ status: "unavailable", detail: "Private diagnostic" }),
+      );
+    const view = render(card());
+    await submitGuide();
+    view.rerender(
+      card({ status: "responded", response: { action: "auto_resolved" } }, "transcript"),
+    );
+    expect(fetchStatus).not.toHaveBeenCalled();
+    expect(screen.queryByText("Use the narrower check.")).toBeNull();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Check guidance status" }));
+    });
+    expect(screen.getByRole("status")).toHaveTextContent("Guidance status is unavailable.");
+    expect(screen.queryByRole("button", { name: "Check guidance status" })).toBeNull();
+    expect(screen.queryByText("Private diagnostic")).toBeNull();
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(fetchStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it("can check again after a disconnect without posting another decision", async () => {
+    const transport = vi
+      .spyOn(identity, "authenticatedFetch")
+      .mockResolvedValueOnce(Response.json({ queued: true }))
+      .mockRejectedValueOnce(new TypeError("Disconnected"))
+      .mockResolvedValueOnce(Response.json({ status: "blocked", detail: "Private reason" }));
+    submitThroughApi();
+    render(card());
+    await submitGuide();
+
+    const check = screen.getByRole("button", { name: "Check guidance status" });
+    await act(async () => {
+      fireEvent.click(check);
+    });
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Couldn’t check guidance status. Try again.",
+    );
+    expect(check).toBeEnabled();
+    vi.useFakeTimers();
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(transport.mock.calls.map(([, init]) => init?.method)).toEqual(["POST", "GET"]);
+
+    await act(async () => {
+      fireEvent.click(check);
+    });
+    expect(screen.getByRole("status")).toHaveTextContent("The original turn failed.");
+    expect(screen.queryByText("Private reason")).toBeNull();
+    expect(transport.mock.calls.map(([, init]) => init?.method)).toEqual(["POST", "GET", "GET"]);
+    expect(submit).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["matching request", {}, 2, true],
+    ["different fingerprint", { decline_guidance_fingerprint: "another-request" }, 2, false],
+    ["different child", { target_session_id: "conv_other_child" }, 2, false],
+    ["expired request", { approval_expiry: { expires_at: 1 } }, 2, false],
+    ["null expiry", { approval_expiry: { expires_at: null, timeout_s: 60 } }, 2, false],
+    ["blind request", { approval_blind: true }, 2, false],
+    ["read-only request", {}, 1, false],
+  ] as const)(
+    "reconciles an ambiguous POST against a %s only on demand",
+    async (_change, params, permissionLevel, reopened) => {
+      const transport = vi
+        .spyOn(identity, "authenticatedFetch")
+        .mockRejectedValueOnce(new TypeError("Disconnected before the decision reached the server"))
+        .mockResolvedValueOnce(Response.json({ status: "unavailable" }))
+        .mockResolvedValueOnce(
+          Response.json({
+            id: "conv_guided_status",
+            status: "idle",
+            permission_level: permissionLevel,
+            pending_elicitations: [
+              {
+                elicitation_id: "elic_guidance_status",
+                params: {
+                  message: "Run the check?",
+                  async_kind: "approval",
+                  decline_guidance_v1: true,
+                  decline_guidance_fingerprint: "bound-request",
+                  ...params,
+                },
+              },
+            ],
+          }),
+        );
+      submitThroughApi();
+      render(card());
+      await submitGuide();
+      expect(transport.mock.calls.map(([, init]) => init?.method)).toEqual(["POST"]);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Check guidance status" }));
+      });
+      expect(transport).toHaveBeenCalledTimes(3);
+      expect(transport.mock.calls[2]?.[0]).toMatch(/^\/v1\/sessions\/conv_guided_status\?/);
+      expect(transport.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+      if (reopened) {
+        expect(screen.getByRole("button", { name: "Reject" })).toBeEnabled();
+        expect(screen.getByRole("button", { name: "Reject with guidance" })).toBeEnabled();
+        expect(screen.queryByRole("button", { name: "Check guidance status" })).toBeNull();
+      } else {
+        expect(screen.queryByRole("button", { name: "Reject" })).toBeNull();
+        expect(screen.getByRole("status")).toHaveTextContent("Guidance status is unavailable.");
+      }
+    },
+  );
+
+  it.each([
+    ["malformed status", () => Response.json({ status: "unknown" })],
+    ["access denial", () => Response.json({ status: "unavailable" }, { status: 403 })],
+  ] as const)("skips the pending snapshot after a %s", async (_case, response) => {
+    const transport = vi
+      .spyOn(identity, "authenticatedFetch")
+      .mockRejectedValueOnce(new TypeError("Disconnected"))
+      .mockResolvedValueOnce(response());
+    submitThroughApi();
+    render(card());
+    await submitGuide();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Check guidance status" }));
+    });
+    expect(transport.mock.calls.map(([, init]) => init?.method)).toEqual(["POST", "GET"]);
+    expect(screen.queryByRole("button", { name: "Reject" })).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Guidance status is unavailable.");
+  });
+
+  it.each(["session", "identity", "fingerprint", "visibility", "blind mode"])(
+    "clears an in-flight check when its %s changes",
+    async (change) => {
+      const visibility = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+      let respond!: (response: Response) => void;
+      const fetchStatus = vi.spyOn(identity, "authenticatedFetch").mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            respond = resolve;
+          }),
+      );
+      const view = render(card());
+      await submitGuide();
+      fireEvent.click(screen.getByRole("button", { name: "Check guidance status" }));
+      const signal = fetchStatus.mock.calls[0]?.[1]?.signal;
+      if (change === "session") {
+        act(() => useChatStore.setState({ conversationId: "conv_elsewhere" }));
+      } else if (change === "identity") {
+        act(() => {
+          viewerId = "bob";
+          identityListeners.forEach((listener) => listener());
+        });
+      } else if (change === "fingerprint") {
+        view.rerender(card({ declineGuidanceFingerprint: "different-request" }));
+      } else if (change === "visibility") {
+        visibility.mockReturnValue(true);
+        act(() => {
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+      } else {
+        view.rerender(card({ approvalBlind: true }));
+      }
+      expect(signal?.aborted).toBe(true);
+      await act(async () => respond(Response.json({ status: "continued" })));
+      expect(screen.queryByRole("button", { name: "Check guidance status" })).toBeNull();
+      expect(screen.queryByText(/continued after receiving/)).toBeNull();
+      expect(fetchStatus).toHaveBeenCalledTimes(1);
+      expect(submit).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("does not offer a check after a deliberately plain decline", async () => {
+    const fetchStatus = vi.spyOn(identity, "authenticatedFetch");
+    const view = render(card());
+    fireEvent.click(screen.getByRole("button", { name: "Reject" }));
+    view.rerender(card({ status: "responded", response: { action: "decline" } }, "transcript"));
+    expect(screen.queryByRole("button", { name: "Check guidance status" })).toBeNull();
+    expect(submit).toHaveBeenCalledExactlyOnceWith("elic_guidance_status", "decline", undefined);
+    expect(fetchStatus).not.toHaveBeenCalled();
+  });
+});
 
 // jsdom has no layout or media queries, so check the classes that set the button's
 // shape: one line with the prefix shrinking first, wrapping in the narrow layout.
@@ -58,7 +384,20 @@ function expectOneLinePrefixButton(button: HTMLElement, prefix: string) {
 afterEach(() => {
   cleanup();
   language.value = "en";
+  if (draftViewer.id) {
+    localStorage.clear();
+    Reflect.deleteProperty(navigator, "locks");
+  }
+  draftViewer.id = null;
 });
+
+function useScopedTestDrafts() {
+  draftViewer.id = "viewer-a";
+  Object.defineProperty(navigator, "locks", {
+    configurable: true,
+    value: { request: async (_name: string, write: () => unknown) => write() },
+  });
+}
 
 describe("ApprovalCard — raise time", () => {
   it("keeps the server time on reload and advances the age without receiving another event", () => {
@@ -995,6 +1334,255 @@ describe("ApprovalCard — async card", () => {
     expect(card).toHaveAttribute("data-slot", "alert");
     expect(card).toHaveAttribute("data-state", "pending");
     expect(card).toHaveAttribute("data-async-kind", "approval");
+  });
+
+  it("keeps escaped guidance local and sends the exact preview only on confirmation in Chat", async () => {
+    const events = [
+      ...parseEventLines([
+        JSON.stringify({
+          event: "response.elicitation_request",
+          data: {
+            elicitation_id: "elic_guidance",
+            params: {
+              message: "Run cleanup?",
+              async_kind: "approval",
+              phase: "codex_command_approval",
+              command: "git clean -n",
+              approval_request_fingerprint: "legacy-command-binding",
+              decline_guidance_v1: true,
+              decline_guidance_structured: true,
+              decline_guidance_fingerprint: "detached-binding",
+            },
+          },
+        }),
+      ]),
+    ];
+    const blocks = new BlockStream().reduceSync(events);
+    const [bubble] = buildBubbles(blocks, null);
+    const item = bubble?.kind === "assistant" ? bubble.items[0] : undefined;
+    if (item?.kind !== "elicitation") throw new Error("Expected a detached approval card");
+    const { conversationId, blocks: originalBlocks, submitApproval } = useChatStore.getState();
+    const submit = vi.fn().mockResolvedValue(false);
+    useChatStore.setState({ conversationId: "conv_guided", blocks, submitApproval: submit });
+
+    try {
+      renderHook(() => useApproveHotkey(false));
+      render(
+        <MemoryRouter>
+          <ElicitationCard item={item} />
+        </MemoryRouter>,
+      );
+      const open = screen.getByRole("button", { name: "Reject with guidance" });
+      fireEvent.click(open);
+      const editor = screen.getByRole("region", { name: "Guidance for conv_guided" });
+      const why = within(editor).getByRole("textbox", { name: "Why are you rejecting this?" });
+      const next = within(editor).getByRole("textbox", {
+        name: "What should the session do next?",
+      });
+      const confirm = within(editor).getByRole("button", {
+        name: "Confirm rejection with guidance",
+      });
+      expect(confirm).toBeDisabled();
+      expect(within(editor).queryByText("Enter both a reason and a next step.")).toBeNull();
+      fireEvent.change(why, { target: { value: "  Ownership unclear. " } });
+      expect(confirm).toBeDisabled();
+      expect(within(editor).getByText("Enter both a reason and a next step.")).toBeVisible();
+      fireEvent.change(why, { target: { value: "   " } });
+      fireEvent.change(next, { target: { value: " Keep it. " } });
+      expect(confirm).toBeDisabled();
+      expect(within(editor).getByText("Enter both a reason and a next step.")).toBeVisible();
+      fireEvent.change(why, { target: { value: "  Ownership unclear. " } });
+      fireEvent.change(next, { target: { value: "😀".repeat(500) } });
+      expect(confirm).toBeDisabled();
+      fireEvent.change(next, { target: { value: "Keep it.\u202e" } });
+      expect(confirm).toBeDisabled();
+      fireEvent.change(next, { target: { value: " Keep it.\nRun the checks. " } });
+      expect(within(editor).queryByText("Enter both a reason and a next step.")).toBeNull();
+      const preview = "Reason: Ownership unclear.\nNext step: Keep it.\nRun the checks.";
+      expect(editor.querySelector("pre")?.textContent).toBe(preview);
+      fireEvent.keyDown(next, { key: "Enter", ctrlKey: true });
+      expect(submit).not.toHaveBeenCalled();
+      // Unlike a textarea, the focused button does not already own Esc by default.
+      confirm.focus();
+      fireEvent.keyDown(confirm, { key: "Escape" });
+      expect(submit).not.toHaveBeenCalled();
+      expect(editor).not.toBeInTheDocument();
+      expect(open).toHaveFocus();
+      fireEvent.click(open);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Confirm rejection with guidance" }));
+      });
+      expect(submit).toHaveBeenCalledExactlyOnceWith("elic_guidance", "decline", {
+        decline_reason: "Ownership unclear.",
+        next_step: "Keep it.\nRun the checks.",
+        decline_guidance_version: 2,
+        request_fingerprint: "detached-binding",
+      });
+      expect(
+        screen.getByText("Rejection was not submitted. Your draft is still here."),
+      ).toBeVisible();
+      expect(screen.getByRole("textbox", { name: "Why are you rejecting this?" })).toHaveValue(
+        "  Ownership unclear. ",
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Reject" }));
+      expect(submit).toHaveBeenLastCalledWith("elic_guidance", "decline", {
+        request_fingerprint: "legacy-command-binding",
+      });
+    } finally {
+      useChatStore.setState({ conversationId, blocks: originalBlocks, submitApproval });
+    }
+  });
+
+  it("falls back to v1 payload when talking to an older server without structured support", async () => {
+    const submit = vi.fn().mockResolvedValue(false);
+    render(
+      <MemoryRouter>
+        <ApprovalCard
+          {...props}
+          asyncKind="approval"
+          cardSessionId="conv_guided"
+          declineGuidanceFingerprint="legacy-bound"
+          onSubmit={submit}
+        />
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Reject with guidance" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Why are you rejecting this?" }), {
+      target: { value: "Ownership unclear." },
+    });
+    expect(screen.getByRole("button", { name: "Confirm rejection with guidance" })).toBeDisabled();
+    fireEvent.change(screen.getByRole("textbox", { name: "What should the session do next?" }), {
+      target: { value: "Keep it." },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Confirm rejection with guidance" }));
+    });
+    expect(submit).toHaveBeenCalledExactlyOnceWith("elic_async", "decline", {
+      child_feedback: "Reason: Ownership unclear.\nNext step: Keep it.",
+      decline_guidance_version: 1,
+      request_fingerprint: "legacy-bound",
+    });
+  });
+
+  it("enforces the canonical 500-character limit even when rendered locale prefixes are shorter", async () => {
+    const interfaceModule = await import("@/lib/interfaceText");
+    const spy = vi.spyOn(interfaceModule, "interfaceText").mockImplementation((key, vars) => {
+      if (key === "declineGuidanceReasonPrefix") return "原因：";
+      if (key === "declineGuidanceNextStepPrefix") return "下一步：";
+      if (key === "declineGuidanceCount") return `${vars?.count} / ${vars?.max}`;
+      return key;
+    });
+    try {
+      render(
+        <MemoryRouter>
+          <ApprovalCard
+            {...props}
+            asyncKind="approval"
+            cardSessionId="conv_guided"
+            declineGuidanceFingerprint="bound-zh"
+            declineGuidanceStructured
+          />
+        </MemoryRouter>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "declineGuidanceAction" }));
+      const editor = screen.getByRole("region", { name: "declineGuidanceTarget" });
+      fireEvent.change(screen.getByRole("textbox", { name: "declineGuidanceReason" }), {
+        target: { value: "a".repeat(480) },
+      });
+      // Partial single-field preview shows the canonical v2 prefix.
+      expect(editor.querySelector("pre")?.textContent).toBe("Reason: " + "a".repeat(480));
+      fireEvent.change(screen.getByRole("textbox", { name: "declineGuidanceNextStep" }), {
+        target: { value: "b" },
+      });
+      // Canonical "Reason: " + 480 + "\nNext step: " + 1 = 501 > 500.
+      expect(screen.getByText("501 / 500")).toBeVisible();
+      expect(screen.getByRole("button", { name: "declineGuidanceConfirm" })).toBeDisabled();
+      fireEvent.change(screen.getByRole("textbox", { name: "declineGuidanceReason" }), {
+        target: { value: "a".repeat(479) },
+      });
+      expect(editor.querySelector("pre")?.textContent).toBe(
+        "Reason: " + "a".repeat(479) + "\nNext step: b",
+      );
+      expect(screen.getByText("500 / 500")).toBeVisible();
+      expect(screen.getByRole("button", { name: "declineGuidanceConfirm" })).toBeEnabled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("displays and counts exact localized v1 outgoing text at the Chinese 500-character boundary", async () => {
+    const submit = vi.fn().mockResolvedValue(false);
+    const interfaceModule = await import("@/lib/interfaceText");
+    const spy = vi.spyOn(interfaceModule, "interfaceText").mockImplementation((key, vars) => {
+      if (key === "declineGuidanceReasonPrefix") return "原因：";
+      if (key === "declineGuidanceNextStepPrefix") return "下一步：";
+      if (key === "declineGuidanceCount") return `${vars?.count} / ${vars?.max}`;
+      return key;
+    });
+    try {
+      render(
+        <MemoryRouter>
+          <ApprovalCard
+            {...props}
+            asyncKind="approval"
+            cardSessionId="conv_guided"
+            declineGuidanceFingerprint="bound-zh-v1"
+            onSubmit={submit}
+          />
+        </MemoryRouter>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "declineGuidanceAction" }));
+      const editor = screen.getByRole("region", { name: "declineGuidanceTarget" });
+      const reasonAt500 = "a".repeat(489);
+      const expectedAt500 = `原因： ${reasonAt500}\n下一步： b`;
+      fireEvent.change(screen.getByRole("textbox", { name: "declineGuidanceReason" }), {
+        target: { value: reasonAt500 },
+      });
+      fireEvent.change(screen.getByRole("textbox", { name: "declineGuidanceNextStep" }), {
+        target: { value: "b" },
+      });
+      expect(Array.from(expectedAt500).length).toBe(500);
+      expect(editor.querySelector("pre")?.textContent).toBe(expectedAt500);
+      expect(screen.getByText("500 / 500")).toBeVisible();
+      expect(screen.getByRole("button", { name: "declineGuidanceConfirm" })).toBeEnabled();
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "declineGuidanceConfirm" }));
+      });
+      expect(submit).toHaveBeenCalledExactlyOnceWith("elic_async", "decline", {
+        child_feedback: expectedAt500,
+        decline_guidance_version: 1,
+        request_fingerprint: "bound-zh-v1",
+      });
+
+      fireEvent.change(screen.getByRole("textbox", { name: "declineGuidanceReason" }), {
+        target: { value: "a".repeat(490) },
+      });
+      expect(screen.getByText("501 / 500")).toBeVisible();
+      expect(screen.getByRole("button", { name: "declineGuidanceConfirm" })).toBeDisabled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each([
+    { approvalBlind: true },
+    { guidanceReadOnly: true },
+    { approvalExpiry: { expiresAt: 1 } },
+    { nativeDelivery: { state: "ready" as const, attempt: "direct" } },
+    { exitPlanMode: { plan: "Review the proposal" } },
+    { requestedSchema: { properties: { answer: { enum: ["first", "second"] } } } },
+  ])("hides guided decline when the approval cannot accept it: %j", (override) => {
+    render(
+      <ApprovalCard
+        {...props}
+        asyncKind="approval"
+        cardSessionId="conv_guided"
+        declineGuidanceFingerprint="bound-request"
+        {...override}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Reject with guidance" })).toBeNull();
   });
 
   it("hides the interrupt control on an async card but keeps Reject", () => {
@@ -2908,6 +3496,45 @@ describe("ApprovalCard — AskUserQuestion form (parsed from content_preview)", 
       expect(screen.getByLabelText("Bravo")).toBeChecked();
     });
 
+    it("restores the same draft on the successor's freshly issued card", async () => {
+      useScopedTestDrafts();
+      const interactionId = "elic_draft_original";
+      function renderQuestion(elicitationId: string) {
+        const events = parseEventLines([
+          JSON.stringify({
+            event: "response.elicitation_request",
+            data: {
+              elicitation_id: elicitationId,
+              params: {
+                message: "Which changes should we make?",
+                phase: "pre_tool_use",
+                policy_name: "claude_native_permission",
+                async_kind: "question",
+                ask_user_question: { questions: draftQuestions },
+                ...(elicitationId === interactionId ? {} : { interaction_id: interactionId }),
+              },
+            },
+          }),
+        ]);
+        const [bubble] = buildBubbles(new BlockStream().reduceSync([...events]), null);
+        if (bubble?.kind !== "assistant") throw new Error("Expected an assistant bubble");
+        const [item] = bubble.items;
+        if (item?.kind !== "elicitation") throw new Error("Expected a question card");
+        return render(<ElicitationCard item={item} />);
+      }
+
+      const first = renderQuestion(interactionId);
+      answerFirstAndTypeSecond();
+      await waitFor(() => expect(savedDraft(interactionId, draftQuestions)?.currentIndex).toBe(1));
+      first.unmount();
+
+      renderQuestion("elic_draft_successor");
+      expect(screen.getByTestId("ask-user-question-progress")).toHaveTextContent("Question 2 of 2");
+      expect(screen.getByTestId("ask-user-question-custom-input")).toHaveValue(
+        "Keep this partial answer",
+      );
+    });
+
     it("starts fresh when a mounted card's questions change", () => {
       const first = renderPendingQuestions("elic_draft_replaced", draftQuestions);
       answerFirstAndTypeSecond();
@@ -2915,6 +3542,8 @@ describe("ApprovalCard — AskUserQuestion form (parsed from content_preview)", 
       const replaced = [{ ...firstQuestion!, question: "Pick another codename" }, ...rest];
 
       first.rerender(pendingQuestionsCard("elic_draft_replaced", replaced));
+      expect(screen.getByText("Previous answers")).toBeInTheDocument();
+      expect(screen.getByText(/Keep this partial answer/)).toBeInTheDocument();
       expect(screen.getByTestId("ask-user-question-progress").textContent).toBe("Question 1 of 2:");
       expect(screen.getByLabelText("Alpha")).toBeChecked();
       first.unmount();
@@ -2985,7 +3614,8 @@ describe("ApprovalCard — AskUserQuestion form (parsed from content_preview)", 
           }),
       ],
       ["chosen", () => fireEvent.click(screen.getByLabelText("Use another saved token"))],
-    ])("does not keep a %s answer to a secret question", (how, answerSecret) => {
+    ])("does not keep a %s answer to a secret question", async (how, answerSecret) => {
+      useScopedTestDrafts();
       const secretQuestions: ClaudeQuestion[] = [
         {
           id: "token",
@@ -3004,6 +3634,8 @@ describe("ApprovalCard — AskUserQuestion form (parsed from content_preview)", 
       fireEvent.change(screen.getByTestId("ask-user-question-custom-input"), {
         target: { value: "eu-west" },
       });
+      await waitFor(() => expect(Object.values(localStorage).join(" ")).toContain("eu-west"));
+      expect(Object.values(localStorage).join(" ")).not.toContain("sk-not-for-storage");
       first.unmount();
 
       renderPendingQuestions(elicitationId, secretQuestions);
@@ -4383,6 +5015,157 @@ describe("ApprovalCard — 26PRM-024 class, expiry, blind, and unified advice", 
       );
     }
   });
+
+  it("distinguishes short, folded complete long commands, incomplete previews, and missing details", () => {
+    const shortCmd = "echo '准备启动另一个程序'\necho ok";
+    const { rerender } = render(
+      <ApprovalCard
+        elicitationId="el_short"
+        message="Run shell"
+        phase="permission_tier"
+        policyName="permission_tier_once"
+        toolName="sys_os_shell"
+        cwd="/opt/work/project"
+        contentPreview={JSON.stringify({ command: shortCmd })}
+        commandReview={{
+          command: shortCmd,
+          status: "complete",
+          fields: [],
+          sandboxDisabled: false,
+          requestTruncated: false,
+        }}
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+      />,
+    );
+    expect(screen.getByTestId("approval-card-command")).toHaveTextContent("echo ok");
+    expect(screen.queryByTestId("approval-card-command-toggle")).toBeNull();
+    expect(screen.queryByTestId("approval-card-command-incomplete")).toBeNull();
+    expect(screen.getByTestId("approval-card-cwd")).toHaveTextContent("/opt/work/project");
+
+    for (const size of [1200, 4400, 16600]) {
+      const longCmd = `echo '准备启动另一个程序'\n${"a".repeat(size)}\necho TAIL_${size}`;
+      rerender(
+        <ApprovalCard
+          elicitationId={`el_long_${size}`}
+          message="Run long shell"
+          phase="permission_tier"
+          policyName="permission_tier_once"
+          toolName="sys_os_shell"
+          contentPreview={JSON.stringify({ command: longCmd }).slice(0, 1024)}
+          commandReview={{
+            command: longCmd,
+            status: "complete",
+            fields: [],
+            sandboxDisabled: false,
+            requestTruncated: false,
+          }}
+          requestedSchema={{}}
+          status="pending"
+          response={null}
+        />,
+      );
+      expect(screen.getByTestId("approval-card-command-folded")).toBeVisible();
+      expect(screen.queryByTestId("approval-card-command-incomplete")).toBeNull();
+      expect(screen.getByTestId("approval-card-command").textContent).not.toContain(`TAIL_${size}`);
+
+      fireEvent.click(screen.getByTestId("approval-card-command-toggle"));
+      expect(screen.getByTestId("approval-card-command-expanded")).toBeVisible();
+      expect(screen.getByTestId("approval-card-command").textContent).toContain(`TAIL_${size}`);
+
+      fireEvent.click(screen.getByTestId("approval-card-command-toggle"));
+      expect(screen.getByTestId("approval-card-command-folded")).toBeVisible();
+    }
+
+    rerender(
+      <ApprovalCard
+        elicitationId="el_incomplete"
+        message="Run cut shell"
+        phase="permission_tier"
+        policyName="permission_tier_once"
+        toolName="sys_os_shell"
+        contentPreview='{"command":"echo 准备启动另一个程序'
+        commandReview={{
+          command: "echo 准备启动另一个程序",
+          status: "incomplete",
+          fields: [],
+          sandboxDisabled: false,
+          requestTruncated: true,
+          rawPreview: '{"command":"echo 准备启动另一个程序',
+        }}
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+      />,
+    );
+    expect(screen.getByTestId("approval-card-command-incomplete")).toBeVisible();
+    expect(screen.queryByTestId("approval-card-command-toggle")).toBeNull();
+    expect(screen.getByTestId("approval-card-request-text")).toBeVisible();
+
+    rerender(
+      <ApprovalCard
+        elicitationId="el_missing"
+        message="Run missing shell"
+        phase="permission_tier"
+        policyName="permission_tier_once"
+        toolName="sys_os_shell"
+        contentPreview=""
+        commandReview={{
+          command: "",
+          status: "missing",
+          fields: [],
+          sandboxDisabled: false,
+          requestTruncated: false,
+        }}
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+      />,
+    );
+    expect(screen.getByTestId("approval-card-command-missing")).toBeVisible();
+    expect(screen.queryByTestId("approval-card-command-toggle")).toBeNull();
+  });
+
+  it("folds long Codex commands and warns on truncated non-shell previews", () => {
+    const longCodex = Array.from({ length: 12 }, (_, idx) => `echo step_${idx}`).join("\n");
+    const { rerender } = render(
+      <ApprovalCard
+        elicitationId="el_codex_long"
+        message="Codex command"
+        phase="codex_command_approval"
+        policyName="codex_native_command_approval"
+        contentPreview=""
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+        codexCommand={{
+          command: longCodex,
+          cwd: "/opt/work/project",
+          reason: "Run multi-step script",
+          execPolicyAmendment: null,
+        }}
+      />,
+    );
+    expect(screen.getByTestId("approval-card-command-folded")).toBeVisible();
+    fireEvent.click(screen.getByTestId("approval-card-command-toggle"));
+    expect(screen.getByTestId("approval-card-command").textContent).toContain("echo step_11");
+
+    rerender(
+      <ApprovalCard
+        elicitationId="el_non_shell_cut"
+        message="Claude wants to call **Write**"
+        phase="pre_tool_use"
+        policyName="claude_native_permission"
+        toolName="Write"
+        contentPreview='Write({"file_path":"/opt/work/a.txt","content":"cut'
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+      />,
+    );
+    expect(screen.getByTestId("approval-card-preview-incomplete")).toBeVisible();
+  });
 });
 
 describe("ApprovalCard — unified 10-line scroll body and hidden/short states", () => {
@@ -5089,8 +5872,16 @@ describe("ApprovalCard — unified 10-line scroll body and hidden/short states",
     );
     const approveBtn = screen.getByRole("button", { name: "Approve" });
     const rejectBtn = screen.getByRole("button", { name: "Reject" });
-    expect(approveBtn).toHaveClass("mobile-touch-target", "mobile-app:w-full");
-    expect(rejectBtn).toHaveClass("mobile-touch-target", "mobile-app:w-full");
+    expect(approveBtn).toHaveClass(
+      "mobile-app:min-h-11",
+      "mobile-app:min-w-11",
+      "mobile-app:w-full",
+    );
+    expect(rejectBtn).toHaveClass(
+      "mobile-app:min-h-11",
+      "mobile-app:min-w-11",
+      "mobile-app:w-full",
+    );
     expect(approveBtn.parentElement).toHaveClass("mobile-app:flex-col", "mobile-app:items-stretch");
     expect(screen.getByTestId("approval-card-body").contains(approveBtn)).toBe(false);
 

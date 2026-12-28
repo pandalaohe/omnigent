@@ -1,13 +1,26 @@
 import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useRef } from "react";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useApproveHotkey } from "@/hooks/useApproveHotkey";
+import { useApprovalVerdicts } from "@/components/approvals/pendingApprovals";
 import type { Conversation } from "@/hooks/useConversations";
 import * as viewport from "@/hooks/useIsMobileViewport";
 import type { InboxItem } from "@/lib/inbox";
 import { collectInboxItems } from "@/lib/inbox";
+import {
+  askUserQuestionSignature,
+  clearAskUserQuestionDraft,
+  readAskUserQuestionDraft,
+  saveAskUserQuestionDraft,
+} from "@/lib/askUserQuestionDrafts";
+import {
+  clearQuestionCardInputTarget,
+  insertIntoQuestionCard,
+  setQuestionCardInputTarget,
+} from "@/lib/questionCardInput";
 import {
   resetLocalElicitationResolutionsForTests,
   useLocalElicitationResolutions,
@@ -49,6 +62,29 @@ function items(row: Conversation, ...messages: [string, string][]): InboxItem[] 
   ]);
 }
 
+function guidedItems(row: Conversation, childId: string, fingerprint: string): InboxItem[] {
+  return collectInboxItems([
+    {
+      row,
+      pendingElicitations: [
+        {
+          elicitation_id: "eli_guided",
+          params: {
+            message: "Run the deployment check?",
+            mode: "form",
+            requested_schema: {},
+            async_kind: "approval",
+            target_session_id: childId,
+            decline_guidance_v1: true,
+            decline_guidance_structured: true,
+            decline_guidance_fingerprint: fingerprint,
+          },
+        },
+      ],
+    },
+  ]);
+}
+
 function Harness({
   list,
   onClose,
@@ -59,13 +95,14 @@ function Harness({
   failed?: boolean;
 }) {
   const areaRef = useRef<HTMLDivElement>(null);
+  const verdicts = useApprovalVerdicts(list, "1");
   return (
     <div ref={areaRef}>
       <SpacePendingInputPopover
         title="Deploy check"
         items={list}
         failed={failed}
-        snapshotVersionKey="1"
+        verdicts={verdicts}
         anchor={{ x: 10, y: 10, width: 40, height: 20 }}
         areaRef={areaRef}
         onClose={onClose}
@@ -83,8 +120,10 @@ function renderPopover(list: InboxItem[], onClose = vi.fn(), failed = false) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const tree = (next: InboxItem[]) => (
     <QueryClientProvider client={queryClient}>
-      <Harness list={next} onClose={onClose} failed={failed} />
-      <AnsweredIds />
+      <MemoryRouter>
+        <Harness list={next} onClose={onClose} failed={failed} />
+        <AnsweredIds />
+      </MemoryRouter>
     </QueryClientProvider>
   );
   const view = render(tree(list));
@@ -113,6 +152,289 @@ afterEach(() => {
 });
 
 describe("SpacePendingInputPopover", () => {
+  it("keeps a rejected draft and submits a deliberate retry only once to the original child", async () => {
+    vi.mocked(viewport.useIsMobileViewport).mockReturnValue(true);
+    vi.mocked(sessionsApi.approve).mockRejectedValueOnce(
+      new sessionsApi.ApiError("Invalid guidance", 422, null),
+    );
+    renderPopover(guidedItems(conversation({ permission_level: null }), "sess_child", "original"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Reject with guidance" }));
+    const reason = screen.getByRole("textbox", { name: "Why are you rejecting this?" });
+    const next = screen.getByRole("textbox", { name: "What should the session do next?" });
+    const confirm = screen.getByRole("button", { name: "Confirm rejection with guidance" });
+    fireEvent.change(reason, { target: { value: "The target has not been verified." } });
+    expect(confirm).toBeDisabled();
+    fireEvent.change(next, { target: { value: "Check the staging result." } });
+    fireEvent.click(confirm);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("Your draft is still here.");
+    expect(reason).toHaveValue("The target has not been verified.");
+    expect(next).toHaveValue("Check the staging result.");
+    const expected = {
+      action: "decline",
+      content: {
+        decline_reason: "The target has not been verified.",
+        next_step: "Check the staging result.",
+        decline_guidance_version: 2,
+        request_fingerprint: "original",
+      },
+    };
+    expect(sessionsApi.approve).toHaveBeenCalledExactlyOnceWith(
+      "sess_child",
+      "eli_guided",
+      expected,
+    );
+
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+    await waitFor(() => expect(screen.getByTestId("answered")).toHaveTextContent("eli_guided"));
+    expect(sessionsApi.approve).toHaveBeenCalledTimes(2);
+    expect(sessionsApi.approve).toHaveBeenLastCalledWith("sess_child", "eli_guided", expected);
+    expect(screen.queryByRole("textbox", { name: "Why are you rejecting this?" })).toBeNull();
+  });
+
+  it("discards guided drafts when the bound child changes or access is revoked", () => {
+    const row = conversation({ permission_level: null });
+    const { setItems } = renderPopover(guidedItems(row, "sess_first", "first"));
+    const openEditor = () =>
+      fireEvent.click(screen.getByRole("button", { name: "Reject with guidance" }));
+    const reason = () => screen.getByRole("textbox", { name: "Why are you rejecting this?" });
+    openEditor();
+    fireEvent.change(reason(), { target: { value: "Draft for the first child" } });
+    setItems(guidedItems(row, "sess_second", "second"));
+    openEditor();
+    expect(reason()).toHaveValue("");
+    fireEvent.change(reason(), { target: { value: "Draft before revocation" } });
+
+    setItems(guidedItems({ ...row, permission_level: 0 }, "sess_second", "second"));
+    expect(screen.queryByRole("button", { name: "Reject with guidance" })).toBeNull();
+    setItems(guidedItems(row, "sess_second", "second"));
+    openEditor();
+    expect(reason()).toHaveValue("");
+    expect(sessionsApi.approve).not.toHaveBeenCalled();
+  });
+
+  it("leaves a rebound request pending when the original rejection settles late", async () => {
+    type ApprovalResponse = Awaited<ReturnType<typeof sessionsApi.approve>>;
+    let finishRejection!: (response: ApprovalResponse) => void;
+    const submitted = new Promise<ApprovalResponse>((resolve) => {
+      finishRejection = resolve;
+    });
+    vi.mocked(sessionsApi.approve).mockReturnValueOnce(submitted);
+    const row = conversation({ permission_level: null });
+    const { setItems } = renderPopover(guidedItems(row, "sess_first", "first"));
+    fireEvent.click(screen.getByRole("button", { name: "Reject with guidance" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Why are you rejecting this?" }), {
+      target: { value: "The first result is stale." },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "What should the session do next?" }), {
+      target: { value: "Read the current result." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm rejection with guidance" }));
+    expect(sessionsApi.approve).toHaveBeenCalledTimes(1);
+
+    setItems(guidedItems(row, "sess_second", "second"));
+    await act(async () => {
+      finishRejection({} as ApprovalResponse);
+    });
+
+    expect(screen.getByTestId("answered")).toBeEmptyDOMElement();
+    expect(screen.getByRole("button", { name: "Reject with guidance" })).toBeEnabled();
+    expect(sessionsApi.approve).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["approval_blind flag", { approval_blind: true }, false, "resolve"],
+    ["approval_blind flag", { approval_blind: true }, true, "reject"],
+    ["raw source-only blind", { approval_advice: { source: "blind" } }, false, "resolve"],
+    ["raw source-only blind", { approval_advice: { source: "blind" } }, true, "reject"],
+    ["raw status-only blind", { approval_advice: { status: "blind" } }, false, "resolve"],
+    ["raw status-only blind", { approval_advice: { status: "blind" } }, true, "reject"],
+  ] as const)(
+    "revokes guidance and drops stale %s callback (offered=%s, settle=%s)",
+    async (_label, blindPatch, offered, settle) => {
+      type ApprovalResponse = Awaited<ReturnType<typeof sessionsApi.approve>>;
+      let resolveReq!: (response: ApprovalResponse) => void;
+      let rejectReq!: (error: unknown) => void;
+      const pending = new Promise<ApprovalResponse>((resolve, reject) => {
+        resolveReq = resolve;
+        rejectReq = reject;
+      });
+      vi.mocked(sessionsApi.approve).mockReturnValueOnce(pending);
+      const row = conversation({ permission_level: null });
+      const { setItems } = renderPopover(guidedItems(row, "sess_first", "first"));
+      fireEvent.click(screen.getByRole("button", { name: "Reject with guidance" }));
+      fireEvent.change(screen.getByRole("textbox", { name: "Why are you rejecting this?" }), {
+        target: { value: "Wait for verification." },
+      });
+      fireEvent.change(screen.getByRole("textbox", { name: "What should the session do next?" }), {
+        target: { value: "Report current state." },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Confirm rejection with guidance" }));
+      expect(sessionsApi.approve).toHaveBeenCalledTimes(1);
+
+      const blinded = collectInboxItems([
+        {
+          row,
+          pendingElicitations: [
+            {
+              elicitation_id: "eli_guided",
+              params: {
+                message: "Run the deployment check?",
+                mode: "form",
+                requested_schema: {},
+                async_kind: "approval",
+                target_session_id: "sess_first",
+                decline_guidance_v1: true,
+                decline_guidance_structured: true,
+                decline_guidance_fingerprint: "first",
+                reviewer_reason: "Secret reviewer text",
+                ...blindPatch,
+                ...(offered
+                  ? {
+                      triage: {
+                        offer_id: "off_blind",
+                        root_session_id: "parent",
+                        mode: "answer",
+                        state: "offered",
+                        note: "Secret parent note",
+                        recommend: "approve",
+                      },
+                    }
+                  : {}),
+              },
+            },
+          ],
+        },
+      ]);
+      setItems(blinded);
+      expect(screen.getByTestId("approval-card-blind-banner")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Reject with guidance" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Confirm rejection with guidance" })).toBeNull();
+      expect(screen.queryByText("Secret reviewer text")).toBeNull();
+      expect(screen.queryByText("Secret parent note")).toBeNull();
+      expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+      expect(screen.getByRole("button", { name: "Reject" })).toBeEnabled();
+
+      await act(async () => {
+        if (settle === "resolve") {
+          resolveReq({} as ApprovalResponse);
+        } else {
+          rejectReq(new sessionsApi.ApiError("Service unavailable", 503, null));
+        }
+      });
+
+      expect(screen.getByTestId("answered")).toBeEmptyDOMElement();
+      expect(screen.queryByRole("button", { name: "Reject with guidance" })).toBeNull();
+      expect(screen.queryByText("Rejection is awaiting confirmation.")).toBeNull();
+      expect(screen.queryByText("Service unavailable")).toBeNull();
+      expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+    },
+  );
+
+  it("answers a mirrored question in the child without opening the parent's upload controls", async () => {
+    renderPopover(
+      collectInboxItems([
+        {
+          row: conversation({ id: "parent" }),
+          pendingElicitations: [
+            {
+              elicitation_id: "eli_question",
+              params: {
+                async_kind: "question",
+                target_session_id: "child",
+                ask_user_question: {
+                  questions: [
+                    {
+                      question: "Which environment?",
+                      options: [{ label: "Staging" }, { label: "Production" }],
+                    },
+                  ],
+                },
+              },
+            },
+          ],
+        },
+      ]),
+    );
+    fireEvent.click(screen.getByLabelText(/^Staging/));
+    expect(screen.queryByLabelText("Choose answer files")).toBeNull();
+    fireEvent.click(screen.getByTestId("ask-user-question-submit"));
+    await waitFor(() =>
+      expect(sessionsApi.approve).toHaveBeenCalledExactlyOnceWith("child", "eli_question", {
+        action: "accept",
+        content: { "Which environment?": "Staging" },
+      }),
+    );
+  });
+
+  it("keeps a child’s staged file when a mirror edits the answer and closes", async () => {
+    const id = "eli_mirror_draft";
+    const questions = [
+      {
+        id: "env",
+        question: "Which environment?",
+        multiSelect: false,
+        options: [{ label: "Staging" }, { label: "Production" }],
+      },
+    ];
+    const file = new File(["example"], "child.pdf", { type: "application/pdf" });
+    await saveAskUserQuestionDraft(id, askUserQuestionSignature(questions), {
+      currentIndex: 0,
+      selections: { env: "Staging" },
+      customSelected: { env: false },
+      customInputs: { env: "" },
+      attachments: { sessionId: "child", files: { env: [file] }, comments: {} },
+    });
+    const element = document.createElement("textarea");
+    document.body.appendChild(element);
+    const insert = vi.fn(() => true);
+    setQuestionCardInputTarget({
+      sessionId: "child",
+      cardId: id,
+      questionKey: "env",
+      element,
+      insert,
+    });
+    try {
+      const view = renderPopover(
+        collectInboxItems([
+          {
+            row: conversation({ id: "parent" }),
+            pendingElicitations: [
+              {
+                elicitation_id: id,
+                params: {
+                  async_kind: "question",
+                  target_session_id: "child",
+                  ask_user_question: { questions },
+                },
+              },
+            ],
+          },
+        ]),
+      );
+      expect(screen.queryByLabelText("Choose answer files")).toBeNull();
+      fireEvent.click(screen.getByLabelText(/^Production/));
+      await waitFor(() =>
+        expect(readAskUserQuestionDraft(id).entry?.draft.selections.env).toBe("Production"),
+      );
+      view.setItems([]);
+      expect(screen.queryByLabelText(/^Production/)).toBeNull();
+      const saved = readAskUserQuestionDraft(id).entry?.draft.attachments;
+      expect(saved?.sessionId).toBe("child");
+      expect(saved?.files.env?.[0]).toBe(file);
+      expect(sessionsApi.approve).not.toHaveBeenCalled();
+      expect(insertIntoQuestionCard("child", "still active")).toBe("inserted");
+      expect(insert).toHaveBeenCalledOnce();
+    } finally {
+      clearQuestionCardInputTarget("child", id);
+      element.remove();
+      await clearAskUserQuestionDraft(id);
+    }
+  });
+
   it("shows the session's own card for each waiting prompt, in order", () => {
     renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"], ["eli_2", "Then prod?"]));
 

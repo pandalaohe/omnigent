@@ -885,3 +885,74 @@ def test_counts_and_revisions_come_from_one_read() -> None:
         "conv_x": pending_elicitations.revision_for("conv_x"),
         "conv_none": 0,
     }
+
+
+def test_blind_offered_card_stays_actionable_and_not_parent_owned() -> None:
+    offered_triage = {
+        "offer_id": "off",
+        "root_session_id": "parent",
+        "mode": "answer",
+        "state": "offered",
+    }
+    blind_flag_event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_blind_flag",
+        "params": {
+            "message": "Secret flag prompt",
+            "requestedSchema": {"properties": {"token": {"type": "string"}}},
+            "approval_blind": True,
+            "triage": offered_triage,
+        },
+    }
+    blind_source_event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_blind_source",
+        "params": {
+            "message": "Secret source prompt",
+            "requestedSchema": {"properties": {"token": {"type": "string"}}},
+            "approval_advice": {"source": "blind"},
+            "triage": offered_triage,
+        },
+    }
+    blind_status_event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_blind_status",
+        "params": {
+            "message": "Secret status prompt",
+            "requestedSchema": {"properties": {"token": {"type": "string"}}},
+            "approval_advice": {"status": "blind"},
+            "triage": offered_triage,
+        },
+    }
+    real_offer_event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_real_offer",
+        "params": {
+            "triage": offered_triage,
+        },
+    }
+    pending_elicitations.record_publish("conv_blind_offered", blind_flag_event)
+    pending_elicitations.record_publish("conv_blind_offered", blind_source_event)
+    pending_elicitations.record_publish("conv_blind_offered", blind_status_event)
+    pending_elicitations.record_publish("conv_blind_offered", real_offer_event)
+
+    assert pending_elicitations.quiet_count_for("conv_blind_offered") == 1
+    assert pending_elicitations.display_count("conv_blind_offered", 4) == 3
+    assert pending_elicitations.own_liveness_for("conv_blind_offered") == (True, True)
+    actionable = pending_elicitations.actionable_prompts_for(["conv_blind_offered"])
+    assert set(actionable["conv_blind_offered"]) == {
+        "elicit_blind_flag",
+        "elicit_blind_source",
+        "elicit_blind_status",
+    }
+
+    for blind_event in (blind_flag_event, blind_source_event, blind_status_event):
+        projected = pending_elicitations.project_for_peek(blind_event)
+        assert projected["blind"] is True
+        assert projected["prompt"] == "Approval pending (user-only; details hidden from agents)."
+        assert "fields" not in projected
+
+    pending_elicitations.record_publish("conv_blind_only", blind_flag_event)
+    assert pending_elicitations.quiet_count_for("conv_blind_only") == 0
+    assert pending_elicitations.display_count("conv_blind_only", 1) == 1
+    assert pending_elicitations.own_liveness_for("conv_blind_only") == (True, False)

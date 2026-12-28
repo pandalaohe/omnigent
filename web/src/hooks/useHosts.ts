@@ -537,13 +537,34 @@ function parseCodexRateLimitsResponse(body: unknown): CodexRateLimitsSnapshot | 
     body.provider_usage_limits != null
       ? providerUsageLimitsFromWire(body.provider_usage_limits)
       : null;
+  const groupObservedAt =
+    pool &&
+    typeof body.group_observed_at === "number" &&
+    Number.isFinite(body.group_observed_at) &&
+    body.group_observed_at > 0
+      ? body.group_observed_at
+      : undefined;
+  const groupOrder =
+    groupObservedAt !== undefined
+      ? {
+          groupObservedAt,
+          ...(typeof body.group_snapshot_at === "number" &&
+          Number.isFinite(body.group_snapshot_at) &&
+          body.group_snapshot_at > 0
+            ? { groupSnapshotAt: body.group_snapshot_at }
+            : {}),
+        }
+      : {};
   if (providerLimits) {
     return {
       captured_at: providerLimits.capturedAt,
       limits: [],
       pool,
-      provider_usage_limits:
-        pool && !providerLimits.pool ? { ...providerLimits, pool } : providerLimits,
+      provider_usage_limits: {
+        ...providerLimits,
+        ...(pool && !providerLimits.pool ? { pool } : {}),
+        ...groupOrder,
+      },
     };
   }
   const nativeLimits = parseCodexRateLimitsSnapshot(body.rate_limits);
@@ -552,6 +573,22 @@ function parseCodexRateLimitsResponse(body: unknown): CodexRateLimitsSnapshot | 
       ...nativeLimits,
       pool,
       provider_usage_limits: null,
+    };
+  }
+  // Empty windows carry ordering evidence only. No prior member's quota survives a clear.
+  if (pool && groupObservedAt !== undefined) {
+    const capturedAt = Math.floor(groupObservedAt);
+    return {
+      captured_at: capturedAt,
+      limits: [],
+      pool,
+      provider_usage_limits: {
+        provider: "Codex",
+        pool,
+        capturedAt,
+        ...groupOrder,
+        windows: [],
+      },
     };
   }
   return {

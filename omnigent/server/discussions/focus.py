@@ -629,6 +629,11 @@ def _build_producer_context(
     created_by: str | None = None,
 ) -> dict[str, Any]:
     ctx: dict[str, Any] = {}
+    origin = getattr(request, "peer_origin", None) or getattr(
+        getattr(request, "state", None), "peer_origin", None
+    )
+    if origin is not None:
+        ctx["peer_origin"] = origin.model_dump()
     if trusted_peer or body.data.get("peer_message_id"):
         ctx["trusted_peer"] = True
     peer_id = body.data.get("peer_message_id")
@@ -696,6 +701,8 @@ def hold_event_for_discussion(
         scheduled_run_override=scheduled_run_override,
         created_by=created_by,
     )
+    if "peer_origin" in producer_context:
+        producer_kind = HeldProducerKind.PEER
     raw_cancel = body.data.get("_cancel_generation")
     effective_cancel = (
         cancel_generation
@@ -849,6 +856,11 @@ def _synthetic_release_request(
             "state": {"runtime_notice": runtime_notice},
         }
     )
+    req.state.peer_producer = held.producer_kind == HeldProducerKind.PEER
+    if "peer_origin" in ctx:
+        from omnigent.entities.conversation import PeerInputOrigin
+
+        req.state.peer_origin = PeerInputOrigin.model_validate(ctx["peer_origin"])
     req.state.discussion_release = {
         "session_id": session_id,
         "fence_generation": ob.fence_generation,

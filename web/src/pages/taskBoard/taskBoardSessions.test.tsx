@@ -676,6 +676,118 @@ it("carries offered-to-parent cards from detail when pending_approval_ids is emp
   );
 });
 
+it("keeps blind+offered cards actionable with prompt text while leaving non-blind offered cards routed to parent", () => {
+  const blindCases = [
+    {
+      id: "child-blind-flag",
+      eid: "e-blind-flag",
+      msg: "Blind flag approval",
+      params: {
+        approval_blind: true,
+        approval_advice: { source: "blind", status: "blind" },
+      },
+    },
+    {
+      id: "child-blind-source",
+      eid: "e-blind-src",
+      msg: "Blind source approval",
+      params: {
+        approval_advice: { source: "blind" },
+      },
+    },
+    {
+      id: "child-blind-status",
+      eid: "e-blind-sts",
+      msg: "Blind status approval",
+      params: {
+        approval_advice: { status: "blind" },
+      },
+    },
+  ];
+  for (const item of blindCases) {
+    const blindEvent = {
+      elicitation_id: item.eid,
+      params: {
+        message: item.msg,
+        triage: {
+          offer_id: `off-${item.eid}`,
+          root_session_id: "mother",
+          mode: "answer",
+          state: "offered",
+        },
+        ...item.params,
+      },
+    };
+    const indexedRow: BoardSession = {
+      id: item.id,
+      title: item.id,
+      status: "waiting",
+      parent_session_id: "mother",
+      updated_at: now / 1000 - 10,
+      pending_approval_ids: [item.eid],
+      pending_elicitations_count: 1,
+      pending_elicitations: [blindEvent],
+    };
+    expect(sessionWaitingState(boardSessionRows([], [indexedRow])[0])).toMatchObject({
+      needsMe: true,
+      kind: "card",
+      offeredToParent: false,
+      elicitationId: item.eid,
+      questions: [{ id: item.eid, text: item.msg }],
+    });
+
+    const unindexedRow: BoardSession = {
+      id: `${item.id}-unindexed`,
+      title: item.id,
+      status: "waiting",
+      parent_session_id: "mother",
+      updated_at: now / 1000 - 10,
+      pending_elicitations_count: 1,
+      pending_elicitations: [blindEvent],
+    };
+    expect(sessionWaitingState(boardSessionRows([], [unindexedRow])[0])).toMatchObject({
+      needsMe: true,
+      kind: "card",
+      offeredToParent: false,
+      elicitationId: item.eid,
+      questions: [{ id: item.eid, text: item.msg }],
+    });
+  }
+
+  const listControl: BoardSession = {
+    id: "child-nonblind-offered",
+    title: "Parent-owned child",
+    status: "running",
+    parent_session_id: "mother",
+    updated_at: now / 1000 - 10,
+    pending_approval_ids: [],
+    pending_elicitations_count: 1,
+  };
+  const detailControl: BoardSession = {
+    ...listControl,
+    pending_elicitations: [
+      {
+        elicitation_id: "e-parent-owned",
+        params: {
+          message: "Ask mother first",
+          triage: {
+            offer_id: "off-parent",
+            root_session_id: "mother",
+            mode: "answer",
+            state: "offered",
+          },
+        },
+      },
+    ],
+  };
+  const mergedControl = mergeBoardSessionDetail(listControl, detailControl);
+  expect(sessionWaitingState(boardSessionRows([], [mergedControl])[0])).toMatchObject({
+    needsMe: false,
+    offeredToParent: true,
+    questions: [],
+  });
+});
+
 it("excludes disconnected sessions from Running and Waiting on me while keeping offline parents of live children", () => {
   const native: BoardSession[] = [
     {

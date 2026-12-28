@@ -1,6 +1,7 @@
 import { queueUserPreferencePatch, saveUsageBoardBands } from "./userPreferencesSync";
 import { usagePreferenceDifference, usagePreferenceObject } from "./usagePreferencePatch";
 import {
+  olderPoolReading,
   providerUsageLimitsFromStoredValue,
   type ProviderUsageLimitsSnapshot,
 } from "./providerUsageLimits";
@@ -1044,17 +1045,27 @@ export function writeLastProviderUsageLimits(
   snapshot: ProviderUsageLimitsSnapshot,
 ): void {
   if (sourceKey.length === 0 || sourceKey.length > 512) return;
-  const previous = preferences.lastProviderUsageLimits[sourceKey];
+  // Another mounted consumer can have committed a response since this render.
+  const current = snapshot.pool ? readUsageContextPreferences() : preferences;
+  const previous = current.lastProviderUsageLimits[sourceKey];
+  if (olderPoolReading(snapshot, previous)) return;
   const displayIsUnchanged = sameDisplayedProviderUsage(previous, snapshot);
-  if (displayIsUnchanged && previous && snapshot.capturedAt <= previous.capturedAt) return;
+  if (
+    displayIsUnchanged &&
+    previous &&
+    snapshot.capturedAt <= previous.capturedAt &&
+    snapshot.groupObservedAt === previous.groupObservedAt &&
+    snapshot.groupSnapshotAt === previous.groupSnapshotAt
+  )
+    return;
   const entries = Object.entries({
-    ...preferences.lastProviderUsageLimits,
+    ...current.lastProviderUsageLimits,
     [sourceKey]: snapshot,
   })
     .sort((a, b) => b[1].capturedAt - a[1].capturedAt)
     .slice(0, MAX_PROVIDER_USAGE_SOURCES);
   const next = {
-    ...preferences,
+    ...current,
     version: 6,
     lastProviderUsageLimits: Object.fromEntries(entries),
   } satisfies UsageContextPreferences;

@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from omnigent.runtime import pending_elicitations
+from omnigent.server.approval_advice import project_elicitation_for_caller
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.discussions.asks import DISCUSSION_ASK_PHASE
 from omnigent.server.discussions.types import (
@@ -25,6 +26,7 @@ def snapshot_discussion_pending_approvals(
     user_id: str | None,
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None = None,
+    is_agent: bool = False,
 ) -> list[dict[str, Any]]:
     """Mirror live pending tool approvals across authorized discussion seats."""
     if discussion.status == DiscussionStatus.ADJOURNED:
@@ -73,7 +75,11 @@ def snapshot_discussion_pending_approvals(
                 if target_sid not in (None, seat_sid):
                     continue
                 triage = params.get("triage")
-                if isinstance(triage, dict) and triage.get("state") == "offered":
+                if (
+                    isinstance(triage, dict)
+                    and triage.get("state") == "offered"
+                    and not pending_elicitations.is_blind_params(params)
+                ):
                     continue
 
             dedupe_key = (seat_sid, elicitation_id)
@@ -91,7 +97,9 @@ def snapshot_discussion_pending_approvals(
                     "resolve_url": (
                         f"/v1/sessions/{seat_sid}/elicitations/{elicitation_id}/resolve"
                     ),
-                    "event": event,
+                    "event": project_elicitation_for_caller(event, is_agent=True)
+                    if is_agent
+                    else event,
                 }
             )
     return mirrored

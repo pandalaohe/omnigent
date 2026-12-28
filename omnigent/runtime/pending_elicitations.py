@@ -62,10 +62,16 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache
 # SSE chokepoint). Empty inner dicts are popped eagerly so
 # :func:`count_for` doesn't see stale keys.
 _pending: WorkspaceScopedCache[str, dict[str, dict[str, Any]]] = WorkspaceScopedCache()
+# A child may have changed parents since publication. Track just the live
+# mirrors so a verdict need not search every workspace session.
+_mirrors: WorkspaceScopedCache[tuple[str, str], set[str]] = WorkspaceScopedCache()
 # Absence from the pending index is not proof of confirmation. Keep recent
 # resolution evidence for polling clients, bounded across all workspaces.
 _native_resolutions: WorkspaceScopedCache[tuple[str, str], Literal["unanswered", "confirmed"]] = (
     WorkspaceScopedCache(lambda: LRUCache(maxsize=4096))
+)
+_resolutions: WorkspaceScopedCache[tuple[str, str], dict[str, Any]] = WorkspaceScopedCache(
+    lambda: LRUCache(maxsize=4096)
 )
 # Per-session pending revision: a value that changes on every park and every
 # resolve, including a resolve followed by a re-park inside one stream tick,
@@ -125,6 +131,39 @@ def _notify_count_hook(conversation_id: str, count: int) -> None:
         hook(conversation_id, count)
 
 
+def _origin(session_id: str, event: dict[str, Any]) -> str:
+    params = event.get("params")
+    target = params.get("target_session_id") if isinstance(params, dict) else None
+    return target if isinstance(target, str) and target else session_id
+
+
+def _unindex_mirror(session_id: str, eid: str, event: dict[str, Any]) -> None:
+    key = (_origin(session_id, event), eid)
+    recipients = _mirrors.get(key)
+    if recipients is not None:
+        recipients.discard(session_id)
+        if not recipients:
+            _mirrors.pop(key, None)
+
+
+def mirror_snapshots(origin: str, eid: str) -> list[tuple[str, dict[str, Any]]]:
+    """Return exact discard candidates only for this request, inside this workspace."""
+    with _lock:
+        return [
+            (recipient, copy.deepcopy(event))
+            for recipient in _mirrors.get((origin, eid), set())
+            if (event := _pending.get(recipient, {}).get(eid)) is not None
+            and _origin(recipient, event) == origin
+        ]
+
+
+def original_requests(session_id: str) -> list[dict[str, Any]]:
+    """A cached mirror is never authoritative for a read, even through another ancestor."""
+    return [
+        event for event in snapshot_for(session_id) if _origin(session_id, event) == session_id
+    ]
+
+
 def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
     """
     Update the index when an SSE event is published.
@@ -172,8 +211,13 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
             # Mirrored events and restored cards already carry their raise time.
             if event.get("created_at") is None:
                 event["created_at"] = time.time()
+            _unindex_mirror(conversation_id, elicitation_id, ids.get(elicitation_id, {}))
+            origin = _origin(conversation_id, event)
+            if origin != conversation_id:
+                _mirrors.setdefault((origin, elicitation_id), set()).add(conversation_id)
             ids[elicitation_id] = event
             _native_resolutions.pop((conversation_id, elicitation_id), None)
+            _resolutions.pop((conversation_id, elicitation_id), None)
             _bump_revision_locked(conversation_id)
             count = len(ids)
         _notify_count_hook(conversation_id, count)
@@ -187,6 +231,23 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
             key = (conversation_id, elicitation_id)
             pending = _pending.get(conversation_id, {}).get(elicitation_id, {})
             params = pending.get("params")
+            target = event.get("target_session_id")
+            if isinstance(target, str):
+                if not isinstance(params, dict) or params.get("target_session_id") != target:
+                    return
+            elif not isinstance(params, dict) or params.get("target_session_id") in (
+                None,
+                conversation_id,
+            ):
+                # A waiter can publish again while cleaning up after a verdict.
+                # Keep the first reason or action that actually explains the result.
+                previous = _resolutions.get(key)
+                if previous is None or not (previous.get("action") or previous.get("reason")):
+                    _resolutions[key] = {
+                        field: event[field]
+                        for field in ("action", "reason", "answered_by")
+                        if field in event
+                    }
             if (
                 isinstance(params, dict) and params.get("native_delivery")
             ) or key in _native_resolutions:
@@ -243,13 +304,14 @@ def resolve(conversation_id: str, elicitation_id: str) -> None:
         ids = _pending.get(conversation_id)
         if ids is None:
             return
-        removed = ids.pop(elicitation_id, None) is not None
+        _unindex_mirror(conversation_id, elicitation_id, ids.get(elicitation_id, {}))
+        removed = ids.pop(elicitation_id, None)
         count = len(ids)
         if not ids:
             _pending.pop(conversation_id, None)
-        if removed:
+        if removed is not None:
             _bump_revision_locked(conversation_id)
-    if removed:
+    if removed is not None:
         _notify_count_hook(conversation_id, count)
 
 
@@ -262,7 +324,9 @@ def discard_stale(conversation_id: str, expected_event: dict[str, Any]) -> bool:
         ids = _pending.get(conversation_id)
         if ids is None or ids.get(elicitation_id) != expected_event:
             return False
+        _unindex_mirror(conversation_id, elicitation_id, expected_event)
         ids.pop(elicitation_id)
+        _bump_revision_locked(conversation_id)
         count = len(ids)
         if not ids:
             _pending.pop(conversation_id, None)
@@ -289,9 +353,20 @@ def count_for(conversation_id: str) -> int:
         return len(ids) if ids is not None else 0
 
 
+def is_blind_params(params: Mapping[str, Any]) -> bool:
+    """Return whether elicitation params denote a user-only blind approval card."""
+    if params.get("approval_blind") is True:
+        return True
+    advice = params.get("approval_advice")
+    return isinstance(advice, Mapping) and (
+        advice.get("source") == "blind" or advice.get("status") == "blind"
+    )
+
+
 def _is_parent_owned(event: dict[str, Any]) -> bool:
     return (
         isinstance(params := event.get("params"), dict)
+        and not is_blind_params(params)
         and isinstance(triage := params.get("triage"), dict)
         and triage.get("state") == "offered"
     )
@@ -576,6 +651,11 @@ _PEEK_ASSIGNED_SECRET_RE = re.compile(
 _PEEK_FLAG_SECRET_RE = re.compile(
     r"(?i)(--?(?:token|secret|password|passwd|api-key|apikey)\s+)([^\s]+)"
 )
+_PEEK_CREDENTIAL_URI_RE = re.compile(
+    r"(?i)\b((?:https?|postgres(?:ql)?|mysql|mariadb|redis|rediss|amqp|amqps|"
+    r"mongodb(?:\+srv)?|ssh|sftp|ftp|ftps|ldap|ldaps|mssql|oracle|"
+    r"couchdb|nats|mqtt|neo4j|clickhouse)://[^:@/\s]+:)([^@/\s]+)(@)"
+)
 
 
 def redact_for_c4_text(text: str) -> str:
@@ -585,6 +665,9 @@ def redact_for_c4_text(text: str) -> str:
     scrubbed = _PEEK_PEM_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", text)
     scrubbed = _PEEK_KNOWN_SECRET_RE.sub("[REDACTED]", scrubbed)
     scrubbed = _PEEK_BEARER_RE.sub(lambda m: f"{m.group(1)} [REDACTED]", scrubbed)
+    scrubbed = _PEEK_CREDENTIAL_URI_RE.sub(
+        lambda m: f"{m.group(1)}[REDACTED]{m.group(3)}", scrubbed
+    )
     scrubbed = _PEEK_ASSIGNED_SECRET_RE.sub(
         lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", scrubbed
     )
@@ -649,7 +732,7 @@ def project_for_peek(event: dict[str, Any]) -> dict[str, Any]:
     """
     params = event.get("params")
     params = params if isinstance(params, dict) else {}
-    if params.get("approval_blind") is True:
+    if is_blind_params(params):
         return {
             "type": "pending_elicitation",
             "elicitation_id": event.get("elicitation_id"),
@@ -715,6 +798,13 @@ def native_resolution_for(
         return _native_resolutions.get((conversation_id, elicitation_id))
 
 
+def resolution_for(conversation_id: str, elicitation_id: str) -> dict[str, Any] | None:
+    """Return recent resolution evidence from the card's originating session."""
+    with _lock:
+        event = _resolutions.get((conversation_id, elicitation_id))
+        return copy.deepcopy(event) if event is not None else None
+
+
 def reset_for_tests() -> None:
     """
     Clear the entire index. For test isolation only.
@@ -728,6 +818,8 @@ def reset_for_tests() -> None:
     global _observer
     with _lock:
         _pending.clear()
+        _mirrors.clear()
         _native_resolutions.clear()
+        _resolutions.clear()
         _revisions.clear()
     _observer = None

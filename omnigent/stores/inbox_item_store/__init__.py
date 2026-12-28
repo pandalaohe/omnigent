@@ -11,6 +11,7 @@ from omnigent.entities import InboxItem
 # Items one session may post.
 INBOX_ITEMS_PER_SESSION = 10
 SYSTEM_INBOX_ITEMS_PER_USER = 50
+DECLINE_GUIDANCE_KEY_PREFIX = "decline-guidance:"
 
 
 class DuplicateInboxItemError(Exception):
@@ -127,6 +128,7 @@ class InboxItemStore(ABC):
         created_after: int | None = None,
         after: tuple[int, str] | None = None,
         limit: int = 50,
+        include_decline_guidance: bool = True,
     ) -> tuple[list[InboxItem], tuple[int, str] | None]:
         """Return the owner's items, newest first.
 
@@ -135,15 +137,19 @@ class InboxItemStore(ABC):
         :param created_after: Only items posted at or after this epoch second.
         :param after: Cursor ``(created_at, id)`` from a previous page.
         :param limit: Page size.
+        :param include_decline_guidance: Include human-only decline guidance notices.
         :returns: The page and the cursor for the next page, or ``None`` at the end.
         """
 
     @abstractmethod
-    def count_unread(self, user_id: str, *, limit: int) -> int:
+    def count_unread(
+        self, user_id: str, *, limit: int, include_decline_guidance: bool = True
+    ) -> int:
         """Return how many of the owner's items are unread, counting at most *limit*.
 
         :param user_id: The owner.
         :param limit: Largest count to return, which bounds the rows scanned.
+        :param include_decline_guidance: Include human-only decline guidance notices.
         """
 
     @abstractmethod

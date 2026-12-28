@@ -41,6 +41,8 @@ from omnigent.entities.session_journal import (
     InvalidJournalEntryError,
     JournalEntryTooLargeError,
     is_cleared_plan,
+    normalize_dispatch,
+    normalize_dispatch_result,
     normalize_note,
     normalize_plan,
     normalize_session_id,
@@ -245,7 +247,29 @@ def _write_request(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
             recheck_of=args.get("recheck_of"),
             linked_sessions=args.get("linked_sessions"),
         )
+        if "result_plan_id" in args:
+            content["result_plan_id"] = args["result_plan_id"]
         return {"kind": "status", "content": content, "step": step}
+    if set(args).intersection({"work_ops", "require_plan_id", "request_id"}):
+        if (
+            set(args) - {"work_ops", "require_plan_id", "request_id"}
+            or not isinstance(args.get("work_ops"), list)
+            or not args["work_ops"]
+            or not isinstance(args.get("require_plan_id"), str)
+            or not _WORKFLOW_ID.fullmatch(args["require_plan_id"])
+        ):
+            raise InvalidJournalEntryError("pass work_ops with require_plan_id and no plan fields")
+        if "request_id" in args and (
+            not isinstance(args["request_id"], str)
+            or not args["request_id"].strip()
+            or len(args["request_id"]) > 96
+        ):
+            raise InvalidJournalEntryError("request_id must be 1 to 96 characters")
+        return {
+            "kind": "plan",
+            "content": {"work_ops": args["work_ops"], "require_plan_id": args["require_plan_id"]},
+            "step": None,
+        }
     clear = args.get("clear")
     if clear is not None:
         if not isinstance(clear, bool):
@@ -356,6 +380,8 @@ async def _write(
     except InvalidJournalEntryError as exc:
         return _error(f"invalid_entry: {exc}")
     body["idempotency_key"] = _idempotency_key(call_id)
+    if "work_ops" in body["content"] and "request_id" in args:
+        body["idempotency_key"] = "work:" + hashlib.sha256(args["request_id"].encode()).hexdigest()
     if not start_run:
         body["start_run"] = False
     url = _journal_url(conversation_id)
@@ -373,12 +399,80 @@ async def _write(
     dropped = entry.pop("dropped_unfinished_steps", None)
     _publish(publish_event, conversation_id, entry)
     result: dict[str, Any] = {"id": entry["id"], "position": entry["position"]}
+    if "result_plan_id" in args or (body["kind"] == "status" and entry.get("kind") == "note"):
+        result["archived"] = entry.get("kind") == "note"
     if entry.get("kind") == "plan":
         result["version"] = entry["content"]["version"]
+        if "work_ops" in body["content"]:
+            result["revision"] = entry["id"]
+            result["blocks"] = [block["block_id"] for block in entry["content"]["work_blocks_v1"]]
         if isinstance(dropped, list) and dropped:
             result["dropped_unfinished_steps"] = dropped
             result["warning"] = _dropped_plan_warning(dropped, entry["content"]["version"])
     return json.dumps(result, ensure_ascii=False)
+
+
+async def _post_omnigent_journal_entry(
+    server_client: httpx.AsyncClient,
+    *,
+    conversation_id: str,
+    path_suffix: str,
+    body: dict[str, Any],
+    label: str,
+    publish_event: _Publisher | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Post an Omnigent-authored dispatch or dispatch_result entry without raising."""
+    try:
+        url = f"{_journal_url(conversation_id)}{path_suffix}"
+    except ValueError as exc:
+        return None, str(exc)
+    response = await _post_with_retries(server_client, url, body, conversation_id)
+    if isinstance(response, str):
+        _logger.warning("Failed to record %s for %s: %s", label, conversation_id, response)
+        return None, response
+    if _is_unrouted(response):
+        return None, _UNSUPPORTED
+    if response.status_code >= 400:
+        reason = _server_message(response)
+        _logger.warning(
+            "Server refused %s for %s (%s): %s",
+            label,
+            conversation_id,
+            response.status_code,
+            reason,
+        )
+        return None, reason
+    try:
+        entry = response.json()
+    except (ValueError, TypeError) as exc:
+        _logger.warning("Invalid %s response for %s: %s", label, conversation_id, exc)
+        return None, f"invalid dispatch response: {exc}"
+    if (
+        not isinstance(entry, dict)
+        or not isinstance(entry.get("id"), str)
+        or not entry["id"].strip()
+        or not isinstance(entry.get("position"), int)
+        or isinstance(entry.get("position"), bool)
+        or entry["position"] < 0
+        or not isinstance(entry.get("created_at"), int)
+        or isinstance(entry.get("created_at"), bool)
+        or entry.get("kind") not in JOURNAL_KINDS
+        or not isinstance(entry.get("content"), dict)
+    ):
+        _logger.warning("Malformed %s payload for %s", label, conversation_id)
+        return None, "invalid dispatch response: malformed journal entry"
+    try:
+        _publish(publish_event, conversation_id, entry)
+    except Exception as exc:
+        _logger.warning(
+            "%s recorded for %s, but stream publish failed: %s",
+            label,
+            conversation_id,
+            exc,
+            exc_info=True,
+        )
+        return entry, f"stream publish failed: {exc}"
+    return entry, None
 
 
 async def record_plan_step_dispatch(
@@ -398,7 +492,6 @@ async def record_plan_step_dispatch(
     try:
         norm_step = normalize_step_id(step)
         norm_target = normalize_session_id(target_session_id)
-        url = f"{_journal_url(conversation_id)}/dispatches"
     except (InvalidJournalEntryError, ValueError) as exc:
         return None, str(exc)
     body: dict[str, Any] = {
@@ -406,72 +499,77 @@ async def record_plan_step_dispatch(
         "session_id": norm_target,
         "idempotency_key": idempotency_key[:IDEMPOTENCY_KEY_MAX_CHARS],
     }
-    response = await _post_with_retries(server_client, url, body, conversation_id)
-    if isinstance(response, str):
-        _logger.warning(
-            "Failed to record dispatch link for %s[%s] -> %s: %s",
-            conversation_id,
-            norm_step,
-            norm_target,
-            response,
-        )
-        return None, response
-    if _is_unrouted(response):
-        return None, _UNSUPPORTED
-    if response.status_code >= 400:
-        reason = _server_message(response)
-        _logger.warning(
-            "Server refused dispatch link for %s[%s] -> %s (%s): %s",
-            conversation_id,
-            norm_step,
-            norm_target,
-            response.status_code,
-            reason,
-        )
-        return None, reason
+    return await _post_omnigent_journal_entry(
+        server_client,
+        conversation_id=conversation_id,
+        path_suffix="/dispatches",
+        body=body,
+        label=f"dispatch link {norm_step}->{norm_target}",
+        publish_event=publish_event,
+    )
+
+
+async def record_plan_step_wait_dispatch(
+    server_client: httpx.AsyncClient,
+    *,
+    conversation_id: str,
+    step: str,
+    content: Mapping[str, Any],
+    idempotency_key: str,
+    publish_event: _Publisher | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Record an Omnigent typed wait ``dispatch`` (timer or peer_message) without raising."""
     try:
-        entry = response.json()
-    except (ValueError, TypeError) as exc:
-        _logger.warning(
-            "Invalid dispatch link response for %s[%s] -> %s: %s",
-            conversation_id,
-            norm_step,
-            norm_target,
-            exc,
-        )
-        return None, f"invalid dispatch response: {exc}"
-    if (
-        not isinstance(entry, dict)
-        or not isinstance(entry.get("id"), str)
-        or not entry["id"].strip()
-        or not isinstance(entry.get("position"), int)
-        or isinstance(entry.get("position"), bool)
-        or entry["position"] < 0
-        or not isinstance(entry.get("created_at"), int)
-        or isinstance(entry.get("created_at"), bool)
-        or entry.get("kind") not in JOURNAL_KINDS
-        or not isinstance(entry.get("content"), dict)
-    ):
-        _logger.warning(
-            "Malformed dispatch link payload for %s[%s] -> %s",
-            conversation_id,
-            norm_step,
-            norm_target,
-        )
-        return None, "invalid dispatch response: malformed journal entry"
+        norm_step = normalize_step_id(step)
+        normalized = normalize_dispatch(content)
+    except (InvalidJournalEntryError, ValueError) as exc:
+        return None, str(exc)
+    body: dict[str, Any] = {
+        "step": norm_step,
+        **normalized,
+        "idempotency_key": idempotency_key[:IDEMPOTENCY_KEY_MAX_CHARS],
+    }
+    return await _post_omnigent_journal_entry(
+        server_client,
+        conversation_id=conversation_id,
+        path_suffix="/dispatches",
+        body=body,
+        label=f"wait dispatch {norm_step}",
+        publish_event=publish_event,
+    )
+
+
+async def record_plan_step_dispatch_result(
+    server_client: httpx.AsyncClient,
+    *,
+    conversation_id: str,
+    step: str,
+    timer_id: str,
+    outcome: str,
+    idempotency_key: str,
+    publish_event: _Publisher | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Record settlement of a non-durable runner timer wait without raising."""
     try:
-        _publish(publish_event, conversation_id, entry)
-    except Exception as exc:
-        _logger.warning(
-            "Dispatch link recorded for %s[%s] -> %s, but stream publish failed: %s",
-            conversation_id,
-            norm_step,
-            norm_target,
-            exc,
-            exc_info=True,
+        norm_step = normalize_step_id(step)
+        normalized = normalize_dispatch_result(
+            {"wait_kind": "timer", "timer_id": timer_id, "outcome": outcome}
         )
-        return entry, f"stream publish failed: {exc}"
-    return entry, None
+    except (InvalidJournalEntryError, ValueError) as exc:
+        return None, str(exc)
+    body: dict[str, Any] = {
+        "step": norm_step,
+        **normalized,
+        "idempotency_key": idempotency_key[:IDEMPOTENCY_KEY_MAX_CHARS],
+    }
+    return await _post_omnigent_journal_entry(
+        server_client,
+        conversation_id=conversation_id,
+        path_suffix="/dispatch-results",
+        body=body,
+        label=f"dispatch result {norm_step}",
+        publish_event=publish_event,
+    )
 
 
 # ── Asking the user ───────────────────────────────────
@@ -807,8 +905,19 @@ def _line(entry: dict[str, Any], previous_plans: dict[str, dict[str, Any] | None
             head += f" wait {entry['id']}"
         return f"{head} · status{step} {_STATUS_GLYPHS.get(status, '')} {status}{text}{linked}"
     if kind == "dispatch":
+        wait_kind = content.get("wait_kind")
+        if wait_kind == "user_card":
+            return f"{head} · dispatch{step} user_card #{content.get('qid', '')}"
+        if wait_kind == "timer":
+            tid = content.get("timer_id", "")
+            fire_at = content.get("fire_at", "?")
+            return f"{head} · dispatch{step} timer {tid} @{fire_at}"
+        if wait_kind == "peer_message":
+            return f"{head} · dispatch{step} peer → {content.get('receiver_session_id', '')}"
         return f"{head} · dispatch{step} → {content.get('session_id', '')}"
     if kind == "note":
+        if "result_status" in content:
+            return f"{head} · archived result{step} " + json.dumps(content, ensure_ascii=False)
         first, _, rest = str(content.get("body", "")).partition("\n")
         line = f"{head} · note{step}: {first}"
         return line + "".join(f"\n    {more}" for more in rest.splitlines())
@@ -821,10 +930,22 @@ def _line(entry: dict[str, Any], previous_plans: dict[str, dict[str, Any] | None
 
 
 async def _get(
-    server_client: httpx.AsyncClient, target: str, params: dict[str, Any]
+    server_client: httpx.AsyncClient,
+    target: str,
+    params: dict[str, Any],
+    *,
+    work_source: str | None = None,
 ) -> dict[str, Any] | str:
     try:
-        response = await server_client.get(_journal_url(target), params=params, timeout=30.0)
+        if work_source is not None:
+            response = await server_client.get(
+                f"{_journal_url(target)}/work-blocks",
+                params=params,
+                timeout=30.0,
+                headers={ORCHESTRATION_SOURCE_HEADER: work_source},
+            )
+        else:
+            response = await server_client.get(_journal_url(target), params=params, timeout=30.0)
     except ValueError as exc:
         return _error(f"invalid_entry: {exc}")
     except httpx.HTTPError as exc:
@@ -867,6 +988,16 @@ async def _read(
     kind, step, limit = args.get("kind"), args.get("step"), args.get("limit")
     if not isinstance(target, str):
         return _error("invalid_entry: conversation_id must be a session ID")
+    if kind == "work_blocks":
+        if step is not None:
+            return _error("invalid_entry: use block_id for work_blocks")
+        params = {key: args[key] for key in ("block_id", "limit") if key in args}
+        if "cursor" in args:
+            params["after"] = args["cursor"]
+        snapshot = await _get(server_client, target, params, work_source=conversation_id)
+        return snapshot if isinstance(snapshot, str) else json.dumps(snapshot, ensure_ascii=False)
+    if "block_id" in args:
+        return _error("invalid_entry: block_id requires kind='work_blocks'")
     if kind is not None and kind not in JOURNAL_KINDS:
         return _error(f"invalid_entry: kind must be one of {', '.join(JOURNAL_KINDS)}")
     if limit is None:

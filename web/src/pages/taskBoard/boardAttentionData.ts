@@ -2,7 +2,7 @@ import type { BoardTask } from "./taskBoardData";
 import { isOpenTask, taskIdentity } from "./taskBoardData";
 import { parseEvent } from "@/lib/sse";
 import { mergeDisplaySession, sessionObservation, type DisplaySession } from "./taskBoardDisplay";
-import type { BoardSession } from "./taskBoardNative";
+import { isBlindRawPrompt, type BoardSession } from "./taskBoardNative";
 import { DAY, HOUR } from "./taskBoardRouteData";
 import { boardSessionLiveness } from "./taskBoardSessionData";
 import { t } from "./taskBoardText";
@@ -104,7 +104,8 @@ export function collectActionableSessionPrompts(
       const event = parseEvent("response.elicitation_request", raw);
       if (event?.type !== "elicitation_request" || !ids.has(event.elicitationId)) continue;
       const id = event.elicitationId;
-      if (event.triage?.state === "offered") {
+      const isBlind = isBlindRawPrompt(raw);
+      if (event.triage?.state === "offered" && !isBlind) {
         offeredIds.add(id);
         continue;
       }
@@ -117,7 +118,7 @@ export function collectActionableSessionPrompts(
           session: origin,
           placeholder: false,
           offeredTo:
-            event.triage && "rootSessionId" in event.triage
+            !isBlind && event.triage && "rootSessionId" in event.triage
               ? event.triage.rootSessionId
               : undefined,
         });

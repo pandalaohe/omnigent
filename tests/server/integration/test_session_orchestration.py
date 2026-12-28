@@ -3607,10 +3607,12 @@ async def test_nested_agent_gate_tracks_request_context_before_creation(
                 enabled.get() if feature == Feature.SIBLING_SESSIONS else super().enabled(feature)
             )
 
+    # Vary only the sibling gate. The final send also rechecks the live peer flag.
+    deployment = auth_app.state.feature_flags
     auth_app.state.feature_flags = resolve_feature_flags({})
     info = (await auth_client.get("/v1/info")).json()
     assert info["sibling_sessions"] is info["features"]["sibling_sessions"] is True
-    auth_app.state.feature_flags = RequestFeatureFlags(resolve_feature_flags({}).enabled_features)
+    auth_app.state.feature_flags = RequestFeatureFlags(deployment.enabled_features)
     sibling_id = None
     for active in (False, True, False):
         token = enabled.set(active)

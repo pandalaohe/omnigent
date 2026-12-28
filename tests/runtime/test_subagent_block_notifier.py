@@ -124,7 +124,7 @@ class _RecordingDispatch:
         self.calls: list[_CapturedWake] = []
         self._fail_with = fail_with
 
-    async def __call__(self, parent_id: str, child: Conversation, notice: str) -> bool:
+    async def __call__(self, parent_id: str, child: Conversation, notice: str, guard: Any) -> bool:
         """
         Record a wake dispatch (or raise the configured exception).
 
@@ -161,7 +161,7 @@ class _FailThenSucceedDispatch:
     def __init__(self) -> None:
         self.calls: list[_CapturedWake] = []
 
-    async def __call__(self, parent_id: str, child: Conversation, notice: str) -> bool:
+    async def __call__(self, parent_id: str, child: Conversation, notice: str, guard: Any) -> bool:
         """
         Record the call; return ``False`` the first time, ``True`` after.
 
@@ -211,6 +211,12 @@ def _instant_escalation(monkeypatch: pytest.MonkeyPatch) -> None:
     :returns: None.
     """
     monkeypatch.setattr(subagent_block_notifier, "_escalation_sleep", _instant_sleep)
+
+
+def _observe(notifier: SubagentBlockNotifier, session_id: str, event: dict[str, Any]) -> None:
+    """Match production ordering: the index is updated before the observer fires."""
+    pending_elicitations.record_publish(session_id, event)
+    notifier.observe(session_id, event)
 
 
 def _request_event(elicitation_id: str, message: str | None = None) -> dict[str, Any]:
@@ -284,7 +290,8 @@ async def test_observe_wakes_immediate_parent_for_blocked_child(
         loop=asyncio.get_event_loop(),
     )
 
-    notifier.observe(
+    _observe(
+        notifier,
         child.id,
         _request_event("elicit_first", message="Codex wants to run 'date'"),
     )
@@ -317,7 +324,7 @@ async def test_observe_no_op_for_top_level_session(
         loop=asyncio.get_event_loop(),
     )
 
-    notifier.observe(top.id, _request_event("elicit_top"))
+    _observe(notifier, top.id, _request_event("elicit_top"))
     # Yield so any spurious scheduled wake can fire before we assert empty.
     # Without the parent_conversation_id gate this would record 1 call.
     await asyncio.sleep(0)
@@ -344,9 +351,9 @@ async def test_observe_debounces_repeated_publishes_of_same_id(
         loop=asyncio.get_event_loop(),
     )
 
-    notifier.observe(child.id, _request_event("elicit_dup"))
-    notifier.observe(child.id, _request_event("elicit_dup"))
-    notifier.observe(child.id, _request_event("elicit_dup"))
+    _observe(notifier, child.id, _request_event("elicit_dup"))
+    _observe(notifier, child.id, _request_event("elicit_dup"))
+    _observe(notifier, child.id, _request_event("elicit_dup"))
     await _wait_for_calls(dispatch, expected=1)
     # Yield a couple more times to give any duplicate dispatch a chance
     # to fire — if the debounce is missing, this surfaces it.
@@ -377,15 +384,15 @@ async def test_observe_re_arms_after_resolved_event(
         loop=asyncio.get_event_loop(),
     )
 
-    notifier.observe(child.id, _request_event("elicit_one"))
+    _observe(notifier, child.id, _request_event("elicit_one"))
     await _wait_for_calls(dispatch, expected=1)
-    notifier.observe(child.id, _resolved_event("elicit_one"))
+    _observe(notifier, child.id, _resolved_event("elicit_one"))
     # A re-block supersedes the old resolution before its notice is delivered.
-    notifier.observe(child.id, _request_event("elicit_one"))
+    _observe(notifier, child.id, _request_event("elicit_one"))
     await _wait_for_calls(dispatch, expected=2)
     assert all("blocked awaiting human approval" in call.notice for call in dispatch.calls)
 
-    notifier.observe(child.id, _resolved_event("elicit_one", "decline"))
+    _observe(notifier, child.id, _resolved_event("elicit_one", "decline"))
     await _wait_for_calls(dispatch, expected=3)
     assert "action: decline" in dispatch.calls[-1].notice
     assert not elicitation_armed(notifier, "elicit_one")
@@ -405,14 +412,14 @@ async def test_resolution_requires_the_arming_conversation(
         loop=asyncio.get_running_loop(),
     )
     try:
-        notifier.observe(child.id, _request_event("elicit_one"))
+        _observe(notifier, child.id, _request_event("elicit_one"))
         await _wait_for_calls(dispatch, expected=1)
 
-        notifier.observe(parent.id, _resolved_event("elicit_one", "accept"))
+        _observe(notifier, parent.id, _resolved_event("elicit_one", "accept"))
         assert elicitation_armed(notifier, "elicit_one")
         assert not notifier._resolution_signals[(child.id, "elicit_one")].is_set()
 
-        notifier.observe(child.id, _resolved_event("elicit_one", "decline"))
+        _observe(notifier, child.id, _resolved_event("elicit_one", "decline"))
         await _wait_for_calls(dispatch, expected=2)
         assert not elicitation_armed(notifier, "elicit_one")
         assert "action: decline" in dispatch.calls[-1].notice
@@ -431,7 +438,7 @@ async def test_resolution_without_an_armed_request_is_ignored(
         wake_dispatch=dispatch,
         loop=asyncio.get_running_loop(),
     )
-    notifier.observe("conversation", _resolved_event("elicit_unarmed", "accept"))
+    _observe(notifier, "conversation", _resolved_event("elicit_unarmed", "accept"))
     assert not elicitation_armed(notifier, "elicit_unarmed")
     assert dispatch.calls == []
 
@@ -449,17 +456,17 @@ async def test_equal_elicitation_ids_keep_independent_parent_notifications(
     notifier = SubagentBlockNotifier(conv_store, dispatch, asyncio.get_running_loop())
     try:
         for child in children:
-            notifier.observe(child.id, _request_event("shared_id"))
+            _observe(notifier, child.id, _request_event("shared_id"))
         await _wait_for_calls(dispatch, expected=2)
         assert {call.parent_id for call in dispatch.calls} == {parent.id for parent in parents}
 
-        notifier.observe(children[0].id, _resolved_event("shared_id", "decline"))
+        _observe(notifier, children[0].id, _resolved_event("shared_id", "decline"))
         await _wait_for_calls(dispatch, expected=3)
         assert dispatch.calls[-1].parent_id == parents[0].id
         assert "action: decline" in dispatch.calls[-1].notice
         assert elicitation_armed(notifier, "shared_id")
 
-        notifier.observe(children[1].id, _resolved_event("shared_id", "accept"))
+        _observe(notifier, children[1].id, _resolved_event("shared_id", "accept"))
         await _wait_for_calls(dispatch, expected=4)
         assert dispatch.calls[-1].parent_id == parents[1].id
         assert "action: accept" in dispatch.calls[-1].notice
@@ -530,13 +537,13 @@ async def test_resolve_during_escalation_grace_suppresses_wake(
         loop=asyncio.get_event_loop(),
     )
 
-    notifier.observe(child.id, _request_event("elicit_attended"))
+    _observe(notifier, child.id, _request_event("elicit_attended"))
     # Wait until the handler is parked in the grace, then resolve.
     deadline = asyncio.get_event_loop().time() + _WAIT_TIMEOUT_S
     while gate.entered < 1:
         assert asyncio.get_event_loop().time() < deadline, "handler never reached the grace"
         await asyncio.sleep(0)
-    notifier.observe(child.id, _resolved_event("elicit_attended"))
+    _observe(notifier, child.id, _resolved_event("elicit_attended"))
     gate.release()
     # Drain so a wrongly-surviving wake would land before the assertion.
     for _ in range(10):
@@ -550,7 +557,9 @@ async def test_resolve_during_escalation_grace_suppresses_wake(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("narrowed", [False, True])
 async def test_wake_fires_only_after_escalation_grace(
+    narrowed: bool,
     conv_store: SqlAlchemyConversationStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -574,7 +583,7 @@ async def test_wake_fires_only_after_escalation_grace(
         loop=asyncio.get_event_loop(),
     )
 
-    notifier.observe(child.id, _request_event("elicit_idle", message="Run rm -rf?"))
+    _observe(notifier, child.id, _request_event("elicit_idle", message="Run rm -rf?"))
     deadline = asyncio.get_event_loop().time() + _WAIT_TIMEOUT_S
     while gate.entered < 1:
         assert asyncio.get_event_loop().time() < deadline, "handler never reached the grace"
@@ -582,7 +591,16 @@ async def test_wake_fires_only_after_escalation_grace(
     # Parked in the grace: nothing may have been dispatched yet.
     assert dispatch.calls == []
 
+    if narrowed:
+        updated = _request_event("elicit_idle", message="private replacement")
+        updated["params"]["approval_blind"] = True
+        _observe(notifier, child.id, updated)
     gate.release()
+    if narrowed:
+        await asyncio.gather(*(asyncio.wrap_future(item) for item in list(notifier._inflight)))
+        _observe(notifier, child.id, _resolved_event("elicit_idle", action="accept"))
+        assert not dispatch.calls
+        return
     await _wait_for_calls(dispatch, expected=1)
 
     assert len(dispatch.calls) == 1
@@ -617,9 +635,9 @@ async def test_resolution_notice_follows_delivered_wake(
         loop=asyncio.get_event_loop(),
     )
 
-    notifier.observe(child.id, _request_event("elicit_geo"))
+    _observe(notifier, child.id, _request_event("elicit_geo"))
     await _wait_for_calls(dispatch, expected=1)
-    notifier.observe(child.id, _resolved_event("elicit_geo"))
+    _observe(notifier, child.id, _resolved_event("elicit_geo"))
     await _wait_for_calls(dispatch, expected=2)
 
     # Second dispatch is the resolution notice, to the same parent. 1
@@ -655,7 +673,8 @@ async def test_stale_discard_after_delivered_wake_sends_no_resolution_notice(
 
     pending_elicitations.record_publish(child.id, event)
     await _wait_for_calls(dispatch, expected=1)
-    notifier.observe(
+    _observe(
+        notifier,
         "unrelated-session",
         {"type": "response.elicitation_stale", "elicitation_id": "elicit_stale"},
     )
@@ -691,9 +710,9 @@ async def test_resolution_notice_states_decline_verdict(
         loop=asyncio.get_event_loop(),
     )
 
-    notifier.observe(child.id, _request_event("elicit_shell"))
+    _observe(notifier, child.id, _request_event("elicit_shell"))
     await _wait_for_calls(dispatch, expected=1)
-    notifier.observe(child.id, _resolved_event("elicit_shell", action="decline"))
+    _observe(notifier, child.id, _resolved_event("elicit_shell", action="decline"))
     await _wait_for_calls(dispatch, expected=2)
 
     resolution = dispatch.calls[1]
@@ -718,9 +737,9 @@ async def test_resolution_notice_states_accept_verdict(
         loop=asyncio.get_event_loop(),
     )
 
-    notifier.observe(child.id, _request_event("elicit_ok"))
+    _observe(notifier, child.id, _request_event("elicit_ok"))
     await _wait_for_calls(dispatch, expected=1)
-    notifier.observe(child.id, _resolved_event("elicit_ok", action="accept"))
+    _observe(notifier, child.id, _resolved_event("elicit_ok", action="accept"))
     await _wait_for_calls(dispatch, expected=2)
 
     resolution = dispatch.calls[1]
@@ -754,9 +773,9 @@ async def test_resolution_notice_without_verdict_says_not_approved(
         )
         elicitation_id = "elicit_no_verdict" if action is None else "elicit_bad_verdict"
 
-        notifier.observe(child.id, _request_event(elicitation_id))
+        _observe(notifier, child.id, _request_event(elicitation_id))
         await _wait_for_calls(dispatch, expected=1)
-        notifier.observe(child.id, _resolved_event(elicitation_id, action=action))
+        _observe(notifier, child.id, _resolved_event(elicitation_id, action=action))
         await _wait_for_calls(dispatch, expected=2)
 
         resolution = dispatch.calls[1]
@@ -785,7 +804,7 @@ class _ResolveDuringDispatch:
         self.child_session_id: str | None = None
         self.elicitation_id: str | None = None
 
-    async def __call__(self, parent_id: str, child: Conversation, notice: str) -> bool:
+    async def __call__(self, parent_id: str, child: Conversation, notice: str, guard: Any) -> bool:
         """
         Record the call; on the first (block) delivery, inject the resolve.
 
@@ -799,7 +818,7 @@ class _ResolveDuringDispatch:
             assert self.notifier is not None
             assert self.child_session_id is not None
             assert self.elicitation_id is not None
-            self.notifier.observe(self.child_session_id, _resolved_event(self.elicitation_id))
+            _observe(self.notifier, self.child_session_id, _resolved_event(self.elicitation_id))
         return True
 
 
@@ -828,7 +847,7 @@ async def test_resolve_racing_inflight_wake_still_sends_resolution_notice(
     dispatch.child_session_id = child.id
     dispatch.elicitation_id = "elicit_midflight"
 
-    notifier.observe(child.id, _request_event("elicit_midflight"))
+    _observe(notifier, child.id, _request_event("elicit_midflight"))
     deadline = asyncio.get_event_loop().time() + _WAIT_TIMEOUT_S
     while len(dispatch.calls) < 2:
         assert asyncio.get_event_loop().time() < deadline, (
@@ -868,7 +887,7 @@ async def test_no_resolution_notice_after_failed_wake(
         loop=asyncio.get_event_loop(),
     )
 
-    notifier.observe(child.id, _request_event("elicit_fail"))
+    _observe(notifier, child.id, _request_event("elicit_fail"))
     # 3 = 1 attempt + 2 retries, all raising; then the arm is released.
     await _wait_for_calls(dispatch, expected=3)
     deadline = asyncio.get_event_loop().time() + _WAIT_TIMEOUT_S
@@ -876,7 +895,7 @@ async def test_no_resolution_notice_after_failed_wake(
         assert asyncio.get_event_loop().time() < deadline, "arm never released after failure"
         await asyncio.sleep(0)
 
-    notifier.observe(child.id, _resolved_event("elicit_fail"))
+    _observe(notifier, child.id, _resolved_event("elicit_fail"))
     for _ in range(10):
         await asyncio.sleep(0)
 
@@ -904,8 +923,8 @@ async def test_observe_distinct_ids_each_fire_once(
         loop=asyncio.get_event_loop(),
     )
 
-    notifier.observe(child.id, _request_event("elicit_a", message="approve A"))
-    notifier.observe(child.id, _request_event("elicit_b", message="approve B"))
+    _observe(notifier, child.id, _request_event("elicit_a", message="approve A"))
+    _observe(notifier, child.id, _request_event("elicit_b", message="approve B"))
     await _wait_for_calls(dispatch, expected=2)
 
     # Per-id debounce: a multi-step approval chain surfaces each step.
@@ -937,9 +956,9 @@ async def test_observe_ignores_non_blocking_request(
     question = _request_event("elicit_question", message="Codex needs input")
     question["params"]["is_blocking"] = False
 
-    notifier.observe(child.id, question)
+    _observe(notifier, child.id, question)
     assert not elicitation_armed(notifier, "elicit_question")
-    notifier.observe(child.id, _request_event("elicit_approval", message="approve B"))
+    _observe(notifier, child.id, _request_event("elicit_approval", message="approve B"))
     await _wait_for_calls(dispatch, expected=1)
 
     assert len(dispatch.calls) == 1
@@ -957,7 +976,7 @@ async def test_approval_triage_owns_delivery(conv_store: SqlAlchemyConversationS
     request["params"]["triage"] = {"mode": "answer", "state": state}
 
     for _ in range(3):
-        notifier.observe(child.id, request)
+        _observe(notifier, child.id, request)
     assert not elicitation_armed(notifier, "elicit_approval")
     assert dispatch.calls == []
 
@@ -993,7 +1012,7 @@ async def test_observe_wake_targets_only_recorded_parent_not_other_trees(
         loop=asyncio.get_event_loop(),
     )
 
-    notifier.observe(child_a.id, _request_event("elicit_tree_a"))
+    _observe(notifier, child_a.id, _request_event("elicit_tree_a"))
     await _wait_for_calls(dispatch, expected=1)
     # Yield so any stray second dispatch (e.g. a broadcast bug) surfaces
     # before we assert the single-target invariant.
@@ -1026,8 +1045,8 @@ async def test_observe_ignores_non_elicitation_events(
         loop=asyncio.get_event_loop(),
     )
 
-    notifier.observe(child.id, {"type": "response.output_text.delta", "delta": "hi"})
-    notifier.observe(child.id, {"type": "session.status", "status": "running"})
+    _observe(notifier, child.id, {"type": "response.output_text.delta", "delta": "hi"})
+    _observe(notifier, child.id, {"type": "session.status", "status": "running"})
     await asyncio.sleep(0)
     await asyncio.sleep(0)
 
@@ -1061,7 +1080,7 @@ async def test_observe_ignores_async_question_events(
     event = _request_event("elicit_async_question", "Agent has questions")
     event["params"]["async_kind"] = "question"
 
-    notifier.observe(child.id, event)
+    _observe(notifier, child.id, event)
     await asyncio.sleep(0)
     await asyncio.sleep(0)
 
@@ -1094,7 +1113,7 @@ async def test_observe_ignores_async_approval_events(
     event["params"]["async_kind"] = "approval"
     event["params"]["approval_ref"] = "a123456"
 
-    notifier.observe(child.id, event)
+    _observe(notifier, child.id, event)
     await asyncio.sleep(0)
     await asyncio.sleep(0)
 
@@ -1133,7 +1152,7 @@ async def test_observe_retries_then_releases_arm_when_dispatch_raises(
 
     expected_attempts = 1 + subagent_block_notifier._WAKE_RETRIES
     with caplog.at_level(logging.WARNING, logger="omnigent.runtime.subagent_block_notifier"):
-        notifier.observe(child.id, _request_event("elicit_fail"))
+        _observe(notifier, child.id, _request_event("elicit_fail"))
         await _wait_for_calls(dispatch, expected=expected_attempts)
         # Yield so the handler unwinds (final release + summary log) after the
         # last failing attempt completes.
@@ -1268,8 +1287,8 @@ async def test_handle_request_skips_stale_wake_when_block_resolved(
     # Arm the slot as a real request would, then clear it as its resolve
     # would — both synchronous, with no await between, so the resolve
     # deterministically lands before the handler proceeds.
-    notifier.observe(child.id, event)
-    notifier.observe(child.id, _resolved_event("elicit_race"))
+    _observe(notifier, child.id, event)
+    _observe(notifier, child.id, _resolved_event("elicit_race"))
 
     # Drive the handler to completion directly — deterministic, no reliance
     # on how many loop turns the auto-scheduled handler's lookup takes.
@@ -1299,7 +1318,7 @@ async def test_observe_no_op_when_child_conversation_missing(
         loop=asyncio.get_event_loop(),
     )
 
-    notifier.observe("1d0b12236c77f69f5073a53583de1a3f", _request_event("elicit_ghost"))
+    _observe(notifier, "1d0b12236c77f69f5073a53583de1a3f", _request_event("elicit_ghost"))
     # Yield a few times to surface any dispatch that might fire from a
     # mis-handled missing-conv case.
     for _ in range(4):
@@ -1329,8 +1348,8 @@ async def test_observe_ignores_invalid_elicitation_id(
     )
 
     # Empty id and non-string id are both invalid.
-    notifier.observe(child.id, {"type": "response.elicitation_request", "elicitation_id": ""})
-    notifier.observe(child.id, {"type": "response.elicitation_request", "elicitation_id": None})
+    _observe(notifier, child.id, {"type": "response.elicitation_request", "elicitation_id": ""})
+    _observe(notifier, child.id, {"type": "response.elicitation_request", "elicitation_id": None})
     for _ in range(4):
         await asyncio.sleep(0)
 
@@ -1538,29 +1557,33 @@ async def test_foreign_turn_sender_recipient_gets_sender_wording(
     child = conv_store.create_conversation(
         kind="sub_agent", title="claude_code:peerwork", parent_conversation_id=parent.id
     )
+    sender = conv_store.create_conversation(kind="default", title="sender")
     dispatch = _RecordingDispatch()
     notifier = SubagentBlockNotifier(
         conversation_store=conv_store,
         wake_dispatch=dispatch,
         loop=asyncio.get_event_loop(),
-        foreign_turn_sender=lambda _child: "sender-session",
+        foreign_turn_sender=lambda _child: sender.id,
     )
 
-    notifier.observe(child.id, _request_event("elicit_peer", message="Run rm -rf?"))
+    _observe(notifier, child.id, _request_event("elicit_peer", message="Run rm -rf?"))
     await _wait_for_calls(dispatch, expected=1)
 
     block = dispatch.calls[0]
-    assert block.parent_id == "sender-session"
-    assert "handling your peer message" in block.notice
+    assert block.parent_id == sender.id
+    assert block.notice == "[System: The session handling your peer message is blocked.]"
     # The sender's chat never mirrors the child's approval card.
     assert "mirrored into this conversation" not in block.notice
 
-    notifier.observe(child.id, _resolved_event("elicit_peer", action="accept"))
+    _observe(notifier, child.id, _resolved_event("elicit_peer", action="accept"))
     await _wait_for_calls(dispatch, expected=2)
 
     resolution = dispatch.calls[1]
-    assert resolution.parent_id == "sender-session"
-    assert "handling your peer message" in resolution.notice
+    assert resolution.parent_id == sender.id
+    assert (
+        resolution.notice
+        == "[System: The session handling your peer message is no longer blocked.]"
+    )
 
 
 @pytest.mark.asyncio
@@ -1580,7 +1603,7 @@ async def test_foreign_turn_sender_none_uses_parent(
         foreign_turn_sender=lambda _child: None,
     )
 
-    notifier.observe(child.id, _request_event("elicit_own", message="Run rm -rf?"))
+    _observe(notifier, child.id, _request_event("elicit_own", message="Run rm -rf?"))
     await _wait_for_calls(dispatch, expected=1)
 
     call = dispatch.calls[0]
@@ -1609,7 +1632,7 @@ async def test_foreign_turn_sender_raises_uses_parent(
         foreign_turn_sender=_boom,
     )
 
-    notifier.observe(child.id, _request_event("elicit_boom", message="Run rm -rf?"))
+    _observe(notifier, child.id, _request_event("elicit_boom", message="Run rm -rf?"))
     await _wait_for_calls(dispatch, expected=1)
 
     call = dispatch.calls[0]
@@ -1704,8 +1727,11 @@ async def test_configured_notifier_routes_notices_by_turn_origin(
         artifact_store: Any | None = None,
         has_mcp_servers: bool = False,
         runner_router: Any | None = None,
+        before_forward: Any = None,
         agent_revision: str | None = None,
     ) -> Any:
+        assert before_forward is not None
+        await before_forward()
         recipients.append(session_id)
         fired.set()
         return sessions_module._SessionEventDispatchResult(item_id="item_wake", pending_id=None)

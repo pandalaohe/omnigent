@@ -194,8 +194,9 @@ async def test_stopped_receiver_is_rejected_without_uncertain_retry(env, db_uri)
     assert "Stopped:" in updated.reason
 
 
-async def test_claim_route_marks_the_copy_and_its_mirror_settles_it_at_once(env):
-    """The claim route marks a peer copy pasted; its committed envelope settles it at once."""
+@pytest.mark.parametrize("received", [False, True])
+async def test_claim_route_marks_the_copy_and_its_mirror_settles_it_at_once(env, received):
+    """A mirror settles the claimed copy only with the matching paste receipt."""
     from omnigent.runtime import pending_inputs
     from omnigent.server.routes.sessions.routes_peer import format_peer_envelope
 
@@ -236,6 +237,7 @@ async def test_claim_route_marks_the_copy_and_its_mirror_settles_it_at_once(env)
     pending_id = pending_inputs.record(
         receiver.id,
         [{"type": "input_text", "text": envelopes[legacy.id]}],
+        stable_id=legacy.id,
         peer_message_id=legacy.id,
     )
     pending_inputs.enable_runner_lease(receiver.id, pending_id)
@@ -253,6 +255,18 @@ async def test_claim_route_marks_the_copy_and_its_mirror_settles_it_at_once(env)
             assert claim.json() == {"claimed": True}, claim.text
             # Claimed copies are never resent; the record carries that durably.
             assert peer_store.get(legacy.id).reason == f"native_claimed:{attempt_id}"
+            if received:
+                assert (
+                    pending_inputs.mark_lifecycle(
+                        receiver.id,
+                        legacy.id,
+                        pending_id=pending_id,
+                        delivery_attempt_id=attempt_id,
+                        stage="native_turn_completed",
+                        input_received=True,
+                    )
+                    == pending_id
+                )
             for record in (legacy, native):
                 resp = await client.post(
                     f"/v1/sessions/{receiver.id}/events",
@@ -273,8 +287,10 @@ async def test_claim_route_marks_the_copy_and_its_mirror_settles_it_at_once(env)
     finally:
         for leftover in pending_inputs.pending_ids(receiver.id):
             pending_inputs.resolve(receiver.id, leftover)
-    # No sweeper tick and no grace: the committed envelope is the receipt.
-    assert peer_store.get(legacy.id).state == "delivered"
+    settled = peer_store.get(legacy.id)
+    assert settled is not None
+    assert settled.state == ("delivered" if received else "delivering")
+    assert (settled.accepted_at is not None) is received
     # A native attempt keeps its own response-id receipt rule.
     assert peer_store.get(native.id).state == "delivering"
 
