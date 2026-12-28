@@ -33,6 +33,7 @@ from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_run
 from omnigent.runner.session_init_protocol import parse_runner_session_init_envelope
 from omnigent.runtime import pending_elicitations
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server import session_live_state
 from omnigent.server import session_succession as succession_module
 from omnigent.server.app import create_app
 from omnigent.server.archive_close import ArchiveCloseCoordinator
@@ -230,10 +231,14 @@ class _FakeRunnerClient:
 
 @pytest.fixture(autouse=True)
 def _clean_pending_elicitations() -> Iterator[None]:
-    """Keep the module-global elicitation index from leaking across tests."""
+    """Store-only tests must not publish into a previous app's deleted database."""
+    session_live_state.configure(None)
     pending_elicitations.reset_for_tests()
-    yield
-    pending_elicitations.reset_for_tests()
+    try:
+        yield
+    finally:
+        session_live_state.configure(None)
+        pending_elicitations.reset_for_tests()
 
 
 @pytest.fixture()
