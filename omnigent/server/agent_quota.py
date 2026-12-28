@@ -4402,6 +4402,8 @@ class AgentQuotaService:
                     member_of_map[member.account_id].append(account_id)
 
         leaf_views: dict[str, UsageAccountView] = {}
+        # Multiple accounts can report from one host. Refresh names on the next read.
+        host_names: dict[str, str] = {}
         scopes_by_id = account_scopes or {}
         borrowed_hosts: dict[str, str] = {}
         for account_id, record in sorted(account_records):
@@ -4444,6 +4446,7 @@ class AgentQuotaService:
                 settings,
                 now,
                 account_records,
+                host_names=host_names,
             )
             effective_source_host = rec_borrowed_host or native_borrowed_host
             if effective_source_host is not None and view.source_host is None:
@@ -6994,6 +6997,8 @@ class AgentQuotaService:
         settings: Any,
         now: float,
         accounts: Sequence[tuple[str, dict[str, Any]]],
+        *,
+        host_names: dict[str, str],
     ) -> UsageAccountView:
         raw = record.get("report")
         report = parse_usage_report(raw) if raw is not None else None
@@ -7140,7 +7145,7 @@ class AgentQuotaService:
             view.hosts.append(
                 UsageHostView(
                     host_id=reporting_host or "",
-                    name=self._host_name(reporting_host),
+                    name=self._host_name(reporting_host, host_names),
                     read_at=read_at,
                     observed_at=observed_at,
                     freshness=observation_freshness,
@@ -7319,13 +7324,17 @@ class AgentQuotaService:
             timed_window_ids=timed_ids,
         )
 
-    def _host_name(self, host_id: str | None) -> str:
+    def _host_name(self, host_id: str | None, names: dict[str, str] | None = None) -> str:
         if host_id is None:
             return "Global"
+        if names is not None and host_id in names:
+            return names[host_id]
         if self.host_store is not None:
             try:
                 host = self.host_store.get_host(host_id)
                 if host is not None:
+                    if names is not None:
+                        names[host_id] = host.name
                     return host.name
             except Exception:
                 _logger.warning("Could not read usage host %s", host_id, exc_info=True)
