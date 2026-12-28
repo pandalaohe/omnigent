@@ -1754,7 +1754,9 @@ async def test_agy_and_acp_section4b_redacted_advice_only_without_expanding_auth
     assert ticket is not None
     assert c4_params["triage"]["mode"] == "note_only"
     assert c4_params["triage"]["state"] == "unanswered"
-    assert c4_params["triage"]["delegation_reason"] == "c4_raw_secret_withheld"
+    assert c4_params["triage"]["delegation_reason"] == "account_level"
+    assert c4_params["triage"]["approve_blocked_reason"] == "c4_raw_secret_withheld"
+    assert '"reason": "c4_raw_secret_withheld"' in ticket.text
     assert "[withheld: sensitive command or environment values]" in ticket.text
     assert '"cwd": null' in ticket.text
     assert '"c4_redacted": true' in ticket.text
@@ -1878,10 +1880,16 @@ async def test_agy_and_acp_section4b_redacted_advice_only_without_expanding_auth
         eid = f"elicit_4b_{tag}_{phase}"
         ticket = await approvals.prepare_offer(child_row.id, eid, params, store)
         assert ticket is not None
-        assert params["triage"]["mode"] == "note_only"  # type: ignore[index]
-        assert params["triage"]["state"] == "unanswered"  # type: ignore[index]
-        if expected_reason is not None:
-            assert params["triage"]["delegation_reason"] == expected_reason  # type: ignore[index]
+        triage = params["triage"]
+        assert isinstance(triage, dict)
+        assert triage["mode"] == "note_only"
+        assert triage["state"] == "unanswered"
+        if tag == "trunc":
+            assert triage["delegation_reason"] == "account_level"
+            assert triage["approve_blocked_reason"] == expected_reason
+            assert '"reason": "truncated_command"' in ticket.text
+        elif expected_reason is not None:
+            assert triage["delegation_reason"] == expected_reason
         assert '"decision": "advise_only"' in ticket.text
         assert '"parent_approve_allowed": false' in ticket.text
         if expect_c2_summary:

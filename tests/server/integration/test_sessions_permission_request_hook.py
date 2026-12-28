@@ -341,8 +341,11 @@ class _DeliveryRecorder:
         runner_router: Any,
         persist_failure: bool = True,
         card_answer_wake: _CardAnswerWake | None = None,
+        pending_notice_id: str | None = None,
         refresh_text: Callable[[], Awaitable[tuple[str | None, bool]]] | None = None,
     ) -> bool:
+        if pending_notice_id is not None:
+            assert card_answer_wake is None and text.startswith("Approval pending")
         if refresh_text is not None:
             refreshed, _visible = await refresh_text()
             if refreshed is None:
@@ -6813,7 +6816,10 @@ async def test_codex_answer_stops_inflight_pending_notice(
         runner_router: Any,
         persist_failure: bool = True,
         card_answer_wake: _CardAnswerWake | None = None,
+        pending_notice_id: str | None = None,
     ) -> bool:
+        if pending_notice_id is not None:
+            assert card_answer_wake is None and text.startswith("Approval pending")
         if text.startswith("Approval pending"):
             pending_started.set()
             try:
