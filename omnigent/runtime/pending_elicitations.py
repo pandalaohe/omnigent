@@ -641,6 +641,7 @@ _PEEK_PEM_BLOCK_RE = re.compile(
 )
 _PEEK_KNOWN_SECRET_RE = re.compile(
     r"(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}"
+    r"|\bsk_(?:test|live)_[A-Za-z0-9_-]{12,}"
     r"|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16})"
 )
 _PEEK_BEARER_RE = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}")

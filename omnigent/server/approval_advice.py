@@ -36,6 +36,7 @@ AGENT_CONVERSATION_HEADER = "X-Omnigent-Conversation-Id"
 
 _BLIND_GENERIC_MESSAGE = "Approval pending (user-only; details hidden from agents)."
 _ADVICE_TASK_REF_ATTR = "approval_advice"
+_FALLBACK_MAX_CHARS = 400
 
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by (session_id, elicitation_id)
 _advice_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
@@ -80,7 +81,7 @@ def _extract_tool_justification(
         for key in ("description", "justification", "reason", "explanation", "purpose"):
             val = src.get(key)
             if isinstance(val, str) and val.strip():
-                return " ".join(val.split())[:200]
+                return " ".join(val.split())
     return None
 
 
@@ -117,7 +118,7 @@ def _extract_last_assistant_snippet(
         combined = " ".join("\n".join(parts).split()).strip()
         if not combined:
             continue
-        return combined[:240]
+        return combined
     return None
 
 
@@ -130,19 +131,28 @@ def extract_call_fallback_explanation(
     redact: bool = False,
 ) -> str | None:
     """Build a zero-LLM explanation from tool call description/justification and last message."""
+
+    def snippet(text: str, limit: int) -> str:
+        if redact:
+            # Never scan unbounded sources or clip a credential before scrubbing it.
+            if len(text) > _FALLBACK_MAX_CHARS:
+                return "[REDACTED]"
+            text = redact_for_c4_advice(text)
+        return text[:limit]
+
     parts: list[str] = []
     tool_reason = _extract_tool_justification(params, tool_input)
     if tool_reason:
-        parts.append(f"Request reason: {tool_reason}")
+        parts.append(f"Request reason: {snippet(tool_reason, 200)}")
     assistant_tail = _extract_last_assistant_snippet(conversation_store, session_id)
     if assistant_tail:
-        parts.append(f"Session context: {assistant_tail}")
+        parts.append(f"Session context: {snippet(assistant_tail, 240)}")
     if not parts:
         return None
-    explanation = " | ".join(parts).strip()[:400]
+    explanation = " | ".join(parts).strip()
     if redact:
         explanation = redact_for_c4_advice(explanation)
-    return explanation or None
+    return explanation[:_FALLBACK_MAX_CHARS] or None
 
 
 def build_self_advice_prompt(
