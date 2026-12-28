@@ -30,12 +30,14 @@ export function olderPoolReading(
   previous: ProviderUsageLimitsSnapshot | null | undefined,
 ): boolean {
   if (!previous || !incoming.pool || previous.pool !== incoming.pool) return false;
-  const order = incoming.groupObservedAt ?? incoming.capturedAt;
-  const previousOrder = previous.groupObservedAt ?? previous.capturedAt;
-  if (order !== previousOrder) return order < previousOrder;
-  // Different members' windows can have unrelated ages.
-  const sample = incoming.groupSnapshotAt ?? 0;
-  const previousSample = previous.groupSnapshotAt ?? 0;
+  const group = incoming.groupObservedAt;
+  const previousGroup = previous.groupObservedAt;
+  const bothGrouped = group !== undefined && previousGroup !== undefined;
+  if (bothGrouped && group !== previousGroup) return group < previousGroup;
+  // A native reading can predate the first group report. Compare it to the
+  // server snapshot, not the age of the group or its selected member.
+  const sample = incoming.groupSnapshotAt ?? (bothGrouped ? 0 : incoming.capturedAt);
+  const previousSample = previous.groupSnapshotAt ?? (bothGrouped ? 0 : previous.capturedAt);
   if (sample !== previousSample) return sample < previousSample;
   // A local clear wins against the exact response it invalidated.
   return previous.windows.length === 0 && incoming.windows.length > 0;
@@ -307,6 +309,8 @@ export function providerUsageLimitsFromCodex(
       scope: bucket.limit_name ?? bucket.limit_id,
       ...(typeof snapshot.pool === "string" && snapshot.pool ? { pool: snapshot.pool } : {}),
       capturedAt: snapshot.captured_at,
+      groupObservedAt: snapshot.groupObservedAt,
+      groupSnapshotAt: snapshot.groupSnapshotAt,
       windows,
     };
   }

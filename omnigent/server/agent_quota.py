@@ -4062,6 +4062,9 @@ class AgentQuotaService:
                 "rate_limits": fresh_native,
                 "provider_usage_limits": None,
                 "pool": active_pool,
+                # Both winners must sort by the same group snapshot. Native
+                # capture time only dates the windows, not the group choice.
+                **group_order,
             }
         return {
             "rate_limits": None,

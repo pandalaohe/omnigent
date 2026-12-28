@@ -82,7 +82,10 @@ export interface CodexRateLimitBucket {
   windows: CodexRateLimitWindow[];
 }
 
-export interface CodexRateLimitsSnapshot {
+export interface CodexRateLimitsSnapshot extends Pick<
+  ProviderUsageLimitsSnapshot,
+  "groupObservedAt" | "groupSnapshotAt"
+> {
   captured_at: number;
   limits: CodexRateLimitBucket[];
   /** Resolved route pool id (`null` when explicitly isolated with no pool). */
@@ -571,6 +574,7 @@ function parseCodexRateLimitsResponse(body: unknown): CodexRateLimitsSnapshot | 
   if (nativeLimits) {
     return {
       ...nativeLimits,
+      ...groupOrder,
       pool,
       provider_usage_limits: null,
     };

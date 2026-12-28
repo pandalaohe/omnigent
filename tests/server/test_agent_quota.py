@@ -5579,6 +5579,49 @@ def test_codex_footer_orders_group_changes_without_borrowing_other_hosts(service
     assert read(other) == (NOW + 4, 33)
 
 
+def test_codex_footer_keeps_group_order_when_native_wins(db_uri):
+    service = service_with_store(db_uri)
+    service.preferences.replace_session_choice(
+        OWNER,
+        {"codexRoutePools": {"official": "router"}},
+        service.preferences.session_choice(OWNER)["revision"],
+    )
+    _report_codex_member(service, "member", observed_at=NOW, percent_used=70)
+    _report_group_and_route(service, "router", "member", observed_at=NOW + 50)
+
+    def read(offset):
+        return service.codex_rate_limits_for_session(
+            owner_id=OWNER,
+            host_id=HOST,
+            model="model",
+            native_snapshot={
+                "captured_at": NOW + offset,
+                "limits": [
+                    {
+                        "limit_id": "codex",
+                        "windows": [
+                            {"kind": "primary", "used_percent": 20, "window_duration_mins": 300}
+                        ],
+                    }
+                ],
+            },
+            now=NOW + 60,
+        )
+
+    member = read(-10)
+    assert member["provider_usage_limits"]["windows"][0]["used_percent"] == 70
+    for offset in (25, 51):
+        native = read(offset)
+        assert native["rate_limits"]["captured_at"] == NOW + offset
+        assert native["group_observed_at"] == member["group_observed_at"] == NOW + 50
+        assert native["group_snapshot_at"] > member["group_snapshot_at"]
+
+    _report_codex_member(service, "member", observed_at=NOW + 54, percent_used=35)
+    latest = read(51)
+    assert latest["provider_usage_limits"]["windows"][0]["used_percent"] == 35
+    assert latest["group_snapshot_at"] > native["group_snapshot_at"]
+
+
 def test_pool_readings_delegates_through_overview_with_host_and_settings(db_uri, monkeypatch):
     service = service_with_store(db_uri)
     service.report_account(

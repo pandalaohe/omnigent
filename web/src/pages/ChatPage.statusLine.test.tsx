@@ -14,7 +14,16 @@ import type * as UseHarnessInventoryModule from "@/hooks/useHarnessInventory";
 import type * as UseSessionLiveMcpServersModule from "@/hooks/useSessionLiveMcpServers";
 import type * as UseAgentsModule from "@/hooks/useAgents";
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import userEvent from "@testing-library/user-event";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -928,6 +937,91 @@ describe("Composer status line (branch + context ring)", () => {
     });
     expect(screen.queryByTestId("composer-provider-usage-limits")).toBeNull();
   });
+
+  it.each([25, 51, 53])(
+    "follows official pool switches through a native reading at +%i",
+    async (offset) => {
+      bindHost("workstation");
+      useChatStore.setState({
+        boundAgentName: "codex",
+        sessionHarness: "codex-native",
+        llmModel: "model",
+      });
+      const { useCodexRateLimits } =
+        await vi.importActual<typeof UseHostsModule>("@/hooks/useHosts");
+      const client = new QueryClient();
+      const { result } = renderHook(
+        () => useCodexRateLimits("host_a1b2", false, { sessionId: "conv_test", model: "model" }),
+        {
+          wrapper: ({ children }) => (
+            <QueryClientProvider client={client}>{children}</QueryClientProvider>
+          ),
+        },
+      );
+      const fetch = vi.spyOn(globalThis, "fetch");
+      const now = Math.floor(Date.now() / 1000) - 60;
+      const read = async (sample: number | null, payload: object) => {
+        fetch.mockResolvedValueOnce(
+          Response.json({
+            pool: "router",
+            ...(sample === null
+              ? {}
+              : { group_observed_at: now + 50, group_snapshot_at: now + sample }),
+            ...payload,
+          }),
+        );
+        const { data } = await result.current.refetch({ throwOnError: true });
+        return (
+          <MemoryRouter>
+            <TooltipProvider>
+              <Composer {...composerProps({ modelPickerKind: "codex", codexRateLimits: data })} />
+            </TooltipProvider>
+          </MemoryRouter>
+        );
+      };
+      const member = (captured: number, used: number) => ({
+        provider_usage_limits: {
+          provider: "Codex",
+          captured_at: now + captured,
+          windows: [{ label: "w", aria_label: "weekly", used_percent: used }],
+        },
+      });
+      const nativeReading = (captured: number, used: number) => ({
+        rate_limits: {
+          captured_at: now + captured,
+          limits: [
+            {
+              limit_id: "codex",
+              windows: [{ kind: "primary", used_percent: used, window_duration_mins: 300 }],
+            },
+          ],
+        },
+      });
+      // A native reading may already be cached before the group was first reported.
+      const first =
+        offset === 53 ? await read(null, nativeReading(51, 70)) : await read(52, member(0, 70));
+      const native = await read(53, nativeReading(offset, 20));
+      const latest = await read(55, member(54, 35));
+      const clear = await read(56, {});
+      const value = () => screen.queryByTestId("composer-provider-usage-limits")?.textContent;
+      const { rerender } = render(first);
+      expect(value()).toBe(offset === 53 ? "5h:70%" : "w:70%");
+      rerender(native);
+      expect(value()).toBe("5h:20%");
+      rerender(first);
+      expect(value()).toBe("5h:20%");
+      rerender(latest);
+      expect(value()).toBe("w:35%");
+      rerender(native);
+      expect(value()).toBe("w:35%");
+      rerender(clear);
+      expect(value()).toBeUndefined();
+      rerender(first);
+      expect(value()).toBeUndefined();
+      rerender(native);
+      expect(value()).toBeUndefined();
+    },
+  );
 
   it("orders same-pool readings, clears unknown members and isolates inherited hosts", () => {
     useChatStore.setState({
