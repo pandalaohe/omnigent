@@ -18,11 +18,14 @@ hard-locked server-side on both write validation and lenient reads:
 
 from __future__ import annotations
 
+import ast
 import logging
 import os
+import pathlib
 import re
 import shlex
 import sys
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
@@ -38,10 +41,17 @@ from pydantic import (
     model_validator,
 )
 
+from omnigent.permission_tiers import (
+    _INLINE_PYTHON_NAME,
+    _SHELL_ASSIGNMENT,
+    _shell_scan,
+    _write_tokens,
+)
 from omnigent.permission_tiers.pi_light import (
     MAX_COMMAND_BYTES,
     PiHostFacts,
     _command_name,
+    _command_reason,
     _credential_reason,
     _delete_reason,
     _git_reason,
@@ -256,6 +266,15 @@ _DB_DESTRUCTIVE_RE = re.compile(
     re.IGNORECASE,
 )
 _SHELL_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
+_PYTHON_HEREDOC_RE = re.compile(
+    r"^[^\n]*<<[ \t]*(['\"])([A-Za-z_]\w*)\1[ \t]*\n", re.ASCII | re.MULTILINE
+)
+_PYTHON_INLINE_RE = re.compile(r"[ \t]*python(?:3(?:\.\d+)?)?[ \t]+-c[ \t]+'([^']*)'[ \t]*\n*")
+_PYTHON_ENCODING_RE = re.compile(r"^[ \t\f]*#.*?coding[:=]", re.MULTILINE)
+_PYTHON_DESTRUCTIVE_CALLS = frozenset(
+    {"rmtree", "unlink", "rmdir", "exec", "eval", "__import__", "setattr", "delattr"}
+)
+_PYTHON_SYSTEM_MODULES = frozenset({"os", "shutil", "subprocess"})
 _URL_RE = re.compile(r"https?://([^\s/'\":]+)", re.IGNORECASE)
 _LOCAL_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]"})
 
@@ -902,6 +921,244 @@ def _extract_paths(
     return paths
 
 
+def _python_heredoc_span(
+    command: str, facts: PiHostFacts
+) -> tuple[int, int, list[str | None]] | None:
+    """Bind a final quoted heredoc to a Python stdin invocation."""
+    header = _PYTHON_HEREDOC_RE.search(command)
+    if header is None:
+        return None
+
+    prefix = command[: header.end()]
+    end, outer, substitutions, closed = _shell_scan(command, keep_comments=True)
+    if end != len(command) or not closed or substitutions or outer != prefix:
+        return None
+
+    words, raw_words = _write_tokens(prefix.rstrip(), windows=False)
+    for word in words:
+        if _SHELL_ASSIGNMENT.fullmatch(word):
+            value = word.partition("=")[2]
+            if value.startswith("/") and _is_critical(_resolve(value, facts), facts):
+                return None
+    line_start = next(
+        (index + 1 for index in range(len(raw_words) - 1, -1, -1) if raw_words[index] == "\n"),
+        0,
+    )
+    prelude = raw_words[:line_start]
+    if any(word in {".", "source", "eval", "cd", "pushd", "popd"} for word in words[:line_start]):
+        return None
+    words, raw_words = words[line_start:], raw_words[line_start:]
+    delimiter = header[1] + header[2] + header[1]
+    if raw_words[-2:] != ["<<", delimiter]:
+        return None
+    executable = next(
+        (i for i, word in enumerate(raw_words) if not _SHELL_ASSIGNMENT.fullmatch(word)),
+        len(raw_words),
+    )
+    if words[executable + 1 : executable + 2] != ["-"]:
+        return None
+    if any(raw in {";", "&&", "||", "|", "<", ">", ">>", "(", ")"} for raw in raw_words[:-2]):
+        return None
+
+    def literal_argument(word: str, raw: str) -> str | None:
+        if re.fullmatch(r"[/\w.-]+", word, re.ASCII) and raw in (word, f"'{word}'", f'"{word}"'):
+            return word
+        if not (variable := re.fullmatch(r'"\$([A-Za-z_]\w*)"', raw, re.ASCII)):
+            return None
+        name = variable[1]
+        # Resolve only one standalone literal assignment in the shell prelude.
+        bindings = re.findall(rf"(?m)^[ \t]*{name}=([^\n]*)", command[: header.start()])
+        if (
+            len(bindings) != 1
+            or not re.fullmatch(r"[/\w.-]+", bindings[0], re.ASCII)
+            or sum(word.startswith((f"{name}=", f"{name}+=")) for word in prelude + raw_words) != 1
+            or any(word in {"read", "unset", "trap"} for word in prelude)
+        ):
+            return None
+        return bindings[0]
+
+    interpreter = literal_argument(words[executable], raw_words[executable])
+    if interpreter is None or not _INLINE_PYTHON_NAME.fullmatch(interpreter.rsplit("/", 1)[-1]):
+        return None
+
+    if _command_reason(prefix, facts, windows_shell=False, depth=0) is not None:
+        return None
+    closing = re.compile(rf"^{header[2]}$", re.MULTILINE).search(command, header.end())
+    if closing is None or command[closing.end() :].strip("\n"):
+        return None
+    arguments = slice(executable + 1, -2)
+    argv = [
+        literal_argument(word, raw)
+        for word, raw in zip(words[arguments], raw_words[arguments], strict=True)
+    ]
+    return header.end(), closing.start(), argv
+
+
+def _python_path_operators(
+    tree: ast.Module, nodes: Sequence[ast.AST], facts: PiHostFacts, argv: Sequence[str | None]
+) -> list[ast.BinOp]:
+    """Find slash operators with statically known pathlib operands and targets."""
+    bindings: Counter[str] = Counter()
+    for node in nodes:
+        match node:
+            case ast.Name(id=name, ctx=ast.Store() | ast.Del()) | ast.arg(arg=name):
+                bindings[name] += 1
+            case ast.alias(name=name, asname=alias):
+                bindings[alias or name.partition(".")[0]] += 1
+            case (
+                ast.FunctionDef(name=name)
+                | ast.AsyncFunctionDef(name=name)
+                | ast.ClassDef(name=name)
+            ):
+                bindings[name] += 1
+            case ast.ExceptHandler(name=str() as name) | ast.MatchAs(name=str() as name):
+                bindings[name] += 1
+            case ast.MatchStar(name=str() as name) | ast.MatchMapping(rest=str() as name):
+                bindings[name] += 1
+
+    paths: dict[str, pathlib.PurePosixPath] = {}
+    constructors: set[str] = set()
+    pathlib_modules: set[str] = set()
+    sys_modules: set[str] = set()
+
+    def constructor(node: ast.expr) -> bool:
+        match node:
+            case ast.Name(id=name):
+                return name in constructors
+            case ast.Attribute(value=ast.Name(id=name), attr="Path"):
+                return name in pathlib_modules
+        return False
+
+    def path_argument(node: ast.expr) -> str | None:
+        match node:
+            case ast.Constant(value=str() as value):
+                return value
+            case ast.Subscript(
+                value=ast.Attribute(value=ast.Name(id=name), attr="argv"),
+                slice=ast.Constant(value=int() as index),
+            ) if name in sys_modules and 0 < index < len(argv):
+                return argv[index]
+        return None
+
+    sensitive_path = False
+
+    def checked(path: pathlib.PurePosixPath) -> pathlib.PurePosixPath | None:
+        nonlocal sensitive_path
+        target = _resolve(str(path), facts)
+        if _is_critical(target, facts) or _is_secret_path(target):
+            sensitive_path = True
+            return None
+        return path
+
+    def path_value(node: ast.expr) -> pathlib.PurePosixPath | None:
+        match node:
+            case ast.Name(id=name):
+                return paths.get(name)
+            case ast.Call(func=ast.Attribute(value=base, attr="cwd"), args=[], keywords=[]):
+                return checked(pathlib.PurePosixPath(facts.cwd)) if constructor(base) else None
+            case ast.Call(func=func, args=args, keywords=[]) if constructor(func):
+                parts: list[str] = []
+                for arg in args:
+                    value = path_argument(arg)
+                    if value is None or value.startswith(("//", "\\")) or ".." in _parts(value):
+                        return None
+                    parts.append(value)
+                return checked(pathlib.PurePosixPath(*parts))
+            case ast.BinOp(left=left, op=ast.Div(), right=ast.Constant(value=str() as name)):
+                if not name.startswith(("/", "\\")) and ".." not in _parts(name):
+                    if (parent := path_value(left)) is not None:
+                        return checked(parent / name)
+        return None
+
+    operators: list[ast.BinOp] = []
+    for statement in tree.body:
+        for node in ast.walk(statement):
+            if (
+                isinstance(node, ast.BinOp)
+                and isinstance(node.op, ast.Div)
+                and path_value(node) is not None
+            ):
+                operators.append(node)
+        if isinstance(statement, ast.Import):
+            for alias in statement.names:
+                name = alias.asname or alias.name
+                if bindings[name] == 1:
+                    if alias.name == "pathlib":
+                        pathlib_modules.add(name)
+                    elif alias.name == "sys":
+                        sys_modules.add(name)
+        elif isinstance(statement, ast.ImportFrom):
+            if statement.module == "pathlib" and statement.level == 0:
+                for alias in statement.names:
+                    name = alias.asname or alias.name
+                    if alias.name == "Path" and bindings[name] == 1:
+                        constructors.add(name)
+        elif (
+            isinstance(statement, ast.Assign)
+            and (value := path_value(statement.value)) is not None
+        ):
+            for target in statement.targets:
+                if isinstance(target, ast.Name) and bindings[target.id] == 1:
+                    paths[target.id] = value
+    return [] if sensitive_path else operators
+
+
+def _mask_python_path_operators(command: str, facts: PiHostFacts) -> str:
+    """Remove only unambiguous Python operator characters from the C2 root check."""
+    try:
+        if inline := _PYTHON_INLINE_RE.fullmatch(command):
+            start, end = inline.span(1)
+            argv: list[str | None] = []
+        elif span := _python_heredoc_span(command, facts):
+            start, end, argv = span
+        else:
+            return command
+
+        source = command[start:end]
+        if "\r" in source or _PYTHON_ENCODING_RE.search(source):
+            return command
+        tree = ast.parse(source)
+        nodes = list(ast.walk(tree))
+        operators = _python_path_operators(tree, nodes, facts, argv)
+        source_bytes = bytearray(source, "utf-8")
+    except (ValueError, SyntaxError, RecursionError):
+        return command
+
+    # AST columns are byte offsets. Keep literals and all other input intact.
+    line_offsets = [0, *(newline.end() for newline in re.finditer(b"\n", source_bytes))]
+    for node in nodes:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if _is_critical(_resolve(node.value, facts), facts) or _is_secret_path(node.value):
+                return command
+        if isinstance(node, ast.alias) and node.name.split(".")[0] in _PYTHON_SYSTEM_MODULES:
+            return command
+        if isinstance(node, ast.alias) and node.name == "*":
+            return command
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.module
+            and node.module.partition(".")[0] in _PYTHON_SYSTEM_MODULES
+        ):
+            return command
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            return command
+        if isinstance(node, ast.Call):
+            function = node.func
+            if (isinstance(function, ast.Name) and function.id in _PYTHON_DESTRUCTIVE_CALLS) or (
+                isinstance(function, ast.Attribute) and function.attr in _PYTHON_DESTRUCTIVE_CALLS
+            ):
+                return command
+    for node in operators:
+        if node.left.end_lineno is None or node.left.end_col_offset is None:
+            continue
+        left_end = line_offsets[node.left.end_lineno - 1] + node.left.end_col_offset
+        right_start = line_offsets[node.right.lineno - 1] + node.right.col_offset
+        between = source_bytes[left_end:right_start]
+        if re.fullmatch(rb"[ \t\n]+/[ \t\n]+", between):
+            source_bytes[left_end + between.index(b"/")] = ord(" ")
+    return command[:start] + source_bytes.decode("utf-8") + command[end:]
+
+
 def _is_secret_path(raw_path: str) -> bool:
     if _is_key_material(raw_path):
         return True
@@ -1214,9 +1471,38 @@ def classify_approval_class(
             if _system_reason(cmd_name, args, lowered, facts) is not None:
                 return "C2"
 
-    for candidate in extracted_paths:
-        resolved = _resolve(candidate, facts)
-        if _is_critical(resolved, facts):
+    critical_paths = [
+        candidate
+        for candidate in extracted_paths
+        if _is_critical(_resolve(candidate, facts), facts)
+    ]
+    if any(candidate != "/" for candidate in critical_paths):
+        return "C2"
+    if critical_paths:
+        acp_command = effective_input.get("CommandLine") if effective_input is not None else None
+        acp_cwd = effective_input.get("Cwd") if effective_input is not None else None
+        if (
+            (phase, policy_name) != ("acp_permission", "acp_permission")
+            or not isinstance(acp_command, str)
+            or raw_params.get("command") != acp_command
+            or facts.platform == "windows"
+            or not isinstance(acp_cwd, str)
+            or not re.fullmatch(r"/(?!/)[^\\:\r\n]*", acp_cwd)
+            or (effective_cwd is not None and effective_cwd != acp_cwd)
+        ):
+            return "C2"
+        acp_facts = _host_facts(acp_cwd)
+        if _is_critical(_resolve(acp_cwd, acp_facts), acp_facts):
+            return "C2"
+        checked_command = _mask_python_path_operators(acp_command, acp_facts)
+        if "/" in _extract_paths(
+            path=path,
+            params=raw_params,
+            tool_input=effective_input,
+            command_texts=[
+                checked_command if text == acp_command else text for text in command_texts
+            ],
+        ):
             return "C2"
 
     # ── 5. C1: Routine local operations ──────────────────────────────────────

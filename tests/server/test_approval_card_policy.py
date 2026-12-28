@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import sys
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -28,13 +31,14 @@ from omnigent.server.approval_card_policy import (
     validate_approval_policy_write,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.child_approvals import _effective_offer_mode
 from omnigent.server.routes.project_settings import (
     _apply_patch,
     _SettingsPatch,
     validate_project_orchestration,
 )
 from omnigent.server.routes.sessions.routes_elicitations import register_elicitations_routes
-from omnigent.server.schemas import ElicitationRequestParams
+from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.server.user_preferences_store import (
     SqlAlchemyUserPreferencesStore,
     UserPreferencesValidationError,
@@ -207,6 +211,270 @@ def test_classifier_c1_routine_operations() -> None:
         )
         == "C1"
     )
+
+
+_ACP_PATH_SCRIPT = "from pathlib import Path\nbase = Path('.')\nresult = base / 'report.json'"
+_ACP_PATH_HEREDOC = f"python3 - <<'PY'\n{_ACP_PATH_SCRIPT}\nPY"
+_ACP_COMPOUND_HEREDOC = r"""set -e
+RUN_DIR=/work/project/tmp/run
+PY=/work/project/.venv/bin/python
+python3 tools/select.py --plan > "$RUN_DIR/selection.json"
+PYTHONPATH="$PWD/src" "$PY" - "$RUN_DIR" <<'PY'
+import json, pathlib, sys
+from reports import summarize
+
+directory = pathlib.Path(sys.argv[1])
+selection = json.loads((directory / "selection.json").read_text())
+metadata = json.loads((directory / "metadata.json").read_text())
+previous = json.loads((directory / "previous.json").read_text())
+files = sorted(set(selection["files"]) | set(previous["files"]))
+print("notes:", [note for note in metadata.get("notes", []) if "record" in note])
+if files:
+    (directory / "files.txt").write_text("\n".join(files) + "\n")
+groups = summarize(files)
+(directory / "first.txt").write_text("\n".join(groups[0]))
+(directory / "second.txt").write_text("\n".join(groups[1]))
+(directory / "third.txt").write_text("\n".join(groups[2]))
+PY"""
+_ACP_REPORT_HEREDOC = """python3 - <<'PY'
+import json, pathlib
+directory = pathlib.Path("/work/project/tmp/run")
+copy = directory / "copy"
+report = json.loads((copy / "reports/result.json").read_text())
+for key in ["status", "files"]:
+    print(f"{key}: {report.get(key)}")
+print("sections:", [(row.get("status"), row.get("files")) for row in report.get("sections", [])])
+PY"""
+_ACP_REPORT_WALK_HEREDOC = (
+    _ACP_REPORT_HEREDOC.removesuffix("PY")
+    + """\
+for path in sorted((copy / "reports").rglob("result.json")):
+    print("record:", path, json.loads(path.read_text()).get("status"))
+PY"""
+)
+_ACP_CARD = {
+    "phase": "acp_permission",
+    "policy_name": "acp_permission",
+    "tool_name": "run_command",
+}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell command syntax")
+@pytest.mark.parametrize(
+    "command",
+    [
+        _ACP_PATH_HEREDOC,
+        _ACP_PATH_HEREDOC.replace(" / ", "/"),
+        _ACP_PATH_HEREDOC.replace("\nbase =", "; base =").replace("\nresult =", "; result ="),
+        _ACP_PATH_HEREDOC.replace("base / 'report.json'", "(base /\n    'report.json')"),
+        _ACP_PATH_HEREDOC.replace("result", "résultat"),
+        _ACP_PATH_HEREDOC.replace("\nbase", "\nimport json\nbase").replace(
+            "\nPY", "\ndata = json.loads((base / 'summary.json').read_text(encoding='utf-8'))\nPY"
+        ),
+        'python3 -c \'from pathlib import Path; base = Path("."); result = base / "report.json"\'',
+    ],
+    ids=[
+        "heredoc",
+        "compact",
+        "semicolon",
+        "multiline-expression",
+        "unicode",
+        "json-read",
+        "inline",
+    ],
+)
+def test_acp_classifier_treats_python_division_as_an_operator(command: str) -> None:
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: None, harness_label="ACP", startup_source="acp"
+    )
+    params = adapter._permission_card(
+        "Run a command", {"CommandLine": command, "command": command, "Cwd": "/opt/work/project"}
+    )
+    assert classify_approval_class(params) == "C1"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell and path syntax")
+@pytest.mark.parametrize(
+    ("command", "extra", "expected"),
+    [
+        ("ls /", {}, "C2"),
+        ('ls "/"', {}, "C2"),
+        ("rm -rf /", {}, "C2"),
+        ("touch /etc/example.conf", {}, "C2"),
+        ("sh - <<'PY'\nprintf '%s' / report.json\nPY", {}, "C2"),
+        (_ACP_PATH_HEREDOC.replace("<<'PY'", "<<PY"), {}, "C2"),
+        (_ACP_PATH_HEREDOC.removesuffix("PY"), {}, "C2"),
+        (_ACP_PATH_HEREDOC.replace("'report.json'", "'report.json"), {}, "C2"),
+        (_ACP_PATH_HEREDOC.replace("'report.json'", "name"), {}, "C2"),
+        (_ACP_PATH_HEREDOC.replace("base = Path('.')", "base = make_object()"), {}, "C2"),
+        (_ACP_PATH_HEREDOC.replace("\nresult", "\nbase = 'text'\nresult"), {}, "C2"),
+        (_ACP_PATH_HEREDOC.replace("python3 -", '"$INTERPRETER" -'), {}, "C2"),
+        ("printf '%s' \\\n" + _ACP_REPORT_HEREDOC, {}, "C2"),
+        (_ACP_PATH_HEREDOC.replace("\nPY", "\nresult.unlink()\nPY"), {}, "C2"),
+        (_ACP_PATH_HEREDOC.replace("Path('.')", "Path('/var', 'db')"), {}, "C2"),
+        (
+            _ACP_PATH_HEREDOC.replace("Path('.')", "Path('/var')").replace(
+                "'report.json'", "'db'"
+            ),
+            {},
+            "C2",
+        ),
+        (
+            _ACP_PATH_HEREDOC.replace("base / 'report.json'", "(Path('/var') / '.')/'db'"),
+            {},
+            "C2",
+        ),
+        (
+            _ACP_COMPOUND_HEREDOC.replace("RUN_DIR=/work/project/tmp/run", "RUN_DIR=/var").replace(
+                '(directory / "selection.json")', '(directory / "db/selection.json")'
+            ),
+            {},
+            "C2",
+        ),
+        (_ACP_COMPOUND_HEREDOC.replace('"$RUN_DIR" <<', '"$UNKNOWN" <<'), {}, "C2"),
+        (_ACP_PATH_HEREDOC.replace("'report.json'", "'../report.json'"), {}, "C2"),
+        (_ACP_PATH_HEREDOC.replace("\nPY", "\nroot = '/'\nPY"), {}, "C2"),
+        (_ACP_PATH_HEREDOC.replace("\nPY", "\nroot = Path('/')\nPY"), {}, "C2"),
+        (_ACP_PATH_HEREDOC.replace("\nPY", "\nroot = Path('/etc')\nPY"), {}, "C2"),
+        (_ACP_PATH_HEREDOC + "\nrm -rf /etc/example", {}, "C2"),
+        ("rm -rf tmp/old\n" + _ACP_COMPOUND_HEREDOC, {}, "C2"),
+        ("echo check >/etc/example.conf\n" + _ACP_COMPOUND_HEREDOC, {}, "C2"),
+        ("echo /\n" + _ACP_COMPOUND_HEREDOC, {}, "C2"),
+        (_ACP_COMPOUND_HEREDOC.replace("PY=/work/project/.venv/bin/python", "PY=sh"), {}, "C2"),
+        (_ACP_COMPOUND_HEREDOC.replace("RUN_DIR=/work/project/tmp/run", "RUN_DIR=/"), {}, "C2"),
+        (_ACP_COMPOUND_HEREDOC.replace("<<'PY'", "<<PY"), {}, "C2"),
+        (_ACP_PATH_HEREDOC.replace("- <<", "- > /etc/example.conf <<"), {}, "C2"),
+        (_ACP_PATH_HEREDOC, {"file_edit": {"path": "/"}}, "C2"),
+        (_ACP_PATH_HEREDOC, {"command": "ls /"}, "C2"),
+        (_ACP_PATH_HEREDOC, {"grant_root": True}, "C2"),
+        (_ACP_PATH_HEREDOC, {"command": None}, "C2"),
+        (_ACP_PATH_HEREDOC, {"cwd": "/etc"}, "C2"),
+        (_ACP_PATH_HEREDOC, {"cwd": "relative/workspace"}, "C2"),
+        (_ACP_PATH_HEREDOC, {"tool_input": {"CommandLine": _ACP_PATH_HEREDOC}}, "C2"),
+        (
+            _ACP_PATH_HEREDOC,
+            {"phase": "pre_tool_use", "policy_name": "claude_native_permission"},
+            "C2",
+        ),
+        (_ACP_PATH_HEREDOC + "\ngit push origin main", {}, "C3"),
+        (_ACP_PATH_HEREDOC.replace("\nPY", "\nprivate = base / '.env'\nPY"), {}, "C4"),
+        (_ACP_PATH_HEREDOC + "\ncat .env", {"host_restart": {}}, "C5"),
+    ],
+)
+def test_acp_classifier_preserves_other_risk_evidence(
+    command: str, extra: dict, expected: str
+) -> None:
+    assert (
+        classify_approval_class(
+            _ACP_CARD
+            | {
+                "command": command,
+                "tool_input": {"CommandLine": command, "Cwd": "/opt/work/project"},
+            }
+            | extra
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("class_code", "degree", "mode"),
+    [("C1", "advise", "note_only"), ("C2", "advise", "note_only"), ("C2", "auto", "answer")],
+)
+def test_acp_offer_mode_honors_existing_policy(class_code: str, degree: str, mode: str) -> None:
+    assert (
+        _effective_offer_mode(
+            _ACP_CARD
+            | {
+                "command": _ACP_PATH_HEREDOC,
+                "approval_class": {"code": class_code},
+                "approval_policy_degree": degree,
+            }
+        )
+        == mode
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell and path syntax")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "operators", "cwd", "code", "degree", "offer"),
+    [
+        (_ACP_COMPOUND_HEREDOC, 7, "/work/project", "C1", "auto", "answer"),
+        (_ACP_REPORT_WALK_HEREDOC, 3, "/work/project", "C1", "auto", "answer"),
+        (_ACP_REPORT_HEREDOC, 2, "/work/project", "C1", "auto", "answer"),
+        (_ACP_PATH_HEREDOC, 1, "/etc", "C2", "advise", "note_only"),
+        (
+            _ACP_REPORT_HEREDOC.removesuffix("PY") + "#" + "x" * 4100 + "\nPY",
+            2,
+            "/work/project",
+            "C2",
+            "advise",
+            "note_only",
+        ),
+    ],
+    ids=["compound-seven", "report-walk-three", "report-two", "critical-cwd", "truncated-copy"],
+)
+async def test_acp_path_operator_card_is_classified_on_publish(
+    command: str, operators: int, cwd: str, code: str, degree: str, offer: str
+) -> None:
+    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.server.routes._sessions.orchestration import (
+        _publish_and_wait_for_harness_elicitation,
+    )
+
+    assert command.count(" / ") == operators
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: None, harness_label="ACP", startup_source="acp"
+    )
+    executor = AcpExecutor(AcpAgentConfig(command="unused"))
+    executor._elicitation_choice_handler = adapter._stable_elicitation_choice_handler
+    session_id = str(uuid.uuid4())
+
+    async def elicit(eligibility_id, params):
+        published = asyncio.Event()
+        task = asyncio.create_task(
+            _publish_and_wait_for_harness_elicitation(
+                None,
+                session_id=session_id,
+                params=params,
+                timeout_s=30,
+                elicitation_id=eligibility_id,
+                published=published,
+            )
+        )
+        try:
+            await asyncio.wait_for(published.wait(), 5)
+            pending = pending_elicitations.lookup(eligibility_id, conversation_id=session_id)
+            assert pending is not None
+            card = pending[1]["params"]
+            assert card["tool_name"] == "Run a command"
+            assert card["approval_class"]["code"] == code
+            assert card["approval_policy_degree"] == degree
+            assert _effective_offer_mode(card) == offer
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            pending_elicitations.resolve(session_id, eligibility_id)
+        return ElicitationResult(action="decline")
+
+    adapter._current_ctx = SimpleNamespace(elicit=elicit, cancelled=asyncio.Event())
+    assert await executor._decide_permission(
+        {
+            "toolCall": {
+                "title": "Run a command",
+                "kind": "execute",
+                "rawInput": {"CommandLine": command, "Cwd": cwd},
+            },
+            "options": [
+                {"optionId": "once", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+            ],
+        }
+    ) == (False, None)
 
 
 def test_simple_defaults_and_j1_c4_redacted_toggle() -> None:
