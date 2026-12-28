@@ -90,7 +90,7 @@ def _empty() -> StandingApproval:
     return {"kinds": [], "exceptions": [], "since": int(time.time()), "events": []}
 
 
-def _parse(raw: str) -> StandingApproval:
+def _parse(raw: str, *, strict: bool = False) -> StandingApproval:
     try:
         value = json.loads(raw)
         if not isinstance(value, dict):
@@ -116,6 +116,8 @@ def _parse(raw: str) -> StandingApproval:
             approval_strings(event.get("kinds"))
         return {"kinds": kinds, "exceptions": exceptions, "since": since, "events": events}
     except (ValueError, KeyError, TypeError):
+        if strict:
+            raise ValueError("Invalid standing approval label") from None
         logger.warning("Invalid standing approval label; treating it as empty")
         return _empty()
 
@@ -266,11 +268,13 @@ class StandingApprovalService:
             conversation = parent
         return conversation
 
-    def _resolve(self, conversation: Conversation, *, persist: bool) -> StandingApproval:
+    def _resolve(
+        self, conversation: Conversation, *, persist: bool, strict: bool = False
+    ) -> StandingApproval:
         root = self.root(conversation)
         raw = _record_text(root.labels)
         if raw is not None:
-            return _parse(raw)
+            return _parse(raw, strict=strict)
         predecessor_id = root.labels.get(SUCCEEDS_LABEL_KEY)
         predecessor = self.store.get_conversation(predecessor_id) if predecessor_id else None
         prepared = False
@@ -288,7 +292,7 @@ class StandingApprovalService:
         if predecessor_id and (prepared or receipt is not None):
             if predecessor is None:
                 raise ValueError("standing approval predecessor no longer exists")
-            initial = deepcopy(self._resolve(predecessor, persist=persist))
+            initial = deepcopy(self._resolve(predecessor, persist=persist, strict=strict))
             if receipt is None or not persist:
                 # Prepared successors may initialize before the source is frozen,
                 # and read-only previews never materialize labels.
@@ -296,7 +300,9 @@ class StandingApprovalService:
             op, source = "carry", predecessor_id
         else:
             owner = collab_owner_for(root, self.store, self.permission_store)
-            defaults = read_collab_settings(self.prefs_store, owner).standing_approval_default
+            defaults = read_collab_settings(
+                self.prefs_store, owner, strict=strict, strict_standing=strict
+            ).standing_approval_default
             config: dict[str, Any] = {}
             if root.project_id and self.project_store is not None:
                 from omnigent.server.routes.sessions.routes_peer import effective_owner_id
@@ -307,6 +313,8 @@ class StandingApprovalService:
                 )
                 config = project.config if project is not None else {}
             orchestration = config.get("orchestration", {})
+            if strict and not isinstance(orchestration, dict):
+                raise ValueError("Invalid project orchestration settings")
             project_approval = (
                 orchestration.get("standing_pass", orchestration.get("standing_approval", {}))
                 if isinstance(orchestration, dict)
@@ -321,6 +329,8 @@ class StandingApprovalService:
                     limit=STANDING_APPROVAL_MAX_EXCEPTIONS,
                 )
             except (ValueError, AttributeError):
+                if strict:
+                    raise ValueError("Invalid project standing approval") from None
                 remove, exceptions = list(defaults), []
             initial = _empty()
             initial["kinds"] = [kind for kind in defaults if kind not in remove]
@@ -336,9 +346,11 @@ class StandingApprovalService:
     def resolve(self, conversation: Conversation) -> StandingApproval:
         return self._resolve(conversation, persist=True)
 
-    def preview_resolve(self, conversation: Conversation) -> StandingApproval:
-        """Project the session's effective standing approval without writing labels."""
-        return self._resolve(conversation, persist=False)
+    def preview_resolve(
+        self, conversation: Conversation, *, strict: bool = False
+    ) -> StandingApproval:
+        """Read without writing labels. Strict callers must distinguish invalid from absent."""
+        return self._resolve(conversation, persist=False, strict=strict)
 
     def line(self, conversation: Conversation) -> str:
         return standing_approval_line(self.resolve(conversation))

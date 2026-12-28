@@ -1281,26 +1281,35 @@ async def _finish(card: DetachedCard, store: ConversationStore, state: str) -> N
         await _publish_status(current or card, store, status=status)
 
 
-async def _notice_finished(card: DetachedCard, conv: Conversation, router: RunnerRouter) -> bool:
-    """Wait only for this card's admitted notice, without sending any guidance."""
-    binding = card.payload["decline_guidance_binding"]
+async def retire_pending_notice(
+    card: DetachedCard, router: RunnerRouter | None, *, before_guidance: Conversation | None = None
+) -> bool:
+    """Retire this card's pending prompt. Only guidance needs to join a running prompt."""
+    from omnigent.server.routes._sessions.common import _HOST_RUNNER_STATUS_TIMEOUT_S
+
+    binding = card.payload.get("decline_guidance_binding") or {}
     notice_id = binding.get("notice_id")
     if not notice_id:
         return True
+    if router is None:
+        return False
+    retire_only = before_guidance is None
+    deadline = time.time() + _HOST_RUNNER_STATUS_TIMEOUT_S if retire_only else card.expires_at
     try:
-        async with asyncio.timeout(card.expires_at - time.time()):
+        async with asyncio.timeout(deadline - time.time()):
             routed = await asyncio.to_thread(
-                router.client_for_session_control, conv.id, conversation=conv
+                router.client_for_session_control, card.session_id, conversation=before_guidance
             )
-            remaining = card.expires_at - time.time()
-            if remaining <= 0:
+            remaining = deadline - time.time()
+            if remaining <= 0 or routed.runner_id != binding.get("runner_id"):
                 return False
             response = await routed.client.post(
-                f"/v1/sessions/{conv.id}/decline-guidance-notice",
+                f"/v1/sessions/{card.session_id}/decline-guidance-notice",
                 timeout=remaining,
                 json={
+                    **({"retire_only": True} if retire_only else {}),
                     "remaining_ms": int(remaining * 1000),
-                    "pending_id": pending_inputs.make_pending_id(conv.id, notice_id),
+                    "pending_id": pending_inputs.make_pending_id(card.session_id, notice_id),
                     "thread_id": binding["thread_id"],
                     "turn_id": binding["turn_id"],
                     "cancel_generation": binding["cancel_generation"],
@@ -1348,7 +1357,7 @@ async def deliver(
         _waiting.setdefault(card.session_id, set()).add(card.elicitation_id)
         await _publish_status(card, store)
         return
-    if not await _notice_finished(card, conv, runner_router):
+    if not await retire_pending_notice(card, runner_router, before_guidance=conv):
         _, visible = await asyncio.to_thread(_reload_target, card, store)
         await _finish(card, store, "undelivered" if visible else "withheld")
         return

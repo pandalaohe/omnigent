@@ -1271,7 +1271,9 @@ async def _deliver_with_retry(
             text,
             conversation_store=conversation_store,
             runner_router=runner_router,
-            confirm_delivery=True,
+            # A pending notice is admitted in the background so a later verdict
+            # can retire or join that exact task. Saved answers still require confirmation.
+            confirm_delivery=pending_notice_id is None or card_answer_wake is not None,
             **target_options,
         )
 
@@ -6473,7 +6475,8 @@ async def _resolve_elicitation_locked(
             }
         )
         reuse_verdict = True
-    if pending_entry is None and isinstance(elicitation_id, str):
+    # Guided retries must match the stored decision and actor in commit_decision.
+    if pending_entry is None and guidance is None and isinstance(elicitation_id, str):
         resolution = pending_elicitations.resolution_for(session_id, elicitation_id)
         if resolution is not None and resolution.get("action"):
             # Only the bound runner winner above owns retries. A server waiter
@@ -12727,6 +12730,8 @@ def _build_native_terminal_message_event(
     event.update(input_attributes(input_delivery))
     if body.data.get("_runtime_notice") is True and not body.data.get("peer_message_id"):
         event["runtime_notice"] = True
+        if body.data.get("_pending_approval_notice") is True:
+            event["pending_approval_notice"] = True
     # Carry the persisted override in-band like the non-native forwards: a
     # runner whose session cache is cold (fresh process, missed init) must
     # not resolve this turn from the spec and evict the override harness.
@@ -12923,7 +12928,8 @@ async def _forward_native_terminal_message(
             else f"/v1/sessions/{session_id}/events"
         )
         # The websocket transport does not apply HTTPX's per-request timeout.
-        async with asyncio.timeout(forward_timeout if confirm else None):
+        bound_admission = confirm or event.get("pending_approval_notice") is True
+        async with asyncio.timeout(forward_timeout if bound_admission else None):
             resp = await runner_client.post(
                 f"{event_path}?stream=true" if confirm else event_path,
                 json=event,
@@ -19966,9 +19972,6 @@ async def _post_system_message(
         body.data["confirm_delivery"] = True
     elif card_answer_wake is None:
         body.data["_runtime_notice"] = True
-    if pending_notice_id is not None:
-        body.data["stable_id"] = pending_notice_id
-        body.data["_runtime_notice"] = True
     if approval_notice_id is not None:
         body.data["stable_id"] = approval_notice_id
         body.data["_runtime_notice"] = True
@@ -19977,6 +19980,10 @@ async def _post_system_message(
         body.data["stable_id"] = _card_answer_stable_id(
             session_id, card_answer_wake.elicitation_id
         )
+    elif pending_notice_id is not None:
+        body.data["stable_id"] = pending_notice_id
+        body.data["_runtime_notice"] = True
+        body.data["_pending_approval_notice"] = True
     elif confirm_delivery:
         body.data["stable_id"] = uuid.uuid5(
             uuid.NAMESPACE_URL, f"omnigent-confirmed-system-message:{session_id}:{text}"

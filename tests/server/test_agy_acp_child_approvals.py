@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
@@ -22,6 +23,7 @@ from omnigent.server.approval_card_policy import (
     _GOVERNANCE_POLICY_NAMES,
     OWNER_ONLY_GOVERNANCE_TOOLS,
 )
+from omnigent.server.routes._sessions import common as session_common
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes.sessions import routes_hooks
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
@@ -633,7 +635,6 @@ def test_legacy_v1_explicit_high_risk_clamps_auto_degree_to_advice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from omnigent.server import decline_guidance as guidance
-    from omnigent.server.routes._sessions import common as session_common
 
     parent = _make_conv("parent-v1")
     child = _make_conv("child-v1", parent_id="parent-v1", root_id="parent-v1")
@@ -679,7 +680,6 @@ async def test_ag_acp_auto_git_status_vs_multi_command_tee_stderr_routing(
 ) -> None:
     """Auto allows `git status`; `tee /dev/stderr` ASKs via the generic /dev guard."""
     from omnigent.server import decline_guidance as guidance
-    from omnigent.server.routes._sessions import common as session_common
 
     ws = str(tmp_path)
     monkeypatch.setattr(session_common, "get_server_auth_provider", lambda: None)
@@ -867,7 +867,6 @@ async def test_agy_native_auto_inner_error_missing_deny_and_known_allow(
     from omnigent.server.auth import RESERVED_USER_LOCAL
     from omnigent.server.permission_tiers import ConfirmedPermissionState
     from omnigent.server.routes._antigravity_elicitation import to_elicitation_params
-    from omnigent.server.routes._sessions import common as session_common
     from omnigent.server.schemas import ElicitationResult
 
     ws = str(tmp_path)
@@ -882,6 +881,8 @@ async def test_agy_native_auto_inner_error_missing_deny_and_known_allow(
     parent = _make_conv("parent-agy", workspace=ws)
     child = Conversation(
         id="child-agy",
+        created_at=1,
+        updated_at=1,
         title="session-child-agy",
         parent_conversation_id="parent-agy",
         root_conversation_id="parent-agy",
@@ -1187,7 +1188,6 @@ async def test_c3_lan_status_routing_and_all_classes_empty_unset_mixed_revoke(
     from omnigent.server import decline_guidance as guidance
     from omnigent.server.approval_card_policy import APPROVAL_CLASSES, classify_approval_class
     from omnigent.server.routes import parent_approval_preference as pref_route
-    from omnigent.server.routes._sessions import common as session_common
     from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
     from tests.server.test_user_preferences import _preferences_app
 
@@ -1471,6 +1471,9 @@ async def test_agy_and_acp_duplicate_parent_answers_and_reoffer_suppression(
         "resolve",
         lambda *_a: {"kinds": [approvals.APPROVAL_KIND]},
     )
+
+    # This memory store has no app or accounts. A preceding app can leave an auth provider.
+    monkeypatch.setattr(session_common, "get_server_auth_provider", lambda: None)
     monkeypatch.setattr(orchestration, "_get_relay_auto_rotation_app_state", lambda _s: None)
 
     def _card_params(command: str) -> dict[str, object]:
@@ -1661,7 +1664,6 @@ async def test_agy_and_acp_section4b_redacted_advice_only_without_expanding_auth
         ApprovalCardPolicy,
         resolve_class_decision,
     )
-    from omnigent.server.routes._sessions import common as session_common
     from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
@@ -1677,8 +1679,8 @@ async def test_agy_and_acp_section4b_redacted_advice_only_without_expanding_auth
         levels=dict.fromkeys(APPROVAL_CLASSES, "approve"),
         high_risk_categories=[],
     )
-    parent = _make_conv("parent-4b", workspace=ws)
-    child = _make_conv("child-4b", parent_id="parent-4b", root_id="parent-4b", workspace=ws)
+    parent = _make_conv(uuid4().hex, workspace=ws)
+    child = _make_conv(uuid4().hex, parent_id=parent.id, root_id=parent.id, workspace=ws)
     store = SqlAlchemyConversationStore(db_uri)
     store.create_conversation(
         conversation_id=parent.id, title=parent.title, host_id=None, workspace=ws
@@ -1798,9 +1800,23 @@ async def test_agy_and_acp_section4b_redacted_advice_only_without_expanding_auth
     finally:
         pending_elicitations.resolve(child_row.id, c4_eid)
 
-    # 2. Default C4 blind (c4_redacted_advice=False) -> no offer/triage, blind refusal.
+    # An explicit v2 approval level overrides the legacy simple default.
+    # Exercise the hidden ceiling with the actual saved restriction in place.
+    current = pref_store.get_parent_approval_preference("local")
+    pref_store.update_parent_approval_preference(
+        "local",
+        expected_revision=current["revision"],
+        levels={**current["levels"], "C4": "hidden"},
+    )
     c4_blind_dec = resolve_class_decision(
         ApprovalCardPolicy(mode="simple", c4_redacted_advice=False), "C4"
+    )
+    assert c4_blind_dec.degree == "blind"
+    assert (
+        parent_pref.resolve_effective_parent_level(child_row, parent_row, "C4", store, app_state)[
+            0
+        ]
+        == "hidden"
     )
     c4_blind_model = ElicitationRequestParams.model_validate(_raw_params(secret_cmd, "C4"))
     approval_advice.prepare_card_advice_for_decision(

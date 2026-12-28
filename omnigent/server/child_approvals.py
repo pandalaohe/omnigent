@@ -2157,6 +2157,7 @@ def _is_policy_binary_ask(params: Mapping[str, Any]) -> bool:
         policy in _GOVERNANCE_POLICY_NAMES
         or policy in _NON_PERMISSION_POLICIES
         or policy in _EXCLUDED_POLICY_BINARY_NAMES
+        or (phase == "policy_ask" and policy.endswith("_sdk_permission"))
         or policy.startswith("__ask_on_")
     ):
         return False

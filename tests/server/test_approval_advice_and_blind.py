@@ -33,8 +33,11 @@ from omnigent.server.permission_reviewer import ReviewerSettings
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes.sessions import routes_hooks as hooks_routes
 from omnigent.server.schemas import ElicitationRequestParams
-from omnigent.server.standing_approval import StandingApprovalService
-from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+from omnigent.server.standing_approval import STANDING_APPROVAL_LABEL_KEY, StandingApprovalService
+from omnigent.server.user_preferences_store import (
+    SqlAlchemyUserPreferencesStore,
+    read_collab_settings,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.budgets import budget
 from tests.server.helpers import create_session_for_agent, create_test_agent
@@ -983,7 +986,7 @@ async def test_pi_and_ag_policy_and_mother_first_gate_before_reviewer(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pi and AG skip auto-reviewer when degree != auto or mother-first claims."""
+    """Respect blind/advice ceilings and settle explicit auto decisions before parent offers."""
     from omnigent.permission_tiers import Verdict
     from omnigent.server import permission_gate as gate
     from omnigent.server.app import create_app
@@ -1152,7 +1155,7 @@ async def test_pi_and_ag_policy_and_mother_first_gate_before_reviewer(
         arguments=c1_args,
         conversation_store=store,
         runner_router=None,
-        conversation=store.get_conversation(pi_conv.id),
+        conversation=pi_conv,  # Deliberately stale caller after the live restriction.
         user_preferences_store=prefs_store,
         turn_id="t1",
     )
@@ -1229,7 +1232,7 @@ async def test_pi_and_ag_policy_and_mother_first_gate_before_reviewer(
         assert ag_resp.status_code == 200
         assert reviewer_calls == []
 
-    # 3. Child with mother-first skips auto-reviewer on Pi
+    # 3. An eligible parent never overrides the selected child reviewer.
     reviewer_calls.clear()
     mother = store.create_conversation(
         conversation_id=uuid.uuid4().hex,
@@ -1264,18 +1267,36 @@ async def test_pi_and_ag_policy_and_mother_first_gate_before_reviewer(
         ),
         decision=gate.TierDecision(Verdict.ASK, "C1 child", rule_id=None),
     )
-    res_child = await gate.authorize_permission_call(
-        child_ins,
-        request=None,
-        harness="pi",
-        arguments=child_c1_args,
-        conversation_store=store,
-        runner_router=None,
-        conversation=child,
-        user_preferences_store=prefs_store,
-        turn_id="t1",
-    )
+
+    async def authorize_child():
+        return await gate.authorize_permission_call(
+            child_ins,
+            request=None,
+            harness="pi",
+            arguments=child_c1_args,
+            conversation_store=store,
+            runner_router=None,
+            conversation=child,
+            user_preferences_store=prefs_store,
+            turn_id="t1",
+        )
+
+    # An explicit refusal is final even if a replay supplies the old conversation.
+    async def block_child(_conv: Any, ask: Any, **_kw: Any) -> ReviewOutcome:
+        reviewer_calls.append(ask.source)
+        return ReviewOutcome("block", "Restricted operation", None, 1, "child-block")
+
+    monkeypatch.setattr(pr_mod, "answer_with_reviewer", block_child)
+    res_child = await authorize_child()
     assert res_child.action == Verdict.DENY
+    assert res_child.rule_id == "auto_reviewer"
+    assert reviewer_calls == ["pi_tier"]
+    reviewer_calls.clear()
+    store.set_labels(child.id, {**child.labels, APPROVAL_CARD_MODE_LABEL_KEY: "blind_all"})
+    monkeypatch.setattr(pr_mod, "answer_with_reviewer", _fake_reviewer)
+    replay = await authorize_child()
+    assert replay.action == Verdict.DENY
+    assert "Restricted operation" not in replay.reason
     assert reviewer_calls == []
     await cancel_all_advice_tasks()
     await orchestration.cancel_detached_elicitation_tasks()
@@ -1286,8 +1307,11 @@ async def test_round2_agent_session_header_nested_c4_blind_answer_and_error_tigh
     app: Any,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """AGENT_SESSION_HEADER blocked; C4 redaction & blind answer safe; store error tightened."""
+    from types import SimpleNamespace
+
     from omnigent.permission_tiers import Verdict
     from omnigent.server import permission_gate as gate
     from omnigent.server.permission_tiers import (
@@ -1297,6 +1321,7 @@ async def test_round2_agent_session_header_nested_c4_blind_answer_and_error_tigh
         ConfirmedPermissionState,
     )
     from omnigent.server.session_collab import AGENT_SESSION_HEADER
+    from omnigent.stores.conversation_store import PROJECT_LABEL_KEY
 
     pending_elicitations.reset_for_tests()
     monkeypatch.setattr(hooks_routes, "_deliver_with_retry", AsyncMockReturn(True))
@@ -1403,7 +1428,7 @@ async def test_round2_agent_session_header_nested_c4_blind_answer_and_error_tigh
     pending_elicitations.resolve(session_id, blind_eid)
     pending_elicitations.resolve(session_id, c4_eid)
 
-    # 4. Transient _find_eligible_root store failure suppresses auto-reviewer + tightening works
+    # 4. Validate standing permissions before review without materializing defaults.
     store = SqlAlchemyConversationStore(db_uri)
     prefs_store = SqlAlchemyUserPreferencesStore(db_uri)
     prefs_store.patch_namespace(
@@ -1426,7 +1451,7 @@ async def test_round2_agent_session_header_nested_c4_blind_answer_and_error_tigh
     monkeypatch.setattr(
         permission_reviewer,
         "read_owner_reviewer_settings",
-        lambda *_a, **_kw: ReviewerSettings(enabled=True, model_name="fake-reviewer"),
+        lambda *_a, **_kw: ReviewerSettings(enabled=True, model="fake-reviewer"),
     )
     pi_state = ConfirmedPermissionState("ask", 2, "ready")
     mother = store.create_conversation(
@@ -1452,22 +1477,30 @@ async def test_round2_agent_session_header_nested_c4_blind_answer_and_error_tigh
         )
 
     monkeypatch.setattr(permission_reviewer, "answer_with_reviewer", _boom_or_allow)
-    monkeypatch.setattr(
-        child_approvals,
-        "_find_eligible_root",
-        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("db blip")),
-    )
-    ins_err = gate.InspectedPermissionCall(
-        binding=BoundToolCall.bind(
-            session_id=child.id,
-            host_id="local",
-            tier_revision=2,
-            name="bash",
-            arguments={"command": "rm -rf /tmp/r2"},
-            call_id="r2_err_1",
-        ),
-        decision=gate.TierDecision(Verdict.ASK, "C2 ask", rule_id=None),
-    )
+
+    async def review_child(call_id: str) -> gate.TierDecision:
+        args = {"command": "rm -rf /tmp/r2"}
+        inspection = gate.InspectedPermissionCall(
+            binding=BoundToolCall.bind(
+                session_id=child.id,
+                host_id="local",
+                tier_revision=2,
+                name="bash",
+                arguments=args,
+                call_id=call_id,
+            ),
+            decision=gate.TierDecision(Verdict.ASK, "C2 ask", rule_id=None),
+        )
+        return await gate.authorize_permission_call(
+            inspection,
+            request=None,
+            harness="pi",
+            arguments=args,
+            conversation_store=store,
+            runner_router=None,
+            conversation=child,
+            user_preferences_store=prefs_store,
+        )
 
     published_fallback: list[ElicitationRequestParams] = []
 
@@ -1478,18 +1511,90 @@ async def test_round2_agent_session_header_nested_c4_blind_answer_and_error_tigh
         return hooks_routes.ElicitationResult(action="decline")
 
     monkeypatch.setattr(orchestration, "_publish_and_wait_for_harness_elicitation", _cap_fallback)
-    await gate.authorize_permission_call(
-        ins_err,
-        request=None,
-        harness="pi",
-        arguments={"command": "rm -rf /tmp/r2"},
-        conversation_store=store,
-        runner_router=None,
-        conversation=child,
-        user_preferences_store=prefs_store,
+    original_labels = dict(store.get_conversation(mother.id).labels)
+    assert STANDING_APPROVAL_LABEL_KEY not in original_labels
+    assert (await review_child("absent")).action == Verdict.ALLOW
+    assert reviewer_calls == ["called"] and not published_fallback
+    assert store.get_conversation(mother.id).labels == original_labels
+    reviewer_calls.clear()
+
+    empty_record = json.dumps({"kinds": [], "exceptions": [], "events": [], "since": 1})
+    store.set_labels(mother.id, {STANDING_APPROVAL_LABEL_KEY: empty_record})
+    assert (await review_child("empty")).action == Verdict.ALLOW
+    assert reviewer_calls == ["called"] and not published_fallback
+    assert store.get_conversation(mother.id).labels == {
+        **original_labels,
+        STANDING_APPROVAL_LABEL_KEY: empty_record,
+    }
+    reviewer_calls.clear()
+    # A valid snapshot does not make unreadable live project policy safe.
+    malformed_project = SimpleNamespace(config={"orchestration": False})
+    state = SimpleNamespace(
+        project_store=SimpleNamespace(get=lambda *_a, **_kw: malformed_project)
     )
+    store.set_labels(child.id, {PROJECT_LABEL_KEY: uuid.uuid4().hex})
+    try:
+        with monkeypatch.context() as project:
+            project.setattr(orchestration, "_get_relay_auto_rotation_app_state", lambda _: state)
+            assert (await review_child("invalid-project")).action == Verdict.DENY
+        assert reviewer_calls == []
+        assert len(published_fallback) == 1
+        assert published_fallback.pop().approval_blind is True
+    finally:
+        store.delete_label(child.id, PROJECT_LABEL_KEY)
+    for malformed in ("not-json", '{"chunks":2}'):
+        broken = {**original_labels, STANDING_APPROVAL_LABEL_KEY: malformed}
+        store.set_labels(mother.id, broken)
+        assert (await review_child(uuid.uuid4().hex)).action == Verdict.DENY
+        assert store.get_conversation(mother.id).labels == broken
+        assert reviewer_calls == []
+        assert len(published_fallback) == 1
+        assert published_fallback.pop().approval_blind is True
+    store.delete_label(mother.id, STANDING_APPROVAL_LABEL_KEY)
+    # Missing defaults and an explicit empty list are valid. Both field
+    # spellings must reject corruption before anything reaches the reviewer.
+    envelope = prefs_store.get(RESERVED_USER_LOCAL)
+    assert envelope is not None
+    for defaults, valid in (
+        ({"standingPassDefault": []}, True),
+        ({"standingApprovalDefault": []}, True),
+        ({"standingPassDefault": False}, False),
+        ({"standingApprovalDefault": {}}, False),
+        ({"standingPassDefault": ["install", None]}, False),
+    ):
+        scoped = {**envelope, "settings": {**envelope["settings"], "session_collab": defaults}}
+        with monkeypatch.context() as account:
+            account.setattr(prefs_store, "get", lambda _owner, row=scoped: row)
+            # Peer reach reads its own constraints strictly, independently of grants.
+            read_collab_settings(prefs_store, RESERVED_USER_LOCAL, strict=True)
+            outcome = await review_child(uuid.uuid4().hex)
+        if valid:
+            assert outcome.action == Verdict.ALLOW
+            assert reviewer_calls == ["called"] and not published_fallback
+            reviewer_calls.clear()
+        else:
+            assert outcome.action == Verdict.DENY
+            assert reviewer_calls == [] and len(published_fallback) == 1
+            assert published_fallback.pop().approval_blind is True
+        assert store.get_conversation(mother.id).labels == original_labels
+
+    get_conversation = store.get_conversation
+
+    def broken_read(sid: str):
+        if sid == mother.id:
+            raise RuntimeError("sensitive-fixture-db-detail")
+        return get_conversation(sid)
+
+    with monkeypatch.context() as failed_read:
+        failed_read.setattr(store, "get_conversation", broken_read)
+        denied_on_error = await review_child("r2_err_1")
+    assert denied_on_error.action == Verdict.DENY
+    assert "sensitive-fixture-db-detail" not in caplog.text
     assert reviewer_calls == []
     assert published_fallback
+    assert len(published_fallback) == 1
+    assert published_fallback[0].approval_blind is True
+    assert published_fallback[0].approval_mother_first is False
 
     # 5. Mid-review tightening to blind_all rejects reviewer ALLOW & marks fallback card blind
     published_fallback.clear()
@@ -1505,6 +1610,7 @@ async def test_round2_agent_session_header_nested_c4_blind_answer_and_error_tigh
     )
 
     async def _tighten_during_review(*_a: Any, **_kw: Any) -> permission_reviewer.ReviewOutcome:
+        reviewer_calls.append("tighten")
         store.set_labels(top.id, {"omnigent.approval_card_mode": "blind_all"})
         return permission_reviewer.ReviewOutcome(
             decision="allow", reason="ok", model=None, latency_ms=1, prompt_digest="d"
@@ -1533,6 +1639,7 @@ async def test_round2_agent_session_header_nested_c4_blind_answer_and_error_tigh
         user_preferences_store=prefs_store,
     )
     assert res_tight.action == Verdict.DENY
+    assert reviewer_calls == ["tighten"]
     assert published_fallback and published_fallback[0].approval_blind is True
 
     # 6. Note-free parent pass_to_user triggers fallback instead of stuck loading
@@ -2203,7 +2310,7 @@ async def test_source_and_status_only_blind_redaction_in_child_approvals_and_orc
                     ApprovalAnswer.model_construct(decision="approve", reason="try"),
                     store,
                 )
-                assert ans_res == {"status": "refused", "reason": "blind"}
+                assert ans_res == {"status": "refused", "code": "blind"}
 
                 await orchestration._persist_elicitation_answer(
                     child_isolated.id,

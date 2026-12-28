@@ -753,9 +753,13 @@ def resolve_approval_policy(
             raise LookupError("Approval project is unavailable")
         return account_policy
     if not isinstance(project.config, Mapping):
+        if raise_on_error:
+            raise ValueError("Invalid project configuration")
         return account_policy
-    orchestration = project.config.get("orchestration")
+    orchestration = project.config.get("orchestration", {})
     if not isinstance(orchestration, Mapping):
+        if raise_on_error:
+            raise ValueError("Invalid project orchestration settings")
         return account_policy
     return apply_project_override(account_policy, orchestration.get("approval_policy"))
 

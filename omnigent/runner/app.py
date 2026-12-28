@@ -14777,6 +14777,10 @@ def create_runner_app(
     approval_deliveries: TTLCache[tuple[str, str, str], _ApprovalDelivery] = TTLCache(
         maxsize=4096, ttl=PRE_RESOLVED_ELICITATION_TTL_S
     )
+    # A control frame can overtake the notice POST before it registers its event.
+    retired_notices: TTLCache[tuple[str, str], bool] = TTLCache(
+        maxsize=4096, ttl=PRE_RESOLVED_ELICITATION_TTL_S
+    )
 
     @app.post("/v1/sessions/{conversation_id}/events")
     async def post_session_events(
@@ -14851,14 +14855,18 @@ def create_runner_app(
 
         try:
             async with asyncio.timeout(remaining_ms / 1000):
-                retirement = _notice_retirements.get((session_id, pending_id))
+                key = (session_id, pending_id)
+                retired_notices[key] = True
+                retirement = _notice_retirements.get(key)
                 if retirement is not None:
                     # The server has resolved this exact notice. Retire it before
                     # the bridge lookup can yield to admission. A replacement
                     # turn must receive neither the stale notice nor guidance.
                     retirement.set()
-                    if not await current():
-                        return Response(status_code=409)
+                if body.get("retire_only") is True:
+                    return Response(status_code=204)
+                if retirement is not None and not await current():
+                    return Response(status_code=409)
                 ready = await _wait_for_admitted_notice(
                     _active_turns.get(session_id),
                     _turn_pending_ids.get(session_id, set()),
@@ -15126,6 +15134,8 @@ def create_runner_app(
             notice_id = make_pending_id(conversation_id, stable_id)
             if body.get("pending_id") == notice_id:
                 # Register before any admission await, including the FIFO ticket.
+                if (conversation_id, notice_id) in retired_notices:
+                    return Response(status_code=204)
                 retirement = _notice_retirements.setdefault(
                     (conversation_id, notice_id), asyncio.Event()
                 )
@@ -16577,9 +16587,14 @@ def create_runner_app(
 
                 if retirement is not None and retirement.is_set():
                     return Response(status_code=204)
-                _confirmed_stream = stream and message_body.get("confirm_delivery") is True
+                # An approval can settle while a busy turn drains. Keep the pending
+                # notice with the server's cancellable sender until it can start.
+                _requires_idle = (stream and message_body.get("confirm_delivery") is True) or (
+                    retirement is not None
+                    and message_body.pop("pending_approval_notice", False) is True
+                )
                 if conversation_id in _active_turns:
-                    if _confirmed_stream:
+                    if _requires_idle:
                         return _runner_busy_response()
                     if live_only:
                         return JSONResponse(status_code=409, content={"error": "busy"})
@@ -16692,7 +16707,7 @@ def create_runner_app(
                     and _is_native_harness(conversation_id)
                     and _native_pane_status.get(conversation_id) in _IN_FLIGHT_SESSION_STATUSES
                 ):
-                    if _confirmed_stream:
+                    if _requires_idle:
                         return _runner_busy_response()
                     _session_message_buffers.setdefault(conversation_id, []).append(message_body)
                     return JSONResponse(
@@ -16707,7 +16722,7 @@ def create_runner_app(
                 if _session_harness_name(
                     conversation_id
                 ) == "antigravity-native" and _agy_observed_running(conversation_id):
-                    if _confirmed_stream:
+                    if _requires_idle:
                         return _runner_busy_response()
                     if not stream:
                         if live_only:
@@ -16737,7 +16752,7 @@ def create_runner_app(
                             conversation_id, message_body
                         )
                     if has_queued_messages or pending_bridge_dir is not None:
-                        if _confirmed_stream:
+                        if _requires_idle:
                             return _runner_busy_response()
                         if live_only:
                             return JSONResponse(status_code=409, content={"error": "busy"})
@@ -16778,7 +16793,7 @@ def create_runner_app(
                 if _peer_delivery is None and (
                     queued := _session_message_buffers.get(conversation_id)
                 ):
-                    if _confirmed_stream:
+                    if _requires_idle:
                         return _runner_busy_response()
                     if live_only:
                         return JSONResponse(status_code=409, content={"error": "busy"})

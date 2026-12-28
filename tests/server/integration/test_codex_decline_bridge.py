@@ -352,6 +352,9 @@ async def test_parent_decline_delivery_by_notice_order(
                 part.get("text", "").startswith("Approval pending (")
                 for part in body.get("content", [])
             ):
+                assert body.get("confirm_delivery") is not True
+                assert body.get("pending_approval_notice") is True
+                assert request.url.params.get("stream") != "true"
                 notice_sending.set()
                 if timing == "late":
                     notice_input.update(body)
@@ -455,7 +458,10 @@ async def test_parent_decline_delivery_by_notice_order(
             async with asyncio.timeout(10):
                 await asyncio.gather(*sending, return_exceptions=True)
                 tasks = {*notice_tasks, *offer_tasks, *runner.state.active_turns.values()}
-                await asyncio.gather(*tasks, return_exceptions=True)
+                # A foreground stream reserves its slot with None, not a task.
+                await asyncio.gather(
+                    *(task for task in tasks if task is not None), return_exceptions=True
+                )
 
         stack.push_async_callback(finish_background_work)
         await forwarder._handle_event(
@@ -610,6 +616,40 @@ async def test_parent_decline_delivery_by_notice_order(
                     # It must neither join that task nor start when it drains.
                     stable_id = "2" * 32
                     buffered_id = pending_inputs.make_pending_id(child, stable_id)
+                    # A busy runner must leave pending approval retries to the
+                    # cancellable sender, without queuing a stale prompt.
+                    refused = await other.post(
+                        f"/v1/sessions/{child}/events",
+                        json={
+                            "type": "message",
+                            "role": "user",
+                            "harness": "codex-native",
+                            "runtime_notice": True,
+                            "pending_approval_notice": True,
+                            "content": [{"type": "input_text", "text": "Pending approval"}],
+                            "stable_id": stable_id,
+                            "pending_id": buffered_id,
+                        },
+                    )
+                    assert refused.status_code == 409
+                    assert not runner.state.session_message_buffers.get(child)
+                    # An expiry can also reach the runner before the original POST.
+                    late_id = "3" * 32
+                    late_pending = pending_inputs.make_pending_id(child, late_id)
+                    retired_first = await other.post(
+                        path, json={**check, "pending_id": late_pending, "retire_only": True}
+                    )
+                    assert retired_first.status_code == 204
+                    late = await other.post(
+                        f"/v1/sessions/{child}/events",
+                        json={
+                            **json.loads(refused.request.content),
+                            "stable_id": late_id,
+                            "pending_id": late_pending,
+                        },
+                    )
+                    assert late.status_code == 204
+                    assert not runner.state.session_message_buffers.get(child)
                     buffered = await other.post(
                         f"/v1/sessions/{child}/events",
                         json={
@@ -884,9 +924,14 @@ async def test_parent_decline_requires_structured_fields_and_keeps_legacy_fallba
         *,
         conversation_store: Any,
         runner_router: Any,
+        card_answer_wake: Any = None,
+        pending_notice_id: str | None = None,
         persist_failure: bool = True,
         refresh_text: Callable[[], Awaitable[tuple[str | None, bool]]] | None = None,
     ) -> bool:
+        if card_answer_wake is not None:
+            assert card_answer_wake.approval and card_answer_wake.elicitation_id
+            assert pending_notice_id is None
         del conversation_store, runner_router, persist_failure
         if refresh_text is not None:
             refreshed, _visible = await refresh_text()

@@ -1835,6 +1835,7 @@ def _detached_card_callback(
                 return
             guarded = card.params.get(decline_guidance.CAP_DECLINE_GUIDANCE) is True
             if result is None and guarded:
+                await decline_guidance.retire_pending_notice(card, runner_router)
                 # Do not tear down a decision another resolver already committed.
                 await _write_card_record(
                     conversation_store.delete_detached_card,
@@ -1877,6 +1878,8 @@ def _detached_card_callback(
                 )
             except Exception:
                 fresh_card = None
+            if guarded and not decline_guidance.has_intent(fresh_card or card):
+                await decline_guidance.retire_pending_notice(card, runner_router)
             card_blind = decline_guidance.detached_card_is_blind(fresh_card or card)
             card_decline_guidance: str | None = None
             if (
@@ -2495,8 +2498,11 @@ async def _consume_grant_with_expiry(
                 conversation_store, session_id, grant_key, source_id, record.verdict
             )
             return None
+    # A durable decision is observed after it commits, so the same card's
+    # in-memory timestamp can be newer than its own stored grant.
     if any(
-        (
+        other.elicitation_id != source_id
+        and (
             other.session_id == session_id
             or (record is not None and other.session_id == record.session_id)
         )
@@ -3313,7 +3319,9 @@ async def _defer_codex_command_approval(
         conversation_store=conversation_store,
         runner_router=runner_router,
         elicitation_id=elicitation_id,
-        pending_notice_id=binding.get("notice_id") if binding else None,
+        # Older guidance runners accept background notices but cannot join a
+        # pending delivery. Do not add notice-wait capability to their binding.
+        pending_notice_id=(binding.get("notice_id") or secrets.token_hex(16)) if binding else None,
     )
     body = codex_request.build_response(ElicitationResult(action="decline"))
     return Response(

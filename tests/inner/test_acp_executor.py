@@ -1299,9 +1299,20 @@ async def test_decide_permission_needs_a_reject_option_for_a_choice_card() -> No
     ex._elicitation_choice_handler = AsyncMock(return_value="Allow this session")
     ex._elicitation_handler = AsyncMock(return_value=True)
 
-    assert await ex._decide_permission(params) == (True, None)
+    allowed, selected = await ex._decide_permission(params)
+    assert (allowed, selected) == (True, "allow_once")
+    assert ex._permission_outcome(params, allow=True, option_id=selected) == {
+        "outcome": {"outcome": "selected", "optionId": "allow_once"}
+    }
     ex._elicitation_choice_handler.assert_not_awaited()
     ex._elicitation_handler.assert_awaited_once()
+    # Without a unique once scope the same binary acceptance cannot grant persistence.
+    for option in params["options"]:
+        if option["kind"] == "allow_once":
+            option["kind"] = "allow_always"
+    assert await ex._decide_permission(params) == (True, None)
+    assert ex._permission_outcome(params, allow=True) == {"outcome": {"outcome": "cancelled"}}
+    ex._elicitation_choice_handler.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1319,7 +1330,18 @@ async def test_decide_permission_falls_back_on_duplicate_labels() -> None:
     ex._elicitation_choice_handler = AsyncMock(return_value="Allow")
     ex._elicitation_handler = AsyncMock(return_value=True)
 
+    allowed, selected = await ex._decide_permission(params)
+    assert (allowed, selected) == (True, "a1")
+    assert ex._permission_outcome(params, allow=True, option_id=selected) == {
+        "outcome": {"outcome": "selected", "optionId": "a1"}
+    }
+    ex._elicitation_choice_handler.assert_not_awaited()
+    # Without a unique once scope the same binary acceptance cannot grant persistence.
+    for option in params["options"]:
+        if option["kind"] == "allow_once":
+            option["kind"] = "allow_always"
     assert await ex._decide_permission(params) == (True, None)
+    assert ex._permission_outcome(params, allow=True) == {"outcome": {"outcome": "cancelled"}}
     ex._elicitation_choice_handler.assert_not_awaited()
 
 
@@ -8066,7 +8088,12 @@ async def test_agy_post_prompt_subagent_and_managed_permission_binding() -> None
     reply_seen = asyncio.Event()
 
     async def run() -> None:
-        async for ev in ex.run_turn([{"role": "user", "content": "delegate"}], [], ""):
+        async for ev in ex.run_turn(
+            [{"role": "user", "content": "delegate"}],
+            [],
+            "",
+            config=ExecutorConfig(extra={"permission_tier": "auto"}),
+        ):
             events.append(ev)
             if isinstance(ev, TextChunk) and "Subagent finished." in ev.text:
                 reply_seen.set()
@@ -9363,7 +9390,12 @@ async def test_agy_parallel_permission_completes_sibling_and_aborts_pending_on_p
     events: list[ExecutorEvent] = []
 
     async def run() -> None:
-        async for ev in ex.run_turn([{"role": "user", "content": "run"}], [], ""):
+        async for ev in ex.run_turn(
+            [{"role": "user", "content": "run"}],
+            [],
+            "",
+            config=ExecutorConfig(extra={"permission_tier": "auto"}),
+        ):
             events.append(ev)
 
     def feed(frame: dict[str, object]) -> None:

@@ -114,7 +114,8 @@ async def test_preference_is_revisioned_and_survives_legacy_preferences_writes(
         assert patched.status_code == 200
         removed = await client.patch("/v1/me/preferences/session_collab", json={"value": None})
         assert removed.status_code == 200
-        assert removed.json() == {"version": 1, "settings": {}}
+        # A legacy reset must preserve the explicit collaboration opt-out.
+        assert removed.json() == envelope
         assert (await client.get(PREFERENCE_URL)).json() == enabled
         assert (await client.get(PREFERENCE_URL, headers={"x-test-user": BOB})).json() == initial
 
@@ -633,6 +634,10 @@ async def test_high_risk_categories_explicit_empty_persists_and_respects_levels(
         assert mixed_saved["has_explicit_high_risk_categories"] is True
         assert mixed_saved["high_risk_categories"] == ["destructive_ops", "secrets_credentials"]
         assert mixed_saved["eligible_classes"] == ["C1"]
+        # A v1 row has no explicit category clamps. The first explicit save
+        # withdraws C2 and C4 offers as well as hiding the C5 decision.
+        first_withdrawal = ({"C2", "C4", "C5"}, {"C5"})
+        assert withdraw_calls == [first_withdrawal]
 
         # Clearing to explicit [] requires confirm_expansion=True.
         unconfirmed = await client.patch(
@@ -698,7 +703,7 @@ async def test_high_risk_categories_explicit_empty_persists_and_respects_levels(
         )
         assert tightened.status_code == 200
         assert tightened.json()["eligible_classes"] == ["C1", "C3", "C4"]
-        assert withdraw_calls == [({"C5"}, {"C5"}), ({"C2", "C5"}, set())]
+        assert withdraw_calls == [first_withdrawal, ({"C2", "C5"}, set())]
 
         # Stored row keeps explicit [] distinct from unset None.
         stored_row = store.get_parent_approval_preference(ALICE)

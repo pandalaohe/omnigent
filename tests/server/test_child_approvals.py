@@ -294,9 +294,12 @@ async def test_codex_deferred_parent_grant_is_attributed_and_consumed_once(
     )
     deliveries = []
     guided = []
+    finish_grant_delivery = asyncio.Event()
 
     async def delivered(session_id, text, **kwargs):
         deliveries.append(text)
+        if "granted by the parent session" in text:
+            await finish_grant_delivery.wait()
         return True
 
     async def forward_guidance(conv, text, **kwargs):
@@ -351,7 +354,11 @@ async def test_codex_deferred_parent_grant_is_attributed_and_consumed_once(
         lambda: any("granted by the parent session" in text for text in deliveries), timeout_s=5
     )
     assert all("denied by the user" not in text for text in deliveries)
-    retried = await tree.client.post(url, json={**payload, "id": 8})
+    # A reissued command can arrive while its own grant notice is still in flight.
+    try:
+        retried = await tree.client.post(url, json={**payload, "id": 8})
+    finally:
+        finish_grant_delivery.set()
     assert retried.status_code == 200, retried.text
     assert retried.json() == {"decision": "accept"}
     assert tree.store.get_detached_card(eid) is None
@@ -6230,9 +6237,9 @@ async def test_nested_child_session_routes_v2_delegation_to_root(tree, db_uri, m
     from omnigent.server.parent_approval_preference import withdraw_parent_offers
     from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
 
-    agent = await create_test_agent(tree.client)
     saved_tunnel_header = tree.client.headers.pop(RUNNER_TUNNEL_TOKEN_HEADER, None)
     try:
+        agent = await create_test_agent(tree.client)
         resp = await tree.client.post(
             "/v1/sessions",
             json={"agent_id": agent["id"], "parent_session_id": tree.child_id},
@@ -6412,6 +6419,9 @@ async def test_v2_multi_source_coverage_and_owner_only_boundaries(tree, db_uri, 
         },
     ]
     for idx, payload in enumerate(supported_relayed):
+        if payload["phase"] == "acp_permission":
+            assert eligible(child, root, f"elicit_unscoped_{idx}", payload, tree.store) is None
+            payload = {**payload, "acp_allow_once": "once"}
         assert eligible(child, root, f"elicit_relayed_{idx}", payload, tree.store) is not None
 
     # Supported waited sources (Claude native, Codex command/file/patch, permission_tier, agy, pi).
@@ -7245,7 +7255,10 @@ async def test_offer_text_and_inline_decline_guidance_flow_end_to_end(tree, db_u
             decision="decline",
             decline_reason="Unsafe path.",
             next_step="Use workspace path.",
-        ) == {"status": "refused", "code": "decline_guidance_unavailable"}
+        ) == {"status": "refused", "code": "user_only"}
+        # Neither a single-use option nor an inspectable action was offered.
+        assert not acp_waiter.done()
+        assert pending_elicitations.lookup(acp_eid, conversation_id=tree.child_id)
     finally:
         if not acp_waiter.done():
             acp_waiter.cancel()

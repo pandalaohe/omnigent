@@ -37,16 +37,18 @@ pytestmark = pytest.mark.usefixtures("runtime_init")
 
 
 @pytest.fixture(autouse=True)
-def _reset_ag_reviewer_state():
+async def _reset_ag_reviewer_state():
     from omnigent.server import child_approvals
 
     pr.clear_review_state()
     routes_hooks.clear_agy_review_settlements()
+    existing_clears = set(sessions_mod._deferred_elicitation_clear_tasks)
     yield
-    for task in list(sessions_mod._deferred_elicitation_clear_tasks):
-        if not task.done():
-            task.cancel()
-        sessions_mod._deferred_elicitation_clear_tasks.discard(task)
+    clears = set(sessions_mod._deferred_elicitation_clear_tasks) - existing_clears
+    for task in clears:
+        task.cancel()
+    if clears:
+        await asyncio.gather(*clears, return_exceptions=True)
     child_approvals._notices.clear()
     child_approvals._sdk_offer_texts.clear()
     pr.clear_review_state()
@@ -1811,14 +1813,19 @@ async def test_ag_omni_auto_parent_decline_continuation_ordering_vs_interrupt(
     async def _record_post(session_id: str, text: str, **kwargs: Any) -> bool:
         del text
         notice_id = kwargs.get("approval_notice_id")
-        if notice_id is not None:
-            if ordering == "hook_first" and session_id == child_id:
+        if not notice_id:
+            return True
+        # Offers and post-decline guidance both use tracked approval notices.
+        if session_id == mother_id:
+            timeline.append(("offer", session_id, notice_id))
+            child_approvals.confirm_offer_notice(session_id, notice_id)
+            offer_ready.set()
+        elif session_id == child_id:
+            if ordering == "hook_first":
                 continuation_entered.set()
                 await allow_continuation.wait()
             timeline.append(("continuation", session_id, notice_id))
-        else:
-            timeline.append(("offer", session_id, None))
-            offer_ready.set()
+            child_approvals.confirm_offer_notice(session_id, notice_id)
         return True
 
     monkeypatch.setattr(routes_hooks, "_publish_and_wait_for_harness_elicitation", _gated_wait)
@@ -1897,6 +1904,12 @@ async def test_ag_omni_auto_parent_decline_continuation_ordering_vs_interrupt(
             assert ans == {"status": "answered", "guidance": "delivered"}
             assert resp.status_code == 200
             assert resp.json() == {"action": "decline", "content": None}
+            offers = [
+                notice_id
+                for kind, sid, notice_id in timeline
+                if kind == "offer" and sid == mother_id
+            ]
+            assert len(offers) == 1
 
             cont_indices = [
                 idx
@@ -1904,6 +1917,7 @@ async def test_ag_omni_auto_parent_decline_continuation_ordering_vs_interrupt(
                 if kind == "continuation" and sid == child_id and notice_id
             ]
             assert len(cont_indices) == 1
+            assert timeline[cont_indices[0]][2] != offers[0]
             if ordering == "hook_first":
                 hook_done_indices = [
                     idx

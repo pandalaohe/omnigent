@@ -4415,15 +4415,20 @@ def test_sdk_permission_card_carries_complete_shell_action(label) -> None:
 
 
 @pytest.mark.asyncio
-async def test_sdk_policy_ask_remains_a_user_card() -> None:
+@pytest.mark.parametrize("label", ["Claude", "Codex", "Qwen", "Goose", "Copilot", "Cursor"])
+async def test_sdk_policy_ask_remains_a_user_card(label: str) -> None:
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
     from omnigent.server.child_approvals import classify_card
     from omnigent.server.schemas import ElicitationResult
 
-    adapter = ExecutorAdapter(executor_factory=lambda: _StubExecutor())
+    adapter = ExecutorAdapter(executor_factory=lambda: _StubExecutor(), harness_label=label)
     ctx = _ElicitingTurnContext(ElicitationResult(action="accept"))
     adapter._current_ctx = ctx
     assert await adapter._stable_policy_elicitation_handler("Bash", {"command": "echo ready"})
+    assert ctx.seen[0][1].phase == "policy_ask"
+    assert ctx.seen[0][1].policy_name == f"{label.lower()}_sdk_permission"
+    ordinary = adapter._permission_card("Bash", {"command": "echo ready"})
+    assert classify_card(ordinary.model_dump()) == "answer"
     assert classify_card(ctx.seen[0][1].model_dump()) is None
 
 

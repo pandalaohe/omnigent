@@ -453,6 +453,24 @@ def _fit_descriptions_for_retained(
             ext_tools, current_size, regular_floor=0, param_floor=0
         )
 
+    # Reclaim empty parameter annotations before clipping required tool help.
+    if trim_required_regular and current_size > _AGY_MCP_CATALOG_BUDGET_BYTES:
+        for idx, tier, _ in ranked:
+            if (
+                idx in dropped
+                or _AGY_TOOL_PRIORITY_TIERS[tier].core
+                or tier == _REGISTRY_MCP_TIER_INDEX
+            ):
+                continue
+            schema = compacted[idx].get("parameters")
+            before = _json_size(schema)
+            for node in _schema_description_nodes(schema):
+                if node["description"] == "":
+                    del node["description"]
+            current_size += _json_size(schema) - before
+            if current_size <= _AGY_MCP_CATALOG_BUDGET_BYTES:
+                break
+
     if current_size > _AGY_MCP_CATALOG_BUDGET_BYTES:
         # Equalize bloated parameter and tool prose across all required tools together
         # so short required tool docs stay intact while verbose tools trim first.

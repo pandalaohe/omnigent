@@ -1355,7 +1355,7 @@ def _collab_percentage(raw: Any, minimum: float, maximum: float) -> float | None
     return number
 
 
-def _parse_collab_settings(value: Any) -> CollabSettings:
+def _parse_collab_settings(value: Any, *, strict_standing: bool = False) -> CollabSettings:
     """Resolve one stored ``session_collab`` namespace value, defaulting per field."""
     if not isinstance(value, dict):
         return CollabSettings()
@@ -1381,6 +1381,8 @@ def _parse_collab_settings(value: Any) -> CollabSettings:
             value.get("standingPassDefault", value.get("standingApprovalDefault", []))
         )
     except ValueError:
+        if strict_standing:
+            raise UserPreferencesValidationError("Invalid standing approval defaults") from None
         resolved["standing_approval_default"] = []
     mode = value.get("sessionRestrictions")
     if isinstance(mode, str) and mode in {"off", "subagents", "all"}:
@@ -1468,6 +1470,7 @@ def read_collab_settings(
     owner: str | None,
     *,
     strict: bool = False,
+    strict_standing: bool = False,
 ) -> CollabSettings:
     """
     Read one owner's session-collaboration settings, defaulting on any gap.
@@ -1523,7 +1526,7 @@ def read_collab_settings(
         if strict:
             raise UserPreferencesValidationError("session_collab preferences must be an object")
         return CollabSettings()
-    parsed = _parse_collab_settings(raw_collab)
+    parsed = _parse_collab_settings(raw_collab, strict_standing=strict_standing)
     if strict:
         _validate_collab_reach(raw_collab)
         if parsed.session_choice_error is not None:

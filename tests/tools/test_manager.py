@@ -384,7 +384,7 @@ def test_ask_user_async_schema_has_no_count_or_length_caps() -> None:
     item = questions["items"]
     assert item["required"] == ["question"]
     assert set(item["properties"]) == {"question", "header", "options", "multiSelect"}
-    assert set(parameters["properties"]) == {"questions", "context"}
+    assert set(parameters["properties"]) == {"questions", "context", "plan_step"}
 
 
 def test_ask_user_async_rides_the_native_relay_and_no_spec_fallback() -> None:
@@ -776,6 +776,8 @@ def test_session_send_schema_drops_named_mode_without_sub_agents() -> None:
         "session_id",
         "args",
         "correlation_id",
+        "in_reply_to",
+        "await_reply",
         "delivery",
         "wait_seconds",
         "wait_for_reply_seconds",
@@ -798,6 +800,8 @@ def test_session_send_schema_drops_named_mode_without_sub_agents() -> None:
         "session_id",
         "args",
         "correlation_id",
+        "in_reply_to",
+        "await_reply",
         "delivery",
         "wait_seconds",
         "wait_for_reply_seconds",

@@ -500,7 +500,9 @@ async def test_async_question_mixed_files_deliver_across_harnesses(
     if retry_warning:
         append = SqlAlchemyConversationStore.append
 
-        def fail_first_warning(store: SqlAlchemyConversationStore, target: str, items: Any) -> Any:
+        def fail_first_warning(
+            store: SqlAlchemyConversationStore, target: str, items: Any, **kwargs: Any
+        ) -> Any:
             nonlocal warning_attempts
             if any(
                 isinstance(item.data, ErrorData)
@@ -511,7 +513,7 @@ async def test_async_question_mixed_files_deliver_across_harnesses(
                 warning_attempts += 1
                 if warning_attempts == 1:
                     raise RuntimeError("warning store temporarily unavailable")
-            return append(store, target, items)
+            return append(store, target, items, **kwargs)
 
         async def skip_retry_delay(_delay: float) -> None:
             assert not dispatched

@@ -286,6 +286,7 @@ def _resolve_gate_card_policy(
     approval_class: str,
     conv_row: Conversation | None,
     conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
     prefs_store: SqlAlchemyUserPreferencesStore | None,
     project_store: Any | None,
     owner_id: str | None,
@@ -323,6 +324,19 @@ def _resolve_gate_card_policy(
         tool_name=tool_name,
         tool_input=tool_input,
     )
+    if (
+        conv is not None
+        and conv.parent_conversation_id is not None
+        and decision.degree == "auto"
+        and decision.mother_first_for_children
+    ):
+        from omnigent.server.standing_approval import StandingApprovalService
+
+        # Unreadable authority requires a blind fallback. A valid grant (or
+        # its absence) never preempts the child reviewer or snapshots defaults.
+        StandingApprovalService(
+            conversation_store, permission_store, prefs_store, project_store
+        ).preview_resolve(conv, strict=True)
     if _sf.read_approval_timeout is not _real_read_approval_timeout:
         legacy_timeout = _sf.read_approval_timeout(prefs_store, owner_id)
         decision = replace(
@@ -510,6 +524,7 @@ async def authorize_permission_call(
             approval_class=cls_code,
             conv_row=fresh,
             conversation_store=conversation_store,
+            permission_store=perm_store,
             prefs_store=prefs_store,
             project_store=project_store,
             owner_id=owner_now,
@@ -563,7 +578,8 @@ async def authorize_permission_call(
                 still_allowed = False
             if still_allowed:
                 return prior_settled
-            _settled_authorizations.pop(approval_id, None)
+            # Losing visibility must not reopen a refused call or disclose its reason.
+            return TierDecision(Verdict.DENY, "Permission denied.", rule_id="auto_reviewer")
         else:
             return prior_settled
 
@@ -687,18 +703,6 @@ async def authorize_permission_call(
                     ).add(approval_id)
                     return grant_decision
 
-        conv_row: Conversation | None = conversation
-        owner_resolved: str | None = user_id or RESERVED_USER_LOCAL
-        if conv_row is None:
-            conv_row = await asyncio.to_thread(
-                conversation_store.get_conversation, binding.session_id
-            )
-        if conv_row is not None:
-            owner_resolved = (
-                await asyncio.to_thread(collab_owner_for, conv_row, conversation_store, perm_store)
-                or owner_resolved
-            )
-
         def _load_card_policy(
             row: Conversation | None, owner_id: str | None
         ) -> tuple[ResolvedClassDecision, str | None]:
@@ -707,6 +711,7 @@ async def authorize_permission_call(
                 approval_class=approval_class,
                 conv_row=row,
                 conversation_store=conversation_store,
+                permission_store=perm_store,
                 prefs_store=prefs_store,
                 project_store=project_store,
                 owner_id=owner_id,
@@ -714,16 +719,30 @@ async def authorize_permission_call(
                 tool_input=arguments if isinstance(arguments, Mapping) else None,
             )
 
+        # Keep diagnostics value-free: preference and store exceptions may
+        # contain request details even when the only permitted fallback is blind.
         require_human = cached_policy_unavailable
+        owner_resolved: str | None = user_id or RESERVED_USER_LOCAL
+        conv_row: Conversation | None = None
         try:
+            # The caller may still hold the pre-tightening row on a retry.
+            conv_row = await asyncio.to_thread(
+                conversation_store.get_conversation, binding.session_id
+            )
+            if conv_row is None:
+                raise LookupError("Approval session is unavailable")
+            owner_resolved = (
+                await asyncio.to_thread(collab_owner_for, conv_row, conversation_store, perm_store)
+                or owner_resolved
+            )
             resolved_policy, resolved_owner_id = await asyncio.to_thread(
                 _load_card_policy, conv_row, owner_resolved
             )
-        except Exception:
+        except Exception as exc:
             _logger.warning(
                 "Approval policy unavailable for session=%s; requiring a human verdict",
                 binding.session_id,
-                exc_info=True,
+                exc_info=RuntimeError(f"Approval lookup failed ({type(exc).__name__})"),
             )
             resolved_policy = resolve_class_decision(ApprovalCardPolicy(), approval_class)
             resolved_owner_id = owner_resolved
@@ -745,9 +764,7 @@ async def authorize_permission_call(
                 def _load_review_inputs() -> tuple[
                     Conversation | None, str | None, ReviewerSettings
                 ]:
-                    fresh_conv = conv_row or conversation_store.get_conversation(
-                        binding.session_id
-                    )
+                    fresh_conv = conv_row
                     if fresh_conv is None:
                         return None, None, ReviewerSettings()
                     owner_id = (
@@ -772,12 +789,14 @@ async def authorize_permission_call(
                             review_conv, concept, reviewer_settings = await asyncio.to_thread(
                                 _load_review_inputs
                             )
-                    except (TimeoutError, Exception):
+                    except Exception as exc:
                         _logger.warning(
                             "Failed to load auto reviewer inputs for session=%s; "
                             "falling back to card",
                             binding.session_id,
-                            exc_info=True,
+                            exc_info=RuntimeError(
+                                f"Approval lookup failed ({type(exc).__name__})"
+                            ),
                         )
                         review_conv, concept, reviewer_settings = None, None, ReviewerSettings()
 
@@ -820,7 +839,7 @@ async def authorize_permission_call(
                         settings_override=reviewer_settings,
                     )
                     if outcome.decision == "allow":
-                        # Re-check revision, concept, degree, and mother-first inside budget.
+                        # Recheck the live authority before consuming an automatic allow.
                         def _recheck_state_before_allow() -> Literal["ok", "stale"]:
                             fresh = conversation_store.get_conversation(binding.session_id)
                             if fresh is None:
@@ -856,12 +875,14 @@ async def authorize_permission_call(
                             try:
                                 async with asyncio.timeout(max(0.05, remaining_recheck)):
                                     recheck = await asyncio.to_thread(_recheck_state_before_allow)
-                            except (TimeoutError, Exception):
+                            except Exception as exc:
                                 _logger.warning(
                                     "Auto reviewer allow re-check failed for session=%s; "
                                     "falling back to card",
                                     binding.session_id,
-                                    exc_info=True,
+                                    exc_info=RuntimeError(
+                                        f"Approval lookup failed ({type(exc).__name__})"
+                                    ),
                                 )
                                 recheck = "stale"
                                 require_human = True
@@ -903,11 +924,11 @@ async def authorize_permission_call(
                     resolved_policy, resolved_owner_id = await asyncio.to_thread(
                         _reload_fallback_policy
                     )
-                except Exception:
+                except Exception as exc:
                     _logger.warning(
                         "Fallback policy reload failed for session=%s; requiring a human verdict",
                         binding.session_id,
-                        exc_info=True,
+                        exc_info=RuntimeError(f"Approval lookup failed ({type(exc).__name__})"),
                     )
                     require_human = True
             if require_human:

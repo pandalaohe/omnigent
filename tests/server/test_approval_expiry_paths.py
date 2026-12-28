@@ -1189,6 +1189,7 @@ async def test_restore_detached_self_fallback_and_generation_scoped_advice_cance
     assert triage == {
         "state": "unanswered",
         "mode": "note_only",
+        "effective_level": "advice",
         "offer_id": ticket.offer_id,
         "root_session_id": mother.id,
     }
