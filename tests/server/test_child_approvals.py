@@ -5546,24 +5546,60 @@ async def test_restored_visible_card_answers_and_delivers_while_ancestor_mirror_
 ):
     from omnigent.server.routes._sessions import helpers as session_helpers
     from omnigent.stores.conversation_store import DetachedCard
+    from tests.budgets import budget
 
-    request_entered = threading.Event()
-    resolved_entered = threading.Event()
+    eid = "elicit_restored_mirror_stall"
+    relay_eid = "elicit_relay_mirror_stall"
+    child_events = f"/v1/sessions/{tree.child_id}/events"
+    loop = asyncio.get_running_loop()
+    request_entered = asyncio.Event()
+    resolved_entered = asyncio.Event()
+    grant_delivered = asyncio.Event()
     mirror_release = threading.Event()
+    mirror_expired = threading.Event()
+    request_finished = threading.Event()
+    resolved_finished = threading.Event()
+    relay_request_finished = threading.Event()
+    relay_resolved_finished = threading.Event()
     real_req_mirror = session_helpers._publish_elicitation_request_to_ancestors
     real_res_mirror = session_helpers._publish_elicitation_resolved_to_ancestors
 
     def stalled_request_mirror(store, session_id, event):
+        target = (
+            session_id == tree.child_id
+            and event.get("type") == "response.elicitation_request"
+            and event.get("elicitation_id") == eid
+        )
         if session_id == tree.child_id:
-            request_entered.set()
-            assert mirror_release.wait(15)
-        return real_req_mirror(store, session_id, event)
+            if target:
+                loop.call_soon_threadsafe(request_entered.set)
+            if not mirror_release.wait(15):
+                mirror_expired.set()
+                raise AssertionError("Request mirror was never released")
+        real_req_mirror(store, session_id, event)
+        if target:
+            request_finished.set()
+        elif (
+            session_id == tree.child_id
+            and event.get("type") == "response.elicitation_request"
+            and event.get("elicitation_id") == relay_eid
+        ):
+            relay_request_finished.set()
 
     def stalled_resolved_mirror(store, session_id, elicitation_id, *args, **kwargs):
+        action = args[0] if args else kwargs.get("action")
+        target = session_id == tree.child_id and elicitation_id == eid and action == "accept"
         if session_id == tree.child_id:
-            resolved_entered.set()
-            assert mirror_release.wait(15)
-        return real_res_mirror(store, session_id, elicitation_id, *args, **kwargs)
+            if target:
+                loop.call_soon_threadsafe(resolved_entered.set)
+            if not mirror_release.wait(15):
+                mirror_expired.set()
+                raise AssertionError("Resolution mirror was never released")
+        real_res_mirror(store, session_id, elicitation_id, *args, **kwargs)
+        if target:
+            resolved_finished.set()
+        elif session_id == tree.child_id and elicitation_id == relay_eid and action == "decline":
+            relay_resolved_finished.set()
 
     monkeypatch.setattr(
         session_helpers, "_publish_elicitation_request_to_ancestors", stalled_request_mirror
@@ -5578,7 +5614,18 @@ async def test_restored_visible_card_answers_and_delivers_while_ancestor_mirror_
     delivered_posts: list[tuple[str, dict[str, Any]]] = []
 
     async def record_runner_post(url, **kwargs):
-        delivered_posts.append((url, dict(kwargs.get("json") or {})))
+        body = dict(kwargs.get("json") or {})
+        delivered_posts.append((url, body))
+        if (
+            url == child_events
+            and body.get("type") == "message"
+            and any(
+                block.get("type") == "input_text"
+                and block.get("text", "").startswith("[System: approval #a00099 granted")
+                for block in body.get("content", [])
+            )
+        ):
+            grant_delivered.set()
         return httpx.Response(200, json={"status": "accepted"})
 
     monkeypatch.setattr(orchestration, "_post_system_message", tree.post_system_message)
@@ -5587,7 +5634,6 @@ async def test_restored_visible_card_answers_and_delivers_while_ancestor_mirror_
     monkeypatch.setattr(orchestration, "_get_runner_client", stub_runner_client)
     monkeypatch.setattr(session_helpers, "_get_runner_client", stub_runner_client)
 
-    eid = "elicit_restored_mirror_stall"
     # Pre-mirror the card to the ancestor so we verify the ancestor receives the resolved verdict.
     real_req_mirror(
         tree.store,
@@ -5620,12 +5666,20 @@ async def test_restored_visible_card_answers_and_delivers_while_ancestor_mirror_
     assert pending_elicitations.count_for(tree.root_id) == 1
 
     ancestor_events: list[dict[str, Any]] = []
+    relay_published = threading.Event()
     real_stream_publish = session_stream.publish
 
     def spy_stream_publish(conv_id, evt):
         if conv_id == tree.root_id:
             ancestor_events.append(dict(evt))
-        return real_stream_publish(conv_id, evt)
+        result = real_stream_publish(conv_id, evt)
+        if (
+            conv_id == tree.child_id
+            and evt.get("type") == "response.elicitation_request"
+            and evt.get("elicitation_id") == relay_eid
+        ):
+            relay_published.set()
+        return result
 
     monkeypatch.setattr(session_stream, "publish", spy_stream_publish)
 
@@ -5656,36 +5710,35 @@ async def test_restored_visible_card_answers_and_delivers_while_ancestor_mirror_
         )
     )
 
-    try:
-        await asyncio.wait_for(hooks.restore_detached_cards(tree.store, None), timeout=2.0)
-        assert await asyncio.to_thread(request_entered.wait, 2.0)
+    async def exercise_while_stalled() -> None:
+        await hooks.restore_detached_cards(tree.store, None)
+        assert await request_entered.wait()
+        assert not mirror_release.is_set()
         assert pending_elicitations.display_count(tree.child_id, 1) == 1
 
-        resolve_resp = await asyncio.wait_for(
-            tree.client.post(
-                f"/v1/sessions/{tree.child_id}/elicitations/{eid}/resolve",
-                headers={RUNNER_TUNNEL_TOKEN_HEADER: ""},
-                json={"action": "accept"},
-            ),
-            timeout=2.0,
+        resolve_resp = await tree.client.post(
+            f"/v1/sessions/{tree.child_id}/elicitations/{eid}/resolve",
+            headers={RUNNER_TUNNEL_TOKEN_HEADER: ""},
+            json={"action": "accept"},
         )
         assert resolve_resp.status_code == 202
-        await poll_until_async(
-            lambda: any(
-                body.get("type") == "message" and "approval #a00099 granted" in str(body)
-                for _, body in delivered_posts
-            ),
-            timeout_s=2.0,
+        await grant_delivered.wait()
+        await resolved_entered.wait()
+        assert any(
+            body.get("type") == "message" and "approval #a00099 granted" in str(body)
+            for _, body in delivered_posts
         )
         assert any(
-            body.get("type") == "approval" and body.get("data", {}).get("elicitation_id") == eid
-            for _, body in delivered_posts
+            url == child_events
+            and body.get("type") == "approval"
+            and body.get("data", {}).get("elicitation_id") == eid
+            and body.get("data", {}).get("action") == "accept"
+            for url, body in delivered_posts
         )
         assert resolved_entered.is_set()
         assert not approvals.card_lock(tree.child_id, eid).locked()
 
         # A relay stream also handles response.elicitation_resolved while request mirror stalls.
-        relay_eid = "elicit_relay_mirror_stall"
         req_evt = json.dumps(
             {
                 "type": "response.elicitation_request",
@@ -5709,17 +5762,29 @@ async def test_restored_visible_card_answers_and_delivers_while_ancestor_mirror_
                 )
             ),
         ) as relay_client:
-            await asyncio.wait_for(
-                orchestration._relay_runner_stream_once(tree.child_id, relay_client, tree.store),
-                timeout=2.0,
-            )
+            await orchestration._relay_runner_stream_once(tree.child_id, relay_client, tree.store)
+        assert relay_published.is_set()
         assert pending_elicitations.lookup(relay_eid, conversation_id=tree.child_id) is None
+
+    # Share the five original two-second guards. A mirror timeout must not unblock a pass.
+    try:
+        deadline = loop.time() + min(10.0, budget(10.0), approvals._MIRROR_TIMEOUT_S)
+        async with asyncio.timeout_at(deadline) as guard:
+            await exercise_while_stalled()
+        assert not guard.expired() and loop.time() < deadline
+        assert not mirror_release.is_set()
     finally:
         mirror_release.set()
         tasks = list(approvals._mirror_tasks)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    # Best-effort mirror workers can swallow assertions, so check on the test loop too.
+    assert not mirror_expired.is_set()
+    assert request_finished.is_set()
+    assert resolved_finished.is_set()
+    assert relay_request_finished.is_set()
+    assert relay_resolved_finished.is_set()
     assert pending_elicitations.count_for(tree.root_id) == 0
     assert any(
         evt.get("type") == "response.elicitation_resolved"
