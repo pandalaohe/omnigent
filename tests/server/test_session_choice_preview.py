@@ -2036,3 +2036,62 @@ async def test_summary_only_preflight_schema_configured_and_unconfigured_advisor
     conf_data = json.loads(raw_tool_out)
     assert len(conf_data["poolState"]) == 2
     assert {e["stop_line_pct"] for e in conf_data["poolState"]} == {10.0, 25.0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [True, False])
+async def test_choice_model_metadata_reads_once_per_request(preview_env, monkeypatch, batch):
+    from uuid import UUID
+
+    from omnigent.server.session_choice import SessionChoice
+    from omnigent.server.session_choice_runtime import context_request
+
+    env = preview_env
+    store = env.app.state.agent_store
+    settings = SessionChoice.model_validate(
+        dict(env.drafts, presets=[{"id": "p", "name": "P", "links": [{"agent": env.agent}]}])
+    )
+    missing = "0" * 32
+    reads = []
+
+    def read_one(agent_id):
+        reads.append([agent_id])
+        return store.get(agent_id)
+
+    def read_many(ids):
+        reads.append(list(ids))
+        return store.get_many(ids)
+
+    lookup = SimpleNamespace(get=read_one)
+    if batch:
+        lookup.get_many = read_many
+    monkeypatch.setattr(env.app.state, "agent_store", lookup)
+
+    async def resolve(*extra):
+        return await context_request(
+            env.app,
+            OWNER,
+            HOST,
+            settings,
+            None,
+            additional_agents=extra,
+            refresh_catalogs=False,
+            load_controls=True,
+        )
+
+    request = await resolve(missing, env.agent)
+    assert request.effective_models == {env.agent: "model-x"}
+    assert request.harnesses == {env.agent: "codex-native"}
+    assert missing in request.unavailable
+    assert reads == ([[env.agent, missing]] if batch else [[env.agent], [missing]])
+
+    # The SQL store accepts dashed ids but indexes a batch by canonical UUID.
+    alternate = str(UUID(env.agent))
+    assert (await resolve(alternate)).effective_models[alternate] == "model-x"
+    if batch:
+        reads.clear()
+        extra = [f"{i:032x}" for i in range(1, 1000)]
+        request = await resolve(*extra)
+        assert all(len(ids) < 999 for ids in reads)
+        assert set(extra) <= request.unavailable
+        assert request.effective_models == {env.agent: "model-x"}

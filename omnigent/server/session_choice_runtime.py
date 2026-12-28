@@ -23,6 +23,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, supp
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC
+from itertools import batched
 from typing import Any, Literal, cast
 
 from cachetools import TTLCache
@@ -2807,6 +2808,7 @@ def _context_request(
     from omnigent.server.auth import RESERVED_USER_LOCAL
     from omnigent.server.routes._sessions.helpers import _resolve_harness_impl, _resolve_llm_model
     from omnigent.server.session_choice import model_family
+    from omnigent.util.uuid import normalize_uuid
 
     agents = app.state.agent_store
     cache = getattr(app.state, "agent_cache", None)
@@ -2849,10 +2851,24 @@ def _context_request(
         else {}
     )
     launcher_admission: dict[str, tuple[HarnessAdmission, str | None]] = {}
-    for agent_id in dict.fromkeys(
-        [*(link.agent_id for link in ordered_links(settings)), *additional_agents]
+    agent_ids = list(
+        dict.fromkeys([*(link.agent_id for link in ordered_links(settings)), *additional_agents])
+    )
+    # Batch metadata has canonical keys and omits session ownership. Keep legacy
+    # spellings on the scalar path and leave authorization to authorize_agents.
+    if (
+        agent_ids
+        and callable(getattr(agents, "get_many", None))
+        and all(normalize_uuid(k) == k for k in agent_ids)
     ):
-        agent = agents.get(agent_id)
+        # Leave room for the workspace bind on SQLite builds limited to 999 variables.
+        loaded_agents = {}
+        for batch in batched(agent_ids, 900):
+            loaded_agents.update(agents.get_many(list(batch)))
+    else:
+        loaded_agents = {k: agents.get(k) for k in agent_ids}
+    for agent_id in agent_ids:
+        agent = loaded_agents.get(agent_id)
         if agent is None:
             unavailable.add(agent_id)
             continue
@@ -2872,7 +2888,7 @@ def _context_request(
             launcher_admission[agent_id] = (admission, _launch_default_model(cache, agent))
         if agent_id in default_agents:
             default_models[agent_id] = _resolve_llm_model(
-                probe, agent_store=agents, agent_cache=cache
+                probe, agent_store=agents, agent_cache=cache, agent=agent
             )
         if harness_launch_availability(harness, readiness)[0] is False:
             if managed_models and managed_models.get(agent_id):
@@ -2920,6 +2936,7 @@ def _context_request(
             ),
             agent_store=agents,
             agent_cache=cache,
+            agent=loaded_agents.get(agent_id),
             include_executor=True,
         )
         harness_name = harnesses.get(agent_id) or ""
@@ -3006,10 +3023,19 @@ def _context_request(
                 for entry in catalog.get(catalog_harnesses[agent], ())
                 if entry.get("isDefault") is True and (entry.get("id") or entry.get("model"))
             ]
-            agent_llm_default = _resolve_llm_model(probe, agent_store=agents, agent_cache=cache)
+            agent_llm_default = _resolve_llm_model(
+                probe,
+                agent_store=agents,
+                agent_cache=cache,
+                agent=loaded_agents.get(agent),
+            )
             if agent_llm_default is None and load_controls:
                 exec_candidate = _resolve_llm_model(
-                    probe, agent_store=agents, agent_cache=cache, include_executor=True
+                    probe,
+                    agent_store=agents,
+                    agent_cache=cache,
+                    agent=loaded_agents.get(agent),
+                    include_executor=True,
                 )
                 if (
                     exec_candidate

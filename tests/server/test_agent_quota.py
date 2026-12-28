@@ -333,6 +333,43 @@ def service(db_uri):
     )
 
 
+def test_reported_accounts_share_host_lookup_only_within_one_overview(service, monkeypatch):
+    for account_id in ("first", "second", "third"):
+        service.report_account(
+            OWNER, account_id, usage_report(account_product="codex", host_id=HOST), now=NOW
+        )
+
+    hosts = service.host_store
+    reads = []
+    get_host = hosts.get_host
+
+    def read(host_id):
+        reads.append(host_id)
+        return get_host(host_id)
+
+    monkeypatch.setattr(hosts, "get_host", read)
+    for name in ("original", "renamed"):
+        hosts.upsert_on_connect(HOST, name, OWNER)
+        reads.clear()
+        view = service.overview(OWNER, now=NOW, include_marks=False, record_evidence=False)
+        assert [account(view, k).hosts[0].name for k in ("first", "second", "third")] == [name] * 3
+        assert reads == [HOST]
+
+    def transient(host_id):
+        if not reads:
+            reads.append(host_id)
+            raise OSError("temporary read failure")
+        return read(host_id)
+
+    reads.clear()
+    monkeypatch.setattr(hosts, "get_host", transient)
+    view = service.overview(OWNER, now=NOW, include_marks=False, record_evidence=False)
+    assert account(view, "first").hosts[0].name == HOST
+    assert account(view, "second").hosts[0].name == "renamed"
+    assert account(view, "third").hosts[0].name == "renamed"
+    assert reads == [HOST, HOST]
+
+
 def test_newest_fresh_host_or_owner_report_and_recovery(service):
     context = QuotaContext(OWNER, HOST)
     service.report(OWNER, HOST, "opencode", snapshot(used=100), now=NOW)
