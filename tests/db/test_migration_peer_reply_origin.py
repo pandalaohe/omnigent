@@ -159,23 +159,26 @@ def test_deep_refusal_precedes_peer_ddl(migrated, target, reason) -> None:
         )
 
 
-@pytest.mark.parametrize("backend", ["sqlite", "postgresql", "mysql", "cockroachdb"])
+@pytest.mark.parametrize("backend", ["sqlite", "postgresql", "mysql"])
 def test_offline_sql_preserves_supported_operations(backend: str) -> None:
-    if backend == "cockroachdb":
-        pytest.importorskip("sqlalchemy_cockroachdb")
+    dialect = sa.engine.URL.create(backend).get_dialect()
+    _assert_offline_sql(dialect())
+
+
+def _assert_offline_sql(dialect: sa.engine.Dialect) -> None:
     output = io.StringIO()
     context = MigrationContext.configure(
-        dialect_name=backend, opts={"as_sql": True, "output_buffer": output}
+        dialect=dialect, opts={"as_sql": True, "output_buffer": output}
     )
     with Operations.context(context):
         origin.upgrade()
         # SQLite batch drops require online reflection of the original table.
-        if backend != "sqlite":
+        if dialect.name != "sqlite":
             origin.downgrade()
     sql = output.getvalue()
     for column in ("in_reply_to", "accepted_at"):
         assert f"ADD COLUMN {column}" in sql
-        if backend != "sqlite":
+        if dialect.name != "sqlite":
             assert f"DROP COLUMN {column}" in sql
 
 
@@ -457,6 +460,8 @@ def _assert_compatible_reflected_columns(engine: sa.Engine) -> None:
 
 def test_db_uri_upgrade_and_downgrade_preserve_historical_peer_data(db_uri: str) -> None:
     engine = get_or_create_engine(db_uri)
+    # Exercise the lane's actual driver, including CockroachDB, before any online DDL.
+    _assert_offline_sql(engine.dialect)
     original, reply, sender, receiver = (ch * 32 for ch in "abcd")
     row_original = _peer_row(
         original,
