@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import re
+import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
@@ -2928,23 +2929,10 @@ def _namespace_max_decoded_bytes(namespace: str) -> int:
     return USER_PREFERENCES_MAX_BYTES
 
 
-def _read_settings(
-    session: Session,
-    user_id: str,
-    *,
-    unreadable_namespaces: set[str] | None = None,
-    skip_namespaces: frozenset[str] = frozenset(),
-) -> tuple[dict[str, Any], bool]:
-    """Read the user's namespace rows and whether an envelope was initialized.
+_SettingsRows: TypeAlias = tuple[tuple[str, bytes | str], ...]
 
-    Values are decoded from raw bytes so a corrupt compression frame raises the
-    store's own validation error instead of failing inside the ORM result
-    processor. Decode errors on ``agent_controls`` are isolated so other
-    preferences remain readable and Reset can delete the corrupt row without
-    decoding it.
-    """
-    from omnigent.agent_controls import AGENT_CONTROLS_NAMESPACE
 
+def _read_settings_rows(session: Session, user_id: str) -> _SettingsRows:
     rows = session.execute(
         select(
             SqlPreference.key,
@@ -2954,7 +2942,22 @@ def _read_settings(
             SqlPreference.user_id == user_id,
             SqlPreference.key.startswith(_SETTINGS_KEY_PREFIX),
         )
-    ).all()
+    )
+    # Keep SQLite legacy text distinct from a framed binary value.
+    return tuple((key, raw.tobytes() if isinstance(raw, memoryview) else raw) for key, raw in rows)
+
+
+def _decode_settings_rows(
+    rows: _SettingsRows,
+    user_id: str,
+    *,
+    unreadable_namespaces: set[str] | None = None,
+    skip_namespaces: frozenset[str] = frozenset(),
+) -> tuple[dict[str, Any], int]:
+    """Decode namespaces and bound their UTF-8 size without re-encoding large prompts."""
+    from omnigent.agent_controls import AGENT_CONTROLS_NAMESPACE
+
+    decoded_bound = 0
     settings: dict[str, Any] = {}
     for key, raw in rows:
         namespace = key[len(_SETTINGS_KEY_PREFIX) :]
@@ -2974,6 +2977,8 @@ def _read_settings(
             raise UserPreferencesValidationError("stored preferences are invalid JSON") from exc
         if key == _ENVELOPE_VERSION_KEY:
             continue
+        if text:
+            decoded_bound += len(text) * (1 if text.isascii() else 4)
         try:
             value = json.loads(text or "")
             if namespace == AGENT_CONTROLS_NAMESPACE and not isinstance(value, dict):
@@ -2992,6 +2997,31 @@ def _read_settings(
                     unreadable_namespaces.add(namespace)
                 continue
             raise UserPreferencesValidationError("stored preferences are invalid JSON") from exc
+    return settings, decoded_bound
+
+
+def _read_settings(
+    session: Session,
+    user_id: str,
+    *,
+    unreadable_namespaces: set[str] | None = None,
+    skip_namespaces: frozenset[str] = frozenset(),
+) -> tuple[dict[str, Any], bool]:
+    """Read the user's namespace rows and whether an envelope was initialized.
+
+    Values are decoded from raw bytes so a corrupt compression frame raises the
+    store's own validation error instead of failing inside the ORM result
+    processor. Decode errors on ``agent_controls`` are isolated so other
+    preferences remain readable and Reset can delete the corrupt row without
+    decoding it.
+    """
+    rows = _read_settings_rows(session, user_id)
+    settings, _ = _decode_settings_rows(
+        rows,
+        user_id,
+        unreadable_namespaces=unreadable_namespaces,
+        skip_namespaces=skip_namespaces,
+    )
     return settings, bool(rows)
 
 
@@ -3168,6 +3198,8 @@ class SqlAlchemyUserPreferencesStore:
             query_name_prefix="omnigent.user_preferences_store",
             immediate=True,
         )
+        self._memo_lock = threading.Lock()
+        self._last_read: tuple[int, str, _SettingsRows, bytes] | None = None
 
     def _upsert_row(self, session: Session, *, user_id: str, key: str, value: str) -> None:
         """Write one row with the backend's native upsert."""
@@ -3203,12 +3235,37 @@ class SqlAlchemyUserPreferencesStore:
         session.execute(stmt)
 
     def get(self, user_id: str) -> PreferencesEnvelope | None:
-        """Return the user's envelope, or ``None`` when it was never initialized."""
+        """Read current rows, reusing validation only for a byte-identical snapshot."""
         with self._session("read_user_preferences") as session:
-            settings, initialized = _read_settings(session, user_id)
-            if not initialized:
-                return None
-            return _assemble_envelope(settings, validate_choice_size=False)
+            rows = _read_settings_rows(session, user_id)
+        if not rows:
+            return None
+
+        # settings.version is a schema version, not a revision. Compare the actual
+        # rows even after another process writes. A different row order is a safe miss.
+        workspace = current_workspace_id()
+        with self._memo_lock:
+            last = self._last_read
+        if last is not None and last[:3] == (workspace, user_id, rows):
+            return json.loads(last[3])
+
+        unreadable: set[str] = set()
+        settings, decoded_bound = _decode_settings_rows(
+            rows, user_id, unreadable_namespaces=unreadable
+        )
+        envelope = _assemble_envelope(settings, validate_choice_size=False)
+        if (
+            not unreadable
+            and decoded_bound <= USER_PREFERENCES_MAX_BYTES
+            and sum(len(raw) for _, raw in rows) <= USER_PREFERENCES_MAX_BYTES
+        ):
+            # Never share mutable settings with callers or retain large, separately
+            # budgeted namespaces. Validation already ensured JSON-compatible values.
+            encoded = json.dumps(envelope, separators=(",", ":")).encode("ascii")
+            if len(encoded) <= USER_PREFERENCES_MAX_BYTES:
+                with self._memo_lock:
+                    self._last_read = (workspace, user_id, rows, encoded)
+        return envelope
 
     def reply_tier_enabled(self, user_id: str) -> bool:
         """Read only the owner's opt-in task-board preference."""

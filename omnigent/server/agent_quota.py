@@ -3198,26 +3198,21 @@ class AgentQuotaService:
                         )
                         if snapshot is not None:
                             candidates.setdefault(agent.key, []).append(deepcopy(snapshot))
-            for key, record in self._accounts.items():
-                if key[:2] != (workspace, context.owner_id) or _record_is_archived(record):
-                    continue
-                windows_host = ((record.get("sections") or {}).get("windows") or {}).get("host_id")
-                rec_host = (
-                    windows_host
-                    if isinstance(windows_host, str) and windows_host
-                    else record.get("host_id")
-                )
-                if (
-                    not all_hosts
-                    and context.host_id is not None
-                    and rec_host
-                    not in {
-                        None,
-                        context.host_id,
-                    }
-                ):
-                    continue
-                accounts.append((key[2], deepcopy(record)))
+                # Only scoped routing needs these account copies. The all-hosts
+                # overview takes its own snapshot including archived group members.
+                for key, record in self._accounts.items():
+                    if key[:2] != (workspace, context.owner_id) or _record_is_archived(record):
+                        continue
+                    section = (record.get("sections") or {}).get("windows") or {}
+                    windows_host = section.get("host_id")
+                    rec_host = (
+                        windows_host
+                        if isinstance(windows_host, str) and windows_host
+                        else record.get("host_id")
+                    )
+                    if context.host_id is not None and rec_host not in {None, context.host_id}:
+                        continue
+                    accounts.append((key[2], deepcopy(record)))
             for key, record in self._display.items():
                 if key[:2] != (workspace, context.owner_id):
                     continue
@@ -5725,11 +5720,11 @@ class AgentQuotaService:
     ) -> UsageOverview:
         now = time.time() if now is None else now
         explicit_settings = settings is not None
-        tiers, quotas = self._quotas(
+        tiers, quotas, _, resolved_settings, model_groups, _, _, _ = self._evaluate_scoped(
             QuotaContext(owner, host_id), now=now, all_hosts=host_id is None
         )
         if settings is None:
-            settings = read_collab_settings(self.preferences, owner)
+            settings = resolved_settings
         workspace = current_workspace_id()
         with self._lock:
             all_owner_records = [
@@ -5763,9 +5758,7 @@ class AgentQuotaService:
             )
         ]
         from omnigent.models.model_reference import canonical_pool
-        from omnigent.server.model_resolution import read_provider_groups
 
-        model_groups = read_provider_groups(self.preferences, owner)
         _, codex_native_pool = self._codex_official_pool(
             settings.session_choice, model_groups, account_records
         )

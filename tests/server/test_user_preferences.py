@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, get_args
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -851,6 +852,63 @@ def test_store_scopes_rows_to_the_current_workspace(db_uri: str) -> None:
             "version": 1,
             "settings": {"usage_context": {"visible": True}},
         }
+
+
+def test_repeated_read_reuses_only_an_unchanged_user_snapshot(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import omnigent.server.user_preferences_store as preferences
+
+    store = SqlAlchemyUserPreferencesStore(db_uri)
+    other = SqlAlchemyUserPreferencesStore(db_uri)
+    owner = "alice@example.com"
+    expected = store.patch_namespace(owner, "usage_context", {"visible": True})
+    assemble = Mock(wraps=preferences._assemble_envelope)
+    monkeypatch.setattr(preferences, "_assemble_envelope", assemble)
+    first = store.get(owner)
+    assert first == expected
+    first["settings"]["usage_context"]["visible"] = False
+    second = store.get(owner)
+    assert second == expected
+    second["settings"].clear()
+    assert store.get(owner) == expected
+    assert assemble.call_count == 1
+
+    updated = other.patch_namespace(owner, "usage_context", {"visible": False})
+    assert updated != expected
+    assert store.get(owner) == updated
+    assert store.get("bob@example.com") is None
+    with workspace_scope(101):
+        assert store.get(owner) is None
+
+    with Session(get_or_create_engine(db_uri)) as session:
+        session.add(
+            SqlPreference(
+                workspace_id=current_workspace_id(),
+                user_id=owner,
+                key="settings.agent_badges",
+                value="{not json",
+            )
+        )
+        session.commit()
+    with pytest.raises(UserPreferencesValidationError):
+        store.get(owner)
+
+
+def test_large_compressible_prompts_skip_extra_envelope_serialization(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.builtin_agent_prompts import NAMESPACE, PROMPT_MAX_CHARS
+
+    store = SqlAlchemyUserPreferencesStore(db_uri)
+    owner = "alice@example.com"
+    prompts = {"a" * 32: {"text": "x" * PROMPT_MAX_CHARS, "base_sha256": "b" * 64, "saved_at": 1}}
+    expected = store.patch_namespace(owner, NAMESPACE, prompts)
+    encode = Mock(wraps=json.dumps)
+    monkeypatch.setattr(json, "dumps", encode)
+    assert store.get(owner) == expected
+    assert store.get(owner) == expected
+    assert not any(call.args[0] == expected for call in encode.call_args_list)
 
 
 def test_store_can_refuse_to_recreate_a_deleted_account(db_uri: str) -> None:

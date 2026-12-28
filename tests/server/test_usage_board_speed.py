@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -131,6 +132,18 @@ async def test_overview_get_is_read_only_while_write_records_tiers(request, db_u
         )
         assert put_res.status_code == 200, put_res.text
         assert tier_calls == [owner]
+
+        # The overview needs collaboration and provider settings once each,
+        # even when it also returns the account tiles for a specific host.
+        service = app.state.agent_quota_service
+        for scope in (None, "workstation-1"):
+            with patch.object(service.preferences, "get", wraps=service.preferences.get) as reads:
+                view = service.overview(
+                    owner, now=now, include_marks=False, record_evidence=False, host_id=scope
+                )
+                tile = next(account for account in view.accounts if account.id == "sub-alpha")
+                assert tile.windows[0].remaining_pct == 75
+                assert reads.call_count <= 2
 
         tier_calls.clear()
         queries: list[str] = []
