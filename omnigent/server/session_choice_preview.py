@@ -6,7 +6,7 @@ import asyncio
 import time
 from collections import Counter
 from contextlib import suppress
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import Any
 
 from fastapi import HTTPException
@@ -30,6 +30,7 @@ from omnigent.server.session_choice import (
     parse_session_choice,
     paused_summary,
     peek_state_for,
+    pinned_work_links,
     pool_of,
     resolve_binding_caps,
     resolve_work_type,
@@ -926,6 +927,8 @@ async def scoped_choice_diagnostics(
         user_id=auth_user,
         preview=True,
         project_config=project_obj.config if project_obj is not None else None,
+        load_controls=pin is not None,
+        resolve_legacy_models=pin is not None and settings.schema_version == 1,
         pin=pin,
         block_host=host_id,
         use_block_host=True,
@@ -975,6 +978,12 @@ async def scoped_choice_diagnostics(
     )
     profile_matched = None if profile is None else matched_wt is not None
     eligible_profiles = [item["id"] for item in profiles_base if item["configuredOnHost"]]
+    if pin is not None and matched_wt is not None:
+        choice_request = replace(
+            choice_request,
+            pin=None,
+            allowed_links=pinned_work_links(settings, choice_request, matched_wt.id),
+        )
 
     selection: dict[str, Any] | None = None
     resolved_row: dict[str, Any] | None = None
@@ -990,7 +999,7 @@ async def scoped_choice_diagnostics(
         reason = "host_unconfigured"
     elif matched_wt is not None and not settings.hosts.get(host_id, {}).get(matched_wt.id):
         reason = "profile_unconfigured_on_host"
-    elif pin is not None:
+    elif pin is not None and not choice_request.allowed_links:
         reason = "session_choice_pinned"
     elif matched_wt is not None:
         selector_state = state if state is not None else ChoiceState()

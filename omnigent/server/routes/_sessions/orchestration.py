@@ -21411,6 +21411,39 @@ def _admit_calling_project(
     return None
 
 
+@dataclass
+class SeededChoice:
+    """Commit deferred exclusions once the session owns its first input."""
+
+    action: Callable[[], Awaitable[str | None]] | None = None
+
+    def defer(self, action: Callable[[], Awaitable[str | None]]) -> None:
+        self.action = action
+
+    async def finish(self, choice: dict[str, Any] | None) -> None:
+        action, self.action = self.action, None
+        if action is not None:
+            task = asyncio.ensure_future(action())
+            await await_cleanup_task(task)
+            reason = task.result()
+            if reason is not None and choice is not None:
+                choice["reason"] = reason
+
+    async def send(
+        self, delivery: Awaitable[dict[str, Any]], choice: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        if self.action is None:
+            return await delivery
+
+        async def accept() -> dict[str, Any]:
+            result = await delivery
+            if result.get("peer_id"):
+                await self.finish(choice)
+            return result
+
+        return await await_joined(accept())
+
+
 async def _create_session_from_existing_agent(
     conversation_store: ConversationStore,
     agent_store: AgentStore,
@@ -21593,6 +21626,7 @@ async def _create_session_from_existing_agent_impl(
         Callable[[str, Conversation | None, Callable[[], Awaitable[None]] | None], None] | None
     ) = None,
     on_committed: Callable[[], None] | None = None,
+    defer_until_seeded: Callable[[Callable[[], Awaitable[str | None]]], None] | None = None,
     identity_source_session_id: str | None = None,
     discussion_seat_id: str | None = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
@@ -23673,7 +23707,9 @@ async def _create_session_from_existing_agent_impl(
         # Keep persisted() inside create rollback so grant/drain/route failures
         # and cancellations reuse the single caller or orchestration cleanup path.
         if choice_admission is not None and (taken_by is None or taken_by == conv.id):
-            await choice_admission.persisted(request.app, conv, on_committed=on_committed)
+            await choice_admission.persisted(
+                request.app, conv, on_committed=on_committed, defer_until_seeded=defer_until_seeded
+            )
     except NameAlreadyExistsError as exc:
         await remove_created_worktree()
         raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc

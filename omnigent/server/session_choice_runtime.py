@@ -90,6 +90,7 @@ from omnigent.server.session_choice import (
     ordered_links,
     parse_session_choice,
     peek_state_for,
+    pinned_work_links,
     pool_block_skip,
     pool_of,
     pool_of_session,
@@ -2969,6 +2970,7 @@ def _context_request(
     additional_agents: tuple[str, ...] = (),
     catalog_harness_override: str | None = None,
     catalog_override_agent: str | None = None,
+    effort_agent: str | None = None,
     prune_exclusions: bool = True,
     check_launcher_admission: bool = True,
     resolve_legacy_models: bool = False,
@@ -3098,10 +3100,12 @@ def _context_request(
             controls_doc = raw_controls
     from omnigent.agent_controls import effective_controls
 
+    effective_models: dict[str, str | None] = {}
     for agent_id in list(default_agents):
-        if agent_id in unavailable or default_models.get(agent_id) is not None:
+        if agent_id in unavailable:
             continue
-        exec_default = _resolve_llm_model(
+        declared = default_models.get(agent_id)
+        exec_default = declared or _resolve_llm_model(
             Conversation(
                 id="", created_at=0, updated_at=0, root_conversation_id="", agent_id=agent_id
             ),
@@ -3111,6 +3115,12 @@ def _context_request(
             include_executor=True,
         )
         harness_name = harnesses.get(agent_id) or ""
+        if settings.schema_version == 1 and agent_id == effort_agent:
+            # The launch checks effort against the executor when no override is set.
+            # Keep this fallback out of the saved link and its pool identity.
+            effective_models[agent_id] = exec_default
+        if declared is not None:
+            continue
         if (
             exec_default
             and load_controls
@@ -3173,7 +3183,6 @@ def _context_request(
                 # advertises the concrete model. Use the shared check above.
                 evidence = replace(evidence, outcome="unverified")
             calling_models[agent] = evidence
-    effective_models = {}
     if settings.schema_version == 2:
         from omnigent.calling_defaults import resolve_calling
 
@@ -3986,9 +3995,11 @@ class CreateChoice:
     has_explicit_effort: bool = False
     has_explicit_permission_tier: bool = False
     has_custom_terminal_args: bool = False
+    strict_link: bool = False
     _commit_route_admission: Callable[[bool], Awaitable[bool]] | None = field(
         default=None, repr=False
     )
+    _finalize_admission: Callable[[bool], Awaitable[None]] | None = field(default=None, repr=False)
 
     async def default_effort(
         self, app: Any, project_config: dict | None, harness: str | None, model: str | None
@@ -4026,6 +4037,7 @@ class CreateChoice:
         session: Conversation,
         *,
         on_committed: Callable[[], None] | None = None,
+        defer_until_seeded: Callable[[Callable[[], Awaitable[str | None]]], None] | None = None,
     ) -> None:
         if app.state.permission_store is not None:
             from omnigent.server.auth import LEVEL_OWNER
@@ -4034,26 +4046,11 @@ class CreateChoice:
             await to_thread_joined(
                 app.state.permission_store.grant, self.owner, session.id, LEVEL_OWNER
             )
-        if self.drain_lock is not None and session.labels.get(SLOT_LABEL, "").startswith(
-            "admitted@"
-        ):
-            self.committed_drain = await _persist_admitted_drain(
-                app,
-                self.owner,
-                self.snapshot,
-                self.drain_lock,
-                replacing=self.replacing_drain_lock,
-            )
-            if self.committed_drain and self.replacing_drain_lock is None:
-                link = self.choice.link
-                assert link is not None
-                self.choice = replace(
-                    self.choice,
-                    reason=f"{self.choice.reason}. Started draining {link.model or link.agent_id}",
-                )
-        is_admitted = self.choice.outcome != "hold" and (
-            self.discussion_seat or session.labels.get(SLOT_LABEL, "").startswith("admitted@")
-        )
+        admitted_slot = session.labels.get(SLOT_LABEL, "").startswith("admitted@")
+        if admitted_slot and not self.exclude:
+            await self._persist_drain(app)
+        route_changed = False
+        is_admitted = self.choice.outcome != "hold" and (self.discussion_seat or admitted_slot)
         if self._commit_route_admission is not None:
             try:
                 route_changed = await self._commit_route_admission(is_admitted)
@@ -4069,7 +4066,38 @@ class CreateChoice:
                 raise
             if route_changed and on_committed is not None:
                 on_committed()
+        finalize = self._finalize_admission
+        self._finalize_admission = None
+        if finalize is not None:
+            if defer_until_seeded is not None and not route_changed:
+                # Runner lookup and first-input persistence can still undo this child.
+                # Do not hold the owner's selection lock across those operations.
+                async def seeded() -> str | None:
+                    async with app.state.child_cap_locks.hold(f"owner:{self.owner}"):
+                        await finalize(admitted_slot)
+                    return self.choice.reason if self.committed_drain else None
+
+                defer_until_seeded(seeded)
+            else:
+                await await_cleanup_task(asyncio.ensure_future(finalize(admitted_slot)))
         await await_cleanup_task(asyncio.ensure_future(self.stack.aclose()))
+
+    async def _persist_drain(self, app: Any) -> None:
+        if self.drain_lock is not None:
+            self.committed_drain = await _persist_admitted_drain(
+                app,
+                self.owner,
+                self.snapshot,
+                self.drain_lock,
+                replacing=self.replacing_drain_lock,
+            )
+            if self.committed_drain and self.replacing_drain_lock is None:
+                link = self.choice.link
+                assert link is not None
+                self.choice = replace(
+                    self.choice,
+                    reason=f"{self.choice.reason}. Started draining {link.model or link.agent_id}",
+                )
 
     def labels(
         self, now: float, *, harness: str | None, host_load_held: bool = False
@@ -4097,6 +4125,7 @@ class CreateChoice:
                     and "user_named" not in flags
                     and "choice_reason" not in flags
                     and not self.has_custom_terminal_args
+                    and not self.strict_link
                 )
                 extra_constraints: dict[str, Any] = {
                     "choice_source": self.choice_source,
@@ -4670,6 +4699,56 @@ def _choice_effort(
     return None, f"effort {effort} ignored: {target} {reason}"
 
 
+def _routing_harness(harness: str | None) -> str | None:
+    # Generic ACP agents have distinct launchers, even when they share an adapter.
+    if harness and harness.startswith("acp:"):
+        return harness
+    return canonicalize_harness(harness)
+
+
+def _effort_compatible_links(
+    settings: SessionChoice,
+    request: ChoiceRequest,
+    links: frozenset[Link],
+    effort: str,
+    destination: dict[str, Any] | None,
+) -> frozenset[Link]:
+    """Skip unsupported models before choosing or reserving a slot."""
+    from omnigent.util.reasoning_effort import CODEX_PERSISTENT_EFFORT, codex_model_supports_effort
+
+    compatible = set()
+    for item in links:
+        harness = request.harnesses.get(item.agent_id)
+        model = _candidate_link(settings, item, request).model
+        rows = request.effort_catalogs.get(harness or "", ())
+        if destination is not None:
+            rows = destination.get("models") or []
+            model = model or destination.get("default_model")
+        else:
+            model = model or request.effective_models.get(item.agent_id)
+        if effort == CODEX_PERSISTENT_EFFORT:
+            if harness not in {"codex", "codex-native"} or not codex_model_supports_effort(
+                model, rows, effort
+            ):
+                continue
+        else:
+            try:
+                _choice_effort(effort, harness, model, rows, named=True)
+            except HTTPException:
+                continue
+        compatible.add(item)
+    if not compatible:
+        raise HTTPException(
+            409,
+            {
+                "code": "session_choice_ask",
+                "reason": f"No eligible link supports requested effort {effort!r}"
+                + (f" for model {request.required_model!r}" if request.required_model else ""),
+            },
+        )
+    return frozenset(compatible)
+
+
 @asynccontextmanager
 async def admit_create(
     app: Any,
@@ -4761,7 +4840,14 @@ async def admit_create(
         yield None
         return
     pin = override.get("pin") if isinstance(override, dict) else None
-    named = bool(body.agent_id and (body.user_named or body.choice_reason))
+    strict_agent = require_work_type and body.agent_id is not None
+    strict_link = strict_agent or (require_work_type and pin is not None)
+    # Strict requests constrain the routed pick. The ordinary named path can override
+    # quotas and cooldowns, including on queue release via the user_named flag.
+    named = not require_work_type and bool(
+        body.agent_id and (body.user_named or body.choice_reason)
+    )
+    uses_work_rows = not named and (pin is None or require_work_type)
     j1_applies = (
         body.parent_session_id is None
         and not named
@@ -4795,7 +4881,7 @@ async def admit_create(
             await stack.aclose()
             yield _AdmitBodyOverride(body=j1_body)
             return
-        if not named and pin is None and owner in state.pending_drain_closures:
+        if uses_work_rows and owner in state.pending_drain_closures:
             if not await _flush_drain_closures(app, owner):
                 raise HTTPException(503, {"code": "session_choice_unavailable"})
             settings, snapshot = await asyncio.to_thread(choice_settings_snapshot, app, owner)
@@ -4821,31 +4907,6 @@ async def admit_create(
         all_work_types = [wt.id for wt in settings.work_types]
         selected_work_type = body.work_type
         if require_work_type:
-            if pin is not None:
-                raise HTTPException(
-                    409,
-                    {
-                        "code": "session_choice_pinned",
-                        "reason": f"Project pin {pin!r} conflicts with strict work_type selection",
-                        "pin": pin,
-                        "work_type": body.work_type,
-                        "eligible_work_types": eligible_work_types,
-                        "savedRevision": revision,
-                    },
-                )
-            if body.agent_id is not None:
-                raise HTTPException(
-                    409,
-                    {
-                        "code": "named_choice_conflict",
-                        "reason": (
-                            "require_work_type cannot be combined with explicit agent selection"
-                        ),
-                        "work_type": body.work_type,
-                        "eligible_work_types": eligible_work_types,
-                        "savedRevision": revision,
-                    },
-                )
             if not isinstance(body.work_type, str) or not body.work_type.strip():
                 raise HTTPException(
                     409,
@@ -4885,6 +4946,22 @@ async def admit_create(
                     },
                 )
             selected_work_type = resolved_work.id
+            if strict_link:
+                from omnigent.runner.subagent_routing import subagent_routing_enabled
+
+                # Smart Routing owns the child's first turn, even when the create has
+                # a model. It can clear the model or force the harness back to auto.
+                if subagent_routing_enabled(getattr(caller, "subagent_routing_override", None)):
+                    raise HTTPException(
+                        409,
+                        {
+                            "code": "named_choice_conflict",
+                            "reason": "Parent Smart Routing controls the child's harness or model",
+                            "work_type": selected_work_type,
+                            "eligible_work_types": eligible_work_types,
+                            "savedRevision": revision,
+                        },
+                    )
         now = time.time()
         from omnigent.server.permission_tiers import is_acp_permission_harness
 
@@ -4920,22 +4997,24 @@ async def admit_create(
             inherited_snapshot=inherited_snapshot,
             block_host=block_host,
             use_block_host=True,
-            additional_agents=(body.agent_id,)
-            if body.agent_id and (body.user_named or body.choice_reason)
-            else (),
-            catalog_harness_override=catalog_harness,
-            catalog_override_agent=body.agent_id if named else None,
+            additional_agents=(body.agent_id,) if named else (),
+            catalog_harness_override=None if strict_link else catalog_harness,
+            catalog_override_agent=body.agent_id if named or require_work_type else None,
+            effort_agent=body.agent_id if strict_agent and body.reasoning_effort else None,
             pin=pin,
             exclude=tuple(body.exclude),
             differ_from=body.differ_from,
             named_agent=body.agent_id
-            if body.agent_id and not body.user_named and not body.choice_reason
+            if body.agent_id and not named and not require_work_type
             else None,
             independent=body.parent_session_id is None,
             resolve_legacy_models=(
                 settings.schema_version == 1
                 and not named
-                and "model_override" not in body.model_fields_set
+                and (
+                    "model_override" not in body.model_fields_set
+                    or (require_work_type and pin is not None)
+                )
             ),
         )
         readings, running, floors = await asyncio.to_thread(inputs, app, settings, request, now)
@@ -4972,6 +5051,76 @@ async def admit_create(
             request = replace(request, preview=True)
         elif body.model_override is not None:
             request = replace(request, required_model=body.model_override)
+        destination = None
+        if strict_link:
+            allowed = (
+                pinned_work_links(settings, request, selected_work_type)
+                if pin is not None
+                else frozenset(
+                    item
+                    for tier in settings.hosts[host][selected_work_type]
+                    for row in tier
+                    for item in row.links
+                )
+            )
+            if body.agent_id is not None:
+                allowed = frozenset(item for item in allowed if item.agent_id == body.agent_id)
+            if catalog_harness and allowed:
+                allowed = frozenset(
+                    item
+                    for item in allowed
+                    if _routing_harness(request.harnesses.get(item.agent_id))
+                    == _routing_harness(catalog_harness)
+                )
+                if not allowed:
+                    raise HTTPException(
+                        409,
+                        {
+                            "code": "named_choice_conflict",
+                            "reason": "The override conflicts with the registered harness",
+                        },
+                    )
+            if not allowed:
+                raise HTTPException(
+                    409,
+                    {
+                        "code": "session_choice_pinned"
+                        if pin is not None
+                        else "named_choice_conflict",
+                        "reason": (
+                            f"No link for work_type {selected_work_type!r} on host {host!r}"
+                            + (f" with project pin {pin!r}" if pin is not None else "")
+                            + (
+                                f" for agent {body.agent_id!r}"
+                                if body.agent_id is not None
+                                else ""
+                            )
+                        ),
+                        **({"pin": pin} if pin is not None else {}),
+                        "work_type": selected_work_type,
+                        "eligible_work_types": eligible_work_types,
+                        "savedRevision": revision,
+                    },
+                )
+            if body.agent_id is not None and body.reasoning_effort:
+                if body.host_type == "managed" or inherited_snapshot is not None:
+                    destination = (
+                        await _destination_effort_catalog(
+                            app,
+                            body,
+                            body.agent_id,
+                            request.harnesses.get(body.agent_id),
+                            inherited_snapshot,
+                            user_id or owner,
+                            block_host,
+                        )
+                        or {}
+                    )
+                allowed = _effort_compatible_links(
+                    settings, request, allowed, body.reasoning_effort, destination
+                )
+            # The ordinary pin replaces host tiers. Keep the original tiers and caps here.
+            request = replace(request, pin=None, allowed_links=allowed)
         if discussion_seat:
             request = replace(request, check_running=False, discussion_seat=True)
         request = await asyncio.to_thread(
@@ -4988,6 +5137,7 @@ async def admit_create(
             check_recoverable_holds=not named,
             user_named=bool(named and body.user_named),
         )
+        pending_excludes: dict[str, float] = {}
         try:
             select_request = replace(request, recoverable_route_holds={}) if named else request
             plan = state.select(
@@ -5000,25 +5150,31 @@ async def admit_create(
                 now=now,
                 drain_locks={} if named else snapshot.locks,
                 settings_revision=revision,
+                pending_excludes=pending_excludes,
             )
             choice = plan.choice
         except Exception:
             _logger.exception("Session selection failed")
             raise HTTPException(409, {"code": "session_choice_unavailable"}) from None
-        if not named and pin is None:
-            drops = plan.drops
-            if request.exclude and snapshot.locks:
-                # Pool exclusions apply across the owner's work types and hosts.
-                excluded_pools = {
-                    canonical_pool(pool, request.provider_groups) for pool in request.exclude
-                }
-                drops += tuple(
-                    lock
-                    for lock in snapshot.locks.values()
-                    if canonical_pool(lock.pool, request.provider_groups) in excluded_pools
-                )
-            if drops and not await _close_drain_locks(app, owner, drops=drops):
-                raise HTTPException(503, {"code": "session_choice_unavailable"})
+        pending_drops: tuple[DrainLock, ...] = ()
+        if uses_work_rows:
+            if not request.exclude:
+                if plan.drops and not await _close_drain_locks(app, owner, drops=plan.drops):
+                    raise HTTPException(503, {"code": "session_choice_unavailable"})
+            elif choice.outcome != "ask":
+                drops = plan.drops
+                if snapshot.locks:
+                    # Pool exclusions apply across the owner's work types and hosts.
+                    excluded_pools = {
+                        canonical_pool(pool, request.provider_groups) for pool in request.exclude
+                    }
+                    drops += tuple(
+                        lock
+                        for lock in snapshot.locks.values()
+                        if canonical_pool(lock.pool, request.provider_groups) in excluded_pools
+                    )
+                if drops:
+                    pending_drops = tuple({lock.key: lock for lock in drops}.values())
         if named:
             if body.agent_id and project is not None:
                 from omnigent.errors import ErrorCode, OmnigentError
@@ -5382,15 +5538,16 @@ async def admit_create(
             model = link.model or request.effective_models.get(link.agent_id)
             rows = request.effort_catalogs.get(harness or "", ())
             if body.host_type == "managed" or inherited_snapshot is not None:
-                destination = await _destination_effort_catalog(
-                    app,
-                    body,
-                    link.agent_id,
-                    harness,
-                    inherited_snapshot,
-                    user_id or owner,
-                    block_host,
-                )
+                if destination is None:
+                    destination = await _destination_effort_catalog(
+                        app,
+                        body,
+                        link.agent_id,
+                        harness,
+                        inherited_snapshot,
+                        user_id or owner,
+                        block_host,
+                    )
                 rows = (destination or {}).get("models") or []
                 if effort == CODEX_PERSISTENT_EFFORT:
                     persistent_catalog = rows
@@ -5420,7 +5577,7 @@ async def admit_create(
                     harness,
                     model,
                     rows,
-                    named=named,
+                    named=named or strict_agent,
                     persistent_error=persistent_error,
                 )
             if warning:
@@ -5603,15 +5760,40 @@ async def admit_create(
                 body.permission_tier is not None or body.permission_mode is not None
             ),
             has_custom_terminal_args=bool(getattr(body, "terminal_launch_args", None)),
+            strict_link=request.allowed_links is not None,
             _commit_route_admission=commit_route_admission,
         )
         body_completed = False
+
+        async def _finalize_admission(admitted_slot: bool) -> None:
+            if pending_excludes:
+                current = time.time()
+                active = {
+                    canonical_pool(pool, request.provider_groups)
+                    for pool in state.cooldowns_for(owner, current)
+                }
+                for pool, until in pending_excludes.items():
+                    if until > current and pool not in active:
+                        state.non_router_cooldowns[owner, pool] = until
+                        state.cooldowns[owner, pool] = until
+            if pending_drops and not await _close_drain_locks(app, owner, drops=pending_drops):
+                _logger.warning("Could not close excluded drain locks for %s", owner)
+                lock = choice_obj.drain_lock
+                if lock is not None and any(drop.key == lock.key for drop in pending_drops):
+                    return
+            if admitted_slot:
+                await choice_obj._persist_drain(app)
+
+        if choice_obj.exclude:
+            choice_obj._finalize_admission = _finalize_admission
         try:
             yield choice_obj
             body_completed = True
         finally:
             if body_completed and commit_route_admission is not None:
                 await commit_route_admission(True)
+            if body_completed and choice_obj._finalize_admission is not None:
+                await await_cleanup_task(asyncio.ensure_future(_finalize_admission(False)))
 
 
 async def resolved_pool_state_for_session(
@@ -5776,10 +5958,10 @@ async def plan_release_choice(
                 owner=owner,
                 fault_reason="session_choice_configuration",
             )
+        # Effort is already validated and persisted at create. It may be an explicit
+        # launch-only value (persistent), which is invalid in saved policy links.
         link_fields = {
-            key: record[key]
-            for key in ("agent", "model", "effort", "meter", "maxRunning")
-            if key in record
+            key: record[key] for key in ("agent", "model", "meter", "maxRunning") if key in record
         }
         if record.get("permissionTier") in {"ask", "plan", "accept-edits", "auto"}:
             link_fields["permissionTier"] = record["permissionTier"]

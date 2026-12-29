@@ -2524,8 +2524,9 @@ async def test_automatic_create_honors_explicit_options_or_refuses_model(choice_
 
 
 @pytest.mark.asyncio
-async def test_automatic_create_maps_effort_to_nearest_supported_harness_level(choice_env):
-    response = await create(choice_env, reasoning_effort="none")
+@pytest.mark.parametrize("strict", [False, True])
+async def test_automatic_create_maps_effort_to_nearest_supported_harness_level(choice_env, strict):
+    response = await create(choice_env, reasoning_effort="none", require_work_type=strict)
     assert response.status_code == 201, response.text
     result = response.json()
     assert result["reasoning_effort"] == result["session_choice"]["effort"] == "low"
@@ -2630,6 +2631,19 @@ async def test_choice_effort_uses_destination_levels(choice_env, db_uri, monkeyp
         assert any("mapped to medium" in warning for warning in selection.choice.warnings)
     assert destination.await_args.kwargs["managed"] is managed
     assert destination.await_args.kwargs["snapshot"] == (None if managed else {"id": "saved"})
+
+    links = env.settings["hosts"][HOST]["work"][0][0]["links"]
+    links.append({**links[0], "model": "other-model"})
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        env.settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+    destination.return_value["models"].append({"id": "other-model", "efforts": ["high"]})
+    strict = body.model_copy(update={"agent_id": links[0]["agent"], "require_work_type": True})
+    async with admit_create(env.app, strict, env.parent, None) as selection:
+        assert selection.body.model_override == "other-model"
+        assert selection.body.reasoning_effort == "high"
 
 
 @pytest.mark.asyncio
@@ -3176,9 +3190,16 @@ async def test_all_full_holds_then_releases_only_bound_pool(choice_env, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_explicit_model_hold_releases_only_the_requested_model(choice_env, monkeypatch):
+@pytest.mark.parametrize("strict_named", [False, True])
+async def test_explicit_model_hold_releases_only_the_requested_model(
+    choice_env, monkeypatch, strict_named
+):
     env = choice_env
-    env.settings["hosts"][HOST]["work"][1][0]["links"][0]["model"] = "other-model"
+    options = {}
+    if strict_named:
+        options = {"agent_id": env.agents[0]["id"], "user_named": True, "require_work_type": True}
+    else:
+        env.settings["hosts"][HOST]["work"][1][0]["links"][0]["model"] = "other-model"
     env.prefs.replace_session_choice(
         RESERVED_USER_LOCAL,
         env.settings,
@@ -3186,13 +3207,19 @@ async def test_explicit_model_hold_releases_only_the_requested_model(choice_env,
     )
     first = await create(env)
     assert first.status_code == 201, first.text
-    response = await create(env, model_override="test-model", reasoning_effort="high")
+    response = await create(env, model_override="test-model", reasoning_effort="high", **options)
     assert response.status_code == 201, response.text
     held = response.json()
     identity = {"model": "test-model", "effort": "high", "pool": "pool-0"}
     assert held["session_choice"]["outcome"] == "hold"
     assert {key: held["session_choice"][key] for key in identity} == identity
-    assert held["session_choice"]["skipped"][1]["why"] == "model_mismatch"
+    if strict_named:
+        assert held["agent_id"] == env.agents[0]["id"]
+        queued = choice_record(env.store.get_conversation(held["id"]))
+        assert queued and queued["rebind_allowed"] is False
+        assert "user_named" not in queued.get("flags", ())
+    else:
+        assert held["session_choice"]["skipped"][1]["why"] == "model_mismatch"
 
     queue = HostLoadQueue(env.store)
     start = AsyncMock()
@@ -3206,8 +3233,57 @@ async def test_explicit_model_hold_releases_only_the_requested_model(choice_env,
     released = env.store.get_conversation(held["id"])
     receipt = choice_record(released)
     assert receipt and receipt["outcome"] == "pick"
+    assert released.agent_id == env.agents[0]["id"]
     assert {key: receipt[key] for key in identity} == identity
     assert (released.model_override, released.reasoning_effort) == ("test-model", "high")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_hold", [False, True])
+@pytest.mark.parametrize("strict", [False, True])
+async def test_queued_same_model_rebind_respects_strict_choice(choice_env, host_hold, strict):
+    from omnigent.server.session_choice_runtime import plan_release_choice
+
+    env = choice_env
+    tiers = env.settings["hosts"][HOST]["work"]
+    del tiers[1:]
+    link = tiers[0][0]["links"][0]
+
+    def save():
+        env.prefs.replace_session_choice(
+            RESERVED_USER_LOCAL,
+            env.settings,
+            env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+        )
+
+    save()
+    if host_hold:
+        env.app.state.system_status = SimpleNamespace(
+            queue_enabled=lambda _workspace: True,
+            host_load=lambda *_args: {
+                "level": "new_session_hold",
+                "load_per_core": 6,
+                "lines": {"heavy": 4, "new_session": 5},
+            },
+        )
+    else:
+        occupied(env)
+    options = {"agent_id": link["agent"], "require_work_type": True} if strict else {}
+    response = await create(env, model_override="test-model", **options)
+    assert response.status_code == 201, response.text
+    held = env.store.get_conversation(response.json()["id"])
+    assert held.labels[SLOT_LABEL].startswith("queued@")
+    if host_hold:
+        env.app.state.system_status = None
+        occupied(env)
+    # Keep the agent and required model identical. Only the pool changes.
+    tiers.append([{"links": [{**link, "meter": "pool-2"}]}])
+    save()
+    plan = await plan_release_choice(env.app, held, HOST)
+    if strict:
+        assert plan.action == "wait"
+    else:
+        assert (plan.action, plan.pool) == ("admit", "pool-2")
 
 
 @pytest.mark.asyncio
@@ -5020,6 +5096,63 @@ def claude_calling_defaults(agent_id, defaults):
     }
 
 
+@pytest.mark.asyncio
+async def test_strict_pinned_work_drops_excluded_drain(drain_choice_env, db_uri):
+    from omnigent.server.session_choice import state_for
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    env = drain_choice_env
+    owner = RESERVED_USER_LOCAL
+    state = state_for(env.app)
+    state.exhausted[owner, "pool-0"] = time.time() + 600
+    first = await create(env)
+    assert first.status_code == 201, first.text
+    assert [lock.pool for lock in env.prefs.session_choice_snapshot(owner).locks.values()] == [
+        "pool-1"
+    ]
+    state.exhausted.clear()
+    projects = env.app.state.project_store or SqlAlchemyProjectStore(db_uri)
+    env.app.state.project_store = projects
+    project = projects.create(
+        "e" * 32, "Pinned", None, {"orchestration": {"session_choice": {"pin": "p0"}}}
+    )
+    result = await create(env, project_id=project.id, require_work_type=True, exclude=["pool-1"])
+    assert result.status_code == 201, result.text
+    assert result.json()["session_choice"]["pool"] == "pool-0"
+    assert (owner, "pool-1") in state.cooldowns
+    assert not env.prefs.session_choice_snapshot(owner).locks
+
+
+@pytest.mark.asyncio
+async def test_strict_pin_preview_and_create_resolve_project_default(claude_choice_env):
+    env = claude_choice_env
+    agent = env.claude_agent_id
+    config = claude_calling_defaults(agent, {"model": "opus"})
+    config["orchestration"] = {"session_choice": {"pin": "p0"}}
+    project = env.projects.create("c" * 32, "Example project", None, config=config)
+    env.settings["presets"][0]["links"] = [{"agent": agent, "effort": "high"}]
+    env.settings["hosts"][HOST]["work"][0][0]["links"] = [
+        {"agent": agent, "model": "opus", "effort": "high"}
+    ]
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        env.settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+    preview = await env.client.get(
+        CHOICE_URL, params={"target_host": HOST, "project": project.id, "profile": "work"}
+    )
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["available"] is True, preview.text
+    assert preview.json()["resolvedRow"]["model"] == "opus"
+    for options in ({}, {"model_override": "opus"}):
+        created = await create(
+            env, project_id=project.id, require_work_type=True, agent_id=agent, **options
+        )
+        assert created.status_code == 201, created.text
+        assert created.json()["model_override"] == "opus"
+
+
 @pytest.mark.parametrize("entry", ["ui", "child", "independent", "independent-choice-off"])
 @pytest.mark.parametrize(
     ("project_defaults", "overrides", "expected_model", "expected_effort", "source"),
@@ -6594,10 +6727,150 @@ async def test_f2_require_work_type_child_omitted_unknown_and_alias(choice_env):
 
 
 @pytest.mark.asyncio
+async def test_strict_effort_checks_executor_model_and_rejects_another_harness(choice_env, db_uri):
+    from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
+
+    env = choice_env
+    agent = await create_test_agent(
+        env.client,
+        name="executor-default",
+        executor={"type": "omnigent", "model": "on-agent", "config": {"harness": "codex-native"}},
+        include_llm=False,
+    )
+    env.settings["hosts"][HOST]["work"] = [[{"links": [{"agent": agent["id"], "meter": "p"}]}]]
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        env.settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+    catalogs = HostModelCatalogCacheStore(db_uri)
+    catalogs.upsert(
+        HOST,
+        "codex-native",
+        [
+            {"id": "other", "isDefault": True, "supportedReasoningEfforts": []},
+            {"id": "on-agent", "supportedReasoningEfforts": [{"reasoningEffort": "persistent"}]},
+        ],
+        time.time(),
+    )
+    env.app.state.host_model_catalog_cache_store = catalogs
+    options = {"agent_id": agent["id"], "require_work_type": True}
+    denied = await create(env, harness_override="antigravity-native", **options)
+    assert denied.status_code == 409, denied.text
+    assert denied.json()["detail"]["code"] == "named_choice_conflict"
+    accepted = await create(env, reasoning_effort="persistent", **options)
+    assert accepted.status_code == 201, accepted.text
+    assert accepted.json()["reasoning_effort"] == "persistent"
+
+
+@pytest.mark.asyncio
+async def test_strict_registered_codex_matches_agent_model_and_effort(
+    choice_env, db_uri, monkeypatch
+):
+    from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
+
+    env = choice_env
+    agent = await create_test_agent(
+        env.client,
+        name="delivery-helper",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+        include_llm=False,
+    )
+    work = "advanced-delivery"
+    env.settings["workTypes"].append({"id": work, "label": "Delivery"})
+    env.settings["limits"]["pool-1"] = {"maxRunning": 2}
+    links = [
+        {"agent": agent["id"], "model": model, "effort": "low", "meter": "pool-1"}
+        for model in ("limited-model", "test-model")
+    ]
+    env.settings["hosts"][HOST][work] = [
+        [{"links": [env.settings["presets"][0]["links"][0], *links]}]
+    ]
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        env.settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+    catalogs = HostModelCatalogCacheStore(db_uri)
+    catalogs.upsert(
+        HOST,
+        "codex-native",
+        [
+            {"id": "limited-model", "supportedReasoningEfforts": [{"reasoningEffort": "low"}]},
+            {
+                "id": "test-model",
+                "supportedReasoningEfforts": [
+                    {"reasoningEffort": "high"},
+                    {"reasoningEffort": "persistent"},
+                ],
+            },
+        ],
+        time.time(),
+    )
+    env.app.state.host_model_catalog_cache_store = catalogs
+    options = {
+        "agent_id": agent["id"],
+        "user_named": True,
+        "require_work_type": True,
+        "work_type": work,
+        "reasoning_effort": "high",
+    }
+    for model in ("test-model", None):
+        response = await create(env, model_override=model, **options)
+        assert response.status_code == 201, response.text
+        child = response.json()
+        assert child["agent_id"] == agent["id"]
+        assert child["model_override"] == "test-model"
+        assert child["reasoning_effort"] == "high"
+        assert child["session_choice"]["work_type"] == work
+        assert child["session_choice"]["pool"] == "pool-1"
+
+    for model in ("limited-model", "absent-model"):
+        refused = await create(env, model_override=model, **options)
+        assert refused.status_code == 409, refused.text
+        assert model in refused.json()["detail"]["reason"]
+
+    held = await create(env, **{**options, "reasoning_effort": "persistent"})
+    assert held.status_code == 201, held.text
+    assert held.json()["session_choice"]["outcome"] == "hold"
+    queue = HostLoadQueue(env.store)
+    monkeypatch.setattr(queue, "_start", AsyncMock())
+    monkeypatch.setattr(env.app.state.host_load_inputs, "deliver_session", AsyncMock())
+    env.store.set_session_live_status(child["id"], "idle")
+    assert await queue.release(env.app, held.json()["id"], HOST)
+    released = env.store.get_conversation(held.json()["id"])
+    assert released.agent_id == agent["id"]
+    assert released.reasoning_effort == "persistent"
+    assert choice_record(released)["effort"] == "persistent"
+
+    from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
+
+    env.store.update_conversation_with_changes(
+        env.parent.id, subagent_routing_override="on", set_labels={AUTO_HARNESS_LABEL_KEY: "1"}
+    )
+    before = len(env.store.list_conversations(parent_conversation_id=env.parent.id).data)
+    denied = await create(env, model_override="test-model", **options)
+    assert denied.status_code == 409, denied.text
+    assert "Smart Routing" in denied.json()["detail"]["reason"]
+    assert len(env.store.list_conversations(parent_conversation_id=env.parent.id).data) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("naming", [{"user_named": True}, {"choice_reason": "need b"}, {}])
+async def test_strict_agent_id_selects_only_the_requested_agent(choice_env, naming):
+    env = choice_env
+    agent = env.agents[1]["id"]
+    response = await create(env, agent_id=agent, require_work_type=True, **naming)
+    assert response.status_code == 201, response.text
+    assert response.json()["agent_id"] == agent
+    assert response.json()["session_choice"]["pool"] == "pool-1"
+
+
+@pytest.mark.asyncio
 async def test_f2_require_work_type_named_off_pin_target_mismatch_and_top_level(
     choice_env, db_uri, monkeypatch
 ):
-    """Strict child selection rejects named, off/pin, unconfigured host/profile, and top-level."""
+    """Strict child selection intersects named and pinned choices with the work type."""
     from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
     from omnigent.server import session_families
     from omnigent.server.routes.sessions import routes_core
@@ -6645,27 +6918,37 @@ async def test_f2_require_work_type_named_off_pin_target_mismatch_and_top_level(
         },
     )
 
-    before_children = len(env.store.list_conversations(parent_conversation_id=env.parent.id).data)
-
-    # Mixed explicit/named overrides fail closed.
     for extra in (
-        {"agent_id": agent_a, "user_named": True},
-        {"agent_id": agent_a, "choice_reason": "need a"},
-        {"agent_id": agent_a},
+        {"project_id": pin_proj.id},
+        {"project_id": pin_proj.id, "agent_id": agent_b, "user_named": True},
     ):
         resp = await create(env, work_type="work", require_work_type=True, **extra)
-        assert resp.status_code == 409, resp.text
-        assert resp.json()["detail"]["code"] == "named_choice_conflict"
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["agent_id"] == agent_b
+        assert resp.json()["session_choice"]["pool"] == "pool-1"
+
+    before_children = len(env.store.list_conversations(parent_conversation_id=env.parent.id).data)
+    conflict = await create(
+        env, host_id=host_b, workspace="/opt/work", agent_id=agent_b, require_work_type=True
+    )
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()["detail"]["code"] == "named_choice_conflict"
 
     # Project off -> 409 (no silent project-default launch!).
     off_resp = await create(env, work_type="work", project_id=off_proj.id, require_work_type=True)
     assert off_resp.status_code == 409, off_resp.text
     assert off_resp.json()["detail"]["code"] == "session_choice_off"
 
-    # Project pin -> 409 (no silent pin override!).
-    pin_resp = await create(env, work_type="work", project_id=pin_proj.id, require_work_type=True)
+    pin_resp = await create(
+        env, agent_id=agent_a, user_named=True, project_id=pin_proj.id, require_work_type=True
+    )
     assert pin_resp.status_code == 409, pin_resp.text
     assert pin_resp.json()["detail"]["code"] == "session_choice_pinned"
+    disjoint = await create(
+        env, host_id=host_b, workspace="/opt/work", project_id=pin_proj.id, require_work_type=True
+    )
+    assert disjoint.status_code == 409, disjoint.text
+    assert disjoint.json()["detail"]["code"] == "session_choice_pinned"
 
     # Target mismatch ("review" not configured on host_b) -> 409.
     mismatch = await create(
@@ -6797,10 +7080,13 @@ async def test_f2_require_work_type_pool_full_host_hold_and_reserve_stop_exclude
             ),
             now=now,
         )
-        quota_refusal = await create(env, work_type="quota-ask", require_work_type=True)
-        assert quota_refusal.status_code == 409, quota_refusal.text
-        assert quota_refusal.json()["detail"]["code"] == "session_choice_ask"
-        assert quota_refusal.json()["detail"]["skipped"][0]["why"] == expected_why
+        for naming in ({}, {"agent_id": link1["agent"], "user_named": True}):
+            quota_refusal = await create(
+                env, work_type="quota-ask", require_work_type=True, **naming
+            )
+            assert quota_refusal.status_code == 409, quota_refusal.text
+            assert quota_refusal.json()["detail"]["code"] == "session_choice_ask"
+            assert quota_refusal.json()["detail"]["skipped"][0]["why"] == expected_why
 
     # Host load hold keeps host_load_hold on strict child create.
     from omnigent.host.load_level import FACTORY_LINES
@@ -11166,3 +11452,379 @@ async def test_r2_f1_persisted_failure_and_cancel_cleanup_consistency(
         grant = permissions.get(owner, created_id)
         assert grant is not None
         assert grant.level == LEVEL_OWNER
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["lookup", "cancel", "append"])
+async def test_excluded_drain_is_unchanged_if_child_fails_before_first_input(
+    drain_choice_env, monkeypatch, failure
+):
+    from fastapi import HTTPException
+
+    from omnigent.server import session_choice_runtime as runtime
+    from omnigent.server.routes.sessions import routes_core
+
+    env = drain_choice_env
+    owner = RESERVED_USER_LOCAL
+    state = runtime.state_for(env.app)
+    state.exhausted[(owner, "pool-0")] = time.time() + 600
+    first = await create(env)
+    assert first.status_code == 201, first.text
+    state.exhausted.clear()
+    old = env.prefs.session_choice_snapshot(owner).locks
+    assert [lock.pool for lock in old.values()] == ["pool-1"]
+    seen = []
+    entered = asyncio.Event()
+
+    async def lookup(sid, router, *, conversation):
+        seen.append(sid)
+        entered.set()
+        if failure == "cancel":
+            await asyncio.Future()
+        if failure != "append":
+            raise HTTPException(503, "runner lookup failed")
+
+    def fail_append(sid, items, **kwargs):
+        assert seen == [sid]
+        raise HTTPException(503, "input append failed")
+
+    if failure == "append":
+        monkeypatch.setattr(env.app.state.startup_inputs.conversations, "append", fail_append)
+    monkeypatch.setattr(routes_core, "_get_runner_client", lookup)
+    task = asyncio.create_task(
+        create(
+            env,
+            exclude=["pool-1"],
+            initial_input={
+                "type": "message",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": "first"}]},
+            },
+        )
+    )
+    if failure == "cancel":
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()
+    else:
+        response = await task
+        assert response.status_code == 503, response.text
+        if failure == "append":
+            assert "input append failed" in response.text
+    assert len(seen) == 1
+    assert env.store.get_conversation(seen[0]) is None
+    assert env.prefs.session_choice_snapshot(owner).locks == old
+    assert (owner, "pool-1") not in state.cooldowns
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race", ["settings_save", "second_write_failure", "cancel"])
+async def test_excluded_drain_swap_finishes_once_after_the_old_lock_closes(
+    drain_choice_env, monkeypatch, race
+):
+    from omnigent.server import session_choice_runtime as runtime
+
+    env = drain_choice_env
+    owner = RESERVED_USER_LOCAL
+    links = env.settings["hosts"][HOST]["work"][0][0]["links"]
+    links.append({**links[1], "meter": "pool-2", "model": "second-fallback"})
+    env.prefs.replace_session_choice(
+        owner, env.settings, env.prefs.session_choice(owner)["revision"]
+    )
+    state = runtime.state_for(env.app)
+    state.exhausted[(owner, "pool-0")] = time.time() + 600
+    first = await create(env)
+    assert first.status_code == 201, first.text
+    [old] = env.prefs.session_choice_snapshot(owner).locks.values()
+    assert old.pool == "pool-1"
+    before = {row.id for row in env.store.list_conversations(limit=50, kind=None).data}
+
+    entered, resume = asyncio.Event(), asyncio.Event()
+    persist = runtime._persist_admitted_drain
+    writes = []
+
+    async def pause_replacement(app, user, snapshot, admitted, **kwargs):
+        writes.append(admitted.pool)
+        entered.set()
+        await resume.wait()
+        return await persist(app, user, snapshot, admitted, **kwargs)
+
+    def fail_write(*args, **kwargs):
+        raise RuntimeError("replacement write failed")
+
+    monkeypatch.setattr(runtime, "_persist_admitted_drain", pause_replacement)
+    first_input = {
+        "type": "message",
+        "data": {"role": "user", "content": [{"type": "input_text", "text": "first"}]},
+    }
+    task = asyncio.create_task(create(env, exclude=["pool-1"], initial_input=first_input))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        between = env.prefs.session_choice_snapshot(owner)
+        assert between.locks == {}
+        [new_id] = {
+            row.id for row in env.store.list_conversations(limit=50, kind=None).data
+        } - before
+        assert len(env.store.list_pending_inputs(new_id)) == 1
+        if race == "settings_save":
+            links.pop()
+            env.prefs.replace_session_choice(owner, env.settings, between.revision)
+        elif race == "second_write_failure":
+            monkeypatch.setattr(env.prefs, "apply_drain_lock_delta", fail_write)
+        else:
+            task.cancel()
+            await asyncio.sleep(0)
+    finally:
+        resume.set()
+        [result] = await asyncio.gather(task, return_exceptions=True)
+    if race != "cancel" or not isinstance(result, asyncio.CancelledError):
+        assert isinstance(result, httpx.Response) and result.status_code == 201, result
+        assert result.json()["session_choice"]["pool"] == "pool-2"
+    after = {row.id for row in env.store.list_conversations(limit=50, kind=None).data}
+    assert len(after - before) == 1
+    assert writes == ["pool-2"]
+    assert (owner, "pool-1") in state.cooldowns
+    locks = env.prefs.session_choice_snapshot(owner).locks
+    if race == "cancel":
+        assert locks[old.key].pool == "pool-2"
+    else:
+        assert locks == {}
+        assert "Started draining" not in result.json()["session_choice"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_repeated_exclude_does_not_renew_cooldown_and_failed_create_rolls_back(
+    quota_runner, monkeypatch
+):
+    from omnigent.server.session_choice import POOL_COOLDOWN_SECONDS, state_for
+    from omnigent.stores.conversation_store import NameAlreadyExistsError
+
+    env = quota_runner
+    owner = RESERVED_USER_LOCAL
+    t0 = 1_800_000_000.0
+    clock = [t0]
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: clock[0])
+
+    link0 = {"agent": env.agents[0]["id"], "model": "model-0", "effort": "high", "meter": "pool-0"}
+    link1 = {
+        "agent": env.agents[1]["id"],
+        "model": "model-1",
+        "effort": "high",
+        "meter": "pool-1",
+        "fallbackMode": "drain",
+    }
+    link2 = {
+        "agent": env.agents[1]["id"],
+        "model": "model-2",
+        "effort": "high",
+        "meter": "pool-2",
+        "fallbackMode": "drain",
+    }
+    settings = {
+        "enabled": True,
+        "workTypes": [
+            {"id": "work", "label": "Work", "ifFull": "ask"},
+            {"id": "single-pool-ask", "label": "Single", "ifFull": "ask"},
+            {"id": "drain-ask", "label": "Drain", "ifFull": "ask"},
+            {"id": "drain-chain", "label": "Drain Chain", "ifFull": "ask"},
+        ],
+        "presets": [
+            {"id": "p0", "name": "Choice 0", "links": [link0]},
+            {"id": "p1", "name": "Choice 1", "links": [link1]},
+            {"id": "pdrain", "name": "Drain Chain", "links": [link0, link1]},
+            {"id": "pchain", "name": "Drain 3", "links": [link0, link1, link2]},
+        ],
+        "hosts": {
+            HOST: {
+                "work": [
+                    [{"preset": "p0", "links": [link0]}],
+                    [{"preset": "p1", "links": [link1]}],
+                ],
+                "single-pool-ask": [[{"preset": "p0", "links": [link0]}]],
+                "drain-ask": [[{"preset": "pdrain", "links": [link0, link1]}]],
+                "drain-chain": [[{"preset": "pchain", "links": [link0, link1, link2]}]],
+            }
+        },
+        "limits": {},
+    }
+    env.prefs.replace_session_choice(owner, settings, env.prefs.session_choice(owner)["revision"])
+    state = state_for(env.app)
+
+    # 1. First admitted exclude starts one 600s cooldown.
+    first = await create(env, exclude=["pool-0"])
+    assert first.status_code == 201, first.text
+    assert first.json()["session_choice"]["pool"] == "pool-1"
+    assert state.cooldowns[(owner, "pool-0")] == t0 + POOL_COOLDOWN_SECONDS
+
+    # 2. Repeat exclude before expiry must not renew the cooldown.
+    clock[0] = t0 + 575
+    second = await create(env, exclude=["pool-0"])
+    assert second.status_code == 201, second.text
+    assert second.json()["session_choice"]["pool"] == "pool-1"
+    assert state.cooldowns[(owner, "pool-0")] == t0 + POOL_COOLDOWN_SECONDS
+
+    # 3. Required model with empty exclude sees cooldown before expiry and succeeds at expiry.
+    clock[0] = t0 + 580
+    blocked = await create(env, model_override="model-0", work_type="work", require_work_type=True)
+    assert blocked.status_code == 409, blocked.text
+    blocked_skip = blocked.json()["detail"]["skipped"][0]
+    assert blocked_skip["why"] == "cooldown"
+    assert blocked_skip["until"] == t0 + POOL_COOLDOWN_SECONDS
+
+    clock[0] = t0 + POOL_COOLDOWN_SECONDS + 1
+    recovered = await create(
+        env, model_override="model-0", work_type="work", require_work_type=True
+    )
+    assert recovered.status_code == 201, recovered.text
+    assert recovered.json()["session_choice"]["pool"] == "pool-0"
+    recovered_id = recovered.json()["id"]
+
+    # 4. Refused 409 ask leaves cooldowns empty and preserves active drain locks.
+    state.exhausted[(owner, "pool-0")] = clock[0] + 60
+    draining = await create(env, work_type="drain-ask", require_work_type=True)
+    assert draining.status_code == 201, draining.text
+    assert draining.json()["session_choice"]["pool"] == "pool-1"
+    locks_before = env.prefs.session_choice_snapshot(owner).locks
+    assert locks_before
+    state.exhausted.clear()
+
+    refused_single = await create(
+        env, work_type="single-pool-ask", exclude=["pool-0"], require_work_type=True
+    )
+    assert refused_single.status_code == 409, refused_single.text
+    refused_drain = await create(
+        env, work_type="drain-ask", exclude=["pool-0", "pool-1"], require_work_type=True
+    )
+    assert refused_drain.status_code == 409, refused_drain.text
+    assert state.cooldowns == {}
+    assert state.non_router_cooldowns == {}
+    assert env.prefs.session_choice_snapshot(owner).locks == locks_before
+
+    # Existing cooldown on the locked fallback must not be dropped by a refused ask.
+    cooled_until = clock[0] + 300
+    state.cooldowns[(owner, "pool-1")] = cooled_until
+    refused_cooled = await create(
+        env, work_type="drain-ask", exclude=["pool-0"], require_work_type=True
+    )
+    assert refused_cooled.status_code == 409, refused_cooled.text
+    assert state.cooldowns == {(owner, "pool-1"): cooled_until}
+    assert state.non_router_cooldowns == {}
+    assert env.prefs.session_choice_snapshot(owner).locks == locks_before
+    state.cooldowns.clear()
+
+    # Refused ask with no exclusions still clears stale locks and surfaces 503 on close failure.
+    from omnigent.server import session_choice_runtime as scr
+
+    state.exhausted[(owner, "pool-0")] = clock[0] + 60
+    state.exhausted[(owner, "pool-1")] = clock[0] + 60
+
+    async def fail_close(*_args, **_kwargs):
+        return False
+
+    with monkeypatch.context() as patch:
+        patch.setattr(scr, "_close_drain_locks", fail_close)
+        close_failed = await create(env, work_type="drain-ask", require_work_type=True)
+    assert close_failed.status_code == 503, close_failed.text
+    assert env.prefs.session_choice_snapshot(owner).locks == locks_before
+
+    refused_no_exclude = await create(env, work_type="drain-ask", require_work_type=True)
+    assert refused_no_exclude.status_code == 409, refused_no_exclude.text
+    assert env.prefs.session_choice_snapshot(owner).locks == {}
+
+    state.exhausted.pop((owner, "pool-1"), None)
+    re_draining = await create(env, work_type="drain-ask", require_work_type=True)
+    assert re_draining.status_code == 201, re_draining.text
+    assert re_draining.json()["session_choice"]["pool"] == "pool-1"
+    locks_before = env.prefs.session_choice_snapshot(owner).locks
+    assert locks_before
+    state.exhausted.clear()
+
+    # 5. Failed create after selection rolls back exclude cooldowns and keeps DrainLocks.
+    conflict_calls = 0
+
+    def conflict(*args, **kwargs):
+        nonlocal conflict_calls
+        conflict_calls += 1
+        raise NameAlreadyExistsError("session title already exists")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env.store, "create_conversation", conflict)
+        failed_create = await create(
+            env, work_type="drain-ask", exclude=["pool-1"], require_work_type=True
+        )
+    assert failed_create.status_code == 409, failed_create.text
+    assert conflict_calls == 1
+    assert state.cooldowns == {}
+    assert state.non_router_cooldowns == {}
+    assert env.prefs.session_choice_snapshot(owner).locks == locks_before
+
+    # Successful admission clears the deferred drop and keeps the new exclude cooldown.
+    admitted_drop = await create(
+        env, work_type="drain-ask", exclude=["pool-1"], require_work_type=True
+    )
+    assert admitted_drop.status_code == 201, admitted_drop.text
+    assert admitted_drop.json()["session_choice"]["pool"] == "pool-0"
+    assert state.cooldowns[(owner, "pool-1")] == clock[0] + POOL_COOLDOWN_SECONDS
+    assert env.prefs.session_choice_snapshot(owner).locks == {}
+    state.cooldowns.clear()
+    state.non_router_cooldowns.clear()
+
+    # Same-key drop-then-admit keeps the old lock on failure and persists the new lock on success.
+    state.exhausted[(owner, "pool-0")] = clock[0] + 60
+    chain_first = await create(env, work_type="drain-chain", require_work_type=True)
+    assert chain_first.status_code == 201, chain_first.text
+    assert chain_first.json()["session_choice"]["pool"] == "pool-1"
+    chain_locks = env.prefs.session_choice_snapshot(owner).locks
+    assert len(chain_locks) == 1
+    chain_key = next(iter(chain_locks))
+    assert chain_locks[chain_key].pool == "pool-1"
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env.store, "create_conversation", conflict)
+        chain_failed = await create(
+            env, work_type="drain-chain", exclude=["pool-1"], require_work_type=True
+        )
+    assert chain_failed.status_code == 409, chain_failed.text
+    assert state.cooldowns == {}
+    assert state.non_router_cooldowns == {}
+    assert env.prefs.session_choice_snapshot(owner).locks == chain_locks
+
+    chain_next = await create(
+        env, work_type="drain-chain", exclude=["pool-1"], require_work_type=True
+    )
+    assert chain_next.status_code == 201, chain_next.text
+    assert chain_next.json()["session_choice"]["pool"] == "pool-2"
+    assert "Started draining model-2" in chain_next.json()["session_choice"]["reason"]
+    updated_locks = env.prefs.session_choice_snapshot(owner).locks
+    assert list(updated_locks) == [chain_key]
+    assert updated_locks[chain_key].pool == "pool-2"
+    state.exhausted.clear()
+    state.cooldowns.clear()
+    state.non_router_cooldowns.clear()
+
+    # 6. Confirmed provider capacity failure still sets, deduplicates, and renews cooldown.
+    events_url = f"/v1/sessions/{recovered_id}/events"
+    cap_1 = {
+        "type": "external_session_status",
+        "data": {"status": "failed", "output": "server_busy", "response_id": "cap-turn-1"},
+    }
+    first_fail = await env.client.post(events_url, json=cap_1)
+    assert first_fail.status_code == 202, first_fail.text
+    first_until = clock[0] + POOL_COOLDOWN_SECONDS
+    assert state.cooldowns[(owner, "pool-0")] == first_until
+
+    clock[0] += 50
+    replay_fail = await env.client.post(events_url, json=cap_1)
+    assert replay_fail.status_code == 202, replay_fail.text
+    assert state.cooldowns[(owner, "pool-0")] == first_until
+
+    clock[0] += 50
+    cap_2 = {
+        "type": "external_session_status",
+        "data": {"status": "failed", "output": "server_busy", "response_id": "cap-turn-2"},
+    }
+    second_fail = await env.client.post(events_url, json=cap_2)
+    assert second_fail.status_code == 202, second_fail.text
+    assert state.cooldowns[(owner, "pool-0")] == clock[0] + POOL_COOLDOWN_SECONDS

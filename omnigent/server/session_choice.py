@@ -1421,12 +1421,43 @@ class ChoiceRequest:
     check_running: bool = True
     discussion_seat: bool = False
     only_agent: str | None = None
+    # Restrict both picks and holds without renumbering saved tier/row/slot positions.
+    allowed_links: frozenset[Link] | None = None
 
     def quota_for_link(self, link: Link) -> QuotaResolution | None:
         key = (link.agent_id, link.model)
         return self.member_resolutions.get(
             (*key, link._bound_raw_pool or link.meter), self.quota_resolutions.get(key)
         )
+
+
+def pinned_work_links(
+    settings: SessionChoice, request: ChoiceRequest, work: str
+) -> frozenset[Link]:
+    """Intersect the actual host links with the pin, including adjusted preset copies."""
+    preset = next((p for p in settings.presets if p.id == request.pin), None)
+    if preset is None:
+        return frozenset()
+
+    def identity(link: Link):
+        resolved = _candidate_link(settings, link, request)
+        return (
+            resolved.agent_id,
+            resolved.model,
+            resolved.meter,
+            resolved.max_running,
+            resolved.permission_tier,
+            resolved.effort,
+        )
+
+    pinned = {identity(link) for link in preset.links}
+    return frozenset(
+        link
+        for tier in settings.hosts.get(request.host, {}).get(work, ())
+        for row in tier
+        for link in row.links
+        if identity(link) in pinned
+    )
 
 
 @dataclass(frozen=True)
@@ -3391,6 +3422,11 @@ def build_pool_state_summary(
                     else (locked, *(slot for slot in slots if slot != locked))
                 )
                 for slot in order:
+                    if (
+                        request.allowed_links is not None
+                        and row.links[slot] not in request.allowed_links
+                    ):
+                        continue
                     link = _candidate_link(settings, row.links[slot], request)
                     product = request.products.get(link.agent_id, link.agent_id)
                     candidates = cxrouter_pool_candidates(settings, link, request)
@@ -4181,6 +4217,11 @@ def plan_choice(
                 if (
                     request.only_agent is not None
                     and row.links[slot].agent_id != request.only_agent
+                ):
+                    continue
+                if (
+                    request.allowed_links is not None
+                    and row.links[slot] not in request.allowed_links
                 ):
                     continue
                 link = _candidate_link(settings, row.links[slot], request)
@@ -5046,6 +5087,7 @@ class ChoiceState:
         now: float,
         drain_locks: Mapping[DrainLockKey, DrainLock],
         settings_revision: str,
+        pending_excludes: dict[str, float] | None = None,
     ) -> ChoicePlan: ...
 
     def select(
@@ -5060,6 +5102,7 @@ class ChoiceState:
         now: float,
         drain_locks: Mapping[DrainLockKey, DrainLock] | None = None,
         settings_revision: str = "",
+        pending_excludes: dict[str, float] | None = None,
     ) -> Choice | ChoicePlan:
         readings = self.quota_readings(request.owner, readings, now, request.provider_groups)
         if request.link_exclusions is None:
@@ -5091,14 +5134,17 @@ class ChoiceState:
                 for key, stored in self.router_refusals.items()
                 if stored.expires_at > now
             }
-            for pool in request.exclude:
-                exclude_key = (request.owner, canonical_pool(pool, request.provider_groups))
-                exclude_until = now + POOL_COOLDOWN_SECONDS
-                self.non_router_cooldowns[exclude_key] = exclude_until
-                self.cooldowns[exclude_key] = exclude_until
         cooldowns = self.cooldowns_for(
             request.owner, now, host=request.host, groups=request.provider_groups
         )
+        new_excludes: dict[str, float] = {}
+        if not request.preview and request.exclude:
+            active = {canonical_pool(pool, request.provider_groups) for pool in cooldowns}
+            for pool in request.exclude:
+                canon = canonical_pool(pool, request.provider_groups)
+                if canon not in active:
+                    new_excludes[canon] = now + POOL_COOLDOWN_SECONDS
+        plan_cooldowns = {**cooldowns, **new_excludes} if new_excludes else cooldowns
         plan = plan_choice(
             settings,
             work_type,
@@ -5106,12 +5152,36 @@ class ChoiceState:
             readings,
             running,
             floor_off,
-            cooldowns,
+            plan_cooldowns,
             counters,
             now=now,
             drain_locks=drain_locks,
             settings_revision=settings_revision,
         )
+        if plan.choice.outcome == "ask" and new_excludes:
+            plan = plan_choice(
+                settings,
+                work_type,
+                request,
+                readings,
+                running,
+                floor_off,
+                cooldowns,
+                counters,
+                now=now,
+                drain_locks=drain_locks,
+                settings_revision=settings_revision,
+            )
+            plan = replace(plan, drops=())
+        elif plan.choice.outcome == "ask" and request.exclude:
+            plan = replace(plan, drops=())
+        elif new_excludes:
+            if pending_excludes is not None:
+                pending_excludes.update(new_excludes)
+            else:
+                for pool, until in new_excludes.items():
+                    self.non_router_cooldowns[request.owner, pool] = until
+                    self.cooldowns[request.owner, pool] = until
         counters.update(plan.credits)
         return plan.choice if drain_locks is None else plan
 

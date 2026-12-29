@@ -51,7 +51,10 @@ from omnigent.server.routes._host_worktree import (
 )
 from omnigent.server.routes._session_create_validation import validate_session_agent
 from omnigent.server.routes._sessions.helpers import _announce_session_added
-from omnigent.server.routes._sessions.orchestration import _create_session_from_existing_agent
+from omnigent.server.routes._sessions.orchestration import (
+    SeededChoice,
+    _create_session_from_existing_agent,
+)
 from omnigent.server.routes._workspace_validation import (
     _is_subpath_of,
     _is_windows_absolute_path,
@@ -1014,6 +1017,7 @@ def register_open_routes(
         request: Request,
     ) -> dict[str, Any]:
         """Create the session, grant ownership, deliver the first message."""
+        seeded = SeededChoice()
         # Grant before create persists its row: a create that raises after
         # writing one must leave the partial session visible and owned.
         if permission_store is not None:
@@ -1096,6 +1100,7 @@ def register_open_routes(
                     conversation_id=sid,
                     calling_path_label="sys_session_open",
                     created_by_session_id=sender.id,
+                    defer_until_seeded=seeded.defer if body.message else None,
                 )
                 selected = created.session_choice
             if conv.agent_id is not None:
@@ -1180,13 +1185,14 @@ def register_open_routes(
             )
             if existing_peer is not None:
                 # State-aware receipt reconciliation: never duplicate or blind-replay.
+                await seeded.finish(selected)
                 first_message = {
                     "disposition": existing_peer.state,
                     "reason": existing_peer.reason,
                 }
             else:
                 try:
-                    delivery = await peer.send(
+                    sending = peer.send(
                         sender=sender,
                         receiver_id=sid,
                         text=body.message,
@@ -1196,6 +1202,7 @@ def register_open_routes(
                         request=request,
                         acting_user_id=owner,
                     )
+                    delivery = await seeded.send(sending, selected)
                     first_message = {
                         "disposition": (
                             delivery.get("state")

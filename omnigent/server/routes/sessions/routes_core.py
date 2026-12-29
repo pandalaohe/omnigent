@@ -343,6 +343,7 @@ from omnigent.server.routes._sessions.helpers import (
 )
 from omnigent.server.routes._sessions.orchestration import (
     HOST_OFFLINE_HOLD_S,
+    SeededChoice,
     _best_effort_stop,
     _build_session_list_item,
     _build_session_response,
@@ -4639,6 +4640,7 @@ def register_core_routes(
         creation_metadata(parent_session_id=body.parent_session_id, host_type=body.host_type)
         # A create that stops before it is seeded leaves no session. Only a child
         # create stops with its request; a cancelled top-level create runs to its end.
+        seeded = SeededChoice()
         try:
             async with (
                 _admit_child_create(
@@ -4694,6 +4696,7 @@ def register_core_routes(
                     ),
                     on_persisted=unreturned.persisted,
                     on_committed=unreturned.committed,
+                    defer_until_seeded=seeded.defer,
                     identity_source_session_id=identity_source,
                     discussion_seat_id=discussion_seat_id,
                 )
@@ -4807,6 +4810,8 @@ def register_core_routes(
                         request.app.state.factory.finish_identity_session_start, resp.id
                     )
                     resp.labels.pop(PROJECT_IDENTITY_PENDING_LABEL_KEY, None)
+                if orchestrated_first_message is None:
+                    await seeded.finish(resp.session_choice)
             # Managed host: schedule a BACKGROUND sandbox provision bound
             # to this session and return immediately — provisioning takes
             # tens of seconds and must not block the create POST. The
@@ -4914,7 +4919,7 @@ def register_core_routes(
                 user_id,
             )
             try:
-                result = await peer_send(
+                delivery = peer_send(
                     sender=source,
                     receiver_id=resp.id,
                     text=orchestrated_first_message,
@@ -4922,6 +4927,7 @@ def register_core_routes(
                     wait_seconds=settings.undelivered_ttl_s,
                     request=request,
                 )
+                result = await seeded.send(delivery, resp.session_choice)
             except (OmnigentError, HTTPException) as exc:
                 result = {
                     "disposition": "refused",

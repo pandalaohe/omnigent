@@ -13,7 +13,10 @@ def choice_arguments() -> dict[str, Any]:
         },
         "user_named": {
             "type": "boolean",
-            "description": "True if the user explicitly named this agent; bypasses selection.",
+            "description": (
+                "True if the user explicitly named this agent. With require_work_type=true, "
+                "agent_id must match an eligible work-type link and all routing limits apply."
+            ),
         },
         "choice_reason": {
             "type": "string",

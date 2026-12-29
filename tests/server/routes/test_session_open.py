@@ -280,6 +280,7 @@ def _patch_create(
     *,
     error: Exception | None = None,
     persist_before_error: bool = False,
+    after_seed: AsyncMock | None = None,
 ) -> dict[str, Any]:
     """Replace the create orchestration and record its call.
 
@@ -294,6 +295,8 @@ def _patch_create(
         sid = kwargs["conversation_id"]
         captured["body"] = body
         captured["kwargs"] = kwargs
+        if after_seed is not None:
+            kwargs["defer_until_seeded"](after_seed)
         if error is not None and not persist_before_error:
             raise error
         conv = env["conversations"].create_conversation(
@@ -1275,22 +1278,33 @@ async def test_branch_exists_reason_and_join_hint(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("accepted", [True, False])
 async def test_first_message_is_a_peer_send(
-    open_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    open_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, accepted: bool
 ) -> None:
     """The first message uses the peer contract."""
     env = open_env
-    _patch_create(env, monkeypatch)
+    commit = AsyncMock(return_value=None)
+    _patch_create(env, monkeypatch, after_seed=commit)
     calls: list[dict[str, Any]] = []
 
     async def send(**kwargs: Any) -> dict[str, Any]:
         calls.append(kwargs)
-        return {"disposition": "delivered", "reason": None}
+        commit.assert_not_awaited()
+        return {
+            "disposition": "delivered" if accepted else "refused",
+            "peer_id": kwargs["peer_id"] if accepted else None,
+            "reason": None,
+        }
 
     monkeypatch.setattr(env["peer"], "send", send)
     async with await _client(env) as client:
         data = await _post(client, env["sender"].id, env["sender_token"], message="please review")
-    assert data["first_message"] == {"disposition": "delivered", "reason": None}
+    assert commit.await_count == int(accepted)
+    assert data["first_message"] == {
+        "disposition": "delivered" if accepted else "refused",
+        "reason": None,
+    }
     assert len(calls) == 1
     call = calls[0]
     assert call["receiver_id"] == data["session_id"]

@@ -4240,8 +4240,8 @@ async def test_r1_f5_scoped_active_host_pin_and_invalid_inferred_host_guards(
 
 
 @pytest.mark.asyncio
-async def test_r2_3_scoped_get_reports_pinned_refusal_matching_strict_admission(db_uri, tmp_path):
-    """With active host and configured profile, pinned project reports session_choice_pinned."""
+async def test_r2_3_scoped_get_intersects_project_pin_with_work_type(db_uri, tmp_path):
+    """A project pin is available exactly where it intersects a configured profile."""
     from omnigent.stores.host_store import HostStore
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
     from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -4264,6 +4264,12 @@ async def test_r2_3_scoped_get_reports_pinned_refusal_matching_strict_admission(
         "PinnedActiveProfileProj",
         OWNER,
         {"orchestration": {"session_choice": {"pin": "p-b"}}},
+    )
+    compatible = projects.create(
+        "7" * 31 + "2",
+        "MatchingProfileProj",
+        OWNER,
+        {"orchestration": {"session_choice": {"pin": "p-a"}}},
     )
     prefs = app.state.user_preferences_store
     rev = prefs.session_choice(OWNER)["revision"]
@@ -4305,6 +4311,14 @@ async def test_r2_3_scoped_get_reports_pinned_refusal_matching_strict_admission(
             assert body["project"]["override"] == {"pin": "p-b"}
             assert body["selection"] is None
             assert body["resolvedRow"] is None
+
+        res = await client.get(
+            "/v1/me/session-choice",
+            params={"target_host": host_a, "project": compatible.id, "profile": "work"},
+        )
+        assert res.status_code == 200, res.text
+        assert res.json()["available"] is True, res.text
+        assert res.json()["resolvedRow"]["agent"] == agent_a
 
 
 @pytest.mark.parametrize(
@@ -5457,3 +5471,197 @@ async def test_put_session_choice_grandfathers_stored_links_and_rejects_new_or_c
             json={"settings": cross_wt, "expected_revision": rev2},
         )
         assert cross_wt_fail.status_code == 422, cross_wt_fail.text
+
+
+def test_exclude_does_not_renew_active_cooldown_shorten_longer_or_pollute_router_refusal():
+    from datetime import UTC
+
+    from omnigent.router_refusal import RouterRefusalInfo
+    from omnigent.usage.contract import PoolAdmissionObservation
+
+    t0 = NOW
+    settings = table((1, 1))
+    state = ChoiceState()
+
+    def select(now, *, exclude=(), required_model=None, provider_groups=None):
+        return state.select(
+            settings,
+            "work",
+            ChoiceRequest(
+                OWNER,
+                "host-a",
+                exclude=exclude,
+                required_model=required_model,
+                provider_groups=provider_groups or {},
+            ),
+            {},
+            {},
+            {},
+            now=now,
+        )
+
+    # First admitted exclude starts one 600s cooldown.
+    first = select(t0, exclude=("pool-0",))
+    assert first.pool == "pool-1"
+    assert state.cooldowns[(OWNER, "pool-0")] == t0 + 600
+
+    # Repeat excludes before expiry skip pool-0 without sliding the cooldown window.
+    for offset in (575, 596):
+        repeated = select(t0 + offset, exclude=("pool-0",))
+        assert repeated.pool == "pool-1"
+        assert repeated.skipped[0].why == "excluded"
+        assert state.cooldowns[(OWNER, "pool-0")] == t0 + 600
+
+    # Canonical alias excludes also avoid sliding the active cooldown.
+    from omnigent.models.model_reference import provider_groups
+
+    alias_groups = provider_groups([("old", "new")])
+    alias_raw = table((1, 1)).model_dump(mode="json", by_alias=True)
+    alias_raw["presets"][0]["links"][0].update({"model": "new/x", "meter": "pi:new/x"})
+    alias_raw["hosts"]["host-a"]["work"][0][0]["links"][0].update(
+        {"model": "new/x", "meter": "pi:new/x"}
+    )
+    alias_settings = parse_session_choice(alias_raw)
+    alias_state = ChoiceState()
+    alias_state.select(
+        alias_settings,
+        "work",
+        ChoiceRequest(OWNER, "host-a", exclude=("pi:new/x",), provider_groups=alias_groups),
+        {},
+        {},
+        {},
+        now=t0,
+    )
+    assert alias_state.cooldowns[(OWNER, "pi:new/x")] == t0 + 600
+    aliased = alias_state.select(
+        alias_settings,
+        "work",
+        ChoiceRequest(OWNER, "host-a", exclude=("pi:old/x",), provider_groups=alias_groups),
+        {},
+        {},
+        {},
+        now=t0 + 580,
+    )
+    assert aliased.pool == "pool-1"
+    assert alias_state.cooldowns[(OWNER, "pi:new/x")] == t0 + 600
+
+    # Expiry unlocks required_model requests carrying no excludes.
+    recovered = select(t0 + 600, required_model="model-0")
+    assert recovered.outcome == "pick" and recovered.pool == "pool-0"
+    assert (OWNER, "pool-0") not in state.cooldowns
+
+    # Exclude never shortens a longer active provider cooldown.
+    state.non_router_cooldowns[(OWNER, "pool-0")] = t0 + 1800
+    state.cooldowns[(OWNER, "pool-0")] = t0 + 1800
+    shorter = select(t0 + 600, exclude=("pool-0",))
+    assert shorter.pool == "pool-1"
+    assert state.cooldowns[(OWNER, "pool-0")] == t0 + 1800
+    assert state.non_router_cooldowns[(OWNER, "pool-0")] == t0 + 1800
+
+    # Exclude does not pollute an active router refusal cooldown into non_router_cooldowns.
+    state.non_router_cooldowns.clear()
+    state.cooldowns.clear()
+    state.record_router_refusal(
+        OWNER,
+        "pool-0",
+        RouterRefusalInfo(pool="pool-0", reason="health"),
+        host="host-a",
+        source="cooldown",
+        source_until=t0 + 900,
+        observed_at=t0 + 600,
+        expires_at=t0 + 900,
+    )
+    during_refusal = select(t0 + 700, exclude=("pool-0",))
+    assert during_refusal.pool == "pool-1"
+    assert (OWNER, "pool-0") not in state.non_router_cooldowns
+    assert state.cooldowns[(OWNER, "pool-0")] == t0 + 900
+
+    ready = PoolAdmissionObservation.model_validate(
+        {
+            "host": "host-a",
+            "pool": "pool-0",
+            "admission": "ready",
+            "reason": None,
+            "observedAt": datetime.fromtimestamp(t0 + 710, tz=UTC).isoformat(),
+            "validUntil": datetime.fromtimestamp(t0 + 1310, tz=UTC).isoformat(),
+            "retryAt": None,
+        }
+    )
+    state.pool_admission.record(OWNER, (ready,), t0 + 710)
+    assert (OWNER, "pool-0") not in state.cooldowns
+
+
+def test_refused_ask_exclude_does_not_start_cooldown_or_drop_drain_lock():
+    settings = fallback_table(second_mode="drain", third_mode="return")
+    state = ChoiceState()
+    stopped = {
+        "pool-0": reading("pool-0", used=100),
+        "pool-2": reading("pool-2", used=100),
+    }
+    first = state.select(
+        settings,
+        "work",
+        ChoiceRequest(OWNER, "host-a"),
+        stopped,
+        {},
+        {},
+        now=NOW,
+        drain_locks={},
+        settings_revision="rev",
+    )
+    lock = first.lock
+    assert lock is not None and lock.pool == "pool-1"
+
+    refused = state.select(
+        settings,
+        "work",
+        ChoiceRequest(OWNER, "host-a", exclude=("pool-0", "pool-1", "pool-2")),
+        {},
+        {},
+        {},
+        now=NOW + 1,
+        drain_locks={lock.key: lock},
+        settings_revision="rev",
+    )
+    assert refused.choice.outcome == "ask"
+    assert refused.drops == ()
+    assert state.cooldowns == {}
+    assert state.non_router_cooldowns == {}
+
+    # Existing provider cooldown closing the locked fallback also drops nothing on refused ask.
+    ask_settings = fallback_table(
+        second_mode="drain",
+        third_mode="return",
+        workTypes=[{"id": "work", "label": "Work", "ifFull": "ask"}],
+    )
+    state.cooldowns[(OWNER, "pool-1")] = NOW + 300
+    refused_cooled = state.select(
+        ask_settings,
+        "work",
+        ChoiceRequest(OWNER, "host-a", exclude=("pool-0",)),
+        {"pool-2": reading("pool-2", used=100)},
+        {},
+        {},
+        now=NOW + 1,
+        drain_locks={lock.key: lock},
+        settings_revision="rev",
+    )
+    assert refused_cooled.choice.outcome == "ask"
+    assert refused_cooled.drops == ()
+    assert state.cooldowns == {(OWNER, "pool-1"): NOW + 300}
+    assert state.non_router_cooldowns == {}
+    state.cooldowns.clear()
+
+    unlocked = state.select(
+        settings,
+        "work",
+        ChoiceRequest(OWNER, "host-a"),
+        {},
+        {},
+        {},
+        now=NOW + 2,
+        drain_locks={lock.key: lock},
+        settings_revision="rev",
+    )
+    assert unlocked.choice.outcome == "pick"
+    assert unlocked.choice.pool == "pool-1"
