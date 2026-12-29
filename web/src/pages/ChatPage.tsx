@@ -3,7 +3,7 @@ import {
   type CallingDefaultsCatalogRow,
 } from "@/lib/callingDefaultsApi";
 import { readEffectiveViewingTarget } from "@/lib/activeViewingTarget";
-import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/localReviewContext";
+import { usePendingLocalReviewContexts } from "@/lib/localReviewContext";
 import {
   applyViewingMarkerToOutgoing,
   beginPendingViewingSubmission,
@@ -6277,8 +6277,9 @@ function ComposerImpl(
     clearComposerAfterSend(resetNativeInputSession);
     resetMentions();
     clearAttachments();
-    if (claimed) setSubmittedReviewComments(reviewComments);
-    else if (conversationId) clearLocalReviewContexts(conversationId);
+    // Clear unclaimed text, attachments and comments in the same layout write.
+    // A separate comment update would publish the old text before that write.
+    setSubmittedReviewComments(reviewComments);
     setMention(null);
   };
 
