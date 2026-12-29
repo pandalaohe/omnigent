@@ -8671,6 +8671,7 @@ def create_runner_app(
         harness_name: str | None,
         *,
         turn_labels: dict[str, str] | None,
+        checked_terminal: TerminalInstance | None,
     ) -> dict[str, str] | None:
         """Ensure native relay/settings using authoritative labels without duplicate reads."""
         resolved_labels = turn_labels
@@ -8702,7 +8703,9 @@ def create_runner_app(
                 from omnigent.session_default_modes import codex_service_tier
 
                 response = await _handle_codex_native_settings_update(
-                    conv, {"serviceTier": codex_service_tier(str(speed))}
+                    conv,
+                    {"serviceTier": codex_service_tier(str(speed))},
+                    checked_terminal=checked_terminal,
                 )
                 if response.status_code >= 300:
                     raise RuntimeError("Codex could not apply the selected speed before this turn")
@@ -8752,7 +8755,12 @@ def create_runner_app(
         # discovery, so do not repeat it on this same turn, including on failure.
         binding = _session_comment_relays.get(conv)
         if binding is not None and binding is previous_binding:
-            await _refresh_stale_comment_relay(conv, binding)
+            if harness_name == "codex-native" and not binding.mcp_discovery_failed:
+                # The matching relay is ready. Refresh its catalog like a terminal
+                # turn, without blocking input on plugin discovery or tools/list.
+                _schedule_terminal_mcp_refresh(conv)
+            else:
+                await _refresh_stale_comment_relay(conv, binding)
         return resolved_labels
 
     _admission_history_entries: dict[str, list[_JsonObject]] = {}
@@ -11469,6 +11477,9 @@ def create_runner_app(
             start_tool_relay,
         )
 
+        refresh_generation = (
+            _session_cache_generation(session_id) if refresh_mcp_binding is not None else None
+        )
         workflows_enabled = await server_workflows_enabled(server_client)
 
         try:
@@ -11622,9 +11633,15 @@ def create_runner_app(
             ):
                 return
 
-        if (
-            refresh_mcp_binding is not None
-            and _session_comment_relays.get(session_id) is not refresh_mcp_binding
+        # A foreground rebuild can change session grants before replacing the
+        # binding. Never publish an older discovery against those new grants.
+        if refresh_mcp_binding is not None and (
+            _session_comment_relays.get(session_id) is not refresh_mcp_binding
+            or _session_cache_generation(session_id) != refresh_generation
+            or _session_allow_terminals.get(session_id, True) != allow_terminals_for_relay
+            or _session_peer_messaging_enabled.get(session_id, False) != peer_for_relay
+            or _session_open_enabled.get(session_id, False) != open_for_relay
+            or routing_stamp() != relay_routing
         ):
             return
 
@@ -12849,14 +12866,17 @@ def create_runner_app(
         )
 
         tools_ready = time.monotonic()
+        checked_terminal = None
         if live_client is None:
-            await _ensure_native_terminal_for_turn(conv, harness_name, lifecycle_locked=True)
+            checked_terminal = await _ensure_native_terminal_for_turn(
+                conv, harness_name, lifecycle_locked=True
+            )
 
         terminal_ready = time.monotonic()
         turn_labels = _authoritative_turn_labels(conv, msg_body)
         if live_client is None:
             turn_labels = await _prepare_native_turn_relay_and_settings(
-                conv, harness_name, turn_labels=turn_labels
+                conv, harness_name, turn_labels=turn_labels, checked_terminal=checked_terminal
             )
         if turn_labels is not None:
             harness_body["native_turn_labels"] = turn_labels
@@ -13200,7 +13220,7 @@ def create_runner_app(
             spawn_env = {**(spawn_env or {}), **legacy_model_env}
         if live_client is None and dispatch is None:
             try:
-                await _ensure_native_terminal_for_turn(
+                checked_terminal = await _ensure_native_terminal_for_turn(
                     conv_id, harness_name, lifecycle_locked=True
                 )
             except (RuntimeError, OSError, httpx.HTTPError) as exc:
@@ -13214,7 +13234,10 @@ def create_runner_app(
                     },
                 )
             startup_labels = await _prepare_native_turn_relay_and_settings(
-                conv_id, harness_name, turn_labels=startup_labels
+                conv_id,
+                harness_name,
+                turn_labels=startup_labels,
+                checked_terminal=checked_terminal,
             )
 
         agent_version = (
@@ -19769,6 +19792,8 @@ def create_runner_app(
         _session_mcp_tool_schemas.pop(session_id, None)
         _session_mcp_spec_hash.pop(session_id, None)
         _mcp_discovery.forget(session_id)
+        if refresh := _terminal_mcp_refreshes.pop(session_id, None):
+            refresh.cancel()
         _instruction_delivery_warned.pop(session_id, None)
         _session_sub_agent_resolved.pop(session_id, None)
 

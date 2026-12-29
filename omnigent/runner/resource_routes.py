@@ -206,7 +206,7 @@ class _EnsureCommentRelayStartedFn(Protocol):
 class ResourceRoutes:
     """Resource-route helpers the rest of the runner app calls directly."""
 
-    ensure_native_terminal_for_turn: Callable[..., Coroutine[Any, Any, None]]
+    ensure_native_terminal_for_turn: Callable[..., Coroutine[Any, Any, TerminalInstance | None]]
     require_os_env: Callable[[str], Coroutine[Any, Any, AgentSpec | None]]
     resolve_conversation_id: Callable[[str], Coroutine[Any, Any, str | None]]
 
@@ -927,7 +927,7 @@ def register_resource_routes(
 
     async def _ensure_native_terminal_for_turn(
         conv_id: str, harness_name: str | None, *, lifecycle_locked: bool = False
-    ) -> None:
+    ) -> TerminalInstance | None:
         """Re-create a reaped native pane before forwarding a turn (self-heal).
 
         The native-pane idle reaper may reclaim an idle pane while a session sits
@@ -954,26 +954,33 @@ def register_resource_routes(
         """
         terminal_name = native_terminal_name(harness_name)
         if terminal_name is None:
-            return
+            return None
         terminal_registry = resource_registry.terminal_registry if resource_registry else None
         if terminal_registry is None:
-            return
+            return None
         instance = terminal_registry.get_native(conv_id, terminal_name, "main")
         if instance is not None and await instance.is_alive():
             if terminal_name == "claude":
                 # A live pane still needs its advertisement for message delivery.
                 await _readvertise_live_claude_pane(conv_id, instance, terminal_registry)
             if terminal_name != "codex":
-                return
+                return None
             terminal_id = terminal_resource_id("codex", "main")
             if (
                 resource_registry.terminal_resource_role(conv_id, terminal_id)
                 != CODEX_NATIVE_TERMINAL_ROLE
             ):
-                return
-            resource = await resource_registry.get_terminal_resource(conv_id, terminal_id)
-            if resource is None or _is_runner_owned_codex_terminal(resource_registry, resource):
-                return
+                return None
+            # A resource GET would probe tmux again. Only trust the exact
+            # registration that answered this turn's liveness check.
+            if terminal_registry.get_native(conv_id, terminal_name, "main") is instance:
+                from omnigent.terminals.registry import TerminalListEntry
+
+                resource = terminal_resource_view(
+                    conv_id, TerminalListEntry(terminal_name, "main", instance)
+                )
+                if _is_runner_owned_codex_terminal(resource_registry, resource):
+                    return instance
             # The terminal ensure rechecks ownership under its launch lock.
         elif instance is not None:
             _logger.info(
@@ -1048,6 +1055,7 @@ def register_resource_routes(
                 extra={"session_id": conv_id},
             )
             raise RuntimeError(f"Native terminal recovery failed (status {status})")
+        return None
 
     @app.get("/v1/sessions/{session_id}/resources/terminals/{terminal_id}")
     async def get_session_terminal(

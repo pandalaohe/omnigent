@@ -335,6 +335,7 @@ class _HandleCodexNativeSettingsUpdateFn(Protocol):
         *,
         legacy_server: bool = False,
         allow_cold_start: bool = False,
+        checked_terminal: TerminalInstance | None = None,
     ) -> Response: ...
 
 
@@ -423,7 +424,7 @@ def build_native_controls(
     _codex_native_bridge_state_and_dir_for_session: _CodexNativeBridgeStateAndDirForSessionFn,
     _codex_terminal_ensure_locks: dict[str, asyncio.Lock],
     _ensure_comment_relay_started: _EnsureCommentRelayStartedFn,
-    _ensure_native_terminal_for_turn: Callable[..., Coroutine[Any, Any, None]],
+    _ensure_native_terminal_for_turn: Callable[..., Coroutine[Any, Any, TerminalInstance | None]],
     _fetch_session_model_override: Callable[[str], Coroutine[Any, Any, str | None]],
     _ingest_cond: dict[str, asyncio.Condition],
     _ingest_next_seq: dict[str, int],
@@ -473,6 +474,7 @@ def build_native_controls(
         *,
         legacy_server: bool = False,
         allow_cold_start: bool = False,
+        checked_terminal: TerminalInstance | None = None,
     ) -> Response:
         if not settings:
             return Response(status_code=204)
@@ -482,7 +484,11 @@ def build_native_controls(
         # The lock also covers the public mirror so the server sees efforts in apply order.
         async with lock:
             response, resolved = await _apply_codex_native_settings_update(
-                conv_id, settings, legacy_server=legacy_server, allow_cold_start=allow_cold_start
+                conv_id,
+                settings,
+                legacy_server=legacy_server,
+                allow_cold_start=allow_cold_start,
+                checked_terminal=checked_terminal,
             )
             if "effort" in settings and (
                 response.status_code == 504 or (legacy_server and response.status_code == 503)
@@ -531,7 +537,9 @@ def build_native_controls(
             await asyncio.sleep(_CODEX_SETTINGS_READY_POLL_S)
         return None
 
-    async def _ready_codex_bridge_for_settings(conv_id: str) -> CodexNativeBridgeState | None:
+    async def _ready_codex_bridge_for_settings(
+        conv_id: str, checked_terminal: TerminalInstance | None = None
+    ) -> CodexNativeBridgeState | None:
         """Bound cold terminal creation separately from its thread-discovery wait."""
         from omnigent.entities.session_resources import terminal_resource_id
 
@@ -549,10 +557,13 @@ def build_native_controls(
                     == CODEX_NATIVE_TERMINAL_ROLE
                 ):
                     terminal.note_client_interaction()
-            await asyncio.wait_for(
-                _ensure_native_terminal_for_turn(conv_id, "codex-native"),
-                timeout=_CODEX_SETTINGS_LAUNCH_TIMEOUT_S,
-            )
+            # Reuse only the pane probed by this very turn. A replacement or
+            # a standalone picker change must still run terminal recovery.
+            if terminal is None or terminal is not checked_terminal or not terminal.running:
+                await asyncio.wait_for(
+                    _ensure_native_terminal_for_turn(conv_id, "codex-native"),
+                    timeout=_CODEX_SETTINGS_LAUNCH_TIMEOUT_S,
+                )
             if terminal_registry.get(conv_id, "codex", "main") is None:
                 return None
         return await asyncio.wait_for(
@@ -611,6 +622,7 @@ def build_native_controls(
         allow_cold_start: bool = False,
         ready_deadline: float | None = None,
         retry_unreachable: bool = True,
+        checked_terminal: TerminalInstance | None = None,
     ) -> tuple[Response, _JsonObject]:
         """Apply *settings* and return the response with the settings as resolved."""
         from omnigent.harnesses.codex_native.app_server import (
@@ -639,7 +651,7 @@ def build_native_controls(
         process_before_ready = getattr(backend_before_ready, "proc", None)
         try:
             state = await asyncio.wait_for(
-                _ready_codex_bridge_for_settings(conv_id),
+                _ready_codex_bridge_for_settings(conv_id, checked_terminal),
                 timeout=ready_deadline - asyncio.get_running_loop().time(),
             )
         except TimeoutError:
