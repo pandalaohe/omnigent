@@ -364,6 +364,15 @@ async def test_kiro_child_delivery_stays_pending_in_parent_until_receipt(
     monkeypatch.setattr(sessions, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0.2)
     grace_expired = asyncio.Event()
     request.addfinalizer(grace_expired.set)
+    # The registry spans tests, but deferred clears belong to their creating loop.
+    loop = asyncio.get_running_loop()
+
+    async def drain_clears() -> None:
+        tasks = [
+            task for task in sessions._deferred_elicitation_clear_tasks if task.get_loop() is loop
+        ]
+        async with asyncio.timeout(budget(5)):
+            await asyncio.gather(*tasks)
 
     async def controlled_sleep(delay: float, result=None):
         if delay == sessions._HARNESS_ELICITATION_REPARK_GRACE_S:
@@ -485,8 +494,7 @@ async def test_kiro_child_delivery_stays_pending_in_parent_until_receipt(
             assert pending_elicitations.count_for(child) == 0
             assert pending_elicitations.count_for(parent) == 1
         grace_expired.set()
-        async with asyncio.timeout(budget(5)):
-            await asyncio.gather(*sessions._deferred_elicitation_clear_tasks)
+        await drain_clears()
         snapshot = (await client.get(f"/v1/sessions/{parent}")).json()
         assert [entry["elicitation_id"] for entry in snapshot["pending_elicitations"]] == [
             parent_eid
@@ -500,6 +508,8 @@ async def test_kiro_child_delivery_stays_pending_in_parent_until_receipt(
         hook.cancel()
         parent_hook.cancel()
         await asyncio.gather(hook, parent_hook, return_exceptions=True)
+        # Cancelling the still-parked parent can schedule one more clear.
+        await drain_clears()
 
 
 @pytest.mark.parametrize(

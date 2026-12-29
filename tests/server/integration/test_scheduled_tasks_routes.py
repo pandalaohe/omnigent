@@ -4741,7 +4741,16 @@ async def test_legacy_retry_keeps_tasks_created_and_edited_during_load(
     entered, release = asyncio.Event(), Event()
     loop = asyncio.get_running_loop()
     load = SqlAlchemyScheduledTaskStore.list_active_all_workspaces
+    reset = SqlAlchemyScheduledTaskStore.reset_dispatch_cursors
     attempts = 0
+    retry_states = []
+
+    def observe_retry(self):
+        # Lifespan can yield after the retry has already published its loading
+        # scheduler. Observe the failed start's cleanup before that publication.
+        if attempts == 1:
+            retry_states.append(auth_app.state.scheduled_task_scheduler)
+        reset(self)
 
     def fail_then_snapshot(self):
         nonlocal attempts
@@ -4755,13 +4764,16 @@ async def test_legacy_retry_keeps_tasks_created_and_edited_during_load(
             raise RuntimeError("database read failed after route mutations")
         return snapshot
 
+    monkeypatch.setattr(SqlAlchemyScheduledTaskStore, "reset_dispatch_cursors", observe_retry)
     monkeypatch.setattr(
         SqlAlchemyScheduledTaskStore, "list_active_all_workspaces", fail_then_snapshot
     )
     async with auth_app.router.lifespan_context(auth_app):
-        assert auth_app.state.scheduled_task_scheduler is None
         try:
             await asyncio.wait_for(entered.wait(), 10)
+            assert retry_states == [None]
+            scheduler = auth_app.state.scheduled_task_scheduler
+            assert scheduler is not None and not scheduler.is_started
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=auth_app), base_url="http://test"
             ) as client:
