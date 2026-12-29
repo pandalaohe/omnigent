@@ -265,6 +265,100 @@ async def test_held_runner_client_alone_does_not_bypass_queued_or_system_guards(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("race", ["cancel", "fence", "retry", "archive", "delay", "expires"])
+async def test_release_only_cools_the_committed_choice(queue_env, db_uri, monkeypatch, race):
+    from omnigent.server import session_choice_runtime as runtime
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.session_choice import SLOT_LABEL, state_for
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+    from omnigent.stores.conversation_store import ARCHIVED_AT_LABEL_KEY
+
+    e = queue_env
+    owner = RESERVED_USER_LOCAL
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    e.app.state.conversation_store = e.store
+    e.app.state.permission_store = None
+    e.app.state.user_preferences_store = prefs
+    link = {"agent": "agent-a", "model": "model-a", "meter": "pool-a"}
+    prefs.replace_session_choice(
+        owner,
+        {
+            "enabled": True,
+            "workTypes": [{"id": "work", "label": "Work"}],
+            "hosts": {HOST: {"work": [[{"links": [link]}]]}},
+        },
+        prefs.session_choice(owner)["revision"],
+    )
+    row = child(e)
+    marker = f"queued@{HOST}@pool-a"
+    labels = runtime._payload_labels(
+        {
+            **link,
+            "choice_source": "session_choice",
+            "pool": "pool-a",
+            "poolRoute": "route",
+            "work_type": "work",
+            "exclude": ["pool-b"],
+            "outcome": "hold",
+        }
+    )
+    e.store.set_labels(row.id, {**labels, SLOT_LABEL: marker})
+    plan = runtime.ChoiceReleasePlan(
+        action="admit",
+        marker=marker,
+        next_slot_value=f"releasing@{HOST}@pool-a@1000.0",
+        pool="pool-a",
+    )
+    monkeypatch.setattr(runtime, "plan_release_choice", AsyncMock(return_value=plan))
+    monkeypatch.setattr(e.queue, "_start", AsyncMock())
+    delivery = AsyncMock(return_value=1)
+    monkeypatch.setattr(e.inputs, "deliver_session", delivery)
+    mutate = e.store.mutate_label_group
+    loop = asyncio.get_running_loop()
+    clock = [1000.0]
+    monkeypatch.setattr(runtime.time, "time", lambda: clock[0])
+    if race == "expires":
+        state_for(e.app).cooldowns[owner, "pool-b"] = 1050
+
+    def race_at_admission(sid, prefix, change):
+        current = e.store.get_conversation(sid)
+        if current.labels[SLOT_LABEL].startswith("releasing@"):
+            if race == "cancel":
+                loop.call_soon_threadsafe(task.cancel)
+            elif race == "fence":
+                e.store.install_subtree_cancel(e.parent.id)
+            elif race == "archive":
+                e.store.set_labels(sid, {ARCHIVED_AT_LABEL_KEY: "1"})
+            elif race in {"delay", "expires"}:
+                saved = mutate(sid, prefix, change)
+                clock[0] += 90
+                return saved
+            else:
+                assert change(current.labels).upserts
+                assert not change({}).upserts
+                return {}
+        return mutate(sid, prefix, change)
+
+    monkeypatch.setattr(e.store, "mutate_label_group", race_at_admission)
+    task = asyncio.create_task(e.queue.release(e.app, row.id, HOST))
+    if race in {"delay", "expires"}:
+        assert await task
+        assert state_for(e.app).cooldowns[owner, "pool-b"] == (1050 if race == "expires" else 1600)
+        return
+    if race == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert (owner, "pool-b") in state_for(e.app).cooldowns
+        assert e.store.get_conversation(row.id).labels[SLOT_LABEL].startswith("admitted@")
+        assert not await e.queue.release(e.app, row.id, HOST)
+    else:
+        assert not await task
+        assert not state_for(e.app).cooldowns
+        assert e.store.get_conversation(row.id).labels[SLOT_LABEL].startswith("releasing@")
+    delivery.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_release_drains_in_order_and_again_after_label_removal(queue_env, monkeypatch):
     """T17/G29: hostless children work, including a message saved at label removal."""
     e = queue_env
@@ -758,7 +852,8 @@ async def test_human_unknown_and_queue_disabled_creates_are_not_held(
 
 
 @pytest.mark.asyncio
-async def test_input_saved_before_unhold_is_caught_by_final_drain(queue_env, monkeypatch):
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_input_saved_before_unhold_is_caught_by_final_drain(queue_env, monkeypatch, cancel):
     from omnigent.entities import NewConversationItem
     from omnigent.entities.conversation import MessageData
     from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
@@ -768,6 +863,7 @@ async def test_input_saved_before_unhold_is_caught_by_final_drain(queue_env, mon
     delivered = []
     monkeypatch.setattr(e.queue, "_start", AsyncMock())
     original = e.store.mutate_label_group
+    loop = asyncio.get_running_loop()
 
     def save_then_delete(session_id, prefix, change):
         labels = {
@@ -776,6 +872,8 @@ async def test_input_saved_before_unhold_is_caught_by_final_drain(queue_env, mon
             if k.startswith(prefix)
         }
         if LABEL in change(labels).deletes:
+            if cancel:
+                loop.call_soon_threadsafe(task.cancel)
             e.store.append(
                 session_id,
                 [
@@ -800,7 +898,13 @@ async def test_input_saved_before_unhold_is_caught_by_final_drain(queue_env, mon
 
     e.inputs.dispatch = dispatch
     monkeypatch.setattr(e.store, "mutate_label_group", save_then_delete)
-    await e.queue.release(e.app, row.id, HOST)
+    task = asyncio.create_task(e.queue.release(e.app, row.id, HOST))
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    else:
+        assert await task
+    assert not await e.queue.release(e.app, row.id, HOST)
     assert delivered == ["before delete"]
     assert not e.store.list_pending_inputs(row.id)
 

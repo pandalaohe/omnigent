@@ -3448,7 +3448,9 @@ async def test_host_session_message_waits_for_bound_runner_before_relaunch(
     )
     resolve_calls = {"n": 0}
 
-    async def _staged_get_runner_client(sid: str, router: object) -> httpx.AsyncClient | None:
+    async def _staged_get_runner_client(
+        sid: str, router: object, *, conversation: Conversation | None = None
+    ) -> httpx.AsyncClient | None:
         """Simulate the pinned runner becoming routable during grace.
 
         :param sid: Session id being routed, e.g. ``"d1f9214d74c38b9f9a9db17ed8352dc4"``.
@@ -3458,6 +3460,7 @@ async def test_host_session_message_waits_for_bound_runner_before_relaunch(
         """
         del router
         assert sid == session_id
+        assert conversation is None or conversation.id == sid
         resolve_calls["n"] += 1
         return None if resolve_calls["n"] == 1 else fake_runner
 

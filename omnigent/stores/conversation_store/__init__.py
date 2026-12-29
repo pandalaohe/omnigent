@@ -136,6 +136,8 @@ class LabelGroupChange:
     upserts: dict[str, str]
     deletes: set[str]
     cancel_pending_inputs: bool = False
+    # Check the locked session row as well as labels before starting held work.
+    require_unfenced: bool = False
 
 
 DeletionClaimResult = Literal["claimed", "locked", "busy", "not_found"]

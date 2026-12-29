@@ -2859,6 +2859,7 @@ def register_events_routes(
                 _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
             ),
         )
+        authorized_conv = conv
         if not scope_checked:
             await require_session_events(request, session_id, [body])
         # A server notice with a checked receiver must not inherit ordinary
@@ -4064,12 +4065,14 @@ def register_events_routes(
                 and releasing_continuation_allowed(current, body=body)
             )
 
-        async def _recheck_post_wait_refusals(current: Conversation) -> dict[str, Any] | None:
+        async def _recheck_post_wait_refusals(
+            current: Conversation, *, resuming_side_chat: bool = False
+        ) -> dict[str, Any] | None:
             if body.type == "message" and body.data.get("role", "user") == "user":
                 from omnigent.server.session_choice_runtime import refuse_if_stopped
 
                 await asyncio.to_thread(refuse_if_stopped, request.app, current)
-                if is_session_closed(current.labels, current.title):
+                if is_session_closed(current.labels, current.title) and not resuming_side_chat:
                     raise OmnigentError(
                         "Session is closed. Start a new sub-agent session to continue.",
                         code=ErrorCode.CONFLICT,
@@ -4270,8 +4273,22 @@ def register_events_routes(
                 )
                 if refreshed_after_barrier is None:
                     raise _session_not_found()
+                # A close during runner lookup or the release barrier must win.
+                # Only a chat already closed at authorization may resume below.
+                resuming_side_chat = (
+                    is_session_closed(authorized_conv.labels, authorized_conv.title)
+                    and is_side_chat_child(authorized_conv.labels)
+                    and is_side_chat_child(refreshed_after_barrier.labels)
+                    and authorized_conv.parent_conversation_id
+                    == refreshed_after_barrier.parent_conversation_id
+                    and (thread := _codex_side_chat_thread_id(authorized_conv)) is not None
+                    and _codex_side_chat_thread_id(refreshed_after_barrier) == thread
+                    and start_allowed(refreshed_after_barrier)
+                )
                 conv = refreshed_after_barrier
-                refused = await _recheck_post_wait_refusals(conv)
+                refused = await _recheck_post_wait_refusals(
+                    conv, resuming_side_chat=resuming_side_chat
+                )
                 if refused is not None:
                     return refused
                 if live_runner_for_hold is not None and (

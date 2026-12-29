@@ -32,7 +32,7 @@ from fastapi import HTTPException
 from omnigent.entities import Conversation
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.host.cxrouter_live_route import LIVE_ROUTE_STALE_SECONDS, LiveRoute
-from omnigent.inner._subprocess_lifecycle import await_cleanup_task, to_thread_joined
+from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joined, to_thread_joined
 from omnigent.models.model_reference import (
     ModelResolution,
     canonical_model,
@@ -50,9 +50,11 @@ from omnigent.server.model_resolution import (
 from omnigent.server.session_choice import (
     CHOICE_LABEL,
     PAUSED_REASON,
+    POOL_COOLDOWN_SECONDS,
     QUOTA_OR_ROUTE_FAULT_WHYS,
     SLOT_LABEL,
     Choice,
+    ChoicePlan,
     ChoiceRequest,
     ChoiceState,
     DrainLock,
@@ -91,6 +93,7 @@ from omnigent.server.session_choice import (
     parse_session_choice,
     peek_state_for,
     pinned_work_links,
+    plan_choice,
     pool_block_skip,
     pool_of,
     pool_of_session,
@@ -1165,6 +1168,7 @@ class ChoiceReleasePlan:
     update_model_override: Any = _UNSET_REBIND
     update_reasoning_effort: Any = _UNSET_REBIND
     rebound_from: dict[str, Any] | None = None
+    drain_swap: tuple[DrainLock, DrainLock] | None = None
     pool: str | None = None
     commit_route: Callable[[], Awaitable[RouteAdmission | Literal["cancelled"]]] | None = field(
         default=None, repr=False, compare=False
@@ -4046,11 +4050,18 @@ class CreateChoice:
             await to_thread_joined(
                 app.state.permission_store.grant, self.owner, session.id, LEVEL_OWNER
             )
+        from omnigent.server.host_load_queue import LABEL as HOST_LOAD_LABEL
+
         admitted_slot = session.labels.get(SLOT_LABEL, "").startswith("admitted@")
+        host_held = session.labels.get(HOST_LOAD_LABEL, "").startswith(("queued@", "releasing@"))
         if admitted_slot and not self.exclude:
             await self._persist_drain(app)
         route_changed = False
-        is_admitted = self.choice.outcome != "hold" and (self.discussion_seat or admitted_slot)
+        is_admitted = (
+            self.choice.outcome != "hold"
+            and not host_held
+            and (self.discussion_seat or admitted_slot)
+        )
         if self._commit_route_admission is not None:
             try:
                 route_changed = await self._commit_route_admission(is_admitted)
@@ -4068,18 +4079,20 @@ class CreateChoice:
                 on_committed()
         finalize = self._finalize_admission
         self._finalize_admission = None
-        if finalize is not None:
+        if finalize is not None and is_admitted:
             if defer_until_seeded is not None and not route_changed:
                 # Runner lookup and first-input persistence can still undo this child.
                 # Do not hold the owner's selection lock across those operations.
                 async def seeded() -> str | None:
+                    if on_committed is not None:
+                        on_committed()
                     async with app.state.child_cap_locks.hold(f"owner:{self.owner}"):
                         await finalize(admitted_slot)
                     return self.choice.reason if self.committed_drain else None
 
                 defer_until_seeded(seeded)
             else:
-                await await_cleanup_task(asyncio.ensure_future(finalize(admitted_slot)))
+                await await_joined(finalize(admitted_slot))
         await await_cleanup_task(asyncio.ensure_future(self.stack.aclose()))
 
     async def _persist_drain(self, app: Any) -> None:
@@ -5137,7 +5150,6 @@ async def admit_create(
             check_recoverable_holds=not named,
             user_named=bool(named and body.user_named),
         )
-        pending_excludes: dict[str, float] = {}
         try:
             select_request = replace(request, recoverable_route_holds={}) if named else request
             plan = state.select(
@@ -5150,7 +5162,7 @@ async def admit_create(
                 now=now,
                 drain_locks={} if named else snapshot.locks,
                 settings_revision=revision,
-                pending_excludes=pending_excludes,
+                defer_excludes=True,
             )
             choice = plan.choice
         except Exception:
@@ -5161,7 +5173,7 @@ async def admit_create(
             if not request.exclude:
                 if plan.drops and not await _close_drain_locks(app, owner, drops=plan.drops):
                     raise HTTPException(503, {"code": "session_choice_unavailable"})
-            elif choice.outcome != "ask":
+            elif choice.outcome not in {"ask", "hold"}:
                 drops = plan.drops
                 if snapshot.locks:
                     # Pool exclusions apply across the owner's work types and hosts.
@@ -5749,7 +5761,8 @@ async def admit_create(
             pool_state=_pool_state_payload(),
             discussion_seat=discussion_seat,
             persistent_catalog=persistent_catalog,
-            pin=pin,
+            # A strict project intersection already used the actual work rows.
+            pin=request.pin,
             exclude=tuple(body.exclude),
             differ_from=body.differ_from,
             required_model=body.model_override if not named else None,
@@ -5766,21 +5779,21 @@ async def admit_create(
         body_completed = False
 
         async def _finalize_admission(admitted_slot: bool) -> None:
-            if pending_excludes:
-                current = time.time()
-                active = {
-                    canonical_pool(pool, request.provider_groups)
-                    for pool in state.cooldowns_for(owner, current)
-                }
-                for pool, until in pending_excludes.items():
-                    if until > current and pool not in active:
-                        state.non_router_cooldowns[owner, pool] = until
-                        state.cooldowns[owner, pool] = until
-            if pending_drops and not await _close_drain_locks(app, owner, drops=pending_drops):
+            if not named:
+                _start_exclusions(
+                    state, owner, request.exclude, request.provider_groups, choice.pool
+                )
+            drops = pending_drops
+            lock = choice_obj.drain_lock
+            if admitted_slot and lock is not None:
+                # Keep the observed lock until its replacement wins the same transaction.
+                for old in drops:
+                    if old.key == lock.key:
+                        choice_obj.replacing_drain_lock = old
+                        drops = tuple(drop for drop in drops if drop.key != lock.key)
+                        break
+            if drops and not await _close_drain_locks(app, owner, drops=drops):
                 _logger.warning("Could not close excluded drain locks for %s", owner)
-                lock = choice_obj.drain_lock
-                if lock is not None and any(drop.key == lock.key for drop in pending_drops):
-                    return
             if admitted_slot:
                 await choice_obj._persist_drain(app)
 
@@ -5792,8 +5805,12 @@ async def admit_create(
         finally:
             if body_completed and commit_route_admission is not None:
                 await commit_route_admission(True)
-            if body_completed and choice_obj._finalize_admission is not None:
-                await await_cleanup_task(asyncio.ensure_future(_finalize_admission(False)))
+            if (
+                body_completed
+                and choice_obj._finalize_admission is not None
+                and choice.outcome != "hold"
+            ):
+                await await_joined(_finalize_admission(False))
 
 
 async def resolved_pool_state_for_session(
@@ -6293,6 +6310,46 @@ async def plan_release_choice(
 
             return commit
 
+        def drain_swap(
+            checked: ChoiceRequest,
+            candidate: Link,
+            admitted_pool: str,
+            selected: ChoicePlan | None = None,
+        ) -> tuple[DrainLock, DrainLock] | None:
+            if not snapshot.locks or not checked.exclude or checked.pin is not None:
+                return None
+            excluded = {canonical_pool(pool, checked.provider_groups) for pool in checked.exclude}
+            # Reuse the work-row planner with the actual admitted candidate. The
+            # queued receipt keeps the launch effort, not the original lock proposal.
+            picked = selected or plan_choice(
+                settings,
+                work.id,
+                replace(
+                    checked,
+                    preview=True,
+                    only_agent=candidate.agent_id,
+                    required_model=candidate.model,
+                ),
+                state.quota_readings(owner, readings, now, checked.provider_groups),
+                running,
+                floors,
+                {**cooldowns, **dict.fromkeys(excluded, now + POOL_COOLDOWN_SECONDS)},
+                {},
+                now=now,
+                drain_locks=snapshot.locks,
+                settings_revision=revision,
+            )
+            replacement = picked.lock
+            if replacement is None or replacement.pool != admitted_pool:
+                return None
+            existing = snapshot.locks.get(replacement.key)
+            if (
+                existing is None
+                or canonical_pool(existing.pool, checked.provider_groups) not in excluded
+            ):
+                return None
+            return existing, replacement
+
         def _route_outage(pools: tuple[str, ...], routes: tuple[str, ...]) -> ChoiceReleasePlan:
             return ChoiceReleasePlan(
                 action="abort_outage",
@@ -6342,6 +6399,7 @@ async def plan_release_choice(
                 pool=record.get("pool") if isinstance(record.get("pool"), str) else expected_pool,
                 affected_pools=(expected_pool,),
                 affected_routes=routes,
+                drain_swap=drain_swap(route_request, link, expected_pool),
                 commit_route=commit_route,
             )
 
@@ -6459,6 +6517,7 @@ async def plan_release_choice(
                                 pool=alt.pool,
                                 affected_pools=affected_pools,
                                 affected_routes=alt_routes,
+                                drain_swap=drain_swap(preview_req, alt_link, alt_pool, alt_plan),
                                 commit_route=commit_route,
                             )
 
@@ -6557,9 +6616,43 @@ async def _apply_release_choice(app: Any, session: Conversation, host: str, owne
     return result == "admitted"
 
 
-async def admit_held_drain_lock(app: Any, session: Conversation, host: str) -> None:
-    """Refresh an active continuing DrainLock when a held pick transitions to admitted."""
-    from omnigent.server.session_collab import collab_owner_for
+def _start_exclusions(
+    state: ChoiceState,
+    owner: str,
+    pools: Iterable[str],
+    groups: ProviderGroups,
+    admitted_pool: str | None,
+    admitted_at: float | None = None,
+    prior: Mapping[str, float] | None = None,
+) -> set[str]:
+    """Start a first cooldown only at admission, preserving active aliases and refusals."""
+    excluded = {canonical_pool(pool, groups) for pool in pools if pool}
+    if admitted_pool:
+        excluded.discard(canonical_pool(admitted_pool, groups))
+    now = time.time()
+    deadline = (now if admitted_at is None else admitted_at) + POOL_COOLDOWN_SECONDS
+    active = {canonical_pool(pool, groups) for pool in state.cooldowns_for(owner, now)}
+    if prior and admitted_at is not None:
+        active.update(
+            canonical_pool(pool, groups) for pool, until in prior.items() if until > admitted_at
+        )
+    if deadline > now:
+        for pool in excluded - active:
+            state.non_router_cooldowns[owner, pool] = deadline
+            state.cooldowns[owner, pool] = deadline
+    return excluded
+
+
+async def admit_held_choice(
+    app: Any,
+    session: Conversation,
+    host: str,
+    owner: str,
+    admitted_at: float,
+    plan: ChoiceReleasePlan | None,
+    prior: Mapping[str, float] | None = None,
+) -> None:
+    """Commit exclusions and refresh the drain while the release holds the owner lock."""
 
     record = choice_record(session)
     if not isinstance(record, dict):
@@ -6579,47 +6672,112 @@ async def admit_held_drain_lock(app: Any, session: Conversation, host: str) -> N
         and agent_id
     ):
         return
-    owner = collab_owner_for(session, app.state.conversation_store, app.state.permission_store)
     prefs = getattr(app.state, "user_preferences_store", None)
     if prefs is None:
         return
-    async with app.state.child_cap_locks.hold(f"owner:{owner}"):
-        try:
-            settings, snapshot = await asyncio.to_thread(choice_settings_snapshot, app, owner)
-        except HTTPException:
-            return
-        if not snapshot.locks:
-            return
-        groups = await asyncio.to_thread(read_provider_groups, prefs, owner)
-        canon_pool = canonical_pool(pool, groups)
-        scoped = (
-            lock
-            for lock in snapshot.locks.values()
-            if lock.host_id == host and lock.work_type == work_type
+    try:
+        settings, snapshot = await asyncio.to_thread(choice_settings_snapshot, app, owner)
+    except HTTPException:
+        return
+    excludes = record.get("exclude")
+    if not snapshot.locks and not excludes:
+        return
+    groups = await asyncio.to_thread(read_provider_groups, prefs, owner)
+    drops = {}
+    flags = record.get("flags") or ()
+    if (
+        record.get("choice_source") == "session_choice"
+        and isinstance(excludes, list)
+        and excludes
+        and isinstance(flags, (list, tuple))
+        and "user_named" not in flags
+        and "choice_reason" not in flags
+        and active_on(settings, host)
+    ):
+        excluded = _start_exclusions(
+            state_for(app),
+            owner,
+            (p for p in excludes if isinstance(p, str)),
+            groups,
+            pool,
+            admitted_at,
+            prior,
         )
-        tiers = settings.hosts.get(host, {}).get(work_type, ())
-        saved_model = record.get("model") if isinstance(record.get("model"), str) else None
-        for key, existing in revalidate_drain_locks(settings, scoped, snapshot.revision).items():
-            row = tiers[key[2]][key[3]]
-            slot = drain_position(row, existing.saved_link)
-            if slot is None:
-                continue
-            slot_link = row.links[slot]
-            if slot_link.agent_id != agent_id:
-                continue
-            if (
-                slot_link.model is not None
-                and saved_model is not None
-                and canonical_model(slot_link.model, groups)
-                != canonical_model(saved_model, groups)
-            ):
-                continue
-            if existing.pool == canon_pool and existing.route == route:
-                continue
-            proposed = existing.model_copy(update={"pool": canon_pool, "route": route})
-            updated = revalidate_drain_locks(settings, (proposed,), snapshot.revision).get(key)
-            if updated is not None:
-                await _persist_admitted_drain(app, owner, snapshot, updated, replacing=existing)
+        if record.get("pin") is None:
+            drops = {
+                lock.key: lock
+                for lock in snapshot.locks.values()
+                if canonical_pool(lock.pool, groups) in excluded
+            }
+    admitted_slot = session.labels.get(SLOT_LABEL, "").startswith("admitted@")
+    tiers = settings.hosts.get(host, {}).get(work_type, ())
+    saved_model = record.get("model") if isinstance(record.get("model"), str) else None
+    swap = plan.drain_swap if plan and admitted_slot else None
+    if drops and admitted_slot and not (plan and plan.rebound_from):
+        # Receipts do not identify a weighted row. Never infer one by replaying
+        # a tied selection with a different set of credits.
+        plausible = {
+            (host, work_type, tier_index, position)
+            for tier_index, tier in enumerate(tiers)
+            for position, row in enumerate(tier)
+            if any(
+                item.agent_id == agent_id
+                and (
+                    not item.model
+                    or not saved_model
+                    or canonical_model(item.model, groups) == canonical_model(saved_model, groups)
+                )
+                for item in row.links
+            )
+        }
+        if len(plausible) > 1:
+            for key in plausible:
+                drops.pop(key, None)
+            swap = None
+    if swap is not None:
+        old, replacement = swap
+        # The admission was planned against a particular lock and policy.
+        # A concurrent settings change must not turn a failed swap into a delete.
+        if drops.pop(old.key, None) == old and replacement.settings_revision == snapshot.revision:
+            await _persist_admitted_drain(
+                app,
+                owner,
+                snapshot,
+                replacement.model_copy(update={"since": admitted_at}),
+                replacing=old,
+            )
+    canon_pool = canonical_pool(pool, groups)
+    scoped = (
+        lock
+        for lock in snapshot.locks.values()
+        if admitted_slot and lock.host_id == host and lock.work_type == work_type
+    )
+    for key, existing in revalidate_drain_locks(settings, scoped, snapshot.revision).items():
+        if swap is not None and key == swap[0].key:
+            continue
+        row = tiers[key[2]][key[3]]
+        slot = drain_position(row, existing.saved_link)
+        if slot is None:
+            continue
+        slot_link = row.links[slot]
+        if slot_link.agent_id != agent_id:
+            continue
+        if (
+            slot_link.model is not None
+            and saved_model is not None
+            and canonical_model(slot_link.model, groups) != canonical_model(saved_model, groups)
+        ):
+            continue
+        if existing.pool == canon_pool and existing.route == route:
+            continue
+        proposed = existing.model_copy(update={"pool": canon_pool, "route": route})
+        updated = revalidate_drain_locks(settings, (proposed,), snapshot.revision).get(key)
+        if updated is not None:
+            # Replace the old binding in one transaction, even if its pool was excluded.
+            drops.pop(key, None)
+            await _persist_admitted_drain(app, owner, snapshot, updated, replacing=existing)
+    if drops and not await _close_drain_locks(app, owner, drops=tuple(drops.values())):
+        _logger.warning("Could not close excluded drain locks for %s", owner)
 
 
 def _finite_future(value: Any, now: float) -> float | None:

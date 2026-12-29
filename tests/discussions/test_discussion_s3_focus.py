@@ -574,7 +574,7 @@ async def test_s3_direct_dispatch_scheduled_child_wake_and_peer_handoff(
     _did, s_a, s_b, _s_c = _create_three_seat_discussion(disc_store, conv_store, perm_store)
 
     # 1. SDK peer send to idle focused seat s_b:
-    # strips peer_delivery & settles SessionPeerMessage as delivered.
+    # Focus holds the input. Only receiver acceptance can mark it delivered.
     sender = conv_store.get_conversation(s_a)
     assert sender is not None
     async with httpx.AsyncClient(
@@ -589,11 +589,12 @@ async def test_s3_direct_dispatch_scheduled_child_wake_and_peer_handoff(
         )
         assert r_peer.status_code == 200
         body = r_peer.json()
-        assert body["disposition"] == "delivered"
+        assert body["disposition"] == "queued"
+        assert body["reason"] == "uncertain"
         peer_rec = peer_store.get(body["peer_id"])
         assert peer_rec is not None
-        assert peer_rec.state == "delivered"
-        assert peer_rec.reason is not None and peer_rec.reason.startswith("held_discussion:")
+        assert peer_rec.state == "delivering"
+        assert peer_rec.accepted_at is None
 
         # Steer peer message refused with session_in_discussion.
         r_peer_steer = await client.post(
@@ -611,6 +612,7 @@ async def test_s3_direct_dispatch_scheduled_child_wake_and_peer_handoff(
 
     held_peer = disc_store.list_held_inputs(s_b).items[-1]
     assert held_peer.producer_kind == HeldProducerKind.PEER
+    assert peer_rec.reason == f"deferred:{held_peer.input_id}"
     payload_json = json.loads(disc_store.read_held_payload(held_peer).decode("utf-8"))
     assert "peer_delivery" not in payload_json["data"]
     assert "sdk_peer_delivery" not in payload_json["data"]

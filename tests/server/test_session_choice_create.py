@@ -2942,6 +2942,90 @@ async def test_named_chain_keeps_own_cap_or_inherits_legacy_same_pool_cap(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["primary", "swap", "ambiguous", "pin", "strict_pin"])
+async def test_host_hold_defers_exclusions_until_release(
+    drain_choice_env, monkeypatch, db_uri, mode
+):
+    from omnigent.server.session_choice import state_for
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    env = drain_choice_env
+    owner = RESERVED_USER_LOCAL
+    state = state_for(env.app)
+    clock = [time.time()]
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: clock[0])
+    options = {}
+    if mode in {"swap", "ambiguous"}:
+        links = env.settings["hosts"][HOST]["work"][0][0]["links"]
+        links.append({**links[1], "meter": "pool-2", "model": "second-fallback"})
+        env.prefs.replace_session_choice(
+            owner, env.settings, env.prefs.session_choice(owner)["revision"]
+        )
+    if mode in {"pin", "strict_pin"}:
+        projects = env.app.state.project_store or SqlAlchemyProjectStore(db_uri)
+        env.app.state.project_store = projects
+        project = projects.create(
+            "e" * 32, "Pinned", None, {"orchestration": {"session_choice": {"pin": "p0"}}}
+        )
+        options = {"project_id": project.id, "require_work_type": mode == "strict_pin"}
+    state.exhausted[owner, "pool-0"] = clock[0] + 1800
+    first = await create(env)
+    assert first.status_code == 201, first.text
+    if mode == "ambiguous":
+        # The same admitted fallback can come from either weighted row.
+        env.settings["hosts"][HOST]["work"][0].append(
+            {"links": [{**links[0], "model": "other-primary"}, links[2]]}
+        )
+        env.prefs.replace_session_choice(
+            owner, env.settings, env.prefs.session_choice(owner)["revision"]
+        )
+    if mode not in {"swap", "ambiguous"}:
+        state.exhausted.clear()
+    old = env.prefs.session_choice_snapshot(owner).locks
+    assert [lock.pool for lock in old.values()] == ["pool-1"]
+    env.app.state.system_status = SimpleNamespace(
+        queue_enabled=lambda _workspace: True,
+        host_load=lambda *_args: {
+            "level": "new_session_hold",
+            "load_per_core": 6,
+            "lines": {"heavy": 4, "new_session": 5},
+        },
+    )
+    result = await create(env, exclude=["pool-1"], **options)
+    assert result.status_code == 201, result.text
+    child_id = result.json()["id"]
+    held = env.store.get_conversation(child_id)
+    assert held.labels[SLOT_LABEL].startswith("queued@")
+    assert choice_record(held)["exclude"] == ["pool-1"]
+    assert not state.cooldowns
+    assert env.prefs.session_choice_snapshot(owner).locks == old
+
+    clock[0] += 701
+    env.app.state.system_status = None
+    queue = HostLoadQueue(env.store)
+    start = AsyncMock()
+    monkeypatch.setattr(queue, "_start", start)
+    monkeypatch.setattr(
+        env.app.state.host_load_inputs, "deliver_session", AsyncMock(return_value=0)
+    )
+    assert await queue.release(env.app, child_id, HOST)
+    deadline = clock[0] + 600
+    assert state.cooldowns[owner, "pool-1"] == deadline
+    locks = env.prefs.session_choice_snapshot(owner).locks
+    if mode == "swap":
+        assert locks.keys() == old.keys()
+        assert next(iter(locks.values())).pool == "pool-2"
+    elif mode in {"pin", "ambiguous"}:
+        assert locks == old
+    else:
+        assert not locks
+    clock[0] += 70
+    assert not await queue.release(env.app, child_id, HOST)
+    start.assert_awaited_once()
+    assert state.cooldowns[owner, "pool-1"] == deadline
+
+
+@pytest.mark.asyncio
 async def test_host_hold_rechecks_pool_after_admission_timeout(choice_env, monkeypatch):
     env = choice_env
     now = time.time()
@@ -11495,6 +11579,7 @@ async def test_excluded_drain_is_unchanged_if_child_fails_before_first_input(
         create(
             env,
             exclude=["pool-1"],
+            host_type="managed",
             initial_input={
                 "type": "message",
                 "data": {"role": "user", "content": [{"type": "input_text", "text": "first"}]},
@@ -11520,11 +11605,17 @@ async def test_excluded_drain_is_unchanged_if_child_fails_before_first_input(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("race", ["settings_save", "second_write_failure", "cancel"])
-async def test_excluded_drain_swap_finishes_once_after_the_old_lock_closes(
+@pytest.mark.parametrize("race", ["settings_save", "write_failure", "cancel"])
+async def test_excluded_drain_swap_keeps_the_old_lock_until_atomic_replacement(
     drain_choice_env, monkeypatch, race
 ):
     from omnigent.server import session_choice_runtime as runtime
+    from omnigent.server.managed_hosts import (
+        ManagedLaunchTracker,
+        ManagedSandboxConfig,
+        ManagedSandboxDeployment,
+    )
+    from omnigent.server.routes.sessions import routes_core
 
     env = drain_choice_env
     owner = RESERVED_USER_LOCAL
@@ -11547,6 +11638,7 @@ async def test_excluded_drain_swap_finishes_once_after_the_old_lock_closes(
 
     async def pause_replacement(app, user, snapshot, admitted, **kwargs):
         writes.append(admitted.pool)
+        assert kwargs["replacing"] == old
         entered.set()
         await resume.wait()
         return await persist(app, user, snapshot, admitted, **kwargs)
@@ -11555,23 +11647,41 @@ async def test_excluded_drain_swap_finishes_once_after_the_old_lock_closes(
         raise RuntimeError("replacement write failed")
 
     monkeypatch.setattr(runtime, "_persist_admitted_drain", pause_replacement)
+    env.app.state.sandbox_config = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            server_url="https://server.example.test",
+            launcher_factory=AsyncMock(),
+            token_ttl_s=3600,
+            provider="test",
+        )
+    )
+    env.app.state.managed_launches = ManagedLaunchTracker()
+    launch = AsyncMock(return_value=None)
+    monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
     first_input = {
         "type": "message",
         "data": {"role": "user", "content": [{"type": "input_text", "text": "first"}]},
     }
-    task = asyncio.create_task(create(env, exclude=["pool-1"], initial_input=first_input))
+    task = asyncio.create_task(
+        create(
+            env,
+            exclude=["pool-1"],
+            initial_input=first_input,
+            host_type="managed",
+        )
+    )
     try:
         await asyncio.wait_for(entered.wait(), timeout=10)
         between = env.prefs.session_choice_snapshot(owner)
-        assert between.locks == {}
+        assert between.locks == {old.key: old}
         [new_id] = {
             row.id for row in env.store.list_conversations(limit=50, kind=None).data
         } - before
         assert len(env.store.list_pending_inputs(new_id)) == 1
         if race == "settings_save":
-            links.pop()
+            env.settings["workTypes"][0]["label"] = "Updated work"
             env.prefs.replace_session_choice(owner, env.settings, between.revision)
-        elif race == "second_write_failure":
+        elif race == "write_failure":
             monkeypatch.setattr(env.prefs, "apply_drain_lock_delta", fail_write)
         else:
             task.cancel()
@@ -11579,7 +11689,11 @@ async def test_excluded_drain_swap_finishes_once_after_the_old_lock_closes(
     finally:
         resume.set()
         [result] = await asyncio.gather(task, return_exceptions=True)
-    if race != "cancel" or not isinstance(result, asyncio.CancelledError):
+    if race == "cancel":
+        assert isinstance(result, asyncio.CancelledError)
+        launch.assert_called_once()
+        assert launch.call_args.kwargs["session_id"] == new_id
+    else:
         assert isinstance(result, httpx.Response) and result.status_code == 201, result
         assert result.json()["session_choice"]["pool"] == "pool-2"
     after = {row.id for row in env.store.list_conversations(limit=50, kind=None).data}
@@ -11590,7 +11704,7 @@ async def test_excluded_drain_swap_finishes_once_after_the_old_lock_closes(
     if race == "cancel":
         assert locks[old.key].pool == "pool-2"
     else:
-        assert locks == {}
+        assert locks[old.key].pool == "pool-1"
         assert "Started draining" not in result.json()["session_choice"]["reason"]
 
 
@@ -11603,6 +11717,7 @@ async def test_repeated_exclude_does_not_renew_cooldown_and_failed_create_rolls_
 
     env = quota_runner
     owner = RESERVED_USER_LOCAL
+    env.prefs.patch_namespace(owner, "session_collab", {"openRateCount": 25})
     t0 = 1_800_000_000.0
     clock = [t0]
     monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: clock[0])

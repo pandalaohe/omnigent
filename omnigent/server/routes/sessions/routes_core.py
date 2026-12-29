@@ -4641,6 +4641,7 @@ def register_core_routes(
         # A create that stops before it is seeded leaves no session. Only a child
         # create stops with its request; a cancelled top-level create runs to its end.
         seeded = SeededChoice()
+        seed_cancelled = False
         try:
             async with (
                 _admit_child_create(
@@ -4811,7 +4812,12 @@ def register_core_routes(
                     )
                     resp.labels.pop(PROJECT_IDENTITY_PENDING_LABEL_KEY, None)
                 if orchestrated_first_message is None:
-                    await seeded.finish(resp.session_choice)
+                    try:
+                        await seeded.finish(resp.session_choice)
+                    except asyncio.CancelledError:
+                        # Finalization joined after the first input committed. Give
+                        # the owned row its launch handoff before reporting cancellation.
+                        seed_cancelled = True
             # Managed host: schedule a BACKGROUND sandbox provision bound
             # to this session and return immediately — provisioning takes
             # tens of seconds and must not block the create POST. The
@@ -4952,6 +4958,8 @@ def register_core_routes(
             and (load_queue := getattr(request.app.state, "host_load_queue", None)) is not None
         ):
             load_queue.schedule_for_conversation(request.app, conv)
+        if seed_cancelled:
+            raise asyncio.CancelledError
         if initial_peer_result is not None:
             return JSONResponse(
                 {**resp.model_dump(mode="json"), "initial_message": initial_peer_result},

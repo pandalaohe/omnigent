@@ -21423,9 +21423,7 @@ class SeededChoice:
     async def finish(self, choice: dict[str, Any] | None) -> None:
         action, self.action = self.action, None
         if action is not None:
-            task = asyncio.ensure_future(action())
-            await await_cleanup_task(task)
-            reason = task.result()
+            reason = await await_joined(action())
             if reason is not None and choice is not None:
                 choice["reason"] = reason
 

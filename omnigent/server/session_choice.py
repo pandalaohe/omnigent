@@ -5087,7 +5087,7 @@ class ChoiceState:
         now: float,
         drain_locks: Mapping[DrainLockKey, DrainLock],
         settings_revision: str,
-        pending_excludes: dict[str, float] | None = None,
+        defer_excludes: bool = False,
     ) -> ChoicePlan: ...
 
     def select(
@@ -5102,7 +5102,7 @@ class ChoiceState:
         now: float,
         drain_locks: Mapping[DrainLockKey, DrainLock] | None = None,
         settings_revision: str = "",
-        pending_excludes: dict[str, float] | None = None,
+        defer_excludes: bool = False,
     ) -> Choice | ChoicePlan:
         readings = self.quota_readings(request.owner, readings, now, request.provider_groups)
         if request.link_exclusions is None:
@@ -5158,7 +5158,7 @@ class ChoiceState:
             drain_locks=drain_locks,
             settings_revision=settings_revision,
         )
-        if plan.choice.outcome == "ask" and new_excludes:
+        if plan.choice.outcome in {"ask", "hold"} and new_excludes:
             plan = plan_choice(
                 settings,
                 work_type,
@@ -5173,15 +5173,12 @@ class ChoiceState:
                 settings_revision=settings_revision,
             )
             plan = replace(plan, drops=())
-        elif plan.choice.outcome == "ask" and request.exclude:
+        elif plan.choice.outcome in {"ask", "hold"} and request.exclude:
             plan = replace(plan, drops=())
-        elif new_excludes:
-            if pending_excludes is not None:
-                pending_excludes.update(new_excludes)
-            else:
-                for pool, until in new_excludes.items():
-                    self.non_router_cooldowns[request.owner, pool] = until
-                    self.cooldowns[request.owner, pool] = until
+        elif not defer_excludes:
+            for pool, until in new_excludes.items():
+                self.non_router_cooldowns[request.owner, pool] = until
+                self.cooldowns[request.owner, pool] = until
         counters.update(plan.credits)
         return plan.choice if drain_locks is None else plan
 

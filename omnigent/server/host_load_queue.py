@@ -24,9 +24,14 @@ from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.entities import Conversation, ConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.load_level import FACTORY_LINES
+from omnigent.inner._subprocess_lifecycle import await_joined
 from omnigent.server.dispatch_backoff import backoff_with_jitter
 from omnigent.server.peer_input import settle_cancelled_peer_inputs
-from omnigent.stores.conversation_store import ConversationStore, LabelGroupChange
+from omnigent.stores.conversation_store import (
+    ARCHIVED_AT_LABEL_KEY,
+    ConversationStore,
+    LabelGroupChange,
+)
 from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
@@ -49,6 +54,16 @@ _logger = logging.getLogger(__name__)
 class HostLoadHold:
     host_id: str
     at: float
+
+
+def _release_blocked(conv: Conversation) -> bool:
+    return (
+        conv.archived
+        or conv.cancel_fenced_generation is not None
+        or ARCHIVED_AT_LABEL_KEY in conv.labels
+        or CANCELLED_LABEL in conv.labels
+        or is_session_closed(conv.labels, conv.title)
+    )
 
 
 def _active_hold_markers(conv: Conversation) -> tuple[str, ...]:
@@ -1045,12 +1060,7 @@ class HostLoadQueue:
                     or parent.cancel_fenced_generation is not None
                     or is_session_closed(parent.labels, parent.title)
                 )
-            if (
-                parent_dead
-                or conv.archived
-                or conv.cancel_fenced_generation is not None
-                or is_session_closed(conv.labels, conv.title)
-            ):
+            if parent_dead or _release_blocked(conv):
                 expected = {
                     k: v
                     for k, v in ((LABEL, host_marker), (SLOT_LABEL, slot_marker))
@@ -1283,57 +1293,125 @@ class HostLoadQueue:
                             already_started = True
                     if not already_started:
                         await self._start(app, conv, host, was_queued)
+                    live = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+                    if live is None or _release_blocked(live):
+                        return False
                     delivered = await inputs.deliver_session(app, session_id)
                     pool = (
                         plan.pool
                         if plan is not None and plan.pool
                         else (choice_record(conv) or {}).get("pool")
                     )
-                    admitted_slot = f"admitted@{host}@{pool}@{time.time()}"
-                    admitted_cas = False
 
-                    def _finalize_labels(labels: dict[str, str]) -> LabelGroupChange:
-                        nonlocal admitted_cas
-                        deletes: set[str] = set()
-                        upserts: dict[str, str] = {}
-                        if next_host_value is not None and labels.get(LABEL) == next_host_value:
-                            deletes.add(LABEL)
+                    async def _finalize_and_admit() -> bool:
+                        from omnigent.server.session_choice_runtime import admit_held_choice
+                        from omnigent.server.session_collab import collab_owner_for
+
+                        owner = None
+                        if choice_record(live) is not None:
+                            owner = await asyncio.to_thread(
+                                collab_owner_for,
+                                live,
+                                self.conversations,
+                                getattr(app.state, "permission_store", None),
+                            )
+                        admitted_at: float | None = None
+
+                        def _finalize_labels(labels: dict[str, str]) -> LabelGroupChange:
+                            nonlocal admitted_at
+                            # A transaction retry must forget an earlier, rolled-back match.
+                            admitted_at = None
+                            if (
+                                (
+                                    next_host_value is not None
+                                    and labels.get(LABEL) != next_host_value
+                                )
+                                or (
+                                    next_slot_value is not None
+                                    and labels.get(SLOT_LABEL) != next_slot_value
+                                )
+                                or ARCHIVED_AT_LABEL_KEY in labels
+                                or CANCELLED_LABEL in labels
+                                or is_session_closed(labels, live.title)
+                            ):
+                                return LabelGroupChange({}, set())
+                            admitted_at = time.time()
+                            return LabelGroupChange(
+                                {SLOT_LABEL: f"admitted@{host}@{pool}@{admitted_at}"}
+                                if next_slot_value
+                                else {},
+                                {LABEL} if next_host_value else set(),
+                                require_unfenced=True,
+                            )
+
+                        lock = (
+                            app.state.child_cap_locks.hold(f"owner:{owner}")
+                            if owner is not None
+                            else contextlib.nullcontext()
+                        )
+                        async with lock:
+                            prior = (
+                                state_for(app).cooldowns_for(owner, time.time())
+                                if owner is not None
+                                else None
+                            )
+                            saved = await asyncio.to_thread(
+                                self.conversations.mutate_label_group,
+                                session_id,
+                                "omnigent.",
+                                _finalize_labels,
+                            )
+                            if (
+                                admitted_at is None
+                                or (next_host_value and LABEL in saved)
+                                or (
+                                    next_slot_value
+                                    and saved.get(SLOT_LABEL)
+                                    != f"admitted@{host}@{pool}@{admitted_at}"
+                                )
+                            ):
+                                return False
+                            admitted = await asyncio.to_thread(
+                                self.conversations.get_conversation, session_id
+                            )
+                            if admitted is None or _release_blocked(admitted):
+                                return False
+                            if owner is not None:
+                                try:
+                                    await admit_held_choice(
+                                        app, admitted, host, owner, admitted_at, plan, prior
+                                    )
+                                except Exception:
+                                    _logger.exception(
+                                        "Could not apply choice to released session %s", session_id
+                                    )
+                        # An input can land under the releasing marker after the first
+                        # drain. Once the marker is gone, a retry cannot drain it.
+                        self._launch_attempts.pop(session_id, None)
+                        total = delivered
                         if (
-                            next_slot_value is not None
-                            and labels.get(SLOT_LABEL) == next_slot_value
+                            not task
+                            or not task.cancelling()
+                            or await asyncio.to_thread(
+                                self.conversations.list_pending_inputs, session_id
+                            )
                         ):
-                            upserts[SLOT_LABEL] = admitted_slot
-                            admitted_cas = True
-                        return LabelGroupChange(upserts, deletes)
+                            total += await inputs.deliver_session(app, session_id)
+                        if total > 0:
+                            await asyncio.to_thread(
+                                promote_initial_message_sent,
+                                self.conversations,
+                                session_id,
+                                was_initial_pending=tracked_was_pending,
+                            )
+                        if next_host_value is not None and next_slot_value is None:
+                            disc_coord = getattr(app.state, "discussion_coordinator", None)
+                            if disc_coord is not None:
+                                disc_coord.notify()
+                        return True
 
-                    await asyncio.to_thread(
-                        self.conversations.mutate_label_group,
-                        session_id,
-                        "omnigent.",
-                        _finalize_labels,
-                    )
-                    if next_host_value is not None and next_slot_value is None:
-                        disc_coord = getattr(app.state, "discussion_coordinator", None)
-                        if disc_coord is not None:
-                            disc_coord.notify()
-                    if admitted_cas:
-                        from omnigent.server.session_choice_runtime import (
-                            admit_held_drain_lock,
-                        )
-
-                        admitted_conv = await asyncio.to_thread(
-                            self.conversations.get_conversation, session_id
-                        )
-                        await admit_held_drain_lock(app, admitted_conv or conv, host)
-                    delivered += await inputs.deliver_session(app, session_id)
-                    self._launch_attempts.pop(session_id, None)
-                    if delivered > 0:
-                        await asyncio.to_thread(
-                            promote_initial_message_sent,
-                            self.conversations,
-                            session_id,
-                            was_initial_pending=tracked_was_pending,
-                        )
+                    if not await await_joined(_finalize_and_admit()):
+                        return False
                 except (
                     TimeoutError,
                     httpx.TimeoutException,

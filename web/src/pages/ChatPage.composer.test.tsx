@@ -83,11 +83,14 @@ import {
   taskActionMessage,
 } from "@/lib/workflow";
 import {
+  acknowledgeSessionDraftSubmission,
   clearSessionDrafts,
   getSessionDraft,
   hasSessionDraft,
   setSessionDraft,
+  trackSessionDraftSubmission,
 } from "@/lib/sessionDrafts";
+import { claimPendingViewingSubmission } from "@/lib/outgoingComposerMessage";
 import { forgetRestoredSend, peekRestoredSend, rememberRestoredSend } from "@/lib/unsentSends";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -1227,14 +1230,14 @@ describe("Composer rebound recall and stop shortcuts", () => {
 });
 
 describe("Composer session drafts", () => {
-  beforeEach(() => {
-    clearSessionDrafts();
+  beforeEach(async () => {
+    await clearSessionDrafts();
     useChatStore.setState({ conversationId: "conv_draft" });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     cleanup();
-    clearSessionDrafts();
+    await clearSessionDrafts();
   });
 
   it("publishes unfinished text for the sidebar and clears it after send", async () => {
@@ -1246,6 +1249,26 @@ describe("Composer session drafts", () => {
     fireEvent.submit(textarea().closest("form")!);
     await waitFor(() => expect(hasSessionDraft("conv_draft")).toBe(false));
   });
+
+  it.each(["", "next message"])(
+    "keeps a submitted draft until its receipt and preserves later input %j",
+    async (later) => {
+      const onSend = () => {
+        const submission = claimPendingViewingSubmission();
+        trackSessionDraftSubmission("message-one", submission?.draftSubmission);
+      };
+      render(<Composer {...composerProps({ onSend })} />);
+      fireEvent.change(textarea(), { target: { value: "submitted" } });
+      fireEvent.submit(textarea().closest("form")!);
+      expect(textarea()).toHaveValue("");
+      expect(getSessionDraft("conv_draft")?.text).toBe("submitted");
+
+      if (later) fireEvent.change(textarea(), { target: { value: later } });
+      await act(() => acknowledgeSessionDraftSubmission("message-one"));
+      expect(textarea()).toHaveValue(later);
+      expect(getSessionDraft("conv_draft")?.text ?? "").toBe(later);
+    },
+  );
 
   it("preserves an unfinished draft when a temporary session receives its real id", async () => {
     useChatStore.setState({ conversationId: "temp:draft" });

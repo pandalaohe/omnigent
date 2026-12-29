@@ -2428,6 +2428,8 @@ async def test_native_subagent_message_uses_native_terminal_forward(
     async def _fake_get_runner_client(
         session_id: str,
         runner_router: object,
+        *,
+        conversation: Conversation | None = None,
     ) -> httpx.AsyncClient:
         """
         Route the native child message to the fake runner.
@@ -2436,7 +2438,8 @@ async def test_native_subagent_message_uses_native_terminal_forward(
         :param runner_router: Real runner router, unused.
         :returns: The fake runner client.
         """
-        del session_id, runner_router
+        del runner_router
+        assert conversation is None or conversation.id == session_id
         return fake_runner
 
     monkeypatch.setattr(sessions_module, "_get_runner_client", _fake_get_runner_client)
@@ -3194,8 +3197,11 @@ async def test_subagent_message_heals_stale_runner_binding_via_parent(
     async def _runner_client_stub(
         _session_id: str,
         _runner_router: object,
+        *,
+        conversation: Conversation | None = None,
     ) -> httpx.AsyncClient | None:
         nonlocal call_count
+        assert conversation is None or conversation.id == _session_id
         call_count += 1
         if call_count == 1:
             return None
@@ -3330,17 +3336,26 @@ async def test_host_bound_child_message_reattaches_to_parents_rotated_runner(
     assert forwarded, "the message never reached the parent's live runner"
 
 
-@pytest.mark.parametrize("event_type", ["message", "retry_session"])
-@pytest.mark.parametrize("closed", [False, True])
+@pytest.mark.parametrize(
+    ("event_type", "close_at"),
+    [
+        ("message", "never"),
+        ("retry_session", "never"),
+        ("message", "before_send"),
+        ("retry_session", "before_send"),
+        ("message", "during_lookup"),
+    ],
+)
 async def test_side_chat_recovers_on_parent_runner(
     client: httpx.AsyncClient,
     app: FastAPI,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     event_type: str,
-    closed: bool,
+    close_at: str,
 ) -> None:
     """A lost or closed native side chat resumes in place without changing its history."""
+    from omnigent.server.host_load_queue import LABEL
     from omnigent.server.routes._sessions import orchestration
 
     child = await _create_native_child(client, name="side-chat-resume")
@@ -3350,7 +3365,9 @@ async def test_side_chat_recovers_on_parent_runner(
         "omnigent.codex_native.agent_nickname": "Side chat",
         "omnigent.codex_native.subagent_thread_id": "thread_side",
     }
-    if closed:
+    if close_at == "during_lookup":
+        labels[LABEL] = "releasing@host"
+    elif close_at == "before_send":
         labels[CLOSED_LABEL_KEY] = CLOSED_LABEL_VALUE
     store.set_labels(child["id"], labels)
     store.replace_runner_id(child["id"], "runner_old")
@@ -3358,7 +3375,8 @@ async def test_side_chat_recovers_on_parent_runner(
     register_test_runner(app, "runner_live", capabilities=[CAP_CODEX_SIDE_CHAT_RESUME])
     snapshot = await client.get(f"/v1/sessions/{child['id']}")
     assert snapshot.status_code == 200, snapshot.text
-    assert (snapshot.json()["labels"].get(CLOSED_LABEL_KEY) == CLOSED_LABEL_VALUE) == closed
+    was_closed = snapshot.json()["labels"].get(CLOSED_LABEL_KEY) == CLOSED_LABEL_VALUE
+    assert was_closed == (close_at == "before_send")
     parent = store.get_conversation(child["parent_session_id"])
     store.append(
         child["id"],
@@ -3387,9 +3405,15 @@ async def test_side_chat_recovers_on_parent_runner(
         ensure = AsyncMock(return_value=(runner, parent))
         monkeypatch.setattr(orchestration, "ensure_runner_connected", ensure)
         monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=runner))
-        monkeypatch.setattr(
-            routes_events_module, "_get_runner_client", AsyncMock(return_value=runner)
-        )
+
+        async def lookup(sid, router, *, conversation=None):
+            if close_at == "during_lookup":
+                assert sid == child["id"] and LABEL in conversation.labels
+                store.delete_label(sid, LABEL)
+                store.set_labels(sid, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+            return runner
+
+        monkeypatch.setattr(routes_events_module, "_get_runner_client", lookup)
         monkeypatch.setattr(
             routes_events_module,
             "_ensure_runner_session_initialized",
@@ -3406,6 +3430,12 @@ async def test_side_chat_recovers_on_parent_runner(
             },
         )
 
+    if close_at == "during_lookup":
+        assert response.status_code == 409, response.text
+        assert store.get_conversation(child["id"]).labels[CLOSED_LABEL_KEY] == CLOSED_LABEL_VALUE
+        assert not forwarded
+        assert store.list_items(child["id"]).data == before
+        return
     assert response.status_code == 202, response.text
     assert forwarded[0] == {"type": "codex_side_chat_resume", "codex_side_session_id": child["id"]}
     assert len(forwarded) == (2 if event_type == "message" else 1)

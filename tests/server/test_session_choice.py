@@ -5665,3 +5665,44 @@ def test_refused_ask_exclude_does_not_start_cooldown_or_drop_drain_lock():
     )
     assert unlocked.choice.outcome == "pick"
     assert unlocked.choice.pool == "pool-1"
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_held_exclusion_does_not_start_a_cooldown_or_drop_a_lock(active):
+    settings = fallback_table(
+        second_mode="drain",
+        third_mode="return",
+        limits={"pool-1": {"maxRunning": 1}, "pool-2": {"maxRunning": 1}},
+    )
+    state = ChoiceState()
+    first = state.select(
+        settings,
+        "work",
+        ChoiceRequest(OWNER, "host-a"),
+        {pool: reading(pool, used=100) for pool in ("pool-0", "pool-2")},
+        {},
+        {},
+        now=NOW,
+        drain_locks={},
+        settings_revision="rev",
+    )
+    lock = first.lock
+    assert lock and lock.pool == "pool-1"
+    if active:
+        state.cooldowns[OWNER, "pool-0"] = NOW + 300
+    before = state.cooldowns.copy()
+    held = state.select(
+        settings,
+        "work",
+        ChoiceRequest(OWNER, "host-a", exclude=("pool-0",)),
+        {},
+        {"pool-1": ("busy",), "pool-2": ("other",)},
+        {},
+        now=NOW + 1,
+        drain_locks={lock.key: lock},
+        settings_revision="rev",
+    )
+    assert held.choice.outcome == "hold"
+    assert not held.drops
+    assert state.cooldowns == before
+    assert not state.non_router_cooldowns

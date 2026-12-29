@@ -72,6 +72,8 @@ def test_sdk_receipt_requires_bound_runner_and_current_attempt(outcome, state):
         sdk_attempt_reason("b" * 32, outcome),
         ("delivering",),
         expected_reason=record.reason,
+        expected_receiver_id=_SESSION_ID,
+        accepted=state == "delivered",
     )
     assert len(store.append_calls) == int(outcome == "accepted")
     if outcome == "accepted":

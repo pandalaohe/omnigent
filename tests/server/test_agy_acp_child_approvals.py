@@ -1758,7 +1758,7 @@ async def test_agy_and_acp_section4b_redacted_advice_only_without_expanding_auth
     assert ticket is not None
     assert c4_params["triage"]["mode"] == "note_only"
     assert c4_params["triage"]["state"] == "unanswered"
-    assert c4_params["triage"]["delegation_reason"] == "account_level"
+    assert c4_params["triage"]["delegation_reason"] == "c4_raw_secret_withheld"
     assert c4_params["triage"]["approve_blocked_reason"] == "c4_raw_secret_withheld"
     assert '"reason": "c4_raw_secret_withheld"' in ticket.text
     assert "[withheld: sensitive command or environment values]" in ticket.text
@@ -1889,7 +1889,7 @@ async def test_agy_and_acp_section4b_redacted_advice_only_without_expanding_auth
         assert triage["mode"] == "note_only"
         assert triage["state"] == "unanswered"
         if tag == "trunc":
-            assert triage["delegation_reason"] == "account_level"
+            assert triage["delegation_reason"] == "truncated_command"
             assert triage["approve_blocked_reason"] == expected_reason
             assert '"reason": "truncated_command"' in ticket.text
         elif expected_reason is not None:

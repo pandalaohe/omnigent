@@ -373,7 +373,9 @@ def test_snapshot_read_lstat_faults_set_truncation_and_preserve_stale(
     from omnigent.server import test_environments
 
     _write(snapshot_root, "a-good", _snapshot(queued=[_run(2)]))
-    _write(snapshot_root, "b-fault", _snapshot())
+    fault = _write(snapshot_root, "b-fault", _snapshot())
+    # An unreadable record falls back to its mtime, on the snapshot's clock.
+    os.utime(fault, (_NOW, _NOW))
     real_lstat = os.lstat
 
     def _run_fault(mode: str) -> test_environments.TestEnvironmentsRead:
@@ -439,6 +441,7 @@ def test_snapshot_read_oversized_cold_and_cached_and_ancient_unreadable(
     _write(snapshot_root, "a-good", _snapshot(queued=[_run(2)]))
     big = _directory(snapshot_root) / "b-big.json"
     big.write_text(json.dumps(_snapshot(pad="x" * (66 * 1024))), encoding="utf-8")
+    os.utime(big, (_NOW, _NOW))
     ancient = _directory(snapshot_root) / "c-old.json"
     ancient.write_text("{", encoding="utf-8")
     os.utime(ancient, (_NOW - _DAY - 60, _NOW - _DAY - 60))

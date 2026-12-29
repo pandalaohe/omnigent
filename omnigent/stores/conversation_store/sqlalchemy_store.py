@@ -3295,13 +3295,16 @@ class SqlAlchemyConversationStore(ConversationStore):
             dict[str, str],
             list[tuple[str, int, int, str, int, str | None, str]],
         ]:
-            statement = select(SqlConversation.id).where(
+            statement = select(
+                SqlConversation.archived, SqlConversation.cancel_fenced_generation
+            ).where(
                 SqlConversation.workspace_id == workspace_id,
                 SqlConversation.id == conversation_id,
             )
             if self._supports_for_update:
                 statement = statement.with_for_update()
-            if session.scalar(statement) is None:
+            row = session.execute(statement).one_or_none()
+            if row is None:
                 raise ConversationNotFoundError(f"conversation not found: {conversation_id!r}")
             conditions = (
                 SqlConversationLabel.workspace_id == workspace_id,
@@ -3316,6 +3319,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 .all()
             )
             changes = change(dict(current))
+            if changes.require_unfenced and (
+                row.archived or row.cancel_fenced_generation is not None
+            ):
+                return current, []
             if any(not key.startswith(prefix) for key in changes.upserts.keys() | changes.deletes):
                 raise ValueError("label group change contains a key outside its prefix")
             if any(len(value) > LABEL_VALUE_MAX_LEN for value in changes.upserts.values()):
