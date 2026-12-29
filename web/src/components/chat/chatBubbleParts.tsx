@@ -3030,10 +3030,15 @@ export function LatestTurnSpacer({
       ? Math.max(0, spacerEl.parentElement.getBoundingClientRect().bottom - spacerRect.bottom)
       : 0;
     const viewport = scrollEl.clientHeight;
+    // Keep the framed turn at or below the transcript's own top clearance (e.g. mobile safe area).
+    const contentPaddingTop = spacerEl.parentElement
+      ? Number.parseFloat(getComputedStyle(spacerEl.parentElement).paddingTop) || 0
+      : 0;
+    const effectiveTopGapPx = Math.max(topGapPx, contentPaddingTop);
     const next = Math.max(
       0,
       Math.min(
-        viewport - anchorToEnd - topGapPx - trailing,
+        viewport - anchorToEnd - effectiveTopGapPx - trailing,
         viewport * MAX_RESERVED_VIEWPORT_FRACTION,
       ),
     );
@@ -3077,7 +3082,7 @@ export function LatestTurnSpacer({
       measure();
     });
     observer.observe(scrollEl); // viewport (clientHeight) changes
-    if (contentEl) observer.observe(contentEl); // streaming / reflow growth
+    if (contentEl) observer.observe(contentEl, { box: "border-box" }); // streaming / padding changes
     return () => observer.disconnect();
   }, [ctx.scrollRef, measure, scrollElement]);
 

@@ -379,7 +379,7 @@ async def test_acp_answer_refuses_missing_allow_once_without_choices_zero(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("phase", "policy_name", "delivery_ok", "blind_or_revoked", "expected_guidance"),
+    ("phase", "policy_name", "delivery_ok", "restriction", "expected_guidance"),
     [
         ("acp_permission", "acp_permission", True, False, "delivered"),
         ("acp_permission", "acp_permission", True, False, "pending"),
@@ -394,6 +394,7 @@ async def test_acp_answer_refuses_missing_allow_once_without_choices_zero(
                 ("acp_permission", "acp_permission"),
             ]
             for change in (
+                "authenticated_no_app",
                 "child_generation",
                 "parent_generation",
                 "child_runner",
@@ -413,7 +414,7 @@ async def test_post_decline_continuation_receipt_statuses(
     phase: str,
     policy_name: str,
     delivery_ok: bool,
-    blind_or_revoked: bool | str,
+    restriction: bool | str,
     expected_guidance: str,
 ) -> None:
     parent = _make_conv("parent-p")
@@ -442,7 +443,10 @@ async def test_post_decline_continuation_receipt_statuses(
     )
     posted: list[tuple[str, str, str | None]] = []
     resolve_calls = {"count": 0}
-    post_verdict_grant = {"kinds": [] if blind_or_revoked is True else [approvals.APPROVAL_KIND]}
+    post_verdict_grant = {"kinds": [] if restriction is True else [approvals.APPROVAL_KIND]}
+    # This store has no app. Do not inherit another test's server auth provider.
+    auth_provider = object() if restriction == "authenticated_no_app" else None
+    monkeypatch.setattr(session_common, "get_server_auth_provider", lambda: auth_provider)
 
     async def fake_resolve(*_a, **_kw) -> str:
         resolve_calls["count"] += 1
@@ -453,7 +457,7 @@ async def test_post_decline_continuation_receipt_statuses(
                 "resolve",
                 lambda *_a: dict(post_verdict_grant),
             )
-        if isinstance(blind_or_revoked, str):
+        if isinstance(restriction, str) and auth_provider is None:
             from omnigent.stores.conversation_store import SUCCEEDED_BY_LABEL_KEY
 
             changed = {
@@ -468,7 +472,7 @@ async def test_post_decline_continuation_receipt_statuses(
                 "moved": replace(
                     child, parent_conversation_id="other", root_conversation_id="other"
                 ),
-            }[blind_or_revoked]
+            }[restriction]
             store.convs[changed.id] = changed
         return "won"
 

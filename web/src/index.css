@@ -1477,7 +1477,7 @@ html:not(.dark) .conversations-sidebar:not(.is-peek) {
 
 [data-chat-surface] .chat-conversation-content.pt-20 {
   @variant max-md {
-    padding-top: calc(var(--omnigent-header-height) + 0.75rem);
+    padding-top: calc(var(--omnigent-header-height) + 0.75rem + var(--omnigent-inset-top));
   }
 }
 

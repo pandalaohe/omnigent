@@ -12717,3 +12717,479 @@ def test_single_row_session_header_and_annotation_menu_layout(
     (shot_dir / "measurements.json").write_text(
         json.dumps(measurements, indent=2, ensure_ascii=False), encoding="utf-8"
     )
+
+
+_IOS_SAFE_AREA_INIT_SCRIPT = """
+(() => {
+  const ensureViewportFit = () => {
+    let meta = document.querySelector('meta[name="viewport"]');
+    if (!meta) {
+      meta = document.createElement("meta");
+      meta.name = "viewport";
+      (document.head || document.documentElement).appendChild(meta);
+    }
+    const content = meta.getAttribute("content") || "width=device-width, initial-scale=1.0";
+    if (!content.includes("viewport-fit=cover")) {
+      meta.setAttribute("content", `${content}, viewport-fit=cover`);
+    }
+  };
+  if (document.head) ensureViewportFit();
+  else document.addEventListener("DOMContentLoaded", ensureViewportFit, { once: true });
+  window.omnigentNative = {
+    kind: "ios",
+    setBadgeCount: () => {},
+    notify: () => Promise.resolve(false),
+    onNotificationActivated: () => () => {},
+    onNativeInsets: () => () => {},
+    onSidebarDrag: () => () => {},
+    onViewModeChanged: () => () => {},
+    setViewMode: () => {},
+    setServerSwitcherHidden: () => {},
+    setSidebarOpen: () => {},
+    setThemeSource: () => {},
+  };
+})();
+"""
+
+_FIRST_SEVEN_LINE_MESSAGE = "\n".join(
+    [
+        "第一行测试消息内容",
+        "第二行测试消息内容",
+        "第三行测试消息内容",
+        "第四行测试消息内容",
+        "第五行测试消息内容",
+        "第六行测试消息内容",
+        "第七行测试消息内容",
+    ]
+)
+
+_FIRST_SHORT_MESSAGE = "简短的首条消息"
+
+_REENTRY_REPLY_TEXT = "\n\n".join(
+    [
+        f"Reply paragraph {index}: neutral placeholder text for layout spacing."
+        for index in range(1, 5)
+    ]
+)
+
+_FIRST_MESSAGE_PROBE_JS = """() => {
+  const header = document.querySelector('header.chat-header');
+  const content = document.querySelector('.chat-conversation-content');
+  const log = document.querySelector('.session-chat-transcript > [role="log"]');
+  const scroller = log ? log.querySelector(':scope > div') : null;
+  const bubble = document.querySelector('[data-testid="message-bubble"][data-role="user"]');
+  const spacer = document.querySelector('[data-latest-turn-spacer]');
+  if (!header || !content || !log || !scroller || !bubble) {
+    return null;
+  }
+  const probeVar = (host, expr) => {
+    const probe = document.createElement('div');
+    probe.style.cssText = `position:absolute;visibility:hidden;pointer-events:none;height:${expr}`;
+    host.appendChild(probe);
+    const val = probe.getBoundingClientRect().height;
+    probe.remove();
+    return Math.round(val * 100) / 100;
+  };
+  const headerRect = header.getBoundingClientRect();
+  const controls = [
+    ...header.querySelectorAll('[data-mobile-header-group], .chat-header-sidebar-toggle'),
+  ].filter((el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  });
+  const controlBottom = controls.length
+    ? Math.max(...controls.map((el) => el.getBoundingClientRect().bottom))
+    : headerRect.bottom;
+  const bubbleContent = bubble.querySelector('.is-user') ?? bubble;
+  const walker = document.createTreeWalker(bubbleContent, NodeFilter.SHOW_TEXT);
+  let firstLineTop = null;
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (!node.nodeValue || !node.nodeValue.trim()) continue;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const rects = [...range.getClientRects()].filter((r) => r.width > 0 && r.height > 0);
+    if (rects.length > 0) {
+      firstLineTop = Math.round(rects[0].top * 100) / 100;
+      break;
+    }
+  }
+  const bubbleRect = bubble.getBoundingClientRect();
+  const contentStyle = getComputedStyle(content);
+  const headerStyle = getComputedStyle(header);
+  const safeTopPx = probeVar(document.documentElement, 'var(--omnigent-safe-top)');
+  const fadeEndPx = probeVar(log, 'var(--chat-header-fade-end, 0px)');
+  return {
+    headerPosition: headerStyle.position,
+    headerTop: Math.round(headerRect.top * 100) / 100,
+    headerBottom: Math.round(headerRect.bottom * 100) / 100,
+    controlBottom: Math.round(controlBottom * 100) / 100,
+    safeTopPx,
+    fadeEndPx,
+    contentPaddingTop: parseFloat(contentStyle.paddingTop) || 0,
+    scrollTop: Math.round(scroller.scrollTop * 100) / 100,
+    clientHeight: scroller.clientHeight,
+    scrollHeight: scroller.scrollHeight,
+    firstUserId: bubble.dataset.userMessageId,
+    bubbleTop: Math.round(bubbleRect.top * 100) / 100,
+    bubbleBottom: Math.round(bubbleRect.bottom * 100) / 100,
+    firstLineTop,
+    spacerHeight: spacer ? Math.round(spacer.getBoundingClientRect().height * 100) / 100 : null,
+  };
+}"""
+
+
+def _check_first_message_phase(
+    page: Page,
+    shot_dir: Path,
+    phase: str,
+    *,
+    width: int,
+    safe_top: int,
+    max_gap: float = 40.0,
+    expected_desktop_padding: float | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    page.wait_for_function(
+        """(expectedSafeTop) => {
+          const content = document.querySelector('.chat-conversation-content');
+          const header = document.querySelector('header.chat-header');
+          const bubble = document.querySelector(
+            '[data-testid="message-bubble"][data-role="user"]'
+          );
+          if (!content || !header || !bubble) return false;
+          const probe = document.createElement('div');
+          probe.style.cssText =
+            'position:absolute;visibility:hidden;pointer-events:none;height:var(--omnigent-safe-top)';
+          document.documentElement.appendChild(probe);
+          const safeTop = probe.getBoundingClientRect().height;
+          probe.remove();
+          if (Math.abs(safeTop - expectedSafeTop) > 1) return false;
+          const snap = [
+            Math.round(header.getBoundingClientRect().bottom * 100),
+            Math.round(bubble.getBoundingClientRect().top * 100),
+            Math.round((parseFloat(getComputedStyle(content).paddingTop) || 0) * 100),
+          ].join(':');
+          if (window.__firstMessageLastSnap !== snap) {
+            window.__firstMessageLastSnap = snap;
+            return false;
+          }
+          delete window.__firstMessageLastSnap;
+          return true;
+        }""",
+        arg=safe_top,
+        timeout=5_000,
+    )
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    data = page.evaluate(_FIRST_MESSAGE_PROBE_JS)
+    assert data is not None, f"{phase}: missing chat DOM nodes"
+    (shot_dir / f"first-message-geometry-{phase}.json").write_text(
+        json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    page.screenshot(path=str(shot_dir / f"first-message-{phase}.png"), animations="disabled")
+
+    failures: list[str] = []
+    if abs(data["safeTopPx"] - safe_top) > 1.0:
+        failures.append(f"{phase}: expected safeTopPx={safe_top}, got {data['safeTopPx']}")
+    if data["headerPosition"] != "absolute":
+        failures.append(
+            f"{phase}: expected header position absolute, got {data['headerPosition']}"
+        )
+    if data["scrollTop"] > 1.0:
+        failures.append(f"{phase}: unexpected initial scrollTop={data['scrollTop']} ({data})")
+    if data["bubbleTop"] < data["headerBottom"] - 0.5:
+        failures.append(
+            f"{phase}: bubbleTop={data['bubbleTop']} < headerBottom={data['headerBottom']} "
+            f"({data})"
+        )
+    if data["firstLineTop"] is None:
+        failures.append(f"{phase}: could not measure firstLineTop ({data})")
+    elif data["firstLineTop"] < data["headerBottom"] - 0.5:
+        failures.append(
+            f"{phase}: firstLineTop={data['firstLineTop']} < headerBottom={data['headerBottom']}"
+        )
+    if width < 1181:
+        if data["bubbleTop"] < data["fadeEndPx"] - 1.0:
+            failures.append(
+                f"{phase}: bubbleTop={data['bubbleTop']} < fadeEndPx={data['fadeEndPx']} ({data})"
+            )
+        if data["firstLineTop"] is not None and data["firstLineTop"] < data["fadeEndPx"] - 0.5:
+            failures.append(
+                f"{phase}: firstLineTop={data['firstLineTop']} < fadeEndPx={data['fadeEndPx']}"
+            )
+        gap = data["bubbleTop"] - data["headerBottom"]
+        if gap > max_gap:
+            failures.append(f"{phase}: excessive top blank gap={gap:.2f}px > {max_gap}px ({data})")
+    elif expected_desktop_padding is not None:
+        if abs(data["contentPaddingTop"] - expected_desktop_padding) > 1.0:
+            failures.append(
+                f"{phase}: expected desktop contentPaddingTop={expected_desktop_padding}, "
+                f"got {data['contentPaddingTop']}"
+            )
+    return data, failures
+
+
+@pytest.mark.parametrize(
+    ("case", "width", "height", "safe_top", "safe_bottom", "ios_native"),
+    [
+        pytest.param(
+            "ios-402", 402, 874, 62, 34, True, marks=pytest.mark.only_browser("chromium")
+        ),
+        pytest.param(
+            "ios-390", 390, 844, 47, 34, True, marks=pytest.mark.only_browser("chromium")
+        ),
+        ("browser-390", 390, 844, 0, 0, False),
+        ("desktop-1280", 1280, 800, 0, 0, False),
+    ],
+)
+def test_mobile_first_message_clears_header_contract(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+    case: str,
+    width: int,
+    height: int,
+    safe_top: int,
+    safe_bottom: int,
+    ios_native: bool,
+) -> None:
+    """First message in fresh, short, and reopened chats clears floating header and safe area."""
+    chat = chat_session_contract
+    chat.harness = "claude-native"
+    chat.event_ack = {"queued": True, "pending_id": "pending-first"}
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    failures: list[str] = []
+
+    page.add_init_script("localStorage.setItem('web-theme', 'dark');")
+    page.add_init_script(
+        "localStorage.setItem('omnigent:session-navigation', "
+        "JSON.stringify({ nativeMobileHeaderMode: 'conversation-title' }));"
+    )
+    if ios_native:
+        page.add_init_script(_IOS_SAFE_AREA_INIT_SCRIPT)
+        cdp = page.context.new_cdp_session(page)
+        cdp.send(
+            "Emulation.setSafeAreaInsetsOverride",
+            {"insets": {"top": safe_top, "left": 0, "bottom": safe_bottom, "right": 0}},
+        )
+
+    open_live(page, chat, {"width": width, "height": height})
+    if ios_native:
+        expect(page.locator(".app-shell")).to_have_attribute("data-ios-native", "true")
+    shell = page.locator(".app-shell")
+    if width < 1181 and shell.get_attribute("data-sidebar-open") == "true":
+        page.get_by_test_id("sidebar-scrim").click(
+            position={"x": width - 12, "y": height // 2}, timeout=5_000
+        )
+        expect(shell).not_to_have_attribute("data-sidebar-open", "true")
+
+    composer = page.get_by_label("Message the agent")
+    composer.fill(_FIRST_SEVEN_LINE_MESSAGE)
+    with page.expect_response(
+        lambda response: response.url.endswith(f"/{chat.session_id}/events")
+    ):
+        page.get_by_role("button", name="Send", exact=True).click()
+    chat.emit_busy("first-turn")
+    expect(page.locator('[data-testid="message-bubble"][data-role="user"]')).to_have_count(1)
+    expect(page.get_by_test_id("working-indicator")).to_be_visible()
+
+    _, fresh_failures = _check_first_message_phase(
+        page,
+        shot_dir,
+        case,
+        width=width,
+        safe_top=safe_top,
+        expected_desktop_padding=80.0 if width >= 1181 else None,
+    )
+    failures.extend(fresh_failures)
+    if not fresh_failures:
+        assert_layout(page.locator("[data-chat-surface]"), f"first-message-{case}", shot_dir)
+
+    if ios_native:
+        # Settle the pending send before reloading so unsentSends does not restore a second bubble.
+        reentry_user = message_item(
+            "reentry-user-1",
+            "user",
+            _FIRST_SEVEN_LINE_MESSAGE,
+            response_id="reentry-turn-1",
+        )
+        reentry_assistant = message_item(
+            "reentry-assistant-1",
+            "assistant",
+            _REENTRY_REPLY_TEXT,
+            response_id="reentry-turn-1",
+        )
+        chat.emit(
+            {
+                "event": "session.input.consumed",
+                "data": {
+                    "type": "session.input.consumed",
+                    "data": {
+                        "item_id": reentry_user["id"],
+                        "type": "message",
+                        "cleared_pending_id": "pending-first",
+                        "data": {
+                            "role": "user",
+                            "content": reentry_user["content"],
+                            "user_authored": True,
+                        },
+                    },
+                },
+            }
+        )
+        chat.emit_idle(None)
+        chat.update_session(pending_inputs=[])
+        expect(page.locator('[data-testid="message-bubble"][data-role="user"]')).to_have_attribute(
+            "data-user-message-id", "reentry-user-1"
+        )
+        # Re-enter a single-turn chat whose reply makes LatestTurnSpacer reserve non-zero space.
+        chat.set_items([reentry_assistant, reentry_user])
+        page.goto(chat.url)
+        chat.wait_for_stream()
+        expect(page.locator('[data-testid="message-bubble"][data-role="user"]')).to_have_count(1)
+        expect(page.get_by_text("Reply paragraph 1:", exact=False)).to_be_visible()
+        reentry_data, reentry_failures = _check_first_message_phase(
+            page,
+            shot_dir,
+            f"{case}-reentry-spacer",
+            width=width,
+            safe_top=safe_top,
+        )
+        failures.extend(reentry_failures)
+        if reentry_data["spacerHeight"] is None or reentry_data["spacerHeight"] <= 0:
+            failures.append(
+                f"{case}-reentry-spacer: expected positive spacerHeight to exercise spacer math, "
+                f"got {reentry_data['spacerHeight']} ({reentry_data})"
+            )
+
+        if case == "ios-402":
+            # Padding-only inset growth on the same mounted turn must shrink the spacer.
+            page.evaluate(
+                "() => document.documentElement.style.setProperty("
+                "'--omnigent-android-safe-area-top', '74px')"
+            )
+            grown_data, grown_failures = _check_first_message_phase(
+                page,
+                shot_dir,
+                f"{case}-reentry-spacer-inset-grow",
+                width=width,
+                safe_top=74,
+            )
+            failures.extend(grown_failures)
+            assert grown_data["spacerHeight"] is not None, f"{case}: spacer disappeared"
+            if (
+                reentry_data["spacerHeight"] is not None
+                and grown_data["spacerHeight"] >= reentry_data["spacerHeight"] - 5
+            ):
+                failures.append(
+                    f"{case}-reentry-spacer-inset-grow: spacerHeight stayed stale "
+                    f"({reentry_data['spacerHeight']} -> {grown_data['spacerHeight']})"
+                )
+            page.evaluate(
+                "() => document.documentElement.style.removeProperty("
+                "'--omnigent-android-safe-area-top')"
+            )
+
+        # Re-enter with a single short 1-line message.
+        chat.set_items(
+            [
+                message_item(
+                    "short-user-1",
+                    "user",
+                    _FIRST_SHORT_MESSAGE,
+                    response_id="short-turn-1",
+                ),
+            ]
+        )
+        page.goto(chat.url)
+        chat.wait_for_stream()
+        expect(page.locator('[data-testid="message-bubble"][data-role="user"]')).to_have_count(1)
+        expect(page.get_by_text(_FIRST_SHORT_MESSAGE, exact=True)).to_be_visible()
+        _, short_failures = _check_first_message_phase(
+            page,
+            shot_dir,
+            f"{case}-reentry-short",
+            width=width,
+            safe_top=safe_top,
+        )
+        failures.extend(short_failures)
+
+    if case == "ios-390":
+        # Long conversation keeps initial follow-bottom and clean scrollback to top.
+        chat.seed_transcript(12)
+        page.goto(chat.url)
+        chat.wait_for_stream()
+        scroller = page.locator('.session-chat-transcript > [role="log"] > div')
+        expect(scroller).to_be_visible()
+        expect(scroller.locator('[data-message-id="browser-response-11"]')).to_be_in_viewport()
+        page.wait_for_function(
+            """() => {
+              const el = document.querySelector('.session-chat-transcript > [role="log"] > div');
+              return !!el && el.scrollHeight > el.clientHeight
+                && el.scrollHeight - el.clientHeight - el.scrollTop <= 2;
+            }""",
+            timeout=5_000,
+        )
+        bottom_gap = scroller.evaluate(
+            "el => Math.round((el.scrollHeight - el.clientHeight - el.scrollTop) * 100) / 100"
+        )
+        if bottom_gap > 2.0:
+            failures.append(
+                f"{case}-long-follow-bottom: expected distance from bottom <= 2, got {bottom_gap}"
+            )
+        chat.emit(
+            {
+                "event": "response.output_item.done",
+                "data": {
+                    "item": message_item(
+                        "long-follow-reply",
+                        "assistant",
+                        "Follow-up line confirming bottom tracking stays active.",
+                        response_id="browser-response-11",
+                    )
+                },
+            }
+        )
+        expect(
+            page.get_by_text("Follow-up line confirming bottom tracking stays active.", exact=True)
+        ).to_be_in_viewport(ratio=1)
+        page.wait_for_function(
+            """() => {
+              const el = document.querySelector('.session-chat-transcript > [role="log"] > div');
+              return !!el && el.scrollHeight - el.clientHeight - el.scrollTop <= 2;
+            }""",
+            timeout=5_000,
+        )
+        after_append_gap = scroller.evaluate(
+            "el => Math.round((el.scrollHeight - el.clientHeight - el.scrollTop) * 100) / 100"
+        )
+        if after_append_gap > 2.0:
+            failures.append(
+                f"{case}-long-follow-append: expected distance from bottom <= 2, "
+                f"got {after_append_gap}"
+            )
+        scroller.evaluate(
+            """el => {
+                el.dispatchEvent(new WheelEvent('wheel', { deltaY: -200 }));
+                el.scrollTop = 0;
+                el.dispatchEvent(new Event('scroll'));
+            }"""
+        )
+        page.wait_for_function(
+            """() => {
+              const el = document.querySelector('.session-chat-transcript > [role="log"] > div');
+              return !!el && el.scrollTop <= 1;
+            }""",
+            timeout=5_000,
+        )
+        top_data, top_failures = _check_first_message_phase(
+            page,
+            shot_dir,
+            f"{case}-long-top",
+            width=width,
+            safe_top=safe_top,
+        )
+        failures.extend(top_failures)
+        assert top_data["firstUserId"] == "browser-user-0", top_data
+
+    assert not failures, "\n".join(failures)

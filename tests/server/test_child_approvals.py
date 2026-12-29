@@ -1184,16 +1184,21 @@ class _StubWebSocket:
 
 
 @pytest.fixture
-async def tree(app, client, monkeypatch):
-    import time
-
+async def _approval_session_ids(client):
+    # AnyIO can retain the task that made the ASGI requests after the loop closes.
+    # Keep only IDs in its result, never the app, client or stores.
     agent = await create_test_agent(client)
     root_id = agent["_session_id"]
     response = await client.post(
         "/v1/sessions", json={"agent_id": agent["id"], "parent_session_id": root_id}
     )
     assert response.status_code == 201, response.text
-    child_id = response.json()["id"]
+    return root_id, response.json()["id"]
+
+
+@pytest.fixture
+def tree(app, client, monkeypatch, _approval_session_ids):
+    root_id, child_id = _approval_session_ids
     service = app.state.standing_approval_service
     root = service.store.get_conversation(root_id)
     service.change(root, "grant", [approvals.APPROVAL_KIND], "approval:fixture")
@@ -1913,12 +1918,14 @@ async def test_stalled_receipt_releases_lock_for_deadline_and_user(tree, monkeyp
     assert writes == [1], "released receipt append did not persist exactly one item"
 
 
-async def test_deadline_is_independent_of_stalled_offer_delivery(tree, monkeypatch):
+async def test_deadline_is_independent_of_stalled_offer_delivery(tree, monkeypatch, offer_clock):
     gate = asyncio.Event()
+    entered = asyncio.Event()
     cancelled = asyncio.Event()
 
     async def stall(*args, **kwargs):
         try:
+            entered.set()
             await gate.wait()
         except asyncio.CancelledError:
             cancelled.set()
@@ -1936,8 +1943,21 @@ async def test_deadline_is_independent_of_stalled_offer_delivery(tree, monkeypat
         },
         tree.store,
     )
-    await poll_until_async(lambda: _pending(tree)["triage"]["state"] == "unanswered", timeout_s=5)
+    # Start the stalled send before spending the deadline on the virtual clock.
+    async with asyncio.timeout(5):
+        await entered.wait()
+        offer_id = _pending(tree)["triage"]["offer_id"]
+        delivery = approvals._deliveries[offer_id]
+        deadline = approvals._deadlines[(tree.child_id, "elicit_pi_dialog")]
+        await offer_clock.advance(0.01, task=deadline)
+        assert _pending(tree)["triage"]["state"] == "offered"
+        assert not delivery.done() and not cancelled.is_set()
+        await offer_clock.advance(0.01)
+        await poll_until_async(
+            lambda: _pending(tree)["triage"]["state"] == "unanswered", timeout_s=5
+        )
     assert cancelled.is_set()
+    assert delivery.cancelled()
     assert not approvals._deliveries
     assert await _answer(tree) == {"status": "already_resolved"}
 

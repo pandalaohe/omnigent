@@ -583,13 +583,32 @@ async def test_injection_claim_rejects_invalid_or_absent_session(client, store):
 
 
 async def test_runner_restart_keeps_injection_claim_and_reports_unconfirmed(
-    client, store, monkeypatch
+    client, store, monkeypatch, tmp_path
 ):
     from omnigent.harnesses.claude_native import bridge
+    from omnigent.runner.resource_registry import SessionResourceView
+    from tests._helpers.providers import isolate_provider_resolution
     from tests.runner.conftest import _runner_client
     from tests.runner.test_pending_rotation_idle_edge import _build_app, _RotationServerClient
     from tests.server.test_auto_rotation_notices import service
 
+    # Both runners exercise the real rotation routes without launching a vendor terminal.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    isolate_provider_resolution(monkeypatch, tmp_path / "config")
+
+    async def launch(ctx):
+        return SessionResourceView(
+            id="terminal_claude_main", type="terminal", session_id=ctx.session_id, name="claude"
+        )
+
+    def unavailable_relay(**_kwargs):
+        # Session creation also starts a listener independently of terminal launch.
+        raise OSError("No tool relay for the simulated terminal")
+
+    monkeypatch.setattr("omnigent.runner.native._launch_claude", launch)
+    monkeypatch.setattr(bridge, "_BRIDGE_ROOT", tmp_path / "bridge")
+    monkeypatch.setattr(bridge, "start_tool_relay", unavailable_relay)
     session_id = store.create_conversation(harness_override="claude-native").id
     store.set_labels(session_id, {ROTATE_REQUESTED_LABEL_KEY: "0", "omnigent.auto_rotation": "on"})
     effects = []
