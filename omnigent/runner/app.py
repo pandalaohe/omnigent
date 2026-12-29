@@ -257,6 +257,7 @@ from omnigent.runner.subagent_work import (
     _ChildParentMeta,
     _deliver_subagent_completion,
     _deliver_subagent_wake_post,
+    _deliver_subagent_wake_post_outcome,
     _fetch_latest_assistant_item,
     _format_async_result_wake_notice,
     _format_subagent_wake_notice,
@@ -1844,8 +1845,59 @@ _SESSION_STATUS_PARAMS: dict[str, str] = {
 }
 
 
-async def _fetch_session_status(server_client: httpx.AsyncClient, session_id: str) -> str | None:
-    """Read a session's current status, or ``None`` when unreadable."""
+def _startup_hold_status(body: Mapping[str, object]) -> str | None:
+    """Return ``"queued"`` or ``"releasing"`` when *body* carries an active startup hold."""
+    hold = body.get("startup_hold")
+    if not isinstance(hold, Mapping) or not hold:
+        return None
+    state = hold.get("state")
+    if isinstance(state, str) and state in {"queued", "releasing"}:
+        return state
+    reason = hold.get("reason")
+    if isinstance(reason, str):
+        if reason == "releasing":
+            return "releasing"
+        if reason in {"host_load", "pool_full"}:
+            return "queued"
+    return None
+
+
+def _parse_session_launch_probe(body: Mapping[str, object]) -> _subagent_work.SubagentLaunchProbe:
+    """Parse normalized status plus optional startup-hold release metadata."""
+    raw_status = body.get("status")
+    normalized = raw_status if isinstance(raw_status, str) and raw_status else None
+    if normalized not in {"running", "in_progress", "waiting"} and normalized not in (
+        _subagent_work._SUBAGENT_TERMINAL_STATUSES
+    ):
+        hold_status = _startup_hold_status(body)
+        if hold_status is not None:
+            release_attempt: str | None = None
+            retry_at: float | None = None
+            hold = body.get("startup_hold")
+            if hold_status == "releasing" and isinstance(hold, Mapping):
+                raw_attempt = hold.get("release_attempt")
+                if isinstance(raw_attempt, str) and raw_attempt:
+                    release_attempt = raw_attempt
+                raw_retry = hold.get("retry_at")
+                if isinstance(raw_retry, (int, float)) and not isinstance(raw_retry, bool):
+                    try:
+                        parsed_retry = float(raw_retry)
+                    except (OverflowError, TypeError, ValueError):
+                        parsed_retry = math.nan
+                    if math.isfinite(parsed_retry):
+                        retry_at = parsed_retry
+            return _subagent_work.SubagentLaunchProbe(
+                status=hold_status,
+                release_attempt=release_attempt,
+                retry_at=retry_at,
+            )
+    return _subagent_work.SubagentLaunchProbe(status=normalized)
+
+
+async def _fetch_session_launch_probe(
+    server_client: httpx.AsyncClient, session_id: str
+) -> _subagent_work.SubagentLaunchProbe:
+    """Read a session's current status and optional startup-hold release metadata."""
     try:
         resp = await server_client.get(
             f"/v1/sessions/{session_id}",
@@ -1853,17 +1905,21 @@ async def _fetch_session_status(server_client: httpx.AsyncClient, session_id: st
             timeout=10.0,
         )
     except (httpx.HTTPError, RuntimeError):
-        return None
+        return _subagent_work.SubagentLaunchProbe(status=None)
     if resp.status_code != 200:
-        return None
+        return _subagent_work.SubagentLaunchProbe(status=None)
     try:
         body = resp.json()
     except ValueError:
-        return None
+        return _subagent_work.SubagentLaunchProbe(status=None)
     if not isinstance(body, dict):
-        return None
-    status = body.get("status")
-    return status if isinstance(status, str) and status else None
+        return _subagent_work.SubagentLaunchProbe(status=None)
+    return _parse_session_launch_probe(body)
+
+
+async def _fetch_session_status(server_client: httpx.AsyncClient, session_id: str) -> str | None:
+    """Read a session's current status, or ``None`` when unreadable."""
+    return (await _fetch_session_launch_probe(server_client, session_id)).status
 
 
 async def _result_key(
@@ -1916,7 +1972,7 @@ async def _result_key(
                 return None
             # The tail is only this result's item when the child is settled.
             status = await _fetch_session_status(server_client, child_session_id)
-            if status is None or status in {"running", "waiting"}:
+            if status is None or status in {"running", "waiting", "queued", "releasing"}:
                 return None
             return tail[0]
         except _SubagentRecoveryReadError as exc:
@@ -2045,7 +2101,10 @@ async def check_remote_member_liveness(
                 body = None
             if not isinstance(body, dict) or not isinstance(body.get("status"), str):
                 continue
-            live = body["status"] in _REMOTE_MEMBER_LIVE_STATUSES
+            live = (
+                body["status"] in _REMOTE_MEMBER_LIVE_STATUSES
+                or _startup_hold_status(body) is not None
+            )
         else:
             _logger.warning(
                 "Remote-member liveness read for %s answered %s; skipping this sweep",
@@ -2740,6 +2799,7 @@ def create_runner_app(
     _session_mcp_tool_schemas: dict[str, list[_JsonObject]] = {}
     _session_mcp_spec_hash: dict[str, str] = {}  # session_id → last MCP spec hash
     _mcp_discovery = McpDiscoveryCache()
+    _mcp_generations: dict[str, int] = {}
 
     def _invalidate_session_builtin_tool_schemas(session_id: str) -> None:
         _session_builtin_tool_schemas.pop(session_id, None)
@@ -3949,6 +4009,11 @@ def create_runner_app(
         PendingWorkReporter(server_client.post, auth_token) if auth_token else None
     )
 
+    # Coalesce disconnected AG updates. Only a wake-up travels in the event queue.
+    ag_ready: _JsonObject = {}
+    ag_latest: dict[str, _JsonObject] = {}
+    ag_pending: set[str] = set()
+
     def _publish_event(session_id: str, event: Mapping[str, object]) -> None:
         event_body = cast(_JsonObject, event)
         if event_body.get("type") == "session.pending_harness_work":
@@ -3978,6 +4043,12 @@ def create_runner_app(
         if queue is None:
             queue = asyncio.Queue()
             _session_event_queues[session_id] = queue
+        if event_body.get("type") == "session.ag_launch":
+            ag_latest[session_id] = event_body
+            if session_id not in ag_pending:
+                ag_pending.add(session_id)
+                queue.put_nowait(ag_ready)
+            return
         queue.put_nowait(event_body)
         if event_body.get("type") == "session.status":
             _status_value = event_body.get("status")
@@ -4477,6 +4548,16 @@ def create_runner_app(
         # app-server turn; the native-terminal ensure path can recreate it.
         if event.lifecycle != TerminalLifecycle.REQUIRED:
             return
+        if event.terminal_name == "antigravity":
+            attempt = _native_runtime.take_ag_launch(event.session_id, event.terminal_instance_id)
+            if attempt is not None:
+                task = asyncio.create_task(asyncio.to_thread(attempt.finish, event.exit_status))
+                _background_tasks.add(task)
+                task.add_done_callback(_background_tasks.discard)
+                if _terminal_exit_still_owns_session(
+                    event, _turn_bind_epoch.get(event.session_id)
+                ):
+                    _publish_event(event.session_id, {"type": "session.ag_launch"})
 
         # Omnigent killed this pane after a delivery timeout. The turn's own
         # error is the failure; a terminal-exit failure would be a second one.
@@ -5653,6 +5734,9 @@ def create_runner_app(
                 **(spawn_env or {}),
                 "HARNESS_ACP_HOST_PERMISSION_TIER": "0",
             }
+        spawn_env = await _with_ag_member(
+            spawn_env, harness_name, session_id, init_context.labels, server_client
+        )
         spawn_env = await _with_claude_sdk_auto_mode(
             spawn_env, harness_name, session_id, server_client
         )
@@ -6564,6 +6648,8 @@ def create_runner_app(
             backlog = queue.qsize()
             next_heartbeat = loop.time()
             yield heartbeat_frame
+            if session_id in ag_latest and session_id not in ag_pending:
+                yield f"data: {json.dumps(ag_latest[session_id])}\n\n".encode()
             while True:
                 # Held input-only reports go only to a server that accepts them; one
                 # that does not leaves them held (and the watchdog with them).
@@ -6609,6 +6695,11 @@ def create_runner_app(
                 if event is None:
                     break
                 if event is _INPUT_REPORTS_READY:
+                    continue
+                if event is ag_ready:
+                    ag_pending.discard(session_id)
+                    if session_id in ag_latest:
+                        yield f"data: {json.dumps(ag_latest[session_id])}\n\n".encode()
                     continue
                 # Drop inferred edges queued before a reconnect until the new server accepts them.
                 if event.get("inferred") is True and not _server_accepts_inferred_status:
@@ -7010,6 +7101,7 @@ def create_runner_app(
         _session_mcp_tool_schemas.pop(session_id, None)
         _session_mcp_spec_hash.pop(session_id, None)
         _mcp_discovery.forget(session_id)
+        _mcp_generations.pop(session_id, None)
         if refresh := _terminal_mcp_refreshes.pop(session_id, None):
             refresh.cancel()
         _instruction_delivery_warned.pop(session_id, None)
@@ -7021,6 +7113,8 @@ def create_runner_app(
         _attachment_restore_pending.discard(session_id)
         _last_server_item_id.pop(session_id, None)
         _session_event_queues.pop(session_id, None)
+        ag_latest.pop(session_id, None)
+        ag_pending.discard(session_id)
         _session_inboxes.pop(session_id, None)
         _held_successions.pop(session_id, None)
         _succession_openings.pop(session_id, None)
@@ -8648,7 +8742,13 @@ def create_runner_app(
 
         async def refresh() -> None:
             try:
-                await _refresh_stale_comment_relay(session_id, binding)
+                current = binding
+                while current is not None:
+                    generation = _mcp_generations.get(session_id)
+                    await _refresh_stale_comment_relay(session_id, current)
+                    if generation == _mcp_generations.get(session_id):
+                        break
+                    current = _session_comment_relays.get(session_id)
             except Exception as exc:  # noqa: BLE001 — isolate background failures without payloads
                 _logger.warning(
                     "Native terminal MCP refresh failed for session=%s failure=%s",
@@ -9954,6 +10054,20 @@ def create_runner_app(
     if process_manager is not None and hasattr(process_manager, "set_respawn_hook"):
         process_manager.set_respawn_hook(_resync_turn_state_on_harness_respawn)
 
+    if isinstance(process_manager, HarnessProcessManager):
+
+        def watch_ag_worker(sid: str, client: httpx.AsyncClient, binding: str) -> None:
+            _publish_event(sid, {"type": "session.ag_launch"})
+            if not binding:
+                return
+            task = asyncio.create_task(
+                _watch_ag_leases(process_manager, sid, client, binding, _publish_event)
+            )
+            _background_tasks.add(task)
+            task.add_done_callback(_background_tasks.discard)
+
+        process_manager.on_ag_worker_start = watch_ag_worker
+
     async def _claude_prompt_bridge_dir(session_id: str) -> Path:
         """Resolve the bridge label before inspecting a native prompt."""
         from omnigent.harnesses.claude_native.bridge import bridge_dir_for_bridge_id
@@ -10582,6 +10696,7 @@ def create_runner_app(
         *,
         is_rewake: bool = False,
         wake_generation: int | None = None,
+        wake_meta: dict[str, Any] | None = None,
     ) -> None:
         # A failed child has already reported a terminal result to its parent.
         # A dedicated child runner can learn the lineage from the session snapshot.
@@ -10593,14 +10708,20 @@ def create_runner_app(
             if has_parent and _native_pane_status.get(parent_id) == "failed":
                 _subagent_wake_pending.discard(parent_id)
                 return
-        delivered = await _deliver_subagent_wake_post(
+        outcome = await _deliver_subagent_wake_post_outcome(
             server_client,
             parent_id,
             notice,
             created_by=created_by,
             wake_generation=wake_generation,
+            wake_meta=wake_meta,
         )
-        if delivered:
+        if outcome == "batched":
+            # Server durably buffered this ordinary completion in the mother's digest;
+            # clear pending so sibling completions also join the open window.
+            _subagent_wake_pending.discard(parent_id)
+            _stranded_wake_parents.discard(parent_id)
+        elif outcome == "delivered":
             _stranded_wake_parents.discard(parent_id)
             if is_rewake:
                 _last_rewake_notice[parent_id] = notice
@@ -10642,6 +10763,7 @@ def create_runner_app(
         created_by: str | None,
         is_rewake: bool = False,
         wake_generation: int | None = None,
+        wake_meta: dict[str, Any] | None = None,
     ) -> None:
         inbox = _session_inboxes.get(session_id)
         if inbox is None:
@@ -10668,6 +10790,7 @@ def create_runner_app(
                 created_by,
                 is_rewake=is_rewake,
                 wake_generation=wake_generation,
+                wake_meta=wake_meta,
             )
         )
         _wake_task.add_done_callback(_background_tasks.discard)
@@ -10700,6 +10823,20 @@ def create_runner_app(
         wake_gen = _max_unread_inbox_dispatch_generation(
             entry.parent_session_id, entry.dispatch_generation
         )
+        attempt_id = (
+            entry.terminal.identity_key
+            if entry.terminal is not None
+            else entry.delivered_result_key
+        ) or entry.work_id
+        wake_meta: dict[str, Any] = {
+            "child_id": entry.child_session_id,
+            "work_id": entry.work_id,
+            "attempt_id": attempt_id,
+            "occurred_at": int(entry.completed_at or time.time()),
+            "status": entry.status,
+            "detail_ref": entry.delivered_result_key or entry.work_id,
+            "has_deferred_approvals": False,
+        }
         _schedule_inbox_wake(
             entry.parent_session_id,
             lambda pending: _format_subagent_wake_notice(
@@ -10714,6 +10851,7 @@ def create_runner_app(
             created_by=entry.created_by,
             is_rewake=is_rewake,
             wake_generation=wake_gen,
+            wake_meta=wake_meta,
         )
 
     def _schedule_async_result_wake(session_id: str, *, is_rewake: bool = False) -> None:
@@ -11128,8 +11266,10 @@ def create_runner_app(
     # that also schedules the parent wake POST, not just the inbox insert.
     app.state.mark_subagent_terminal_and_wake = _mark_subagent_terminal_and_wake
 
-    async def _subagent_child_status(child_session_id: str) -> str | None:
-        return await _fetch_session_status(server_client, child_session_id)
+    async def _subagent_child_status(
+        child_session_id: str,
+    ) -> _subagent_work.SubagentChildStatusValue:
+        return await _fetch_session_launch_probe(server_client, child_session_id)
 
     app.state.subagent_child_status = _subagent_child_status
 
@@ -11596,11 +11736,21 @@ def create_runner_app(
         mcp_discovery_failed = False
         if relay_spec is not None and relay_spec.mcp_servers:
             # Native terminals consume the persistent relay, not per-turn schemas.
+            generation = _mcp_generations.get(session_id)
             mcp = await ProxyMcpManager(
                 session_id, server_client, discovery_cache=_mcp_discovery
             ).schemas_for(relay_spec)
-            relay_schemas.extend(mcp.schemas)
-            mcp_discovery_failed = bool(mcp.failures)
+            if generation != _mcp_generations.get(session_id):
+                if refresh_mcp_binding is not None:
+                    return
+                generation = _mcp_generations.get(session_id)
+                mcp = await ProxyMcpManager(
+                    session_id, server_client, discovery_cache=_mcp_discovery
+                ).schemas_for(relay_spec)
+            superseded_catalog = generation != _mcp_generations.get(session_id)
+            if not superseded_catalog:
+                relay_schemas.extend(mcp.schemas)
+            mcp_discovery_failed = superseded_catalog or bool(mcp.failures)
             for service, error in mcp.failures.items():
                 _logger.warning(
                     "Native relay MCP %r unavailable: %s",
@@ -11639,6 +11789,7 @@ def create_runner_app(
             result_str = await ProxyMcpManager(
                 _captured_session_id,
                 server_client,
+                turn=_credential_turns.get(_captured_session_id),
                 publish_event=_publish_event,
                 execution_registry=mcp_execution_registry,
                 reattach_client_factory=mcp_reattach_client_factory,
@@ -12708,6 +12859,7 @@ def create_runner_app(
             )
 
         mcp_tools: list[_JsonObject] = []
+        mcp_generation = _mcp_generations.get(conv)
         if not relay_only and cached_spec and cached_spec.mcp_servers:
             from omnigent.runner.mcp_manager import compute_spec_hash
 
@@ -12728,7 +12880,9 @@ def create_runner_app(
                         cached_spec,
                     )
                     mcp_tools = list(mcp_result.schemas)
-                    if _turn_spec_cache_is_current():
+                    if _turn_spec_cache_is_current() and mcp_generation == _mcp_generations.get(
+                        conv
+                    ):
                         _session_mcp_tool_schemas[conv] = list(mcp_tools)
                         _session_mcp_spec_hash[conv] = _mcp_hash
                 except (
@@ -12767,9 +12921,10 @@ def create_runner_app(
         )
 
         _turn_allow_terminals = _session_allow_terminals.get(conv, True)
+        workflows_enabled = await server_workflows_enabled(server_client)
         _spec_tools = filter_workflow_tool_schemas(
             builtin_tools + mcp_tools,
-            enabled=await server_workflows_enabled(server_client),
+            enabled=workflows_enabled,
         )
         _spec_tools = filter_terminal_tool_schemas(
             _spec_tools,
@@ -12795,6 +12950,11 @@ def create_runner_app(
 
         _spec_tools = filter_turn_browser_tools(_spec_tools, msg_body)
         _spec_tools = await filter_blind_credential_schemas(_spec_tools, server_client)
+        if mcp_tools and mcp_generation != _mcp_generations.get(conv):
+            # These filters retain schema objects. Discard the stale MCP contribution
+            # after the last capability read, keeping built-ins and client tools intact.
+            stale = {id(schema) for schema in mcp_tools}
+            _spec_tools = [schema for schema in _spec_tools if id(schema) not in stale]
         _client_tools = cast(list[_JsonObject], msg_body.get("tools") or [])
         if not _turn_allow_terminals:
             _client_tools = filter_terminal_tool_schemas(_client_tools, enabled=False)
@@ -13283,6 +13443,10 @@ def create_runner_app(
                 "HARNESS_ACP_HOST_PERMISSION_TIER": "0",
             }
         _clean_terminal_exit_responses.pop(conv_id, None)
+        if live_client is None:
+            spawn_env = await _with_ag_member(
+                spawn_env, harness_name, conv_id, startup_labels, server_client
+            )
         if harness_name is not None:
             # Any call may (re)spawn the worker, e.g. after a crash or a policy change.
             spawn_env = await _with_claude_sdk_auto_mode(
@@ -14329,6 +14493,7 @@ def create_runner_app(
                                         _dispatch_mcp = ProxyMcpManager(
                                             conv_id,
                                             server_client,
+                                            turn=_credential_turns.get(conv_id),
                                             publish_event=_publish_event,
                                             execution_registry=mcp_execution_registry,
                                             reattach_client_factory=mcp_reattach_client_factory,
@@ -19910,6 +20075,15 @@ def create_runner_app(
             },
         )
 
+    @app.post("/v1/sessions/{session_id}/mcp/refresh")
+    async def refresh_session_mcp(session_id: str) -> JSONResponse:
+        _mcp_generations[session_id] = _mcp_generations.get(session_id, 0) + 1
+        _session_mcp_tool_schemas.pop(session_id, None)
+        _session_mcp_spec_hash.pop(session_id, None)
+        _mcp_discovery.forget(session_id)
+        _schedule_terminal_mcp_refresh(session_id)
+        return JSONResponse({"invalidated": True, "relay": session_id in _session_comment_relays})
+
     @app.post("/v1/sessions/{session_id}/agent-cache/reset")
     async def reset_session_agent_cache(session_id: str, request: Request) -> JSONResponse:
         try:
@@ -21299,6 +21473,57 @@ async def _ensure_session_subagent_router(
         harness=harness,
         routing_class=resolved,
     )
+
+
+async def _watch_ag_leases(
+    manager: HarnessProcessManager,
+    session_id: str,
+    client: httpx.AsyncClient,
+    binding: str,
+    publish: Callable[[str, Mapping[str, object]], None],
+) -> None:
+    """Only the active worker can update its session, including during idle exits."""
+    clear = {"type": "session.ag_launch"}
+    try:
+        member = json.loads(binding)["id"]
+        async with client.stream("GET", f"/v1/sessions/{session_id}/ag-lease") as response:
+            response.raise_for_status()
+            async for line in response.aiter_lines():
+                if manager.registered_client(session_id) is not client:
+                    return
+                lease = json.loads(line)
+                if isinstance(lease, str) and lease:
+                    publish(session_id, {**clear, "member": member, "lease": lease})
+                else:
+                    publish(session_id, clear)
+    except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, RuntimeError):
+        _logger.debug("AG launch observation unavailable for %s", session_id)
+    finally:
+        active = manager.registered_client(session_id)
+        if active is client or active is None:
+            publish(session_id, clear)
+
+
+async def _with_ag_member(
+    spawn_env: dict[str, str] | None,
+    harness: str | None,
+    session_id: str,
+    labels: Mapping[str, str] | None,
+    server_client: httpx.AsyncClient | None,
+) -> dict[str, str] | None:
+    from omnigent.acp_cli_harnesses import is_antigravity_acp_command
+
+    if harness != "ag-acp" and not is_antigravity_acp_command(
+        (spawn_env or {}).get("HARNESS_ACP_COMMAND", "")
+    ):
+        return spawn_env
+    from omnigent.usage.ag_router import BINDING_ENV, session_binding
+
+    if labels is None and server_client is not None:
+        labels = await _session_labels_for_runner_spawn(
+            server_client=server_client, session_id=session_id, required=True
+        )
+    return {**(spawn_env or {}), BINDING_ENV: session_binding(labels) or ""}
 
 
 async def _with_claude_sdk_auto_mode(

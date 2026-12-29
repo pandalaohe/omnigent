@@ -3719,6 +3719,11 @@
             ],
             "title": "Ahead"
           },
+          "background": {
+            "default": false,
+            "title": "Background",
+            "type": "boolean"
+          },
           "needs_response": {
             "default": false,
             "title": "Needs Response",
@@ -3728,6 +3733,22 @@
             "format": "int64",
             "title": "Observed At Ms",
             "type": "integer"
+          },
+          "queue_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "host_load",
+                  "pool_full",
+                  "releasing"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Queue Reason"
           },
           "reply_wait": {
             "default": false,

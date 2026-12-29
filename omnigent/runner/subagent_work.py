@@ -17,7 +17,7 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 from fastapi.responses import JSONResponse
@@ -153,6 +153,18 @@ _WAKE_POST_RETRY_MAX_DELAY_S = 4.0
 _WAKE_POST_TRANSIENT_4XX = frozenset({408, 409, 425, 429})
 
 
+@dataclasses.dataclass(frozen=True)
+class SubagentLaunchProbe:
+    """Observed server status and optional startup-hold release metadata."""
+
+    status: str | None
+    release_attempt: str | None = None
+    retry_at: float | None = None
+
+
+SubagentChildStatusValue = str | SubagentLaunchProbe | None
+
+
 @dataclasses.dataclass
 class _SubagentWorkEntry:
     """
@@ -259,6 +271,10 @@ class _SubagentWorkEntry:
     dispatch_generation: int = 0
     disposed_reason: str | None = None
     post_in_flight: bool = False
+    startup_hold_observed_at: float | None = None
+    releasing_observed_at: float | None = None
+    releasing_attempt: str | None = None
+    releasing_retry_at: float | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2098,7 +2114,16 @@ def _pending_launch_age(entry: _SubagentWorkEntry, now: float) -> float | None:
     }:
         return now - entry.awaiting_child_start_since
     if entry.status in {"launching", "launch_unconfirmed"}:
-        return now - entry.created_at
+        baseline = max(
+            t
+            for t in (
+                entry.created_at,
+                entry.startup_hold_observed_at,
+                entry.releasing_observed_at,
+            )
+            if t is not None
+        )
+        return now - baseline
     return None
 
 
@@ -2107,7 +2132,7 @@ def reap_stalled_subagent_launches(
     now: float | None = None,
     timeout_s: float | None = None,
     mark_terminal: MarkSubagentTerminalAndWake | None = None,
-    child_statuses: Mapping[str, str | None] | None = None,
+    child_statuses: Mapping[str, SubagentChildStatusValue] | None = None,
 ) -> list[_SubagentWorkEntry]:
     """Report missing launch proof without declaring the child dead.
 
@@ -2124,16 +2149,79 @@ def reap_stalled_subagent_launches(
         waited = _pending_launch_age(entry, current)
         if waited is None:
             continue
-        if waited < budget:
+        has_fresh_releasing_probe = (
+            entry.awaiting_child_start_since is None
+            and entry.releasing_observed_at is not None
+            and child_statuses is not None
+            and entry.child_session_id in child_statuses
+        )
+        if waited < budget and not has_fresh_releasing_probe:
             continue
-        status = child_statuses.get(entry.child_session_id) if child_statuses else None
+        raw_status = child_statuses.get(entry.child_session_id) if child_statuses else None
+        if isinstance(raw_status, SubagentLaunchProbe):
+            status = raw_status.status
+            release_attempt = raw_status.release_attempt
+            retry_at = raw_status.retry_at
+        else:
+            status = raw_status
+            release_attempt = None
+            retry_at = None
         if (
             status in {"running", "in_progress", "waiting"}
             and entry.awaiting_child_start_since is None
         ):
+            entry.releasing_observed_at = None
+            entry.releasing_attempt = None
+            entry.releasing_retry_at = None
             mark_subagent_work_started(entry.child_session_id)
             continue
         if status in _SUBAGENT_TERMINAL_STATUSES:
+            continue
+        if entry.awaiting_child_start_since is None:
+            if status == "queued":
+                entry.startup_hold_observed_at = current
+                entry.releasing_observed_at = None
+                entry.releasing_attempt = None
+                entry.releasing_retry_at = None
+                continue
+            if status == "releasing":
+                attempt_changed = entry.releasing_observed_at is None or (
+                    release_attempt is not None and release_attempt != entry.releasing_attempt
+                )
+                finite_retry = (
+                    retry_at if retry_at is not None and math.isfinite(retry_at) else None
+                )
+                if attempt_changed:
+                    entry.releasing_observed_at = current
+                    entry.releasing_attempt = release_attempt
+                    entry.releasing_retry_at = finite_retry
+                    continue
+                if finite_retry is not None:
+                    entry.releasing_retry_at = finite_retry
+                assert entry.releasing_observed_at is not None
+                effective_deadline = max(
+                    entry.releasing_observed_at + budget,
+                    entry.releasing_retry_at if entry.releasing_retry_at is not None else 0.0,
+                )
+                if current < effective_deadline:
+                    continue
+            elif status is None and entry.releasing_observed_at is not None:
+                effective_deadline = max(
+                    entry.releasing_observed_at + budget,
+                    entry.releasing_retry_at if entry.releasing_retry_at is not None else 0.0,
+                )
+                if current < effective_deadline:
+                    continue
+            elif entry.releasing_observed_at is not None:
+                entry.startup_hold_observed_at = max(
+                    entry.startup_hold_observed_at or 0.0, entry.releasing_observed_at
+                )
+                entry.releasing_observed_at = None
+                entry.releasing_attempt = None
+                entry.releasing_retry_at = None
+                if waited < budget:
+                    continue
+        if waited < budget:
             continue
         if entry.launch_timed_out:
             continue
@@ -2234,7 +2322,7 @@ async def run_subagent_launch_reaper(
     *,
     interval_s: float = SUBAGENT_LAUNCH_REAP_INTERVAL_S,
     mark_terminal: MarkSubagentTerminalAndWake | None = None,
-    child_status: Callable[[str], Awaitable[str | None]] | None = None,
+    child_status: Callable[[str], Awaitable[SubagentChildStatusValue]] | None = None,
     reconcile_pending: Callable[[], Awaitable[None]] | None = None,
     check_remote_members: Callable[[], Awaitable[None]] | None = None,
 ) -> None:
@@ -2259,14 +2347,28 @@ async def run_subagent_launch_reaper(
         try:
             now = time.time()
             budget = resolve_subagent_launch_timeout_s()
-            statuses: dict[str, str | None] = {}
+            statuses: dict[str, SubagentChildStatusValue] = {}
             if child_status is not None and budget > 0:
                 for entry in list(_subagent_work_by_child.values()):
                     waited = _pending_launch_age(entry, now)
-                    if waited is not None and waited >= budget:
-                        statuses[entry.child_session_id] = await child_status(
-                            entry.child_session_id
+                    if waited is not None and (
+                        waited >= budget
+                        or (
+                            entry.awaiting_child_start_since is None
+                            and entry.releasing_observed_at is not None
                         )
+                    ):
+                        try:
+                            statuses[entry.child_session_id] = await child_status(
+                                entry.child_session_id
+                            )
+                        except Exception:
+                            _logger.warning(
+                                "sub-agent launch status probe failed for child=%s",
+                                entry.child_session_id,
+                                exc_info=True,
+                            )
+                            statuses[entry.child_session_id] = SubagentLaunchProbe(status=None)
             reap_stalled_subagent_launches(
                 now=now, timeout_s=budget, mark_terminal=mark_terminal, child_statuses=statuses
             )
@@ -2316,7 +2418,7 @@ def _wake_post_is_retryable(exc: httpx.HTTPError) -> bool:
     return status_code in _WAKE_POST_TRANSIENT_4XX
 
 
-async def _deliver_subagent_wake_post(
+async def _deliver_subagent_wake_post_outcome(
     server_client: httpx.AsyncClient,
     parent_id: str,
     notice: str,
@@ -2324,27 +2426,9 @@ async def _deliver_subagent_wake_post(
     created_by: str | None = None,
     workflow_answer_id: str | None = None,
     wake_generation: int | None = None,
-) -> bool:
-    """
-    POST a sub-agent wake notice with a bounded retry on transient failure.
-
-    httpx does not raise on a non-2xx response, so a real 503
-    ``RUNNER_UNAVAILABLE`` JSON response (routine while the parent's runner
-    tunnel reconnects) would otherwise be treated as a successful delivery.
-    This calls ``raise_for_status`` to turn any non-2xx into a failure and
-    retries transient failures up to :data:`_WAKE_POST_MAX_ATTEMPTS` with
-    exponential backoff, because the wake is the sole delivery signal for
-    the last child of a fan-out. Permanent 4xx rejections stop immediately.
-
-    :param server_client: Omnigent HTTP client for the runner subprocess.
-    :param parent_id: Parent session to wake, e.g. ``"conv_parent123"``.
-    :param notice: The ``[System: ...]`` notice text to inject.
-    :param created_by: Human actor that dispatched the completed child
-        turn, if known.
-    :param workflow_answer_id: Late workflow answer to identify and verify on retry.
-    :returns: ``True`` if a 2xx was confirmed, ``False`` if every attempt
-        failed (transport error, timeout, or non-2xx response).
-    """
+    wake_meta: dict[str, Any] | None = None,
+) -> Literal["delivered", "batched", "failed"]:
+    """POST a sub-agent wake notice, distinguishing server-batched digests from direct delivery."""
     attribution_created_by = created_by
     message: dict[str, Any] = {
         "role": "user",
@@ -2353,6 +2437,8 @@ async def _deliver_subagent_wake_post(
     }
     if wake_generation is not None:
         message["wake_generation"] = wake_generation
+    if wake_meta is not None:
+        message["subagent_wake_meta"] = wake_meta
     if workflow_answer_id is not None:
         from omnigent.entities.workflow_questions import workflow_answer_input_id
 
@@ -2373,35 +2459,30 @@ async def _deliver_subagent_wake_post(
                         else {}
                     ),
                 },
-                # The server gates this injected wake at the parent's REQUEST
-                # phase, which can PARK on a human ASK (e.g. session_cost_budget)
-                # for up to the deciding policy's ``ask_timeout`` (default one
-                # day). A 30s read budget severed that park after 30s → the
-                # TimeoutError below retried → each retry re-posted the notice
-                # and parked ANOTHER gate → duplicate approval cards, and the
-                # gate never cleanly blocked. Hold the read budget at one day so
-                # this POST waits for the real verdict (one held connection, one
-                # card); fast connect so an unreachable parent runner still
-                # fails out into the bounded retry below.
                 timeout=_ASK_GATE_DELIVERY_TIMEOUT,
             )
-            # Treat a non-2xx RESPONSE (e.g. a genuine 503 JSONResponse) as a
-            # failure — httpx does not raise on status by itself.
             resp.raise_for_status()
             if workflow_answer_id is not None:
                 try:
                     receipt = resp.json()
                 except ValueError:
-                    return False
+                    return "failed"
                 if isinstance(receipt, dict) and receipt.get("reason") == "subtree_cancelled":
-                    return True
-                return (
+                    return "delivered"
+                ok = (
                     isinstance(receipt, dict)
                     and receipt.get("denied") is not True
                     and receipt.get("forwarded") is not False
                     and (receipt.get("forwarded") is True or receipt.get("queued") is True)
                 )
-            return True
+                return "delivered" if ok else "failed"
+            try:
+                receipt = resp.json()
+            except ValueError:
+                return "delivered"
+            if isinstance(receipt, dict) and receipt.get("batched") is True:
+                return "batched"
+            return "delivered"
         except (TimeoutError, httpx.HTTPError) as exc:
             if (
                 attribution_created_by is not None
@@ -2428,13 +2509,36 @@ async def _deliver_subagent_wake_post(
                 extra={"session_id": runner_primary_session_id()},
             )
             if last_attempt or not retryable:
-                return False
+                return "failed"
             delay_s = min(
                 _WAKE_POST_RETRY_BASE_DELAY_S * (2 ** (attempt - 1)),
                 _WAKE_POST_RETRY_MAX_DELAY_S,
             )
             await _wake_retry_sleep(delay_s)
-    return False
+    return "failed"
+
+
+async def _deliver_subagent_wake_post(
+    server_client: httpx.AsyncClient,
+    parent_id: str,
+    notice: str,
+    *,
+    created_by: str | None = None,
+    workflow_answer_id: str | None = None,
+    wake_generation: int | None = None,
+    wake_meta: dict[str, Any] | None = None,
+) -> bool:
+    """POST a sub-agent wake notice with bounded retry on transient failure."""
+    outcome = await _deliver_subagent_wake_post_outcome(
+        server_client,
+        parent_id,
+        notice,
+        created_by=created_by,
+        workflow_answer_id=workflow_answer_id,
+        wake_generation=wake_generation,
+        wake_meta=wake_meta,
+    )
+    return outcome in ("delivered", "batched")
 
 
 def _subagent_delivery_not_confirmed_response(

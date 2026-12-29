@@ -28,6 +28,7 @@ import {
 } from "@/components/ai-elements/conversation";
 import { Message, MessageContent } from "@/components/ai-elements/message";
 import { ElicitationCard } from "@/components/blocks/ApprovalCard";
+import { LiveElicitationProvider } from "@/components/blocks/LiveElicitationProvider";
 import { TaskMarkersProvider } from "@/components/blocks/TaskActivityMessage";
 import { readTaskActivity, taskMarkerId } from "@/lib/taskActivity";
 import { cn } from "@/lib/utils";
@@ -1944,16 +1945,18 @@ export function VirtualBubbleList({
     const origin = historyOrigin.get(bubble);
     if (!origin) {
       const current = (
-        <QuotaWaitCancelProvider>
-          <BubbleView
-            bubble={bubble}
-            isLastAssistant={index === lastAssistantIndex}
-            showsWorking={showsWorking && index === lastAssistantIndex}
-            actionsPersistent={
-              index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
-            }
-          />
-        </QuotaWaitCancelProvider>
+        <LiveElicitationProvider>
+          <QuotaWaitCancelProvider>
+            <BubbleView
+              bubble={bubble}
+              isLastAssistant={index === lastAssistantIndex}
+              showsWorking={showsWorking && index === lastAssistantIndex}
+              actionsPersistent={
+                index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
+              }
+            />
+          </QuotaWaitCancelProvider>
+        </LiveElicitationProvider>
       );
       return conversationId ? (
         <SegmentFiles sessionId={conversationId}>{current}</SegmentFiles>
@@ -1966,7 +1969,9 @@ export function VirtualBubbleList({
       <div data-history-origin={origin} className="min-w-0">
         <ConversationScopeContext.Provider value={origin}>
           <SegmentFiles sessionId={origin}>
-            <BubbleView bubble={bubble} readOnly sessionId={origin} recoveryDisabled />
+            <LiveElicitationProvider>
+              <BubbleView bubble={bubble} readOnly sessionId={origin} recoveryDisabled />
+            </LiveElicitationProvider>
           </SegmentFiles>
         </ConversationScopeContext.Provider>
         {divider && <HistoryDivider segment={divider} />}

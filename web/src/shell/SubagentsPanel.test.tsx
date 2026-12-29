@@ -1566,7 +1566,7 @@ describe("SubagentsPanel", () => {
     };
     expectStatus("c_launch", "Launching", "Starting up");
     expectStatus("c_work", "Working", "Active work");
-    expectStatus("c_done", "Unverified", "Status unconfirmed");
+    expectStatus("c_done", "Unverified", "Insufficient evidence");
     expectStatus("c_idle", "Idle", "No active work");
     expectStatus("c_cancel", "Cancelled", "Work cancelled");
   });

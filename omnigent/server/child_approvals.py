@@ -3735,10 +3735,14 @@ async def prepare_offer(
                 if await asyncio.to_thread(parent_preference.current, delegation, params, store):
                     parent_preference.bind(offer_id, delegation)
                     mode = "answer"
-    if mode == "answer" and is_acp_card(params) and acp_once_choice(params) is None:
+    if (
+        (mode == "answer" or delegation_reason == "ineligible")
+        and is_acp_card(params)
+        and acp_once_choice(params) is None
+    ):
         parent_preference.forget(offer_id)
         mode = "note_only"
-        delegation_reason = "ineligible"
+        delegation_reason = "single_use_unavailable"
     if mode == "answer" and approve_blocked_reason is None and _is_truncated_shell_command(params):
         parent_preference.forget(offer_id)
         if params.get(CAP_DECLINE_GUIDANCE) is True:
@@ -3760,6 +3764,7 @@ async def prepare_offer(
     ):
         parent_preference.forget(offer_id)
         mode = "note_only"
+        delegation_reason = "decline_guidance_unavailable"
     if mode == "answer" and approve_blocked_reason is None and is_file_removal_approval(params):
         c2_policy_allows = (
             v2_level == "approve"
@@ -3802,12 +3807,14 @@ async def prepare_offer(
         "root_session_id": root.id,
         "mode": mode,
         "state": "offered" if mode == "answer" else "unanswered",
-        "effective_level": effective_level_label,
+        "effective_level": "advice" if mode == "note_only" else effective_level_label,
     }
     if c2_approve_allowed is not None:
         triage["c2_approve_allowed"] = c2_approve_allowed
     if approve_blocked_reason is not None:
         triage["approve_blocked_reason"] = approve_blocked_reason
+    if mode == "note_only" and approve_blocked_reason is not None:
+        delegation_reason = approve_blocked_reason
     if delegation_reason is not None:
         triage["delegation_reason"] = delegation_reason
     offer_guidance: str | None = None

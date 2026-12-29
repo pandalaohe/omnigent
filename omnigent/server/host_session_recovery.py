@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from omnigent.stores.host_store import HostStore
 
 _logger = logging.getLogger(__name__)
+_RETIREMENT_PAGE_LIMIT = 500
 
 
 def record_turn(
@@ -302,22 +303,53 @@ class HostSessionRecoverer:
         after = None
         while self.hosts.get(connection.host_id) is connection:
             ids = await asyncio.to_thread(
-                self.store.list_host_conversation_ids, connection.host_id, after=after
+                self.store.list_host_conversation_ids,
+                connection.host_id,
+                after=after,
+                limit=_RETIREMENT_PAGE_LIMIT,
             )
+            if not ids or self.hosts.get(connection.host_id) is not connection:
+                return
+            recoveries = await asyncio.to_thread(self.store.get_session_recoveries, ids)
             for session_id in ids:
-                if self.hosts.get(connection.host_id) is not connection:
+                previous = recoveries.get(session_id)
+                if previous is None or previous.phase in {"stopped", "failed"}:
+                    continue
+                if not await asyncio.to_thread(
+                    self._retire_episode, connection, session_id, previous
+                ):
                     return
-                previous = await asyncio.to_thread(self.store.get_session_recovery, session_id)
-                if previous is not None and previous.phase not in {"stopped", "failed"}:
-                    await asyncio.to_thread(
-                        self.store.replace_session_recovery,
-                        session_id,
-                        previous,
-                        replace(previous, phase="stopped"),
-                    )
-            if len(ids) < 32:
+            if len(ids) < _RETIREMENT_PAGE_LIMIT:
                 return
             after = ids[-1]
+
+    def _retire_episode(
+        self, connection: HostConnection, session_id: str, previous: SessionRecovery
+    ) -> bool:
+        """Return False when the connection no longer authorizes this scan."""
+        while True:
+            if (
+                self.enabled(connection.host_id)
+                or self.hosts.get(connection.host_id) is not connection
+            ):
+                return False
+            if self.store.replace_session_recovery(
+                session_id, previous, replace(previous, phase="stopped")
+            ):
+                return True
+            # Orphan reconciliation can mark this same turn pending after the page read.
+            # Retry only that transition, never a new turn or an unchanged rejected write.
+            current = self.store.get_session_recovery(session_id)
+            if (
+                previous.phase not in {"active", "submitted"}
+                or current is None
+                or current.phase != "pending"
+                or current.host_id != previous.host_id
+                or (current.next_response_id or current.response_id)
+                != (previous.next_response_id or previous.response_id)
+            ):
+                return True
+            previous = current
 
     async def recover(self, connection: HostConnection, live_runners: list[str]) -> None:
         host = await asyncio.to_thread(self.host_store.get_host, connection.host_id)

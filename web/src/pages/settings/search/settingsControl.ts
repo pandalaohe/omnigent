@@ -130,6 +130,7 @@ function settingsAlternativeName(entry: SettingsEntry, part: string, key: string
  */
 export function settingsRevealPart(entry: SettingsEntry, part?: string): string | undefined {
   if (part === undefined) return undefined;
+  if (declared(entry.revealAction, part) !== undefined) return part;
   const presence = declared(entry.presence, part);
   if (presence && "overlay" in presence) return presence.overlay;
   return declared(entry.reachedBy, part) ?? part;

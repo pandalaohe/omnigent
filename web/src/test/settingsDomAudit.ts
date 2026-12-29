@@ -52,7 +52,18 @@ const AUDITED = `${INTERACTIVE}, ${TAB_LIST}, ${TAB_PANEL}`;
 const FOCUS_GUARD = "span[data-radix-focus-guard][aria-hidden='true']";
 /** The select primitive's hidden native select, which carries its value in a form. */
 const FORM_VALUE_SELECT = "select[aria-hidden='true'][tabindex='-1']";
+/** Radix Switch / Checkbox hidden native input, which carries its value in a form. */
 const FORM_VALUE_SWITCH = "input[type='checkbox'][aria-hidden='true'][tabindex='-1']";
+
+function isRadixFormValueInput(control: Element): boolean {
+  if (!(control instanceof HTMLInputElement)) return false;
+  return (
+    control.matches(FORM_VALUE_SWITCH) &&
+    control.style.pointerEvents === "none" &&
+    control.style.opacity === "0" &&
+    control.previousElementSibling?.matches("[role=switch], [role=checkbox]") === true
+  );
+}
 
 export interface SettingsDomAuditInput {
   /** The page, plus any open portals. */
@@ -349,8 +360,7 @@ export function auditSettingsDomFindings({
       if (
         (control.matches(FORM_VALUE_SELECT) &&
           control.previousElementSibling?.matches("[role=combobox]")) ||
-        (control.matches(FORM_VALUE_SWITCH) &&
-          control.previousElementSibling?.matches("[role=switch]"))
+        isRadixFormValueInput(control)
       ) {
         continue;
       }

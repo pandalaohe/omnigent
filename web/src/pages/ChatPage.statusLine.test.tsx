@@ -28,6 +28,7 @@ import { MemoryRouter } from "react-router-dom";
 import userEvent from "@testing-library/user-event";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CONTEXT_INDICATOR_STORAGE_KEY } from "@/lib/contextIndicatorPreferences";
+import { providerUsageLimitsFromWire } from "@/lib/providerUsageLimits";
 import { USAGE_CONTEXT_STORAGE_KEY, usageContextSourceKey } from "@/lib/usageContextPreferences";
 import { MobileHeaderButton, MobileHeaderButtonGroup } from "@/shell/MobileHeaderButton";
 import {
@@ -279,6 +280,7 @@ describe("Composer status line (branch + context ring)", () => {
       contextWindow: null,
       autoCompactTokenLimit: null,
       providerUsageLimits: null,
+      reportedContextReading: null,
       tokensUsed: null,
       sessionCostUsd: null,
       gitBranch: null,
@@ -586,6 +588,71 @@ describe("Composer status line (branch + context ring)", () => {
 
     expect(statusLine()).not.toBeNull();
     expect(screen.getByTestId("composer-plan-mode")).toHaveTextContent("Plan mode");
+  });
+
+  it("records observed Codex context for Settings without caching quota", () => {
+    bindHost("host-alpha");
+    useChatStore.setState({
+      boundAgentName: "codex",
+      sessionHarness: "codex-native",
+      llmModel: "cxrouter/model-m1",
+      reportedContextReading: {
+        model: "cxrouter/model-m1",
+        contextWindow: 123456,
+        autoCompactTokenLimit: null,
+      },
+    });
+    renderComposer({
+      modelPickerKind: "codex",
+      codexRateLimits: {
+        session_provider: "alpha",
+        captured_at: Math.floor(Date.now() / 1000),
+        limits: [],
+      },
+    });
+    const key = usageContextSourceKey({
+      hostId: "host_a1b2",
+      agentName: "codex",
+      harness: "codex-native",
+      model: "cxrouter/model-m1",
+    });
+    const saved = JSON.parse(localStorage.getItem(USAGE_CONTEXT_STORAGE_KEY) ?? "{}");
+    expect(saved.reportedContext?.[key]?.contextWindow).toBe(123456);
+    expect(Object.keys(saved.lastProviderUsageLimits ?? {})).toHaveLength(0);
+  });
+
+  it("expires AG windows at reset and receipt deadlines on an idle connection", () => {
+    vi.useFakeTimers();
+    try {
+      const now = Math.floor(Date.now() / 1000);
+      vi.setSystemTime(now * 1000);
+      useChatStore.setState({
+        boundAgentName: "orch",
+        sessionHarness: "ag-acp",
+        providerUsageLimits: {
+          provider: "Antigravity",
+          capturedAt: now,
+          windows: [
+            { label: "5h", ariaLabel: "five hours", usedPercent: 12, resetsAt: now + 1 },
+            { label: "w", ariaLabel: "weekly", usedPercent: 34, freshUntil: now + 2 },
+          ],
+        },
+      });
+      renderComposer();
+      expect(screen.getByTestId("composer-provider-usage-limits")).toHaveTextContent(
+        "5h:12% w:34%",
+      );
+      act(() => {
+        vi.advanceTimersByTime(1010);
+      });
+      expect(screen.getByTestId("composer-provider-usage-limits").textContent).toBe("w:34%");
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(screen.queryByTestId("composer-provider-usage-limits")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps Plan mode in the tray and the single context ring in the workspace bar", () => {
@@ -1351,6 +1418,204 @@ describe("formatCodexRateLimits", () => {
         3602,
       ),
     ).toBeNull();
+  });
+
+  it("renders multi-primary provider label with real zero and never falls back to cache", () => {
+    bindHost("host-alpha");
+    const now = Math.floor(Date.now() / 1000);
+    const sourceKey = usageContextSourceKey({
+      hostId: "host_a1b2",
+      agentName: "codex",
+      harness: "codex-native",
+      model: "cxrouter/model-m1",
+    });
+    localStorage.setItem(
+      USAGE_CONTEXT_STORAGE_KEY,
+      JSON.stringify({
+        version: 6,
+        showProviderUsageLimits: true,
+        overrides: {},
+        lastProviderUsageLimits: {
+          [sourceKey]: {
+            provider: "Codex",
+            scope: "Codex",
+            pool: "pool-alpha",
+            capturedAt: now,
+            windows: [{ label: "5h", ariaLabel: "5 hour", usedPercent: 91 }],
+          },
+        },
+      }),
+    );
+    useChatStore.setState({
+      boundAgentName: "codex",
+      sessionHarness: "codex-native",
+      llmModel: "cxrouter/model-m1",
+    });
+
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+    try {
+      const { rerender } = renderComposer({
+        modelPickerKind: "codex",
+        codexRateLimits: {
+          session_provider: "alpha",
+          route_expires_at: now + 600,
+          captured_at: now,
+          limits: [],
+          pool: "pool-alpha",
+          provider_usage_limits: {
+            provider: "Codex",
+            scope: "alpha",
+            pool: "pool-alpha",
+            capturedAt: now,
+            windows: [
+              { label: "5h", ariaLabel: "5 hour", usedPercent: 0, freshUntil: now + 60 },
+              { label: "w", ariaLabel: "weekly", usedPercent: 33, freshUntil: now - 1 },
+            ],
+          },
+        },
+      });
+      expect(screen.getByTestId("composer-session-provider")).toHaveTextContent("alpha");
+      // Expired window drops immediately while the fresh window stays, with zero cache writes.
+      expect(screen.getByTestId("composer-provider-usage-limits")).toHaveTextContent("5h:0%");
+      expect(screen.getByTestId("composer-provider-usage-limits")).not.toHaveTextContent("w:33%");
+      expect(setItemSpy).not.toHaveBeenCalled();
+
+      // Expired route_expires_at clears both label and figures without showing stale 91%.
+      rerender(
+        <MemoryRouter initialEntries={["/c/session-line"]}>
+          <TooltipProvider>
+            <Composer
+              {...composerProps({
+                modelPickerKind: "codex",
+                codexRateLimits: {
+                  session_provider: "alpha",
+                  route_expires_at: now - 1,
+                  captured_at: now,
+                  limits: [],
+                  pool: "pool-alpha",
+                  provider_usage_limits: {
+                    provider: "Codex",
+                    scope: "alpha",
+                    pool: "pool-alpha",
+                    capturedAt: now,
+                    windows: [{ label: "5h", ariaLabel: "5 hour", usedPercent: 0 }],
+                  },
+                },
+              })}
+            />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+      expect(screen.queryByTestId("composer-session-provider")).toBeNull();
+      expect(screen.queryByTestId("composer-provider-usage-limits")).toBeNull();
+
+      // Single-primary mode omits the provider name while keeping percentages.
+      rerender(
+        <MemoryRouter initialEntries={["/c/session-line"]}>
+          <TooltipProvider>
+            <Composer
+              {...composerProps({
+                modelPickerKind: "codex",
+                codexRateLimits: {
+                  session_provider: null,
+                  route_expires_at: now + 600,
+                  captured_at: now,
+                  limits: [],
+                  pool: "pool-alpha",
+                  provider_usage_limits: {
+                    provider: "Codex",
+                    scope: "Codex",
+                    pool: "pool-alpha",
+                    capturedAt: now,
+                    windows: [{ label: "5h", ariaLabel: "5 hour", usedPercent: 12 }],
+                  },
+                },
+              })}
+            />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+      expect(screen.queryByTestId("composer-session-provider")).toBeNull();
+      expect(screen.getByTestId("composer-provider-usage-limits")).toHaveTextContent("5h:12%");
+      expect(setItemSpy).not.toHaveBeenCalled();
+    } finally {
+      setItemSpy.mockRestore();
+    }
+  });
+
+  it("drops fractional-deadline wire windows and clears provider on fake timer ticks", () => {
+    const baseMs = 1_800_000_000_000;
+    const baseSeconds = baseMs / 1000;
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(baseMs));
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
+    try {
+      useChatStore.setState({
+        boundAgentName: "codex",
+        sessionHarness: "codex-native",
+        llmModel: "cxrouter/model-m1",
+      });
+      const wireLimits = providerUsageLimitsFromWire({
+        provider: "Codex",
+        scope: "alpha",
+        pool: "pool-alpha",
+        captured_at: baseSeconds,
+        windows: [
+          {
+            label: "5h",
+            aria_label: "5 hour",
+            used_percent: 12,
+            fresh_until: baseSeconds + 0.5,
+            resets_at: baseSeconds + 10,
+          },
+          {
+            label: "w",
+            aria_label: "weekly",
+            used_percent: 34,
+            fresh_until: baseSeconds + 10,
+            resets_at: baseSeconds + 1.5,
+          },
+        ],
+      });
+      expect(wireLimits).not.toBeNull();
+      renderComposer({
+        modelPickerKind: "codex",
+        codexRateLimits: {
+          session_provider: "alpha",
+          route_expires_at: baseSeconds + 3,
+          captured_at: baseSeconds,
+          limits: [],
+          pool: "pool-alpha",
+          provider_usage_limits: wireLimits,
+        },
+      });
+      expect(screen.getByTestId("composer-session-provider")).toHaveTextContent("alpha");
+      expect(screen.getByTestId("composer-provider-usage-limits")).toHaveTextContent("5h:12%");
+      expect(screen.getByTestId("composer-provider-usage-limits")).toHaveTextContent("w:34%");
+
+      act(() => {
+        vi.advanceTimersByTime(550);
+      });
+      expect(screen.getByTestId("composer-session-provider")).toHaveTextContent("alpha");
+      expect(screen.getByTestId("composer-provider-usage-limits")).not.toHaveTextContent("5h:12%");
+      expect(screen.getByTestId("composer-provider-usage-limits")).toHaveTextContent("w:34%");
+
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(screen.getByTestId("composer-session-provider")).toHaveTextContent("alpha");
+      expect(screen.queryByTestId("composer-provider-usage-limits")).toBeNull();
+
+      act(() => {
+        vi.advanceTimersByTime(1500);
+      });
+      expect(screen.queryByTestId("composer-session-provider")).toBeNull();
+      expect(screen.queryByTestId("composer-provider-usage-limits")).toBeNull();
+      expect(setItemSpy).not.toHaveBeenCalled();
+    } finally {
+      setItemSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });
 

@@ -99,11 +99,14 @@ def test_provider_route_resolves_model_prefix_and_config_default() -> None:
         ]
 
 
-def test_custom_antigravity_acp_capability_resolves_launcher_route() -> None:
+def test_custom_antigravity_acp_capability_resolves_launcher_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from omnigent.host.frames import CAP_AGY_ACP_PERMISSIONS_PREFIX
     from omnigent.server.session_choice import provider_route
     from omnigent.usage.routes import HarnessRoutes, read_host_routes
 
+    monkeypatch.setattr("omnigent.usage.ag_router.host_members", lambda: (0, {}))
     host_routes = read_host_routes({"ag-acp": True})
     assert host_routes == {"antigravity": HarnessRoutes(launcher=True)}
     caps = (f"{CAP_AGY_ACP_PERMISSIONS_PREFIX}acp:custom-ag",)

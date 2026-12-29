@@ -2435,7 +2435,10 @@ async def test_managed_session_choice_uses_managed_provider_catalog(
     assert admitted.json()["model_override"] == "managed/b"
 
 
-async def test_release_choice_ignores_later_model_map_edits(references_env, db_uri, monkeypatch):
+@pytest.mark.parametrize("paused", [False, True], ids=["available", "paused"])
+async def test_release_choice_ignores_later_model_map_edits(
+    references_env, db_uri, monkeypatch, paused
+):
     """H4: releasing an already-queued session keeps its saved model and pool."""
     import time
 
@@ -2510,16 +2513,23 @@ async def test_release_choice_ignores_later_model_map_edits(references_env, db_u
     )
     permissions.grant(OWNER, conv.id, LEVEL_OWNER)
 
-    # Add a later model.map rule and drop claude-opus if it wasn't mapped: release must NOT remap.
+    # An edit affects new choices while the queued choice retains its saved model.
     env.prefs.patch_namespace(
         OWNER,
         "agent_controls",
         {"version": 1, "agents": {"codex": {"model": {"map": {"claude-opus": "new/x"}}}}},
     )
+    if paused:
+        choice_doc["limits"]["pool-orig"] = {"maxRunning": 0}
+        env.prefs.replace_session_choice(
+            OWNER, choice_doc, env.prefs.session_choice(OWNER)["revision"]
+        )
     released = await release_choice(env.app, conv, HOST)
-    assert released is True
+    assert released is not paused
     updated = env.app.state.conversation_store.get_conversation(conv.id)
     assert updated is not None
+    if paused:
+        assert updated.labels[SLOT_LABEL] == labels[SLOT_LABEL]
     record = choice_record(updated)
     assert record is not None
     assert record["model"] == "claude-opus"

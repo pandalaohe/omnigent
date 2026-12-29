@@ -34,7 +34,11 @@ import type { ActiveResponse } from "@/store/types";
 import { cn } from "@/lib/utils";
 import { useRevealedOpen } from "@/components/chat/threadFind";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
-import { ElicitationCard } from "./ApprovalCard";
+import { ArchivedElicitationCard } from "./ArchivedElicitationCard";
+import {
+  type ElicitationRenderItem,
+  useElicitationCardRenderer,
+} from "./elicitationRendererContext";
 import { ReasoningView } from "./ReasoningView";
 import { OutboundSessionMessageCard } from "./SessionMessageCard";
 import { SlashCommandCard } from "./SlashCommandCard";
@@ -1146,7 +1150,7 @@ function renderItem(
         />
       );
     case "elicitation":
-      return <ElicitationCard key={key} item={item} />;
+      return <InlineElicitationCard key={key} item={item} />;
     case "subagent_activity":
       return (
         <ActivityNotice
@@ -1157,6 +1161,15 @@ function renderItem(
         />
       );
   }
+}
+
+function InlineElicitationCard({ item }: { item: ElicitationRenderItem }) {
+  const renderLiveElicitation = useElicitationCardRenderer();
+  return renderLiveElicitation ? (
+    <>{renderLiveElicitation(item)}</>
+  ) : (
+    <ArchivedElicitationCard item={item} />
+  );
 }
 
 // Any indent: a list item's continuation lines carry its content indent. A caret

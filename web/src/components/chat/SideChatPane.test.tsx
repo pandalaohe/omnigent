@@ -504,6 +504,63 @@ describe("side-chat working indicator", () => {
     expect(screen.getByRole("button", { name: "Interrupt side chat" })).toBeEnabled();
   });
 
+  it.each([false, true])(
+    "renders pending inline approval cards via LiveElicitationProvider (readOnly=%s)",
+    (readOnly) => {
+      const submitApproval = vi.fn().mockResolvedValue(true);
+      useChatStore.setState({ submitApproval });
+      renderPane(
+        <MemoryRouter>
+          <TooltipProvider>
+            <SideChatPane childId={childId} readOnly={readOnly} />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+
+      act(() =>
+        conversationRegistry.acquire(childId).setState({
+          sessionStatus: "waiting",
+          blocks: [
+            {
+              type: "elicitation",
+              ctx: {
+                agent: "claude",
+                depth: 0,
+                turn: 0,
+                timestamp: 1,
+                responseId: "resp_side_elicit",
+                itemId: "item_side_elicit",
+              },
+              elicitationId: "elc_side_live",
+              targetSessionId: null,
+              message: "Claude wants to call Bash",
+              phase: "pre_tool_use",
+              policyName: "claude_native_permission",
+              contentPreview: "",
+              requestedSchema: {},
+              url: null,
+              status: "pending",
+              response: null,
+            },
+          ],
+        }),
+      );
+
+      expect(screen.getByTestId("approval-card")).toHaveAttribute("data-state", "pending");
+      const approveButton = screen.getByRole("button", { name: "Approve" });
+      expect(approveButton).toBeEnabled();
+      expect(screen.getByRole("button", { name: "Reject" })).toBeEnabled();
+      fireEvent.click(approveButton);
+      expect(submitApproval).toHaveBeenCalledWith(
+        "elc_side_live",
+        "accept",
+        undefined,
+        undefined,
+        childId,
+      );
+    },
+  );
+
   it("shows progress while creating a fork and restores the draft after failure", async () => {
     let rejectStart: ((error: Error) => void) | undefined;
     const onStart = vi.fn(

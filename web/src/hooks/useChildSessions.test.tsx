@@ -87,6 +87,8 @@ describe("childSessionInfoFromWire", () => {
       test: "queued",
       ahead: 2,
       needs_response: false,
+      queue_reason: "pool_full",
+      background: true,
     } as const;
     expect(
       childSessionInfoFromWire({ ...SPARSE, display_activity: valid }).display_activity,
@@ -94,6 +96,18 @@ describe("childSessionInfoFromWire", () => {
     expect(
       childSessionInfoFromWire({ ...SPARSE, display_activity: null }).display_activity,
     ).toBeNull();
+    expect(
+      childSessionInfoFromWire({
+        ...SPARSE,
+        display_activity: { state: "queued", observed_at_ms: 1, queue_reason: "mystery" },
+      }).display_activity,
+    ).toEqual({ state: "queued", observed_at_ms: 1 });
+    expect(
+      childSessionInfoFromWire({
+        ...SPARSE,
+        display_activity: { state: "waiting", observed_at_ms: 1, background: "yes" },
+      }).display_activity,
+    ).toEqual({ state: "waiting", observed_at_ms: 1 });
     for (const malformed of [
       { state: "unknown", observed_at_ms: 1 },
       { state: "working", observed_at_ms: Number.NaN },
@@ -162,13 +176,18 @@ describe("useChildSessions", () => {
     );
     const older = { state: "working", observed_at_ms: 100 } as const;
     const newer = { state: "done", observed_at_ms: 200 } as const;
-    fetchMock.mockResolvedValue(
-      jsonResponse({
+    let listFetches = 0;
+    fetchMock.mockImplementation(async (input) => {
+      if (String(input).includes("/child_activity")) {
+        return jsonResponse({ conv_child: newer });
+      }
+      listFetches += 1;
+      return jsonResponse({
         object: "list",
         data: [wireChild("conv_child", { display_activity: older })],
         has_more: false,
-      }),
-    );
+      });
+    });
     const { result } = renderHook(() => useChildSessions("conv_parent"), { wrapper: Wrapper });
     await waitFor(() => expect(result.current.children).toHaveLength(1));
     expect(result.current.children[0].display_activity).toEqual(older);
@@ -177,36 +196,151 @@ describe("useChildSessions", () => {
       { ...result.current.children[0], display_activity: newer },
     ]);
     await client.refetchQueries({ queryKey: childSessionsQueryKey("conv_parent") });
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(listFetches).toBe(2));
     expect(result.current.children[0].display_activity).toEqual(newer);
   });
 
-  it("refreshes only waiters in one read-only request without re-listing children", async () => {
+  it("refreshes only eligible rows including done in one read-only request without re-listing children", async () => {
     const display_activity = { state: "test-queued", test: "queued", observed_at_ms: 10 };
+    const queued = { state: "queued", queue_reason: "pool_full", observed_at_ms: 10 };
+    const background = { state: "waiting", background: true, observed_at_ms: 10 };
+    const done = { state: "done", observed_at_ms: 10 };
+    const working = { state: "working", observed_at_ms: 10 };
     const next = { state: "testing", test: "running", observed_at_ms: 20 };
     fetchMock
       .mockResolvedValueOnce(
         jsonResponse({
           data: [
             wireChild("a", { display_activity }),
-            wireChild("b", { display_activity }),
+            wireChild("b", { display_activity: queued }),
+            wireChild("d", { display_activity: background }),
+            wireChild("e", { display_activity: done }),
+            wireChild("w", { busy: true, display_activity: working }),
             wireChild("c"),
           ],
         }),
       )
-      .mockResolvedValueOnce(jsonResponse({ a: next, b: next }));
+      .mockResolvedValueOnce(jsonResponse({ a: next, b: next, d: next, e: next }));
     const client = new QueryClient();
     const Wrapper = ({ children }: PropsWithChildren) => (
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     );
     const { result } = renderHook(() => useChildSessions("parent"), { wrapper: Wrapper });
     await waitFor(() =>
-      expect(result.current.children[0]?.display_activity?.state).toBe("testing"),
+      expect(result.current.children[3]?.display_activity?.state).toBe("testing"),
     );
+    expect(result.current.children[0]?.display_activity?.state).toBe("testing");
+    expect(result.current.children[4]?.display_activity?.state).toBe("working");
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock.mock.calls[1][0]).toBe(
-      "/v1/sessions/parent/child_activity?child_id=a&child_id=b",
+      "/v1/sessions/parent/child_activity?child_id=a&child_id=b&child_id=d&child_id=e",
     );
+  });
+
+  it("keeps omitted rows eligible for refresh and recovers on the next response", async () => {
+    let activityRound = 0;
+    const activityUrls: string[] = [];
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/child_activity")) {
+        activityUrls.push(url);
+        activityRound += 1;
+        return activityRound === 1
+          ? jsonResponse({})
+          : jsonResponse({ a: { state: "testing", test: "running", observed_at_ms: 30 } });
+      }
+      return jsonResponse({
+        data: [
+          wireChild("a", { display_activity: { state: "done", observed_at_ms: 10 } }),
+          wireChild("c"),
+        ],
+      });
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const Wrapper = ({ children }: PropsWithChildren) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => useChildSessions("parent"), { wrapper: Wrapper });
+    await waitFor(() =>
+      expect(result.current.children[0]?.display_activity?.state).toBe("unverified"),
+    );
+    await client.refetchQueries({ queryKey: ["child_activity", "parent"] });
+    await waitFor(() =>
+      expect(result.current.children[0]?.display_activity?.state).toBe("testing"),
+    );
+    expect(activityUrls).toEqual([
+      "/v1/sessions/parent/child_activity?child_id=a",
+      "/v1/sessions/parent/child_activity?child_id=a",
+    ]);
+  });
+
+  it("keeps rows returning explicit unverified eligible for refresh and recovers to testing", async () => {
+    let activityRound = 0;
+    const activityUrls: string[] = [];
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/child_activity")) {
+        activityUrls.push(url);
+        activityRound += 1;
+        return activityRound === 1
+          ? jsonResponse({ a: { state: "unverified", observed_at_ms: 20 } })
+          : jsonResponse({ a: { state: "testing", test: "running", observed_at_ms: 30 } });
+      }
+      return jsonResponse({
+        data: [wireChild("a", { display_activity: { state: "done", observed_at_ms: 10 } })],
+      });
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const Wrapper = ({ children }: PropsWithChildren) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => useChildSessions("parent"), { wrapper: Wrapper });
+    await waitFor(() =>
+      expect(result.current.children[0]?.display_activity?.state).toBe("unverified"),
+    );
+    await client.refetchQueries({ queryKey: ["child_activity", "parent"] });
+    await waitFor(() =>
+      expect(result.current.children[0]?.display_activity?.state).toBe("testing"),
+    );
+    expect(activityUrls).toEqual([
+      "/v1/sessions/parent/child_activity?child_id=a",
+      "/v1/sessions/parent/child_activity?child_id=a",
+    ]);
+  });
+
+  it("marks queued, background, and done rows unverified when child_activity refresh fails", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse({
+          data: [
+            wireChild("q", {
+              display_activity: { state: "queued", queue_reason: "host_load", observed_at_ms: 10 },
+            }),
+            wireChild("bg", {
+              display_activity: { state: "waiting", background: true, observed_at_ms: 10 },
+            }),
+            wireChild("done", {
+              display_activity: { state: "done", observed_at_ms: 10 },
+            }),
+            wireChild("w", {
+              busy: true,
+              display_activity: { state: "working", observed_at_ms: 10 },
+            }),
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(new Response("{}", { status: 500, statusText: "Error" }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const Wrapper = ({ children }: PropsWithChildren) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => useChildSessions("parent"), { wrapper: Wrapper });
+    await waitFor(() =>
+      expect(result.current.children[0]?.display_activity?.state).toBe("unverified"),
+    );
+    expect(result.current.children[1]?.display_activity?.state).toBe("unverified");
+    expect(result.current.children[2]?.display_activity?.state).toBe("unverified");
+    expect(result.current.children[3]?.display_activity?.state).toBe("working");
   });
 
   it("exposes unverified activity for stale live rows on a query error", async () => {
@@ -214,9 +348,14 @@ describe("useChildSessions", () => {
     const Wrapper = ({ children }: PropsWithChildren) => (
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
     );
-    fetchMock
-      .mockResolvedValueOnce(
-        jsonResponse({
+    let listFetches = 0;
+    fetchMock.mockImplementation(async (input) => {
+      if (String(input).includes("/child_activity")) {
+        return jsonResponse({ conv_done: { state: "done", observed_at_ms: 100 } });
+      }
+      listFetches += 1;
+      if (listFetches === 1) {
+        return jsonResponse({
           object: "list",
           data: [
             wireChild("conv_live", {
@@ -233,11 +372,10 @@ describe("useChildSessions", () => {
             wireChild("conv_idle", { busy: false }),
           ],
           has_more: false,
-        }),
-      )
-      .mockResolvedValueOnce(
-        new Response("{}", { status: 500, statusText: "Internal Server Error" }),
-      );
+        });
+      }
+      return new Response("{}", { status: 500, statusText: "Internal Server Error" });
+    });
     const { result, rerender } = renderHook(() => useChildSessions("conv_parent"), {
       wrapper: Wrapper,
     });

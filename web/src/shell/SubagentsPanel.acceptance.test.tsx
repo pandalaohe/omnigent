@@ -293,6 +293,7 @@ describe("SubagentsPanel real-entry acceptance (combined tree)", () => {
               target: "Review sibling",
               observed_at_ms: 2000,
             },
+            c_done: { state: "done", observed_at_ms: 2000 },
           });
         }
         return jsonResponse({
@@ -305,6 +306,7 @@ describe("SubagentsPanel real-entry acceptance (combined tree)", () => {
             target: "Review sibling",
             observed_at_ms: 3000,
           },
+          c_done: { state: "done", observed_at_ms: 3000 },
         });
       }
       return jsonResponse({ object: "list", data: [], has_more: false });
@@ -314,7 +316,7 @@ describe("SubagentsPanel real-entry acceptance (combined tree)", () => {
 
     await waitFor(() => expect(activityCalls).toHaveLength(1));
     expect(activityCalls[0]).toBe(
-      "/v1/sessions/conv_parent/child_activity?child_id=c_test_q&child_id=c_testing&child_id=c_parent&child_id=c_peer",
+      "/v1/sessions/conv_parent/child_activity?child_id=c_test_q&child_id=c_testing&child_id=c_parent&child_id=c_peer&child_id=c_done",
     );
 
     // After round 1: c_test_q progressed to testing; only c_work spins; only c_done dims.
@@ -473,7 +475,12 @@ describe("SubagentsPanel real-entry acceptance (combined tree)", () => {
                   row.display_activity !== null &&
                   typeof row.display_activity === "object" &&
                   ((row.display_activity as Record<string, unknown>).test ||
-                    (row.display_activity as Record<string, unknown>).reply_wait),
+                    (row.display_activity as Record<string, unknown>).reply_wait ||
+                    (row.display_activity as Record<string, unknown>).queue_reason ||
+                    (row.display_activity as Record<string, unknown>).background ||
+                    ["queued", "waiting", "done"].includes(
+                      String((row.display_activity as Record<string, unknown>).state),
+                    )),
               )
               .map((row) => [row.id, row.display_activity]),
           ),
@@ -754,6 +761,7 @@ describe("SubagentsPanel real-entry acceptance (combined tree)", () => {
         activityFetches += 1;
         return jsonResponse({
           c_wait: { state: "done", observed_at_ms: 1500 },
+          c_done: { state: "done", observed_at_ms: 1000 },
         });
       }
       return jsonResponse({ object: "list", data: [], has_more: false });
@@ -908,6 +916,11 @@ describe("SubagentsPanel real-entry acceptance (combined tree)", () => {
       }
       if (url.startsWith("/v1/sessions/conv_parent_next/child_sessions")) {
         return jsonResponse({ object: "list", data: nextParentRows, has_more: false });
+      }
+      if (url.startsWith("/v1/sessions/conv_parent/child_activity")) {
+        return jsonResponse({
+          c_reused: { state: "done", observed_at_ms: 1000 },
+        });
       }
       if (url.startsWith("/v1/sessions/conv_parent_next/child_activity")) {
         return jsonResponse({
@@ -1094,9 +1107,18 @@ describe("SubagentsPanel real-entry acceptance (combined tree)", () => {
       if (url.startsWith("/v1/sessions/conv_parent/child_activity")) {
         activityFetches += 1;
         if (activityFetches === 1) {
-          // Omit c_wait_b so it must degrade to unverified (never done).
+          // Omit c_wait_b so it must degrade to unverified (never done) while staying eligible.
           return jsonResponse({
             c_wait_a: { state: "test-queued", test: "queued", ahead: 1, observed_at_ms: 2000 },
+            c_done: { state: "done", observed_at_ms: 2000 },
+          });
+        }
+        if (activityFetches === 2) {
+          // Recover previously omitted c_wait_b on the next refresh.
+          return jsonResponse({
+            c_wait_a: { state: "test-queued", test: "queued", ahead: 1, observed_at_ms: 2500 },
+            c_wait_b: { state: "testing", test: "running", observed_at_ms: 2500 },
+            c_done: { state: "done", observed_at_ms: 2500 },
           });
         }
         return jsonResponse({}, 500);
@@ -1124,7 +1146,23 @@ describe("SubagentsPanel real-entry acceptance (combined tree)", () => {
       dimmed: false,
     });
 
-    // /child_activity 500 degrades only waiting rows; non-waiting working stays working.
+    // Omitted c_wait_b remains eligible and recovers when the next refresh returns it.
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ["child_activity", "conv_parent"] });
+    });
+    await waitFor(() =>
+      expect(
+        within(childRows(container, "c_wait_b")[0]).getByTestId("subagent-status-avatar"),
+      ).toHaveAttribute("data-activity", "testing"),
+    );
+    expectRowState(container, "c_wait_b", {
+      activity: "testing",
+      label: "Testing",
+      spins: false,
+      dimmed: false,
+    });
+
+    // /child_activity 500 degrades only refreshable rows; non-waiting working stays working.
     await act(async () => {
       await client.refetchQueries({ queryKey: ["child_activity", "conv_parent"] });
     });
@@ -1133,6 +1171,18 @@ describe("SubagentsPanel real-entry acceptance (combined tree)", () => {
         within(childRows(container, "c_wait_a")[0]).getByTestId("subagent-status-avatar"),
       ).toHaveAttribute("data-activity", "unverified"),
     );
+    expectRowState(container, "c_wait_b", {
+      activity: "unverified",
+      label: "Unverified",
+      spins: false,
+      dimmed: false,
+    });
+    expectRowState(container, "c_done", {
+      activity: "unverified",
+      label: "Unverified",
+      spins: false,
+      dimmed: false,
+    });
     expectRowState(container, "c_work", {
       activity: "working",
       label: "Working",
@@ -1312,5 +1362,206 @@ describe("SubagentsPanel real-entry acceptance (combined tree)", () => {
     expect(layout.nodes.find((node) => node.id === "c_dup_wait")?.data.activity).toBe(
       "test-queued",
     );
+  });
+
+  it("S7: distinguishes startup queue, releasing, unbound live tests, background work, turn delivered, and legacy rows", async () => {
+    const client = createClient();
+    const activityCalls: string[] = [];
+    let round = 0;
+
+    const initialRows: ChildSessionWire[] = [
+      wireChild("c_pool", {
+        busy: false,
+        current_task_status: null,
+        created_at: 160,
+        display_activity: {
+          state: "queued",
+          queue_reason: "pool_full",
+          observed_at_ms: 1000,
+        },
+      }),
+      wireChild("c_bg", {
+        busy: false,
+        current_task_status: "completed",
+        created_at: 150,
+        display_activity: {
+          state: "waiting",
+          background: true,
+          observed_at_ms: 1000,
+        },
+      }),
+      wireChild("c_test", {
+        busy: false,
+        current_task_status: "completed",
+        created_at: 140,
+        display_activity: {
+          state: "test-queued",
+          test: "queued",
+          ahead: 2,
+          observed_at_ms: 1000,
+        },
+      }),
+      wireChild("c_done", {
+        busy: false,
+        current_task_status: "completed",
+        created_at: 130,
+        display_activity: { state: "done", observed_at_ms: 1000 },
+      }),
+      wireChild("c_legacy_old", {
+        busy: false,
+        current_task_status: "completed",
+        created_at: 120,
+      }),
+      wireChild("c_peer", {
+        busy: true,
+        current_task_status: "in_progress",
+        created_at: 110,
+        display_activity: {
+          state: "peer",
+          reply_wait: true,
+          target: "worker:review",
+          observed_at_ms: 1000,
+        },
+      }),
+    ];
+
+    fetchMock.mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.startsWith("/v1/sessions/conv_parent/child_sessions")) {
+        return jsonResponse({ object: "list", data: initialRows, has_more: false });
+      }
+      if (url.startsWith("/v1/sessions/conv_parent/child_activity")) {
+        activityCalls.push(url);
+        round += 1;
+        if (round === 1) {
+          return jsonResponse({
+            c_pool: { state: "queued", queue_reason: "releasing", observed_at_ms: 2000 },
+            c_bg: { state: "waiting", background: true, observed_at_ms: 2000 },
+            c_test: { state: "testing", test: "running", observed_at_ms: 2000 },
+            c_done: { state: "done", observed_at_ms: 2000 },
+            c_peer: {
+              state: "peer",
+              reply_wait: true,
+              target: "worker:review",
+              observed_at_ms: 2000,
+            },
+          });
+        }
+        if (round === 2) {
+          return jsonResponse({
+            c_pool: { state: "working", observed_at_ms: 2500 },
+            c_bg: { state: "waiting", background: true, observed_at_ms: 2500 },
+            c_test: { state: "testing", test: "running", observed_at_ms: 2500 },
+            c_done: { state: "unverified", observed_at_ms: 2500 },
+            c_peer: {
+              state: "peer",
+              reply_wait: true,
+              target: "worker:review",
+              observed_at_ms: 2500,
+            },
+          });
+        }
+        return jsonResponse({
+          c_done: { state: "testing", test: "running", observed_at_ms: 3000 },
+          c_bg: { state: "waiting", background: true, observed_at_ms: 3000 },
+          c_test: { state: "testing", test: "running", observed_at_ms: 3000 },
+          c_peer: {
+            state: "peer",
+            reply_wait: true,
+            target: "worker:review",
+            observed_at_ms: 3000,
+          },
+        });
+      }
+      return jsonResponse({ object: "list", data: [], has_more: false });
+    });
+
+    const { container } = renderPanel(client);
+    await waitFor(() => expect(activityCalls).toHaveLength(1));
+    expect(activityCalls[0]).toBe(
+      "/v1/sessions/conv_parent/child_activity?child_id=c_pool&child_id=c_bg&child_id=c_test&child_id=c_done&child_id=c_peer",
+    );
+
+    await waitFor(() =>
+      expect(
+        within(childRows(container, "c_pool")[0]).getByTestId("subagent-status-avatar"),
+      ).toHaveAttribute("data-activity", "queued"),
+    );
+    expectRowState(container, "c_pool", {
+      activity: "queued",
+      label: "Queued",
+      reasonContains: "Starting from queue",
+      iconClass: "lucide-hourglass",
+      spins: false,
+      dimmed: false,
+    });
+    expectRowState(container, "c_bg", {
+      activity: "waiting",
+      label: "Waiting",
+      reasonContains: "Background work running",
+      spins: false,
+      dimmed: false,
+    });
+    expectRowState(container, "c_test", {
+      activity: "testing",
+      label: "Testing",
+      reasonContains: "Tests running",
+      spins: false,
+      dimmed: false,
+    });
+    expectRowState(container, "c_done", {
+      activity: "done",
+      label: "Done",
+      reasonContains: "Turn delivered",
+      spins: false,
+      dimmed: true,
+    });
+    expectRowState(container, "c_legacy_old", {
+      activity: "unverified",
+      label: "Unverified",
+      reasonContains: "Insufficient evidence",
+      spins: false,
+      dimmed: false,
+    });
+    expectRowState(container, "c_peer", {
+      activity: "peer",
+      label: "Peer reply",
+      reasonContains: "Waiting for worker:review",
+      spins: false,
+      dimmed: false,
+    });
+    expect(container.querySelector('[data-testid="subagent-status-label"]')).toBeNull();
+
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ["child_activity", "conv_parent"] });
+    });
+    await waitFor(() => {
+      expectRowState(container, "c_pool", {
+        activity: "working",
+        label: "Working",
+        spins: true,
+        dimmed: false,
+      });
+      expectRowState(container, "c_done", {
+        activity: "unverified",
+        label: "Unverified",
+        reasonContains: "Insufficient evidence",
+        spins: false,
+        dimmed: false,
+      });
+    });
+
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ["child_activity", "conv_parent"] });
+    });
+    await waitFor(() => {
+      expectRowState(container, "c_done", {
+        activity: "testing",
+        label: "Testing",
+        reasonContains: "Tests running",
+        spins: false,
+        dimmed: false,
+      });
+    });
   });
 });

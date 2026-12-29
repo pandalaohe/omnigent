@@ -5,8 +5,11 @@ from __future__ import annotations
 import time
 
 import pytest
+from sqlalchemy import LargeBinary, delete, select, type_coerce, update
 
-from omnigent.db.db_models import workspace_scope
+from omnigent.db.compression import decode
+from omnigent.db.db_models import SqlPreference, current_workspace_id, workspace_scope
+from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.auth import LEVEL_OWNER
@@ -24,6 +27,8 @@ from omnigent.stores.mcp_service_store import (
     BlindCredentialCompletion,
     CredentialWriteOp,
     McpServiceStore,
+    ServiceCapacityError,
+    ServiceConflictError,
     StoredMcpService,
     StoredOAuthConfig,
     mcp_service_revision,
@@ -112,6 +117,102 @@ def test_workspace_isolation_and_preference_key_separation(db_uri: str) -> None:
     assert proactive.read("alice")[0] is False
 
 
+@pytest.mark.parametrize("mode", ["automatic", "fixed"])
+def test_incompatible_reader_cannot_fall_through_to_file(db_uri: str, mode: str) -> None:
+    import json
+
+    from omnigent.server.mcp_registry import (
+        McpRegistry,
+        McpRegistryConfig,
+        McpService,
+        stored_record_to_service,
+    )
+    from omnigent.server.routes.connections_base import ConnectionError
+
+    store = McpServiceStore(db_uri)
+    file = McpService(
+        id="docs", title="Seed", url="https://seed.example.test/mcp", auth="none", tools=["seed"]
+    )
+    record = _record(tool_mode=mode, tools=[], excluded_tools=["hidden"], default=False)
+    store.upsert(record)
+    saved = store.set_default("docs", True)
+    assert saved and saved.excluded_tools == ["hidden"]
+    with pytest.raises(ServiceConflictError):
+        store.upsert_with_credentials(_record(), expected_revision=mcp_service_revision(record))
+    assert store.list() == [saved]
+    with get_or_create_engine(db_uri).connect() as db:
+        raw = db.scalar(
+            select(type_coerce(SqlPreference.value, LargeBinary)).where(
+                SqlPreference.key == "mcp_services.v1.docs",
+                SqlPreference.user_id == WORKSPACE_SETTINGS_USER,
+            )
+        )
+    projection = json.loads(decode(raw, max_decoded_bytes=MAX_STORED_SERVICE_BYTES))
+    assert not ({"tool_mode", "excluded_tools", "policy_generation"} & projection.keys())
+    assert projection["tools"] and "hidden" not in projection["tools"]
+    legacy = StoredMcpService.model_validate(projection)
+    assert stored_record_to_service(legacy).allowed_users == []
+    old = McpRegistry(McpRegistryConfig(services=[file]), None)
+    old.apply_settings_services([legacy])
+    assert old.overrides_file("docs")
+    with pytest.raises(ConnectionError):
+        old.service("docs", "member")
+    new = McpRegistry(McpRegistryConfig(services=[file]), None, service_store=store)
+    new.reload_from_store()
+    assert new.overrides_file("docs")
+    assert not new.service("docs", "member").permits_tool("hidden")
+    store.upsert_with_credentials(
+        _record(tools=["read"]), expected_revision=mcp_service_revision(saved)
+    )
+    new.sync_if_changed()
+    assert new.service("docs", "member").tools == ["read"]
+    assert store.delete("docs")
+    assert store.list() == []
+
+
+@pytest.mark.parametrize("removed", [False, True], ids=["changed", "deleted"])
+def test_legacy_write_cannot_reactivate_old_policy(db_uri: str, removed: bool) -> None:
+    store = McpServiceStore(db_uri)
+    record = _record(tool_mode="automatic", tools=[], excluded_tools=["hidden"])
+    store.upsert(record)
+    store.upsert(_record("other"))
+    assert store.get("docs") == record
+    assert store.execution_binding("docs", "alice", None) == (mcp_service_revision(record), None)
+
+    # A previous server only changes the v1 row.
+    where = (
+        SqlPreference.workspace_id == current_workspace_id(),
+        SqlPreference.user_id == WORKSPACE_SETTINGS_USER,
+        SqlPreference.key == "mcp_services.v1.docs",
+    )
+    with get_or_create_engine(db_uri).begin() as db:
+        if removed:
+            db.execute(delete(SqlPreference).where(*where))
+        else:
+            replacement = _record(title="Replacement").model_dump_json(
+                exclude={"tool_mode", "excluded_tools", "policy_generation"}
+            )
+            db.execute(update(SqlPreference).where(*where).values(value=replacement))
+
+    disabled, other = store.list()
+    assert disabled.id == "docs" and disabled.allowed_users == [] and not disabled.tools
+    assert other == _record("other")
+    assert store.execution_binding("docs", "alice", None) is None
+    with pytest.raises(OmnigentError) as exc:
+        store.get("docs")
+    assert exc.value.code == ErrorCode.CONFLICT
+    with pytest.raises(OmnigentError):
+        store.set_default("docs", True)
+    with pytest.raises(ServiceConflictError):
+        store.upsert_with_credentials(_record(), if_absent=True)
+    with pytest.raises(ServiceCapacityError):
+        store.upsert_with_credentials(_record("third"), max_services=2)
+    assert store.list() == [disabled, other]
+    assert store.delete("docs")
+    store.upsert_with_credentials(_record(), if_absent=True)
+    assert store.get("docs") == _record()
+
+
 def test_rejects_oversized_service_payload(db_uri: str) -> None:
     store = McpServiceStore(db_uri)
     huge_tools = [f"tool_{i}_" + ("a" * 300) for i in range(60)]
@@ -119,6 +220,30 @@ def test_rejects_oversized_service_payload(db_uri: str) -> None:
     assert len(rec.model_dump_json().encode("utf-8")) > MAX_STORED_SERVICE_BYTES
     with pytest.raises(ValueError, match="limit"):
         store.upsert(rec)
+
+
+def test_execution_snapshot_follows_only_the_named_service_and_grant(db_uri: str) -> None:
+    store = McpServiceStore(db_uri)
+    credentials = CredentialStore(db_uri, LocalSecretCipher(b"c" * 32))
+    record = _record(tool_mode="automatic", tools=[])
+    store.upsert(record)
+    assert store.execution_binding("docs", "alice", "mcp:docs") is None
+    credentials.upsert(
+        "alice", "mcp:docs", secret={"value": "fixture"}, metadata={"grant_id": "a"}
+    )
+    first = store.execution_binding("docs", "alice", "mcp:docs")
+    assert first and first[0] == mcp_service_revision(record)
+    assert store.execution_binding("docs", "bob", "mcp:docs") is None
+    credentials.upsert(
+        "alice", "mcp:docs", secret={"value": "fixture"}, metadata={"grant_id": "b"}
+    )
+    second = store.execution_binding("docs", "alice", "mcp:docs")
+    assert second and second[1] != first[1]
+    store.upsert(record.model_copy(update={"excluded_tools": ["write"]}))
+    third = store.execution_binding("docs", "alice", "mcp:docs")
+    assert third and third[0] != second[0] and third[1] == second[1]
+    credentials.delete("alice", "mcp:docs")
+    assert store.execution_binding("docs", "alice", "mcp:docs") is None
 
 
 def test_admin_account_lock_enforced_on_write(db_uri: str) -> None:

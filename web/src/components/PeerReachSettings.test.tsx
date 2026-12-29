@@ -4,7 +4,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { PEER_REACH_DEFAULTS } from "@/lib/peerReach";
 import { PeerReachSettings } from "./PeerReachSettings";
 
-afterEach(cleanup);
+const ui = vi.hoisted(() => ({ language: "en" as "en" | "zh-CN" }));
+vi.mock("@/lib/uiLanguage", () => ({
+  get uiLanguage() {
+    return ui.language;
+  },
+}));
+
+afterEach(() => {
+  cleanup();
+  ui.language = "en";
+});
 
 describe("PeerReachSettings", () => {
   it("labels both controls, explains replies, and emits only the changed field", () => {
@@ -51,5 +61,41 @@ describe("PeerReachSettings", () => {
         "Ordinary messages can start conversations. With one-way messaging, you can reply only where replies can be linked to the original message.",
       ),
     ).toBeInTheDocument();
+  });
+
+  it("attaches catalog control ids and localizes labels and choices in Chinese", async () => {
+    render(
+      <PeerReachSettings preferences={PEER_REACH_DEFAULTS} disabled={false} onChange={vi.fn()} />,
+    );
+    expect(screen.getByRole("combobox", { name: "Between child sessions" })).toHaveAttribute(
+      "data-settings-control",
+      "session-peer-reach:childPeerReach",
+    );
+    expect(
+      screen.getByRole("combobox", { name: "Parent and child sessions in different trees" }),
+    ).toHaveAttribute("data-settings-control", "session-peer-reach:crossTreeInitiator");
+
+    cleanup();
+    ui.language = "zh-CN";
+    vi.resetModules();
+    const { PeerReachSettings: ZhPeerReachSettings } = await import("./PeerReachSettings");
+    render(
+      <ZhPeerReachSettings
+        preferences={PEER_REACH_DEFAULTS}
+        disabled={false}
+        ordinaryOnly
+        onChange={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("combobox", { name: "子会话之间" })).toHaveAttribute(
+      "data-settings-control",
+      "session-peer-reach:childPeerReach",
+    );
+    expect(screen.getByRole("combobox", { name: "不同会话树的父子会话" })).toHaveAttribute(
+      "data-settings-control",
+      "session-peer-reach:crossTreeInitiator",
+    );
+    expect(screen.getByRole("option", { name: "同一顶层会话下" })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "双方均可发起" })).toBeInTheDocument();
   });
 });

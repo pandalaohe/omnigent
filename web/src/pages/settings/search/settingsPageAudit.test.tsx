@@ -19,10 +19,10 @@ import {
 import { resolveTerminalKeys } from "@/lib/terminalKeys";
 import { defaultVoiceInputSettings } from "@/lib/voiceInputApi";
 import { readSoundAlertPreferences, SOUND_ALERTS_STORAGE_KEY } from "@/lib/soundAlertPreferences";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, type NavigateFunction, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -60,15 +60,22 @@ import {
 
 import { SECTION_CATALOGS, SETTINGS_ENTRIES } from "./catalog";
 import { ARCHIVE_LIST_DIVIDER_ENTRY, ARCHIVE_TRANSCRIPT_ENTRY } from "./catalog/archived";
+import { MCP_SERVICES_ENTRY } from "./catalog/mcp";
 import { SettingsOwner } from "./settingsOwnership";
 import {
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   PARENT_SESSIONS_ENTRY,
   QUOTA_RECOVERY_ENTRY,
   SESSION_CHOICE_ENTRY,
+  SESSION_PEER_REACH_ENTRY,
   TASK_BOARD_ORGANIZER_ENTRY,
 } from "./catalog/general";
+import {
+  initializeUserPreferencesSync,
+  resetUserPreferencesSyncForTests,
+} from "@/lib/userPreferencesSync";
 import type { SettingsEntry } from "./catalog/types";
+import { searchSettings, settingsSearchPath, settingsSearchTargets } from "./settingsSearchIndex";
 import { editableShortcutSettingsEntry, shortcutSettingsEntry } from "./shortcutEntries";
 import { EMPTY_CHOICE } from "../sessionChoice/sessionChoiceData";
 import { UNOWNED_CONTROLS } from "./settingsUnownedBaseline";
@@ -602,6 +609,7 @@ const GENERAL_WEB_HIDES = {
   "proactive-agent": PROACTIVE_AGENT_OFF,
   "task-board-attention": TASK_BOARD_ATTENTION_OFF,
   "test-run-notices": TASK_BOARD_NOTICES_OFF,
+  "session-peer-reach": "Shows only when session collaboration is enabled.",
 };
 const APPROVAL_STATES = {
   "approval-timeout": ["simple mode"],
@@ -1876,12 +1884,19 @@ function CaptureShortcutEntries({ entries }: { entries: Map<string, SettingsEntr
   return null;
 }
 
+function CaptureNavigate({ onNavigate }: { onNavigate: (navigate: NavigateFunction) => void }) {
+  const navigate = useNavigate();
+  onNavigate(navigate);
+  return null;
+}
+
 /** Renders the real page at `path` under its providers, kept mounted until the audit ends. */
 function renderSettingsPage(
   path: string,
   info: Partial<ServerInfo> = {},
   embedded = false,
   shortcuts?: Map<string, SettingsEntry>,
+  onNavigate?: (navigate: NavigateFunction) => void,
 ): QueryClient {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const settings = <SettingsPage />;
@@ -1891,6 +1906,7 @@ function renderSettingsPage(
         <TooltipProvider>
           <MemoryRouter initialEntries={[path]}>
             <SidebarDataProvider identityReady={false}>
+              {onNavigate && <CaptureNavigate onNavigate={onNavigate} />}
               {shortcuts && <CaptureShortcutEntries entries={shortcuts} />}
               {embedded ? <EmbeddedProvider>{settings}</EmbeddedProvider> : settings}
             </SidebarDataProvider>
@@ -2228,8 +2244,6 @@ const UNEXERCISED_AGENT_PARTS = new Set([
 ]);
 const UNEXERCISED_GENERAL_PARTS: Readonly<Record<string, ReadonlySet<string>>> = {
   "context-usage": new Set(["refreshModelCatalog"]),
-  // McpServiceForm's existing inputs aren't catalog-owned yet, so the Add service dialog isn't opened here.
-  "mcp-services": new Set(["pasteCommand", "applyCommand"]),
   "session-choice": new Set(["refreshModel"]),
   "standing-approval-defaults": new Set(["removeCustom"]),
 };
@@ -2409,6 +2423,404 @@ describe("every Settings section, rendered by the real page", () => {
     );
   }, 90_000);
 
+  it("owns the controls inside the MCP service editor and OAuth token details", async () => {
+    resetScenario();
+    const docsAdmin = {
+      ...adminService("docs", "Docs", "api_key", "settings"),
+      tool_mode: "fixed",
+    };
+    const autoAdmin = {
+      ...adminService("auto_svc", "Auto", "api_key", "settings"),
+      tools: [],
+      tool_mode: "automatic",
+    };
+    const linearAdmin = {
+      ...adminService("linear", "Linear", "oauth", "settings"),
+      oauth: {
+        ...adminService("linear", "Linear", "oauth", "settings").oauth!,
+        scopes: ["read"],
+      },
+      tools: ["list_issues"],
+      tool_mode: "fixed",
+    };
+    const routes = settingsRouteTable([
+      ...ROUTES,
+      {
+        url: "/v1/mcp-registry/services?limit=20",
+        body: {
+          data: [
+            { ...service("docs", "Docs", "api_key", true), tools: ["search"] },
+            {
+              ...service("auto_svc", "Auto", "api_key", true),
+              tools: [],
+              tool_mode: "automatic",
+            },
+            {
+              ...service("linear", "Linear", "oauth", true),
+              tools: ["list_issues"],
+              oauth_status: "active",
+              expires_at: 1_800_000_000,
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        url: "/v1/mcp-registry/admin/services",
+        body: {
+          services: [docsAdmin, autoAdmin, linearAdmin],
+          capabilities: ADMIN_MCP_CAPABILITIES,
+        },
+      },
+      {
+        method: "POST",
+        url: "/v1/mcp-registry/admin/services/test",
+        body: { tools: ["search", "fetch"] },
+      },
+      {
+        method: "POST",
+        url: "/v1/mcp-registry/admin/oauth/discover",
+        body: {
+          authorize_url: "https://auth.example.test/authorize",
+          token_url: "https://auth.example.test/token",
+          registration_url: null,
+          scopes_supported: ["read", "offline_access"],
+          resource: null,
+          supports_dynamic_registration: false,
+        },
+      },
+      {
+        method: "PUT",
+        url: "/v1/mcp-registry/admin/services/docs",
+        status: 409,
+        body: { detail: { field_errors: { tools: "Saved elsewhere." } } },
+      },
+    ]);
+    vi.stubGlobal("fetch", routes.fetch);
+    renderSettingsPage("/settings/mcp");
+    const tokenSummary = await screen.findByText("Token details");
+    expect(tokenSummary).toHaveAttribute("data-settings-row-action", "tokenDetails");
+    expect(tokenSummary.closest("[data-settings-region]")).toHaveAttribute(
+      "data-settings-region",
+      "mcp-services:services",
+    );
+
+    const row = document.querySelector(rowSelector(MCP_SERVICES_ENTRY.id))!;
+    const entries = new Map(SETTINGS_ENTRIES.map((entry) => [entry.id, entry]));
+    const mcpEntries = new Map([[MCP_SERVICES_ENTRY.id, MCP_SERVICES_ENTRY]]);
+    const pageFindings = auditSettingsDomFindings({
+      roots: [row.parentElement!],
+      entries,
+      expected: [MCP_SERVICES_ENTRY],
+      drivenStates: new Map([[MCP_SERVICES_ENTRY.id, new Set(["admin"])]]),
+    });
+    expect(withoutBaselineControls("mcp", pageFindings)).toEqual([]);
+    observeRendered(mcpEntries, ALL_AUDITS.observedRows, ALL_AUDITS.observedParts);
+
+    const origin = provenOverlayOrigin("mcp-services:add");
+    const MCP_FORM_SITE = "src/components/McpServiceForm.tsx › McpServiceForm";
+    const MCP_FORM_BASELINE: Readonly<Record<string, string>> = {
+      "button › Replace": `${MCP_FORM_SITE} › Button`,
+      "button › Clear": `${MCP_FORM_SITE} › Button`,
+      "button › Keep saved": `${MCP_FORM_SITE} › Button`,
+      "button › Cancel": `${MCP_FORM_SITE} › Button`,
+      "button › Discover OAuth": `${MCP_FORM_SITE} › Button`,
+      "button › Test connection": `${MCP_FORM_SITE} › Button`,
+      "button › Add": `${MCP_FORM_SITE} › Button`,
+      "button[role=switch] › Dynamic client": `${MCP_FORM_SITE} › Switch`,
+      "button[role=switch] › On for new sessions": `${MCP_FORM_SITE} › Switch`,
+      "input › Name": `${MCP_FORM_SITE} › Input`,
+      "input › ID": `${MCP_FORM_SITE} › Input`,
+      "input › Description": `${MCP_FORM_SITE} › Input`,
+      "input › URL": `${MCP_FORM_SITE} › Input`,
+      "input › Header": `${MCP_FORM_SITE} › Input`,
+      "input › Key / token": `${MCP_FORM_SITE} › Input`,
+      "input › Authorize URL": `${MCP_FORM_SITE} › Input`,
+      "input › Token URL": `${MCP_FORM_SITE} › Input`,
+      "input › Scopes": `${MCP_FORM_SITE} › Input`,
+      "input › Client ID": `${MCP_FORM_SITE} › Input`,
+      "input › Client secret": `${MCP_FORM_SITE} › Input`,
+      "input › Token name": `${MCP_FORM_SITE} › Input`,
+      "input › Add tool names manually": `${MCP_FORM_SITE} › Input`,
+      "input › Timeout": `${MCP_FORM_SITE} › Input`,
+    };
+    const MCP_FORM_MAP_SITES: readonly {
+      readonly match: (tag: string, role: string | null, element: Element) => boolean;
+      readonly labels: ReadonlySet<string>;
+      readonly site: string;
+    }[] = [
+      {
+        match: (tag, role) => tag === "button" && role === null,
+        labels: new Set(["None", "API key / token", "OAuth", "Server env"]),
+        site: `${MCP_FORM_SITE} › button`,
+      },
+      {
+        match: (tag, role) => tag === "button" && role === null,
+        labels: new Set(["Bearer", "Raw"]),
+        site: `${MCP_FORM_SITE} › button`,
+      },
+      {
+        match: (tag, _role, element) =>
+          tag === "input" && element.getAttribute("type") === "checkbox",
+        labels: new Set(["search", "fetch", "list_issues"]),
+        site: `${MCP_FORM_SITE} › input`,
+      },
+    ];
+    function withoutMcpFormBaselineControls(
+      findings: readonly SettingsDomFinding[],
+    ): SettingsDomFinding[] {
+      const used = new Map<string, number>();
+      const seenLabelsBySite = new Map<number, Set<string>>();
+      return findings.filter((finding) => {
+        const { element } = finding;
+        if (finding.kind !== "unowned" || element === undefined) return true;
+        const tag = element.tagName.toLowerCase();
+        const role = element.getAttribute("role");
+        const name = accessibleName(element);
+        const mapIndex = MCP_FORM_MAP_SITES.findIndex(
+          (entry) => entry.match(tag, role, element) && entry.labels.has(name),
+        );
+        if (mapIndex !== -1) {
+          const site = MCP_FORM_MAP_SITES[mapIndex]!.site;
+          let seen = seenLabelsBySite.get(mapIndex);
+          if (seen === undefined) {
+            seen = new Set<string>();
+            seenLabelsBySite.set(mapIndex, seen);
+            used.set(site, (used.get(site) ?? 0) + 1);
+          }
+          if (seen.has(name)) return true;
+          seen.add(name);
+          return (used.get(site) ?? 0) > (UNOWNED_CONTROLS[site]?.count ?? 0);
+        }
+        const lookup = `${tag}${role ? `[role=${role}]` : ""} › ${name}`;
+        const baseline = MCP_FORM_BASELINE[lookup];
+        if (baseline === undefined) return true;
+        const count = (used.get(baseline) ?? 0) + 1;
+        used.set(baseline, count);
+        return count > (UNOWNED_CONTROLS[baseline]?.count ?? 0);
+      });
+    }
+    const bearerBtn = () => {
+      const button = document.createElement("button");
+      button.textContent = "Bearer";
+      return button;
+    };
+    const searchCheckbox = () => {
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.setAttribute("aria-label", "search");
+      return input;
+    };
+    const dupFindings: SettingsDomFinding[] = [
+      { kind: "unowned", element: bearerBtn(), message: "bearer 1" },
+      { kind: "unowned", element: bearerBtn(), message: "bearer 2" },
+      { kind: "unowned", element: searchCheckbox(), message: "search 1" },
+      { kind: "unowned", element: searchCheckbox(), message: "search 2" },
+    ];
+    expect(withoutMcpFormBaselineControls(dupFindings).map((finding) => finding.message)).toEqual([
+      "bearer 2",
+      "search 2",
+    ]);
+    function auditMcpDialog(...states: string[]) {
+      const dialog = screen.getByRole("dialog");
+      const findings = auditOpenedPortals({
+        roots: [document.body],
+        opened: [dialog],
+        entries,
+        expected: [MCP_SERVICES_ENTRY],
+        drivenStates: new Map([[MCP_SERVICES_ENTRY.id, new Set(["admin", ...states])]]),
+        origins: [origin],
+      });
+      expect(withoutMcpFormBaselineControls(findings)).toEqual([]);
+      observeRendered(mcpEntries, ALL_AUDITS.observedRows, ALL_AUDITS.observedParts);
+    }
+
+    // 1. Add mode: pasteCommand, applyCommand, toolAuto, toolFixed
+    await userEvent.click(rowButton(MCP_SERVICES_ENTRY.id, "Add service"));
+    const addDialog = within(await screen.findByRole("dialog"));
+    expect(addDialog.getByLabelText("Paste install command")).toHaveAttribute(
+      "data-settings-control",
+      "mcp-services:pasteCommand",
+    );
+    expect(addDialog.getByRole("button", { name: "Fill fields" })).toHaveAttribute(
+      "data-settings-control",
+      "mcp-services:applyCommand",
+    );
+    expect(addDialog.getByRole("button", { name: "Automatic" })).toHaveAttribute(
+      "data-settings-control",
+      "mcp-services:toolAuto",
+    );
+    expect(addDialog.getByRole("button", { name: "Fixed list" })).toHaveAttribute(
+      "data-settings-control",
+      "mcp-services:toolFixed",
+    );
+    auditMcpDialog("adding service");
+    await userEvent.click(addDialog.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // 2. Edit fixed service: tool search/batch, confirm automatic, restore, url changed, 409 reload
+    await userEvent.click(serviceCard("Docs", "Edit"));
+    const docsDialog = within(await screen.findByRole("dialog"));
+    expect(docsDialog.getByRole("searchbox", { name: "Find tools" })).toHaveAttribute(
+      "data-settings-control",
+      "mcp-services:toolSearch",
+    );
+    expect(docsDialog.getByRole("button", { name: "Select matches" })).toHaveAttribute(
+      "data-settings-control",
+      "mcp-services:selectToolMatches",
+    );
+    expect(docsDialog.getByRole("button", { name: "Clear matches" })).toHaveAttribute(
+      "data-settings-control",
+      "mcp-services:clearToolMatches",
+    );
+    auditMcpDialog("tools listed");
+
+    await userEvent.click(docsDialog.getByRole("button", { name: "Test connection" }));
+    await docsDialog.findByRole("checkbox", { name: "fetch" });
+    await userEvent.click(docsDialog.getByRole("button", { name: "Automatic" }));
+    expect(docsDialog.getByRole("button", { name: "Enable automatic selection" })).toHaveAttribute(
+      "data-settings-control",
+      "mcp-services:enableAutomaticTools",
+    );
+    expect(docsDialog.getByRole("button", { name: "Keep fixed list" })).toHaveAttribute(
+      "data-settings-control",
+      "mcp-services:keepFixedTools",
+    );
+    auditMcpDialog("confirming automatic", "tools listed");
+
+    await userEvent.click(docsDialog.getByRole("button", { name: "Keep fixed list" }));
+    await userEvent.click(docsDialog.getByRole("button", { name: "Clear matches" }));
+    expect(docsDialog.getByRole("button", { name: "Restore selection" })).toHaveAttribute(
+      "data-settings-control",
+      "mcp-services:restoreToolSelection",
+    );
+    auditMcpDialog("tools listed", "tools modified");
+
+    await userEvent.click(docsDialog.getByRole("button", { name: "Restore selection" }));
+    expect(docsDialog.queryByRole("button", { name: "Restore selection" })).toBeNull();
+    auditMcpDialog("tools listed");
+
+    const urlInput = docsDialog.getByLabelText("URL");
+    fireEvent.change(urlInput, { target: { value: "https://docs-new.example.test/mcp" } });
+    expect(
+      docsDialog.getByRole("checkbox", { name: "Apply this selection to the new URL" }),
+    ).toHaveAttribute("data-settings-control", "mcp-services:confirmToolsForNewUrl");
+    auditMcpDialog("url changed", "tools modified");
+
+    fireEvent.change(urlInput, { target: { value: "https://docs.example.test/mcp" } });
+    await userEvent.click(docsDialog.getByRole("button", { name: "Save changes" }));
+    const reloadButton = await docsDialog.findByRole("button", { name: "Reload saved settings" });
+    expect(reloadButton).toHaveAttribute(
+      "data-settings-control",
+      "mcp-services:reloadSavedSettings",
+    );
+    auditMcpDialog("save conflict", "tools listed");
+    const adminGetsBefore = routes
+      .answered()
+      .filter((entry) => entry === "GET /v1/mcp-registry/admin/services").length;
+    await userEvent.click(reloadButton);
+    await waitFor(() =>
+      expect(
+        routes.answered().filter((entry) => entry === "GET /v1/mcp-registry/admin/services").length,
+      ).toBeGreaterThan(adminGetsBefore),
+    );
+    await userEvent.click(docsDialog.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // 3. Edit automatic service: disable all tools button
+    await userEvent.click(serviceCard("Auto", "Edit"));
+    const autoDialog = within(await screen.findByRole("dialog"));
+    expect(autoDialog.getByRole("button", { name: "Disable all tools" })).toHaveAttribute(
+      "data-settings-control",
+      "mcp-services:disableAllTools",
+    );
+    auditMcpDialog("editing automatic");
+    await userEvent.click(autoDialog.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    // 4. Edit OAuth service: scopes region Radix Checkbox, restoreOAuthScopes, restoreOAuthConnection
+    await userEvent.click(serviceCard("Linear", "Edit"));
+    const oauthDialog = within(await screen.findByRole("dialog"));
+    await userEvent.click(oauthDialog.getByRole("button", { name: "Discover OAuth" }));
+    const offline = await oauthDialog.findByRole("checkbox", { name: "offline_access" });
+    expect(offline).not.toBeChecked();
+    expect(offline).toHaveAttribute("data-settings-row-action", "select");
+    expect(offline).toHaveAttribute("aria-describedby", "mcp-offline-hint");
+    expect(offline.closest("[data-settings-region-row]")).not.toBeNull();
+    expect(offline.closest("[data-settings-region]")).toHaveAttribute(
+      "data-settings-region",
+      "mcp-services:scopes",
+    );
+
+    await userEvent.click(offline);
+    expect(oauthDialog.getByRole("button", { name: "Restore scopes" })).toHaveAttribute(
+      "data-settings-control",
+      "mcp-services:restoreOAuthScopes",
+    );
+    auditMcpDialog("oauth scopes changed", "tools listed");
+
+    await userEvent.click(oauthDialog.getByRole("button", { name: "Restore scopes" }));
+    expect(oauthDialog.getByLabelText("Scopes")).toHaveValue("read");
+    expect(oauthDialog.queryByRole("button", { name: "Restore scopes" })).toBeNull();
+
+    fireEvent.change(oauthDialog.getByLabelText("Authorize URL"), {
+      target: { value: "https://auth-new.example.test/authorize" },
+    });
+    expect(oauthDialog.getByRole("button", { name: "Restore connection" })).toHaveAttribute(
+      "data-settings-control",
+      "mcp-services:restoreOAuthConnection",
+    );
+    auditMcpDialog("oauth connection changed", "tools listed");
+
+    await userEvent.click(oauthDialog.getByRole("button", { name: "Restore connection" }));
+    expect(oauthDialog.getByLabelText("Authorize URL")).toHaveValue(
+      "https://auth.example.test/authorize",
+    );
+    await userEvent.click(oauthDialog.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(routes.unmatched).toEqual([]);
+
+    const assertEditFocus = async (part: "restoreOAuthScopes" | "restoreOAuthConnection") => {
+      cleanup();
+      renderSettingsPage(`/settings/mcp#${MCP_SERVICES_ENTRY.id}:${part}`);
+      await screen.findByText("Token details");
+      await waitFor(() => {
+        expect(document.activeElement).toHaveAttribute("data-settings-row-action", "edit");
+      });
+    };
+    await assertEditFocus("restoreOAuthScopes");
+    await assertEditFocus("restoreOAuthConnection");
+    let releaseAdminInventory!: () => void;
+    const adminInventoryGate = new Promise<void>((resolve) => {
+      releaseAdminInventory = resolve;
+    });
+    const baseFetch = routes.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (
+        url.includes("/v1/mcp-registry/admin/services") &&
+        (!init?.method || init.method === "GET")
+      ) {
+        await adminInventoryGate;
+      }
+      return baseFetch(input, init);
+    });
+    cleanup();
+    renderSettingsPage(`/settings/mcp#${MCP_SERVICES_ENTRY.id}:reloadSavedSettings`);
+    const addServiceButton = await screen.findByRole("button", { name: "Add service" });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(document.activeElement).not.toBe(addServiceButton);
+    await act(async () => {
+      releaseAdminInventory();
+    });
+    await waitFor(() => {
+      expect(document.activeElement).toHaveAttribute("data-settings-row-action", "edit");
+    });
+    expect(routes.unmatched).toEqual([]);
+  }, 90_000);
+
   it("reveals the sub-agent opening setting inside the Child sessions disclosure", async () => {
     resetScenario();
     const routes = settingsRouteTable([
@@ -2449,6 +2861,135 @@ describe("every Settings section, rendered by the real page", () => {
     const entries = new Map([[entry.id, entry]]);
     expect(auditSettingsDomFindings({ roots: [row!], entries })).toEqual([]);
     observeRendered(entries, ALL_AUDITS.observedRows, ALL_AUDITS.observedParts);
+  });
+
+  it("reveals and audits the session peer reach settings inside Session collaboration", async () => {
+    resetScenario();
+    const routes = settingsRouteTable(ROUTES);
+    vi.stubGlobal("fetch", routes.fetch);
+    const patchFetcher = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ detail: "rejected" }, { status: 422 }));
+    await initializeUserPreferencesSync({ version: 1, settings: {} }, patchFetcher, "alice");
+    try {
+      const entry = SESSION_PEER_REACH_ENTRY;
+      const searchTargets = settingsSearchTargets(
+        [entry],
+        [{ id: "sessions", label: "Sessions" }],
+        {
+          globalShortcut: false,
+          floatingComposerShortcut: false,
+          widenWindowForRightSidebar: false,
+          inAppBrowser: false,
+          desktopAppHandoff: false,
+          adminView: false,
+          accountsEnabled: false,
+          customAgentControls: false,
+          archiveWorktreeCleanup: false,
+          mcpServices: false,
+          integrationProviders: { github: false, databricks: false },
+          projectKanban: false,
+          sessionTitleInstructions: false,
+          floatingPanes: false,
+          proactiveAgent: false,
+          taskBoardAttention: false,
+          workspaceTabs: false,
+          blindCredentials: false,
+          taskBoardTestNotices: false,
+          sessionCollab: true,
+        },
+      );
+      const match = searchSettings(entry.parts.crossTreeInitiator, searchTargets).find(
+        (result) => result.target.key === `${entry.id}:crossTreeInitiator`,
+      );
+      expect(match).toBeDefined();
+      const targetPath = settingsSearchPath(match!.target);
+      expect(targetPath).toBe(`/settings/${entry.section}#${entry.id}:crossTreeInitiator`);
+      let navigate!: NavigateFunction;
+      renderSettingsPage(
+        `/settings/${entry.section}`,
+        {
+          features: {
+            ...SERVER_INFO.features,
+            session_peer_reach: true,
+            session_peer_reach_ready: true,
+          },
+        },
+        false,
+        undefined,
+        (nextNavigate) => {
+          navigate = nextNavigate;
+        },
+      );
+      await act(async () => {
+        navigate(targetPath);
+      });
+      const crossTreeSelect = await screen.findByRole("combobox", {
+        name: entry.parts.crossTreeInitiator,
+      });
+      expect(crossTreeSelect).toHaveAttribute(
+        "data-settings-control",
+        `${entry.id}:crossTreeInitiator`,
+      );
+      await waitFor(() => expect(document.activeElement).toBe(crossTreeSelect));
+      const summary = screen.getByText("Session collaboration", { selector: "summary" });
+      await userEvent.click(summary);
+      await waitFor(() =>
+        expect(screen.queryByRole("combobox", { name: entry.parts.crossTreeInitiator })).toBeNull(),
+      );
+      await act(async () => {
+        navigate(targetPath);
+      });
+      const reopenedCrossTree = await screen.findByRole("combobox", {
+        name: entry.parts.crossTreeInitiator,
+      });
+      await waitFor(() => expect(document.activeElement).toBe(reopenedCrossTree));
+      const childSelect = screen.getByRole("combobox", { name: entry.parts.childPeerReach });
+      expect(childSelect).toHaveAttribute("data-settings-control", `${entry.id}:childPeerReach`);
+      const row = childSelect.closest(rowSelector(entry.id));
+      expect(row).not.toBeNull();
+      expect(
+        within(row as HTMLElement).getByRole("combobox", { name: entry.parts.crossTreeInitiator }),
+      ).toHaveAttribute("data-settings-control", `${entry.id}:crossTreeInitiator`);
+      const restoreButton = within(row as HTMLElement).getByRole("button", {
+        name: entry.parts.restoreDefault,
+      });
+      expect(restoreButton).toHaveAttribute("data-settings-control", `${entry.id}:restoreDefault`);
+      const entries = new Map([[entry.id, entry]]);
+      const relevantFindings = (findings: readonly SettingsDomFinding[]) =>
+        findings.filter((finding) =>
+          finding.element
+            ? row!.contains(finding.element)
+            : finding.message.includes(entry.id) || finding.kind === "problem",
+        );
+      expect(
+        relevantFindings(
+          auditSettingsDomFindings({
+            roots: [row!.parentElement!],
+            entries,
+            expected: [entry],
+          }),
+        ),
+      ).toEqual([]);
+      await userEvent.click(restoreButton);
+      const retryButton = await within(row as HTMLElement).findByRole("button", {
+        name: entry.parts.retry,
+      });
+      expect(retryButton).toHaveAttribute("data-settings-control", `${entry.id}:retry`);
+      expect(
+        relevantFindings(
+          auditSettingsDomFindings({
+            roots: [row!.parentElement!],
+            entries,
+            expected: [entry],
+            drivenStates: new Map([[entry.id, new Set(["save failed"])]]),
+          }),
+        ),
+      ).toEqual([]);
+      observeRendered(entries, ALL_AUDITS.observedRows, ALL_AUDITS.observedParts);
+    } finally {
+      resetUserPreferencesSyncForTests();
+    }
   });
 
   it.each([

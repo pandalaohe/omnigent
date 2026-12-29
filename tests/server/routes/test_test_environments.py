@@ -273,3 +273,202 @@ def test_cache_observes_expiry_and_replacement(snapshot_root: Path) -> None:
 
     path.unlink()
     assert read_test_environments(snapshot_root, now=_NOW) == []
+
+
+def test_snapshot_read_reports_file_cap_truncation_within_bound(
+    snapshot_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import test_environments
+
+    for index in reversed(range(17)):
+        _write(snapshot_root, f"cap-{index:02}", _snapshot())
+    opened: list[str] = []
+    real_read = test_environments._read_bounded_regular_file
+
+    def tracking_read(path: Path, *args: Any, **kwargs: Any) -> bytes | None:
+        opened.append(path.name)
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(test_environments, "_read_bounded_regular_file", tracking_read)
+    truncated = test_environments.read_test_environments_snapshot(snapshot_root, now=_NOW)
+    assert truncated.files_truncated is True
+    assert len(truncated.environments) == 16
+    assert len(opened) == 16 and "cap-16.json" not in opened
+
+    (_directory(snapshot_root) / "cap-16.json").unlink()
+    (_directory(snapshot_root) / "notes.txt").write_text("ignored", encoding="utf-8")
+    exact = test_environments.read_test_environments_snapshot(snapshot_root, now=_NOW)
+    assert exact.files_truncated is False
+    assert len(exact.environments) == 16
+
+
+@pytest.mark.asyncio
+async def test_unranked_queued_kept_internal_and_public_api_unchanged(
+    client: httpx.AsyncClient, snapshot_root: Path
+) -> None:
+    from omnigent.server.test_environments import read_test_environments_snapshot
+
+    valid_session = "a" * 32
+    _write(
+        snapshot_root,
+        "ci",
+        _snapshot(
+            expires_at=time() + 60,
+            queued=[
+                {"id": "no-rank", "label": "Run A", "status": "queued", "session": valid_session},
+                {
+                    "id": "null-rank",
+                    "label": "Run B",
+                    "status": "queued",
+                    "rank": None,
+                    "session": valid_session,
+                },
+                {"id": "bad-0", "label": "Bad", "status": "queued", "rank": 0},
+                {"id": "bad-neg", "label": "Bad", "status": "queued", "rank": -1},
+                {"id": "bad-bool", "label": "Bad", "status": "queued", "rank": True},
+                {"id": "bad-str", "label": "Bad", "status": "queued", "rank": "2"},
+                {
+                    "id": "bad-session",
+                    "label": "Bad",
+                    "status": "queued",
+                    "session": "not-a-uuid",
+                },
+            ],
+        ),
+    )
+    _write(
+        snapshot_root,
+        "expired",
+        _snapshot(
+            expires_at=time() - 60,
+            queued=[{"id": "stale-q", "label": "Old", "status": "queued"}],
+        ),
+    )
+    snap = read_test_environments_snapshot(snapshot_root, now=time())
+    assert [row.id for row in snap.unranked_queued["ci"]] == ["no-rank", "null-rank"]
+    assert "expired" not in snap.unranked_queued
+
+    response = await client.get(_URL)
+    assert response.status_code == 200, response.text
+    envs = {row["id"]: row for row in response.json()["environments"]}
+    assert envs["ci"]["queued"] == 7
+    assert envs["ci"]["runs"] == []
+    assert set(envs["ci"].keys()) == {
+        "id",
+        "label",
+        "state",
+        "reported_at",
+        "running",
+        "queued",
+        "runs",
+    }
+
+
+def test_snapshot_read_lstat_faults_set_truncation_and_preserve_stale(
+    snapshot_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+    from types import SimpleNamespace
+
+    from omnigent.server import test_environments
+
+    _write(snapshot_root, "a-good", _snapshot(queued=[_run(2)]))
+    _write(snapshot_root, "b-fault", _snapshot())
+    real_lstat = os.lstat
+
+    def _run_fault(mode: str) -> test_environments.TestEnvironmentsRead:
+        with test_environments._cache_lock:
+            test_environments._cache.clear()
+        seen = 0
+
+        def fake_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal seen
+            if path == "b-fault.json":
+                seen += 1
+                if mode == "init_enoent" and seen == 1:
+                    raise FileNotFoundError(errno.ENOENT, "gone")
+                if mode == "init_eio" and seen == 1:
+                    raise OSError(errno.EIO, "io")
+                if mode == "post_eio" and seen == 2:
+                    raise OSError(errno.EIO, "io")
+                if mode == "post_enoent" and seen == 2:
+                    raise FileNotFoundError(errno.ENOENT, "gone")
+                if mode == "post_changed" and seen == 2:
+                    st = real_lstat(path, *args, **kwargs)
+                    return SimpleNamespace(
+                        st_dev=st.st_dev,
+                        st_ino=st.st_ino,
+                        st_mode=st.st_mode,
+                        st_size=st.st_size + 1,
+                        st_mtime_ns=st.st_mtime_ns,
+                        st_ctime_ns=st.st_ctime_ns,
+                    )
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(test_environments.os, "lstat", fake_lstat)
+        return test_environments.read_test_environments_snapshot(snapshot_root, now=_NOW)
+
+    init_enoent = _run_fault("init_enoent")
+    assert init_enoent.files_truncated is False
+    assert [(e.id, e.state) for e in init_enoent.environments] == [("a-good", "live")]
+
+    init_eio = _run_fault("init_eio")
+    assert init_eio.files_truncated is True
+    assert [(e.id, e.state) for e in init_eio.environments] == [("a-good", "live")]
+
+    post_changed = _run_fault("post_changed")
+    assert post_changed.files_truncated is True
+    assert [(e.id, e.state) for e in post_changed.environments] == [("a-good", "live")]
+
+    for post_mode in ("post_eio", "post_enoent"):
+        result = _run_fault(post_mode)
+        assert result.files_truncated is True, post_mode
+        assert [(e.id, e.state) for e in result.environments] == [
+            ("a-good", "live"),
+            ("b-fault", "stale"),
+        ], post_mode
+
+
+def test_snapshot_read_oversized_cold_and_cached_and_ancient_unreadable(
+    snapshot_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import test_environments
+
+    with test_environments._cache_lock:
+        test_environments._cache.clear()
+    _write(snapshot_root, "a-good", _snapshot(queued=[_run(2)]))
+    big = _directory(snapshot_root) / "b-big.json"
+    big.write_text(json.dumps(_snapshot(pad="x" * (66 * 1024))), encoding="utf-8")
+    ancient = _directory(snapshot_root) / "c-old.json"
+    ancient.write_text("{", encoding="utf-8")
+    os.utime(ancient, (_NOW - _DAY - 60, _NOW - _DAY - 60))
+
+    opened: list[str] = []
+    real_read = test_environments._read_bounded_regular_file
+
+    def tracking_read(path: Path, *args: Any, **kwargs: Any) -> bytes | None:
+        opened.append(path.name)
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(test_environments, "_read_bounded_regular_file", tracking_read)
+    cold = test_environments.read_test_environments_snapshot(snapshot_root, now=_NOW)
+    assert cold.files_truncated is True
+    assert [(e.id, e.state) for e in cold.environments] == [
+        ("a-good", "live"),
+        ("b-big", "stale"),
+    ]
+    opened.clear()
+    cached = test_environments.read_test_environments_snapshot(snapshot_root, now=_NOW)
+    assert cached.files_truncated is True
+    assert opened == []
+    assert [(e.id, e.state) for e in cached.environments] == [
+        ("a-good", "live"),
+        ("b-big", "stale"),
+    ]
+
+    big.unlink()
+    with test_environments._cache_lock:
+        test_environments._cache.clear()
+    only_ancient = test_environments.read_test_environments_snapshot(snapshot_root, now=_NOW)
+    assert only_ancient.files_truncated is False
+    assert [(e.id, e.state) for e in only_ancient.environments] == [("a-good", "live")]

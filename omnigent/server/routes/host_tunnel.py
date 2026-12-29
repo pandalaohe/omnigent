@@ -1121,6 +1121,9 @@ async def _receive_loop(
 
         if isinstance(frame, HostHarnessAdmissionFrame):
             received_at = time.monotonic()
+            host_registry.record_completion_observations(
+                conn, frame.completion_observations, received_at
+            )
             conn.harness_admission = (received_at, frame.admission) if frame.admission else None
             conn.codex_relay_route = (
                 (received_at, frame.codex_relay_route)

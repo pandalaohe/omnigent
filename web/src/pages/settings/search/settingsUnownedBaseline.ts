@@ -1,6 +1,4 @@
 const FORK_CONTROL_REASON = "Fork-added Settings control, not yet in the Settings search catalog.";
-const ARCHIVED_TRANSCRIPT_REASON =
-  "Static walk reaches live question controls that the read-only archive viewer never renders.";
 
 /**
  * Controls the source guard accepts as unowned, by site: how many there are and why, shared by
@@ -379,18 +377,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/ComposerAttachments.tsx › AttachmentBadge › button": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/ComposerAttachments.tsx › RemoveButton › button": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/ComposerMicButton.tsx › ComposerMicButton › Button": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/components/ConnectedAppsSettings.tsx › ConnectedAppsSettings › Button": {
     count: 3,
     reason: FORK_CONTROL_REASON,
@@ -450,14 +436,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
   "src/components/ExceptionList.tsx › ExceptionList › Input": {
     count: 1,
     reason: FORK_CONTROL_REASON,
-  },
-  "src/components/FileMentionMenu.tsx › FileMentionMenu › button": {
-    count: 6,
-    reason: ARCHIVED_TRANSCRIPT_REASON,
-  },
-  "src/components/FileMentionMenu.tsx › FileMentionMenu › div": {
-    count: 1,
-    reason: ARCHIVED_TRANSCRIPT_REASON,
   },
   "src/components/HelpTip.tsx › HelpTip › PopoverContent": {
     count: 1,
@@ -800,58 +778,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/blocks/ApprovalCard.tsx › ApprovalCard › Button": {
-    count: 13,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/blocks/ApprovalCard.tsx › ApprovalCard › a": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/blocks/ApprovalCard.tsx › ApprovalCard › span": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/blocks/ApprovalCard.tsx › ApprovalCard › summary": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/blocks/ApprovalCard.tsx › CommandPrefixButton › Button": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/blocks/ApprovalCard.tsx › FileEditApproval › CollapsibleTrigger": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/blocks/ApprovalCard.tsx › SubagentRequesterLine › Link": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/blocks/ApprovalCard.tsx › TerminalAccessActions › Button": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/blocks/ApprovalCard.tsx › TerminalAccessActions › Link": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/blocks/AskUserQuestionForm.tsx › AskUserQuestionForm › Button": {
-    count: 1,
-    reason: ARCHIVED_TRANSCRIPT_REASON,
-  },
-  "src/components/blocks/AskUserQuestionForm.tsx › QuestionForm › Button": {
-    count: 7,
-    reason: ARCHIVED_TRANSCRIPT_REASON,
-  },
-  "src/components/blocks/AskUserQuestionForm.tsx › QuestionForm › input": {
-    count: 3,
-    reason: ARCHIVED_TRANSCRIPT_REASON,
-  },
-  "src/components/blocks/AskUserQuestionForm.tsx › QuestionForm › textarea": {
-    count: 1,
-    reason: ARCHIVED_TRANSCRIPT_REASON,
-  },
   "src/components/blocks/BlockRenderer.tsx › TurnWorkedFold › CollapsibleTrigger": {
     count: 1,
     reason: FORK_CONTROL_REASON,
@@ -914,34 +840,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
   },
   "src/components/blocks/ChatMarkdown.tsx › WorkspacePathInlineCode › code": {
     count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/blocks/ElicitationSchemaForm.tsx › ElicitationSchemaForm › Button": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/blocks/ElicitationSchemaForm.tsx › ElicitationSchemaForm › Input": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/blocks/ElicitationSchemaForm.tsx › ElicitationSchemaForm › input": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/blocks/ElicitationSchemaForm.tsx › ElicitationSchemaForm › option": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/blocks/ElicitationSchemaForm.tsx › ElicitationSchemaForm › select": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/blocks/ExitPlanModeReview.tsx › ExitPlanModeReview › Button": {
-    count: 6,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/blocks/ExitPlanModeReview.tsx › ExitPlanModeReview › Textarea": {
-    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/blocks/PeerMessage.tsx › PeerMessageView › button": {
@@ -1089,10 +987,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/composer/ChatComposer.tsx › ComposerTextarea › textarea": {
-    count: 1,
-    reason: ARCHIVED_TRANSCRIPT_REASON,
-  },
   "src/components/composer/ComposerConfigSections.tsx › ConfigChoices › DropdownMenuCheckboxItem": {
     count: 1,
     reason: FORK_CONTROL_REASON,
@@ -1162,14 +1056,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/components/settings/TerminalKeySheet.tsx › ToggleRow › Switch": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/discussion/DiscussionAsk.tsx › DiscussionAsk › button": {
-    count: 3,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/discussion/DiscussionAsk.tsx › DiscussionAsk › input": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },

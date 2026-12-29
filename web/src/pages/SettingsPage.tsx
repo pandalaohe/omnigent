@@ -180,6 +180,7 @@ import {
   QUOTA_RECOVERY_ENTRY,
   SEND_VIEWING_MARKER_ENTRY,
   SESSION_CHOICE_ENTRY,
+  SESSION_PEER_REACH_ENTRY,
   SOUND_ALERTS_ENTRY,
   STANDING_APPROVAL_DEFAULTS_ENTRY,
   SUBMIT_WITH_MOD_ENTER_ENTRY,
@@ -631,6 +632,7 @@ export function SettingsPage() {
       section === "general" &&
       target &&
       (target.id !== "session-collab" || sessionCollabAvailable(info)) &&
+      (target.id !== SESSION_PEER_REACH_ENTRY.id || sessionCollabAvailable(info)) &&
       (target.id !== "admin-view" || showAdminView)
     ) {
       const moved =
@@ -835,7 +837,8 @@ function ExpandableSettings({
   aliases?: readonly string[];
   entry?: SettingsEntry & { parts: { open: string } };
 }) {
-  const { hash } = useLocation();
+  const location = useLocation();
+  const { hash } = location;
   const target = parseSettingsHash(hash);
   const matchesHash =
     hash === `#${id}` ||
@@ -847,12 +850,12 @@ function ExpandableSettings({
   const [open, setOpen] = useState(matchesHash);
   useEffect(() => {
     if (matchesHash) setOpen(true);
-  }, [hash, matchesHash]);
+  }, [location, matchesHash]);
   useEffect(() => {
     if (open && matchesHash && hash !== `#${id}`) {
       document.getElementById(hash.slice(1))?.scrollIntoView?.();
     }
-  }, [hash, id, matchesHash, open]);
+  }, [hash, id, location, matchesHash, open]);
   const disclosure = (
     <details
       id={id}
@@ -2285,7 +2288,8 @@ function AlwaysUseWorktreeControl() {
 
 function DeleteWorktreesOnArchiveControl() {
   const { preference, save } = useArchiveWorktreePreference();
-  const { hash } = useLocation();
+  const location = useLocation();
+  const { hash } = location;
   const labelId = useId();
   const [pathsDraft, setPathsDraft] = useState("");
   const previousPaths = useRef<string | null>(null);
@@ -3047,6 +3051,13 @@ function SessionsSection() {
           {sessionCollabEnabled && (
             <ExpandableSettings
               id="session-collab"
+              aliases={[
+                `#${SESSION_PEER_REACH_ENTRY.id}`,
+                `#${SESSION_PEER_REACH_ENTRY.id}:`,
+                ...Object.keys(SESSION_PEER_REACH_ENTRY.parts).map(
+                  (part) => `#${SESSION_PEER_REACH_ENTRY.id}:${part}`,
+                ),
+              ]}
               title="Session collaboration"
               className="mt-4 border-t border-border pt-4"
             >

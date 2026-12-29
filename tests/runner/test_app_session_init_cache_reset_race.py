@@ -1144,8 +1144,11 @@ async def test_session_init_during_mcp_discovery_keeps_builtin_and_mcp_tools(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("mcp_only", "at_publish"), [(True, False), (False, False), (True, True)])
 async def test_agent_cache_reset_during_mcp_discovery_keeps_builtins_and_refreshes_next_turn(
     monkeypatch: pytest.MonkeyPatch,
+    mcp_only: bool,
+    at_publish: bool,
 ) -> None:
     """An agent-cache reset during MCP discovery keeps turn-1 built-ins and refreshes turn 2.
 
@@ -1175,10 +1178,11 @@ async def test_agent_cache_reset_during_mcp_discovery_keeps_builtins_and_refresh
 
     async def _schemas_for(self: ProxyMcpManager, spec: AgentSpec) -> McpSchemasResult:
         del self
-        if spec.name == "reset-race-v1" and not mcp_entered.is_set():
+        catalog_version = resolver_version if mcp_only else spec.name.removeprefix("reset-race-")
+        if not at_publish and spec.name == "reset-race-v1" and not mcp_entered.is_set():
             mcp_entered.set()
             await release_mcp.wait()
-        tool_name = "mcp__tracker__v2" if spec.name == "reset-race-v2" else "mcp__tracker__v1"
+        tool_name = f"mcp__tracker__{catalog_version}"
         return McpSchemasResult(
             schemas=[
                 {
@@ -1192,6 +1196,19 @@ async def test_agent_cache_reset_during_mcp_discovery_keeps_builtins_and_refresh
         )
 
     monkeypatch.setattr(ProxyMcpManager, "schemas_for", _schemas_for)
+
+    if at_publish:
+        from omnigent.runner import tool_dispatch
+
+        original = tool_dispatch.filter_blind_credential_schemas
+
+        async def barrier(schemas, client):
+            if any(s.get("name") == "mcp__tracker__v1" for s in schemas):
+                mcp_entered.set()
+                await release_mcp.wait()
+            return await original(schemas, client)
+
+        monkeypatch.setattr(tool_dispatch, "filter_blind_credential_schemas", barrier)
 
     sse_frames = [
         _sse({"type": "response.created", "response": {"id": "resp_1"}}),
@@ -1223,8 +1240,9 @@ async def test_agent_cache_reset_during_mcp_discovery_keeps_builtins_and_refresh
         await asyncio.wait_for(mcp_entered.wait(), timeout=10)
 
         resolver_version = "v2"
+        path = "mcp/refresh" if mcp_only else "agent-cache/reset"
         reset_resp = await client.post(
-            f"/v1/sessions/{session_id}/agent-cache/reset",
+            f"/v1/sessions/{session_id}/{path}",
             json={"agent_id": agent_id},
         )
         assert reset_resp.status_code == 200, reset_resp.text
@@ -1242,12 +1260,11 @@ async def test_agent_cache_reset_during_mcp_discovery_keeps_builtins_and_refresh
     assert "sys_files_upload" in turn1_tools, (
         f"turn 1 lost v1 built-in tools: {sorted(turn1_tools)}"
     )
-    assert "sys_list_models" in turn2_tools, (
-        f"turn 2 lost v2 built-in tools: {sorted(turn2_tools)}"
-    )
-    assert "sys_files_upload" not in turn2_tools, (
-        f"turn 2 retained superseded v1 built-in tool: {sorted(turn2_tools)}"
-    )
+    # A catalog-only invalidation must not switch the agent's built-in groups.
+    if mcp_only:
+        assert "mcp__tracker__v1" not in turn1_tools
+    assert ("sys_list_models" in turn2_tools) != mcp_only
+    assert ("sys_files_upload" in turn2_tools) == mcp_only
     assert "mcp__tracker__v2" in turn2_tools, (
         f"turn 2 did not refresh MCP tools after mid-discovery reset: {sorted(turn2_tools)}"
     )

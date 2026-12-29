@@ -3194,6 +3194,51 @@ async def test_opening_lists_each_child_state(
     assert f"- {child}: worker ({expected})" in text
 
 
+@pytest.mark.parametrize("reason", ["pool_full", "host_load"])
+@pytest.mark.parametrize("bound_idle", [False, True])
+async def test_succession_opening_preserves_startup_hold_instead_of_runner_offline(
+    client: httpx.AsyncClient,
+    store: SqlAlchemyConversationStore,
+    runner: _FakeRunnerClient,
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+    bound_idle: bool,
+) -> None:
+    """Queued children must not appear offline or idle during mother handover."""
+    from omnigent.server.host_load_queue import LABEL
+    from omnigent.server.session_choice import SLOT_LABEL
+
+    old = _create(store, title="mother")
+    new = _create(store, title="successor")
+    labels = (
+        {SLOT_LABEL: "queued@host_a@pool_alpha@1"}
+        if reason == "pool_full"
+        else {LABEL: "queued@host_a@1"}
+    )
+    child = store.create_conversation(
+        parent_conversation_id=old,
+        title="queued",
+        runner_id=RUNNER_ID_B if bound_idle else None,
+        labels=labels,
+    ).id
+    if bound_idle:
+        store.set_session_live_status(child, "idle")
+
+    async def resolve(_id: str, _router: Any, *, conversation: Any) -> Any:
+        if conversation.id == child and not bound_idle:
+            return None
+        return runner
+
+    monkeypatch.setattr(succession_module, "_get_runner_client", resolve)
+    response = await client.post(f"/v1/sessions/{old}/succession", json={"target_session_id": new})
+    assert response.json()["status"] == "done", response.text
+    text = store.get_succession(old, new).opening["text"]
+    assert "runner offline — send a message to restart it" not in text
+    assert f"- {child}: queued (idle)" not in text
+    assert f"queued ({reason}" in text
+    assert "do not resend" in text
+
+
 @pytest.mark.parametrize("shared_owner", [False, True])
 async def test_non_successor_runner_409_or_shared_owner_is_never_deferred(
     client: httpx.AsyncClient,

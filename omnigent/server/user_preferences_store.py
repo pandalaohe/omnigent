@@ -76,6 +76,7 @@ from omnigent.server.session_choice import (
     revalidate_drain_locks,
     validate_session_choice_size,
 )
+from omnigent.server.session_quota_reads import quota_reads, without_quota_reads
 from omnigent.server.task_board.settings import (
     DigestSettings,
     PersonalAttentionSettings,
@@ -535,6 +536,11 @@ class ChildIdleSettings:
     quota_report_to_mother: bool = True
     quota_max_wait_hours: int = 12
     drift_stale_hours: int = 4
+    normal_batch_window_s: int = 0
+    wait_owner_resume_enabled: bool = True
+    wait_probe_interval_s: int = 120
+    wait_ended_grace_s: int = 180
+    wait_failed_grace_s: int = 60
 
 
 def normalize_checkin_instructions(value: Any) -> str | None:
@@ -621,6 +627,22 @@ def parse_child_idle_settings(value: Any) -> ChildIdleSettings:
     freeze_default = _parse_child_freeze_row(
         value.get("freezeDefault", {}), "child_idle.freezeDefault"
     )
+    wait_owner_resume = value.get("waitOwnerResumeEnabled", True)
+    if type(wait_owner_resume) is not bool:
+        raise UserPreferencesValidationError("child_idle.waitOwnerResumeEnabled must be a boolean")
+    wait_numbers: list[int] = []
+    for key, default, minimum, maximum in (
+        ("normalBatchWindowSeconds", 0, 0, 3600),
+        ("waitProbeIntervalSeconds", 120, 15, 600),
+        ("waitEndedGraceSeconds", 180, 0, 600),
+        ("waitFailedGraceSeconds", 60, 0, 600),
+    ):
+        number = value.get(key, default)
+        if type(number) is not int or not minimum <= number <= maximum:
+            raise UserPreferencesValidationError(
+                f"child_idle.{key} must be an integer between {minimum} and {maximum}"
+            )
+        wait_numbers.append(number)
     return ChildIdleSettings(
         enabled,
         numbers[0],
@@ -635,6 +657,11 @@ def parse_child_idle_settings(value: Any) -> ChildIdleSettings:
         quota_report_to_mother=quota_report,
         quota_max_wait_hours=quota_hours,
         drift_stale_hours=drift_stale_hours,
+        normal_batch_window_s=wait_numbers[0],
+        wait_owner_resume_enabled=wait_owner_resume,
+        wait_probe_interval_s=wait_numbers[1],
+        wait_ended_grace_s=wait_numbers[2],
+        wait_failed_grace_s=wait_numbers[3],
     )
 
 
@@ -651,6 +678,46 @@ def read_child_idle_settings(
     except (SQLAlchemyError, ValueError, AttributeError, TypeError):
         logger.warning("Could not read child-idle preferences", exc_info=True)
         return ChildIdleSettings()
+
+
+def child_idle_scan_schedule(store: Any) -> tuple[bool, int | None]:
+    """Return ``(full_scan_needed, shortest_enabled_interval_s)`` across stored owners."""
+    if store is None or not hasattr(store, "list_namespace_documents"):
+        return True, None
+    try:
+        docs = store.list_namespace_documents(CHILD_IDLE_NAMESPACE)
+    except (SQLAlchemyError, ValueError, AttributeError, TypeError):
+        logger.warning("Could not read child-idle schedule", exc_info=True)
+        return True, None
+    if not docs:
+        return False, None
+    needed = False
+    shortest_s: int | None = None
+    for doc in docs:
+        try:
+            settings = parse_child_idle_settings(doc)
+        except (ValueError, TypeError):
+            continue
+        candidates: list[int] = []
+        if settings.enabled:
+            candidates.append(
+                min(
+                    settings.idle_threshold_s,
+                    settings.min_gap_s or settings.idle_threshold_s,
+                    settings.merge_window_s or settings.idle_threshold_s,
+                    settings.repeat_s or settings.idle_threshold_s,
+                )
+            )
+        if settings.freeze_default.enabled:
+            candidates.append(settings.freeze_default.check_interval_s)
+        for row in settings.agents.values():
+            if row.enabled:
+                candidates.append(row.check_interval_s)
+        if candidates:
+            needed = True
+            owner_min = min(candidates)
+            shortest_s = owner_min if shortest_s is None else min(shortest_s, owner_min)
+    return needed, shortest_s
 
 
 APPROVAL_TIMEOUT_NAMESPACE = "approval_timeout"
@@ -1493,8 +1560,16 @@ def read_collab_settings(
     """
     if store is None or owner is None:
         return CollabSettings()
+    reads = quota_reads() if not (strict or strict_standing) else None
+    key = (id(store), owner)
+    if reads is not None and key in reads.settings:
+        return reads.settings[key]
     try:
-        envelope = store.get(owner)
+        if strict or strict_standing:
+            with without_quota_reads():
+                envelope = store.get(owner)
+        else:
+            envelope = store.get(owner)
     except UserPreferencesValidationError:
         if strict:
             raise
@@ -1527,6 +1602,8 @@ def read_collab_settings(
             raise UserPreferencesValidationError("session_collab preferences must be an object")
         return CollabSettings()
     parsed = _parse_collab_settings(raw_collab, strict_standing=strict_standing)
+    if reads is not None and key in reads.preferences:
+        reads.settings[key] = parsed
     if strict:
         _validate_collab_reach(raw_collab)
         if parsed.session_choice_error is not None:
@@ -1544,7 +1621,8 @@ def read_authoritative_collab_policy(
     """Read collab settings and provider aliases from one strict envelope snapshot."""
     if store is None or owner is None:
         return CollabSettings(), {}
-    envelope = store.get(owner)
+    with without_quota_reads():
+        envelope = store.get(owner)
     if envelope is None:
         return CollabSettings(), {}
     if not isinstance(envelope, dict):
@@ -3449,6 +3527,10 @@ class SqlAlchemyUserPreferencesStore:
 
     def get(self, user_id: str) -> PreferencesEnvelope | None:
         """Read current rows, reusing validation only for a byte-identical snapshot."""
+        reads = quota_reads()
+        key = (id(self), user_id)
+        if reads is not None and key in reads.preferences:
+            return json.loads(reads.preferences[key])
         with self._session("read_user_preferences") as session:
             rows = _read_settings_rows(session, user_id)
         if not rows:
@@ -3460,6 +3542,8 @@ class SqlAlchemyUserPreferencesStore:
         with self._memo_lock:
             last = self._last_read
         if last is not None and last[:3] == (workspace, user_id, rows):
+            if reads is not None:
+                reads.preferences[key] = last[3]
             return json.loads(last[3])
 
         unreadable: set[str] = set()
@@ -3478,7 +3562,31 @@ class SqlAlchemyUserPreferencesStore:
             if len(encoded) <= USER_PREFERENCES_MAX_BYTES:
                 with self._memo_lock:
                     self._last_read = (workspace, user_id, rows, encoded)
+                if reads is not None:
+                    reads.preferences[key] = encoded
         return envelope
+
+    def list_namespace_documents(self, namespace: str) -> list[dict[str, Any]]:
+        """Return decoded dict documents stored under ``namespace`` in the active workspace."""
+        key = _settings_key(namespace)
+        with self._session("list_namespace_documents") as session:
+            rows = session.scalars(
+                select(type_coerce(SqlPreference.value, LargeBinary)).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.key == key,
+                )
+            ).all()
+        documents: list[dict[str, Any]] = []
+        for raw in rows:
+            if raw is None:
+                continue
+            try:
+                value = json.loads(decode(raw, max_decoded_bytes=USER_PREFERENCES_MAX_BYTES) or "")
+            except (ValueError, zstandard.ZstdError):
+                continue
+            if isinstance(value, dict):
+                documents.append(value)
+        return documents
 
     def get_parent_approval_preference(self, user_id: str) -> dict[str, Any]:
         """Read the explicit opt-in, levels, guidance, and revision."""

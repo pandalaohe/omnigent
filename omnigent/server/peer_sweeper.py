@@ -48,6 +48,7 @@ from omnigent.entities import SessionPeerMessage
 from omnigent.entities.conversation import Conversation, ErrorData, MessageData
 from omnigent.runtime import pending_inputs
 from omnigent.sdk_peer_delivery import sdk_attempt, sdk_attempt_reason
+from omnigent.server.peer_input import DEFERRED_STARTUP, settle_deferred_input
 from omnigent.server.peer_reach import evaluate_peer_send
 from omnigent.server.routes._sessions.helpers import _session_status_from_cache
 from omnigent.server.routes.sessions.routes_peer import (
@@ -70,6 +71,7 @@ from omnigent.server.routes.sessions.routes_peer import (
 )
 from omnigent.server.schemas import SessionEventInput
 from omnigent.stores import ConversationStore
+from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.peer_message_store import PeerMessageStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.util.session_lifecycle import is_session_closed
@@ -286,6 +288,19 @@ class PeerSweeper:
         self._flush_locks: dict[str, asyncio.Lock] = {}
         self._app: Any | None = None
         self._task: asyncio.Task[None] | None = None
+        self._next_startup_check = 0
+
+    @staticmethod
+    def _dedupe_parked(entries: list[tuple[str | None, str]]) -> list[tuple[str | None, str]]:
+        seen: set[str] = set()
+        deduped: list[tuple[str | None, str]] = []
+        for entry_peer_id, entry_line in entries:
+            if entry_peer_id is not None:
+                if entry_peer_id in seen:
+                    continue
+                seen.add(entry_peer_id)
+            deduped.append((entry_peer_id, entry_line))
+        return deduped
 
     async def notify_line(
         self,
@@ -294,8 +309,14 @@ class PeerSweeper:
         *,
         app: Any | None = None,
         peer_id: str | None = None,
-    ) -> None:
-        """Post one line through the sender's parked notice queue."""
+        flush: bool = True,
+    ) -> bool:
+        """Accept one line into the sender's parked notice queue.
+
+        ``True`` means the sweeper accepted the line for idle-gated delivery.
+        It does not mean a runner has observed the input yet. ``False`` means
+        the sender is already gone and a caller may retire its own watch.
+        """
         sender = await asyncio.to_thread(
             self._conversation_store.get_conversation, sender_session_id
         )
@@ -308,9 +329,13 @@ class PeerSweeper:
             # mark so a later restart does not replay it forever.
             if peer_id is not None:
                 await asyncio.to_thread(self._store.claim_notice, peer_id)
-            return
-        self._parked.setdefault(sender.id, []).append((peer_id, line))
-        await self._maybe_flush(sender, app if app is not None else self._app)
+            return False
+        parked = self._parked.setdefault(sender.id, [])
+        if peer_id is None or not any(existing_id == peer_id for existing_id, _ in parked):
+            parked.append((peer_id, line))
+        if flush:
+            await self._maybe_flush(sender, app if app is not None else self._app)
+        return True
 
     async def start(self, app: Any) -> None:
         """Reconcile crash-orphaned records, replay owed notices, start the loop."""
@@ -337,6 +362,7 @@ class PeerSweeper:
         receiver_title: str | None,
         *,
         app: Any,
+        flush: bool = True,
     ) -> None:
         """Park (and maybe flush) a back-notice for a route-driven transition.
 
@@ -344,7 +370,9 @@ class PeerSweeper:
         a live inbound ``request.app`` to pass, so it does not need
         :meth:`start` to have run first.
         """
-        await self._notify_for(record, record.state, record.reason, receiver_title, app)
+        await self._notify_for(
+            record, record.state, record.reason, receiver_title, app, flush=flush
+        )
 
     async def _run(self) -> None:
         while True:
@@ -702,6 +730,8 @@ class PeerSweeper:
         reason: str | None,
         receiver_title: str | None,
         app: Any,
+        *,
+        flush: bool = True,
     ) -> None:
         line = format_peer_back_notice(
             peer_id=record.id,
@@ -710,7 +740,9 @@ class PeerSweeper:
             state=state,
             reason=reason,
         )
-        await self.notify_line(record.sender_session_id, line, app=app, peer_id=record.id)
+        await self.notify_line(
+            record.sender_session_id, line, app=app, peer_id=record.id, flush=flush
+        )
 
     async def _maybe_flush(self, sender: Conversation, app: Any) -> None:
         if not self._parked.get(sender.id):
@@ -747,7 +779,9 @@ class PeerSweeper:
                     return
                 state, _runner_online = await self._true_state(sender)
                 if state not in ("idle", "steerable"):
-                    self._parked[sender.id] = entries + self._parked.get(sender.id, [])
+                    self._parked[sender.id] = self._dedupe_parked(
+                        entries + self._parked.get(sender.id, [])
+                    )
                     return
                 # Claim each record's owed mark before posting: a False claim
                 # means another process (or an earlier flush) already posted
@@ -777,14 +811,18 @@ class PeerSweeper:
                 )
             except asyncio.CancelledError:
                 await self._restore_claimed(claimed)
-                self._parked[sender.id] = entries + self._parked.get(sender.id, [])
+                self._parked[sender.id] = self._dedupe_parked(
+                    entries + self._parked.get(sender.id, [])
+                )
                 raise
             except Exception:
                 _logger.exception("Peer sweeper failed to flush notices for sender %s", sender.id)
                 # Restore (old lines first) for a later attempt rather than
                 # silently dropping the notice.
                 await self._restore_claimed(claimed)
-                self._parked[sender.id] = entries + self._parked.get(sender.id, [])
+                self._parked[sender.id] = self._dedupe_parked(
+                    entries + self._parked.get(sender.id, [])
+                )
 
     async def _restore_claimed(self, claimed: list[str]) -> None:
         """Best-effort restore of owed marks whose posts never happened."""
@@ -860,6 +898,7 @@ class PeerSweeper:
         limit = self._batch_limit
         seen: set[str] = set()
         held = 0
+        check_startup = now >= self._next_startup_check
         while True:
             try:
                 records = await asyncio.to_thread(self._store.list_due, ("delivering",), limit)
@@ -878,12 +917,18 @@ class PeerSweeper:
                 age_from = (
                     record.updated_at if record.updated_at is not None else record.created_at
                 )
+                startup = (record.reason or "").startswith(DEFERRED_STARTUP)
+                if startup and not check_startup and record.expires_at > now:
+                    continue
                 if (
                     now - age_from < _RECONCILE_GRACE_S
                     and _native_attempt_id(record.reason) is None
+                    and not startup
                 ):
                     continue
                 try:
+                    if startup and await self._recover_cancelled_startup(record):
+                        continue
                     await self._reconcile_one(record, now, age_from=age_from)
                 except Exception:
                     _logger.exception(
@@ -891,8 +936,44 @@ class PeerSweeper:
                     )
             # Held records never expire, so they must not use up the page.
             if len(records) < limit or limit >= self._batch_limit + held:
+                if check_startup:
+                    self._next_startup_check = now + _RECONCILE_GRACE_S
                 return
             limit = self._batch_limit + held
+
+    async def _recover_cancelled_startup(self, record: SessionPeerMessage) -> bool:
+        """Reconcile a missing/failed saved input without ever dispatching its text."""
+        assert record.reason is not None
+        input_id = record.reason.removeprefix(DEFERRED_STARTUP)
+        receiver_id = record.receiver_session_id
+        item = await asyncio.to_thread(self._conversation_store.get_item, receiver_id, input_id)
+        if item is not None and (
+            item.response_id != PENDING_INPUT_RESPONSE_ID or item.status != "failed"
+        ):
+            return False
+        won = await asyncio.to_thread(
+            settle_deferred_input,
+            self._store,
+            self._conversation_store,
+            receiver_id,
+            record.id,
+            input_id,
+            record.reason,
+        )
+        if won:
+            receiver = await asyncio.to_thread(
+                self._conversation_store.get_conversation, receiver_id
+            )
+            await self._notify_for(
+                record,
+                "failed",
+                "cancelled",
+                receiver.title if receiver is not None else None,
+                self._app,
+                flush=False,
+            )
+        # A fence or a competing receipt can own the disposition even after expiry.
+        return True
 
     async def _reconcile_one(
         self, record: SessionPeerMessage, now: int, *, age_from: int | None = None

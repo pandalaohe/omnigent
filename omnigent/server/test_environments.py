@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from heapq import nsmallest
 from itertools import islice
 from pathlib import Path
@@ -21,6 +22,7 @@ from omnigent.host.host_telemetry import (
     _parse_aware_iso,
     _read_bounded_regular_file,
 )
+from omnigent.util.uuid import parse_uuid
 
 _DIRECTORY = "test-environments.d"
 _MAX_FILES = 16
@@ -68,6 +70,13 @@ class TestEnvironmentView:
 
 
 @dataclass(frozen=True)
+class TestEnvironmentsRead:
+    environments: list[TestEnvironmentView]
+    files_truncated: bool = False
+    unranked_queued: dict[str, tuple[TestRunView, ...]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class _Snapshot:
     label: str
     reported_at: str
@@ -75,6 +84,7 @@ class _Snapshot:
     running: int
     queued: int
     runs: tuple[TestRunView, ...]
+    unranked_queued: tuple[TestRunView, ...] = ()
 
 
 def _text(value: object, limit: int) -> str | None:
@@ -132,6 +142,29 @@ def _parse_run(value: object, status: Literal["running", "queued"]) -> TestRunVi
     )
 
 
+def _parse_unranked_queued_run(value: object) -> TestRunView | None:
+    if (
+        not isinstance(value, dict)
+        or value.get("status") != "queued"
+        or value.get("rank") is not None
+    ):
+        return None
+    run_id, label = _text(value.get("id"), 128), _text(value.get("label"), 80)
+    session = _text(value.get("session"), 64)
+    if run_id is None or label is None or session is None or parse_uuid(session) is None:
+        return None
+    return TestRunView(
+        run_id,
+        label,
+        "queued",
+        None,
+        None,
+        _text(value.get("task"), 64),
+        session,
+        _parse_link(value.get("link")),
+    )
+
+
 def _parse_snapshot(data: bytes, environment_id: str) -> _Snapshot | None:
     try:
         payload = json.loads(data.decode("utf-8"))
@@ -154,14 +187,26 @@ def _parse_snapshot(data: bytes, environment_id: str) -> _Snapshot | None:
     if reported_at is None or expires_at is None:
         return None
 
-    runs = tuple(
-        view
-        for status, entries in (("running", running), ("queued", queued))
-        for row in islice(entries, _MAX_RUNS_PER_STATUS)
-        if (view := _parse_run(row, status)) is not None
-    )
+    runs: list[TestRunView] = []
+    unranked_queued: list[TestRunView] = []
+    for row in islice(running, _MAX_RUNS_PER_STATUS):
+        if (view := _parse_run(row, "running")) is not None:
+            runs.append(view)
+    for row in islice(queued, _MAX_RUNS_PER_STATUS):
+        if (view := _parse_run(row, "queued")) is not None:
+            runs.append(view)
+        elif (unranked := _parse_unranked_queued_run(row)) is not None:
+            unranked_queued.append(unranked)
     label = _text(environment.get("label"), 64) or environment_id
-    return _Snapshot(label, reported_at, expires_at, len(running), len(queued), runs)
+    return _Snapshot(
+        label,
+        reported_at,
+        expires_at,
+        len(running),
+        len(queued),
+        tuple(runs),
+        tuple(unranked_queued),
+    )
 
 
 @contextmanager
@@ -197,31 +242,37 @@ _cache = WorkspaceScopedCache[Path, tuple[tuple[int, ...], _Snapshot | None]](
 _cache_lock = Lock()
 
 
-def read_test_environments(data_dir: Path, *, now: float) -> list[TestEnvironmentView]:
-    """Read at most 16 snapshots in filename order without writing reporter files."""
+def read_test_environments_snapshot(data_dir: Path, *, now: float) -> TestEnvironmentsRead:
+    """Read at most 16 snapshots with truncation and unranked-queued metadata."""
     if not _SUPPORTS_DIR_FD:
-        return []
+        return TestEnvironmentsRead(environments=[])
 
     directory = data_dir / "run" / _DIRECTORY
     views: list[TestEnvironmentView] = []
+    unranked_queued: dict[str, tuple[TestRunView, ...]] = {}
+    files_truncated = False
     with _cache_lock:
         try:
             with _open_directory(directory) as directory_fd:
                 with os.scandir(directory_fd) as entries:
-                    names = nsmallest(
-                        _MAX_FILES,
+                    candidates = nsmallest(
+                        _MAX_FILES + 1,
                         (
                             entry.name
                             for entry in entries
                             if entry.name.endswith(".json") and _text(Path(entry.name).stem, 64)
                         ),
                     )
+                files_truncated = len(candidates) > _MAX_FILES
+                names = candidates[:_MAX_FILES]
                 for name in names:
                     path = directory / name
                     environment_id = path.stem
                     try:
                         entry = os.lstat(name, dir_fd=directory_fd)
-                    except OSError:
+                    except OSError as exc:
+                        if exc.errno != errno.ENOENT:
+                            files_truncated = True
                         continue
                     key = _stat_key(entry)
                     cached = _cache.get(path)
@@ -240,16 +291,22 @@ def read_test_environments(data_dir: Path, *, now: float) -> list[TestEnvironmen
                             # An in-place edit or replacement during the read
                             # must not be associated with the old stat key.
                             if _stat_key(os.lstat(name, dir_fd=directory_fd)) != key:
+                                files_truncated = True
                                 continue
                             _cache[path] = key, snapshot
                     except OSError:
-                        # A transient read failure is retried next request.
+                        # A transient read or post-read stat failure prevents proving completeness.
+                        files_truncated = True
                         snapshot = None
 
                     expires_at = snapshot.expires_at if snapshot is not None else entry.st_mtime
                     if now >= expires_at + _STALE_SECONDS:
                         continue
+                    if snapshot is None:
+                        files_truncated = True
                     live = snapshot is not None and now < expires_at
+                    if live and snapshot is not None and snapshot.unranked_queued:
+                        unranked_queued[environment_id] = snapshot.unranked_queued
                     views.append(
                         TestEnvironmentView(
                             environment_id,
@@ -262,5 +319,14 @@ def read_test_environments(data_dir: Path, *, now: float) -> list[TestEnvironmen
                         )
                     )
         except OSError:
-            return []
-    return views
+            return TestEnvironmentsRead(environments=[])
+    return TestEnvironmentsRead(
+        environments=views,
+        files_truncated=files_truncated,
+        unranked_queued=unranked_queued,
+    )
+
+
+def read_test_environments(data_dir: Path, *, now: float) -> list[TestEnvironmentView]:
+    """Read at most 16 snapshots in filename order without writing reporter files."""
+    return read_test_environments_snapshot(data_dir, now=now).environments

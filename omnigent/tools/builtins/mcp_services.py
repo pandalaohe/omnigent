@@ -109,6 +109,10 @@ class SysMcpServiceTestTool(Tool):
                     "type": "object",
                     "properties": {
                         "service_id": {"type": "string"},
+                        "include_policy": {
+                            "type": "boolean",
+                            "description": "Return catalog revision and visible exclusions.",
+                        },
                         "url": {"type": "string"},
                         "auth": {
                             "type": "string",
@@ -147,7 +151,11 @@ class SysMcpServiceUpsertTool(Tool):
         return (
             "Create or update a server-wide MCP service live in Settings (applies immediately "
             "without restart), or set takeover_file=true to copy a file-defined service into "
-            "Settings. Raw secret values (API keys or OAuth client secrets) are never accepted "
+            "Settings. New services without tools default to automatic discovery. For updates "
+            "use the revision from get and keep the current tool_mode. To change exclusions or "
+            "modes first test with include_policy=true. Fixed to automatic leaves unchecked names "
+            "off but enables future tools within each account's grants. Raw secret values "
+            "(API keys or OAuth client secrets) are never accepted "
             "by agent tools so secrets stay out of model context and session history: use "
             "token_env or oauth.client_secret_env for server env vars, or ask the user to enter "
             "the secret directly in Settings -> MCP. Clearing a saved secret (clear_secret or "
@@ -196,6 +204,16 @@ class SysMcpServiceUpsertTool(Tool):
                             "additionalProperties": False,
                         },
                         "tools": {"type": "array", "items": {"type": "string"}},
+                        "tool_mode": {"type": "string", "enum": ["automatic", "fixed"]},
+                        "revision": {"type": "string"},
+                        "catalog_revision": {"type": "string"},
+                        "exclude_tools": {"type": "array", "items": {"type": "string"}},
+                        "restore_tools": {"type": "array", "items": {"type": "string"}},
+                        "confirm_destination": {"type": "boolean"},
+                        "disable_all": {
+                            "type": "boolean",
+                            "description": "Disable all tools with an empty fixed list.",
+                        },
                         "default": {"type": "boolean"},
                         "timeout": {"type": "integer", "minimum": 1, "maximum": 300},
                         "allow_http": {"type": "boolean"},

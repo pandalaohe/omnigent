@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     from omnigent.runner.turn_routing import TurnRouter
     from omnigent.spec.types import MCPServerConfig
     from omnigent.terminals.registry import TerminalRegistry
+    from omnigent.usage.ag_receipts import Launch
 
     _NativeBackend: TypeAlias = CodexNativeAppServer | OpenCodeNativeServer
 
@@ -8442,6 +8443,12 @@ async def _auto_create_antigravity_terminal(
     # keeps mirroring with stale state alongside the one spawned below (mirrors the
     # claude/codex auto-create teardown ordering).
     await _cancel_auto_forwarder_task(session_id)
+    from omnigent.usage.ag_receipts import LAUNCH_ENV, Launch
+    from omnigent.usage.ag_router import ACCOUNT_ENV, launch_account, session_binding
+
+    binding = session_binding(labels if isinstance(labels, dict) else None)
+    if binding:
+        publish_event(session_id, {"type": "session.ag_launch"})
     bridge_dir = prepare_bridge_dir(bridge_id)
     # The isolated agy home carries startup instructions. Clear an older
     # launch's preamble so the executor cannot deliver a second copy.
@@ -8559,6 +8566,13 @@ async def _auto_create_antigravity_terminal(
         merged_overrides = merge_shim_env(env_overrides, shim_env)
         if merged_overrides is not None:
             env_overrides = merged_overrides
+    attempt = None
+    if binding:
+        env_overrides[ACCOUNT_ENV] = await asyncio.to_thread(
+            launch_account, binding, model, launch.argv[0]
+        )
+        attempt = await asyncio.to_thread(Launch.prepare, env_overrides[ACCOUNT_ENV], binding)
+        env_overrides[LAUNCH_ENV] = attempt.launch_id
     argv = [*cmd_argv, f"--gemini_dir={agy_gemini_dir(bridge_dir)}", *launch.argv[1:]]
     from omnigent.harnesses.antigravity_native.gateway import wrap_agy_gateway_launch
 
@@ -8674,8 +8688,15 @@ async def _auto_create_antigravity_terminal(
             spec=agy_terminal_spec,
         )
     except Exception as launch_error:
+        if attempt is not None:
+            from omnigent.terminals.registry import TerminalExitedDuringLaunch
+
+            if isinstance(launch_error, TerminalExitedDuringLaunch):
+                await asyncio.to_thread(attempt.finish, launch_error.instance.last_exit_status())
+                raise
         if fallback_plan is None:
             raise
+        attempt = None
         fallback_tier = str(fallback_plan.get("fallback_tier") or "ask")
         fallback_args = tuple(
             str(arg) for arg in (fallback_plan.get("fallback_args") or ()) if isinstance(arg, str)
@@ -8695,6 +8716,13 @@ async def _auto_create_antigravity_terminal(
                 catalog_models=catalog_models,
                 **launch_kwargs,
             )
+            if binding:
+                account = await asyncio.to_thread(
+                    launch_account, binding, model, fallback_launch.argv[0]
+                )
+                attempt = await asyncio.to_thread(Launch.prepare, account, binding)
+                env_overrides[ACCOUNT_ENV] = account
+                env_overrides[LAUNCH_ENV] = attempt.launch_id
             fallback_argv = wrap_agy_gateway_launch(
                 [
                     *cmd_argv,
@@ -8711,10 +8739,18 @@ async def _auto_create_antigravity_terminal(
                 spec=dataclasses.replace(
                     agy_terminal_spec,
                     command=fallback_argv[0],
+                    env=env_overrides,
                     args=list(fallback_argv[1:]),
                 ),
             )
-        except Exception:
+        except Exception as fallback_error:
+            if attempt is not None:
+                from omnigent.terminals.registry import TerminalExitedDuringLaunch
+
+                if isinstance(fallback_error, TerminalExitedDuringLaunch):
+                    await asyncio.to_thread(
+                        attempt.finish, fallback_error.instance.last_exit_status()
+                    )
             await _post_agent_control_fallback(
                 session_id=session_id,
                 server_client=server_client,
@@ -8731,6 +8767,11 @@ async def _auto_create_antigravity_terminal(
             message=str(launch_error),
             retry_succeeded=True,
         )
+
+    registry = resource_registry.terminal_registry if attempt else None
+    instance = registry.get(session_id, "antigravity", "main") if registry else None
+    if attempt and instance:
+        _AG_LAUNCHES[session_id, instance.diagnostic_id] = attempt
 
     await _post_agent_control_launch_confirm(
         session_id=session_id,
@@ -8796,6 +8837,20 @@ async def _auto_create_antigravity_terminal(
         name=f"antigravity-reader-{session_id}",
     )
     _register_auto_forwarder_task(session_id, _reader_task)
+
+    if attempt and instance and tmux_socket is not None and tmux_target is not None:
+        observer = asyncio.create_task(
+            _observe_ag_native(
+                session_id,
+                instance.diagnostic_id,
+                attempt,
+                tmux_socket,
+                tmux_target,
+                _reader_task,
+                publish_event,
+            )
+        )
+        _reader_task.add_done_callback(lambda _: observer.cancel())
 
     # Advertise the tmux pane so the executor can deliver the FIRST web turn into
     # the agy TUI (agy mints its conversation only after it processes input; the
@@ -8872,6 +8927,58 @@ def _mint_runner_agy_conversation_id() -> str:
 # bounded so a never-binding agy cannot hang the launch; the reader still spawns
 # afterward and keeps polling discovery as a functional fallback.
 _AGY_COLD_START_PORT_TIMEOUT_S = 20.0
+
+
+_AG_LAUNCHES: dict[tuple[str, str], Launch] = {}
+
+
+def take_ag_launch(session_id: str, instance: str | None) -> Launch | None:
+    return _AG_LAUNCHES.pop((session_id, instance), None) if instance else None
+
+
+async def _observe_ag_native(
+    session_id: str,
+    instance: str,
+    attempt: Launch,
+    socket: Path,
+    target: str,
+    reader: asyncio.Task[object],
+    publish: Callable[[str, dict[str, object]], None],
+) -> None:
+    from omnigent.harnesses.antigravity_native.rpc import resolve_pane_agy_rpc_port
+    from omnigent.usage.ag_router import member_id
+
+    def current() -> bool:
+        return (
+            _AUTO_FORWARDER_TASKS.get(session_id) is reader
+            and not reader.done()
+            and _AG_LAUNCHES.get((session_id, instance)) is attempt
+        )
+
+    deadline = time.monotonic() + _AGY_COLD_START_PORT_TIMEOUT_S
+    while current():
+        if await asyncio.to_thread(resolve_pane_agy_rpc_port, socket, target) is not None:
+            lease = await asyncio.to_thread(attempt.ready)
+            if current():
+                if lease:
+                    publish(
+                        session_id,
+                        {
+                            "type": "session.ag_launch",
+                            "lease": lease,
+                            "member": member_id(attempt.account, attempt.pool),
+                        },
+                    )
+                else:
+                    publish(session_id, {"type": "session.ag_launch"})
+            return
+        if time.monotonic() >= deadline:
+            if current():
+                publish(session_id, {"type": "session.ag_launch"})
+            return
+        await _agy_cold_start_poll_sleep(1.0)
+
+
 _AGY_COLD_START_PORT_POLL_INTERVAL_S = 0.25
 # A non-empty model catalog is the first reliable signal that agy post-login
 # initialization has reached the model service. Live cold starts still needed a

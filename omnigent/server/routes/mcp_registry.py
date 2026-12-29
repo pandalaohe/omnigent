@@ -44,6 +44,11 @@ def create_mcp_registry_router(
     def user(request: Request) -> str:
         return require_user(request, auth_provider) or RESERVED_USER_LOCAL
 
+    def refresh(request: Request, service_id: str) -> None:
+        registry.subscribers.changed(
+            getattr(request.app.state, "runner_router", None), service_id, user(request)
+        )
+
     def service(request: Request, service_id: str):
         registry.sync_if_changed()
         try:
@@ -112,6 +117,7 @@ def create_mcp_registry_router(
                 "connected": connected,
                 **account,
                 "tools": entry.tools,
+                "tool_mode": entry.tool_mode or "fixed",
                 "connect_provider": (
                     f"mcp-{entry.id}" if (entry.oauth and available) else entry.auth
                 ),
@@ -147,6 +153,7 @@ def create_mcp_registry_router(
             )
         except SecretTooLargeError as exc:
             raise HTTPException(400, str(exc)) from None
+        refresh(request, service_id)
         return {"connected": True}
 
     @router.delete("/mcp-registry/services/{service_id}/connection")
@@ -163,6 +170,7 @@ def create_mcp_registry_router(
             f"mcp:{entry.id}",
             pending_provider=f"mcp-pending:{entry.id}",
         )
+        refresh(request, service_id)
         return {"disconnected": True}
 
     @router.post("/mcp-registry/services/{service_id}/test")
@@ -178,6 +186,7 @@ def create_mcp_registry_router(
             raise HTTPException(
                 502, "MCP connection failed. Check the account and server configuration."
             ) from exc
+        refresh(request, service_id)
         return {"tools": [t.name for t in tools]}
 
     # ── Dynamic per-service OAuth connection routes ───────────
@@ -258,6 +267,7 @@ def create_mcp_registry_router(
         except ConnectionError as exc:
             _logger.warning("%s connect failed for %s: %s", provider, user_id, exc)
             return redirect_with_status(provider, return_to, "error")
+        refresh(request, service_id)
         return redirect_with_status(provider, return_to, "connected")
 
     @router.post(
@@ -268,6 +278,8 @@ def create_mcp_registry_router(
         hooks = _oauth_hooks(service_id)
         user_id = user(request)
         removed = await asyncio.to_thread(hooks.store.delete, user_id)
+        if removed:
+            refresh(request, service_id)
         return {"disconnected": removed}
 
     return router

@@ -38,7 +38,8 @@ import io
 import json
 import tarfile
 import threading
-from collections.abc import AsyncIterator, Iterator
+import time
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -75,7 +76,10 @@ from omnigent.runtime import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.harnesses import _HARNESS_MODULES
+from omnigent.runtime.harnesses._scaffold import TurnContext
 from omnigent.server.app import create_app
+from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.schemas import CreateResponseRequest, ErrorDetail, SessionEventInput
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import (
@@ -83,6 +87,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.peer_message_store.sqlalchemy_store import SqlAlchemyPeerMessageStore
 from tests.budgets import budget
 from tests.runner.helpers import NullServerClient
 from tests.runtime.harnesses._test_scaffold_harnesses import _EchoHarness
@@ -408,14 +413,20 @@ async def tunnel_three_layer_stack(
     # manager. We still publish the router into the runtime globals
     # so paths like ``_get_runner_client_for_resource_access`` (which
     # reads ``get_runner_router()``) see the same instance.
+    scenario = getattr(request, "param", False)
+    dispatch_notice = scenario == "dispatch-notice"
     ap_app = create_app(
         agent_store=agent_store,
         file_store=file_store,
         conversation_store=conv_store,
         artifact_store=artifact_store,
         agent_cache=agent_cache,
-        host_store=HostStore(db_uri) if getattr(request, "param", False) else None,
-        host_session_recovery=getattr(request, "param", False) == "recovery",
+        host_store=HostStore(db_uri) if scenario and not dispatch_notice else None,
+        host_session_recovery=scenario == "recovery",
+        feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "session_peer_messaging"})
+        if dispatch_notice
+        else None,
+        peer_message_store=SqlAlchemyPeerMessageStore(db_uri) if dispatch_notice else None,
     )
     set_runner_router(ap_app.state.runner_router)
 
@@ -572,19 +583,7 @@ async def _collect_adapter_turn(
 # ── Tests ─────────────────────────────────────────────────
 
 
-@pytest.mark.asyncio
-async def test_native_session_happy_path_via_ws_tunnel(
-    tunnel_three_layer_stack: _TunnelStack,
-) -> None:
-    """End-to-end native sessions flow through the live WS tunnel.
-
-    Mirrors ``test_session_happy_path_through_three_layers`` but
-    forces traffic across the production tunnel route. Failure here
-    points at either the AP↔tunnel wire (frame encoding, registry
-    handshake) or the runner ASGI dispatcher — both invisible to the
-    pure-ASGI three-layer test.
-    """
-    ap_client = tunnel_three_layer_stack.ap_client
+async def _create_tunnel_session(ap_client: httpx.AsyncClient) -> str:
     bundle = _build_harness_agent_bundle()
 
     create_resp = await ap_client.post(
@@ -604,6 +603,56 @@ async def test_native_session_happy_path_via_ws_tunnel(
     assert bind_resp.status_code == 200, (
         f"runner bind failed: {bind_resp.status_code} {bind_resp.text}"
     )
+    return session_id
+
+
+def _assistant_texts(snapshot: dict[str, Any]) -> list[str]:
+    return [
+        chunk["text"]
+        for item in snapshot["items"]
+        if item["type"] == "message" and item["data"]["role"] == "assistant"
+        for chunk in item["data"]["content"]
+        if chunk["type"] == "output_text"
+    ]
+
+
+async def _wait_for_tunnel_snapshot(
+    client: httpx.AsyncClient,
+    session_url: str,
+    matches: Callable[[dict[str, Any]], bool],
+    *,
+    timeout: float,
+) -> dict[str, Any]:
+    snapshot: dict[str, Any] = {}
+    try:
+        async with asyncio.timeout(timeout):
+            while True:
+                response = await client.get(session_url)
+                assert response.status_code == 200, response.text
+                snapshot = response.json()
+                if matches(snapshot):
+                    return snapshot
+                await asyncio.sleep(0.05)
+    except TimeoutError as error:
+        raise AssertionError(
+            f"Expected session state did not arrive. Last snapshot: {snapshot}"
+        ) from error
+
+
+@pytest.mark.asyncio
+async def test_native_session_happy_path_via_ws_tunnel(
+    tunnel_three_layer_stack: _TunnelStack,
+) -> None:
+    """End-to-end native sessions flow through the live WS tunnel.
+
+    Mirrors ``test_session_happy_path_through_three_layers`` but
+    forces traffic across the production tunnel route. Failure here
+    points at either the AP↔tunnel wire (frame encoding, registry
+    handshake) or the runner ASGI dispatcher — both invisible to the
+    pure-ASGI three-layer test.
+    """
+    ap_client = tunnel_three_layer_stack.ap_client
+    session_id = await _create_tunnel_session(ap_client)
 
     event_resp = await ap_client.post(
         f"/v1/sessions/{session_id}/events",
@@ -619,53 +668,210 @@ async def test_native_session_happy_path_via_ws_tunnel(
         f"message event failed: {event_resp.status_code} {event_resp.text}"
     )
 
-    # Poll until the relay has persisted the assistant message and
-    # the cache reflects a terminal status. Checking status alone is
-    # not enough: ``_get_session_snapshot`` defaults to ``"idle"`` on
-    # a cache miss when the legacy ``get_runner_client()`` singleton
-    # is unset (which is the case in any router-only deployment,
-    # including this fixture). On a cold-cache run the relay can
-    # still be in its initial transport handshake when the test
-    # polls, so the first GET returns the default ``"idle"`` and the
-    # old loop exited before the harness had emitted a single
-    # delta, turning into a flaky "no assistant text" failure.
-    # Waiting for the persisted assistant item makes us cancel-race
-    # resistant too: the fixture's ``failed`` to ``idle`` rewrite
-    # can no longer let us bail on a turn the runner never finished.
-    # 600 × 100 ms = 60 s budget, well above the WS-frame round-trip
-    # overhead but generous enough to absorb CI scheduler jitter.
-    def _assistant_texts(snapshot: dict[str, Any]) -> list[str]:
-        return [
-            chunk.get("text", "")
-            for item in snapshot["items"]
-            if item["type"] == "message" and item["data"]["role"] == "assistant"
-            for chunk in item["data"]["content"]
-            if chunk.get("type") == "output_text"
-        ]
-
-    snap: dict[str, Any] | None = None
-    final_status: str | None = None
-    for _ in range(600):
-        snap_resp = await ap_client.get(f"/v1/sessions/{session_id}")
-        snap = snap_resp.json()
-        final_status = snap["status"]
-        if final_status == "failed":
-            break
-        if final_status == "idle" and _assistant_texts(snap):
-            break
-        await asyncio.sleep(0.1)
-
-    assert snap is not None
-    assert final_status == "idle", (
-        f"session did not reach idle (got {final_status!r}); snapshot={json.dumps(snap, indent=2)}"
+    # A cold-cache snapshot can report idle before the runner begins its turn.
+    snapshot = await _wait_for_tunnel_snapshot(
+        ap_client,
+        f"/v1/sessions/{session_id}",
+        lambda row: (
+            row["status"] == "failed" or (row["status"] == "idle" and bool(_assistant_texts(row)))
+        ),
+        timeout=60.0,
     )
-
-    assistant_texts = _assistant_texts(snap)
-    assert assistant_texts, (
-        f"no assistant text in session snapshot; items={json.dumps(snap['items'], indent=2)}"
-    )
-    joined = " ".join(assistant_texts)
+    assert snapshot["status"] == "idle", snapshot
+    joined = " ".join(_assistant_texts(snapshot))
     assert "ping" in joined, f"echoed input missing from assistant text: {joined!r}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_isolated_session_status_cache")
+async def test_continue_after_upstream_503_runs_once_during_release_backoff(
+    tunnel_three_layer_stack: _TunnelStack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The web continuation reaches a new turn on the same healthy runner."""
+    from omnigent.llms.errors import RetryableLLMError
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.host_load_queue import LABEL
+
+    stack = tunnel_three_layer_stack
+    session_id = await _create_tunnel_session(stack.ap_client)
+    session_url = f"/v1/sessions/{session_id}"
+    original = "Run the original turn."
+    continuation = "Please continue from where you left off."
+    failure = "HTTP 503 Service Unavailable from the test upstream"
+    executed: list[list[dict[str, Any]]] = []
+    run_turn = _EchoHarness.run_turn
+    build_error_detail = _EchoHarness._build_error_detail
+
+    async def fail_first_turn(
+        self: _EchoHarness, request: CreateResponseRequest, ctx: TurnContext
+    ) -> None:
+        assert isinstance(request.input, list)
+        executed.append(
+            [{key: value for key, value in item.items() if key != "id"} for item in request.input]
+        )
+        if len(executed) == 1:
+            raise RetryableLLMError(failure, code="503")
+        await run_turn(self, request, ctx)
+
+    def native_error(self: _EchoHarness, error: BaseException) -> ErrorDetail:
+        # Native harnesses send a generic turn error for the server to classify.
+        if isinstance(error, RetryableLLMError):
+            return ErrorDetail(code="native_turn_error", message=str(error))
+        return build_error_detail(self, error)
+
+    original_input = [{"type": "input_text", "text": original}]
+    continuation_input = [{"type": "input_text", "text": continuation}]
+    original_message = {"type": "message", "role": "user", "content": original_input}
+    continuation_message = {"type": "message", "role": "user", "content": continuation_input}
+
+    async def send(content: list[dict[str, str]]) -> httpx.Response:
+        return await stack.ap_client.post(
+            f"{session_url}/events",
+            headers={"x-omnigent-background-session-titles": "off"},
+            json={
+                "type": "message",
+                "data": {"role": "user", "content": content},
+            },
+        )
+
+    def turn_failed(snapshot: dict[str, Any]) -> bool:
+        error = snapshot.get("last_task_error") or {}
+        return snapshot["status"] == "failed" and failure in error.get("message", "")
+
+    monkeypatch.setattr(_EchoHarness, "run_turn", fail_first_turn)
+    monkeypatch.setattr(_EchoHarness, "_build_error_detail", native_error)
+    response = await send(original_input)
+    assert response.status_code == 202, response.text
+    failed = await _wait_for_tunnel_snapshot(
+        stack.ap_client, session_url, turn_failed, timeout=budget(10.0)
+    )
+    assert failed["last_task_error"]["code"] == "transient_upstream_error"
+    assert executed == [[original_message]]
+
+    store = get_conversation_store()
+    host_id = "a" * 32
+    hold = f"releasing@{host_id}@{time.time()}"
+    store.set_labels(session_id, {LABEL: hold})
+    response = await send(continuation_input)
+    assert response.status_code == 202, response.text
+    acceptance = response.json()
+    assert acceptance["queued"] and not acceptance.get("startup_held"), response.text
+    completed = await _wait_for_tunnel_snapshot(
+        stack.ap_client,
+        session_url,
+        lambda row: (
+            row["status"] == "idle" and any(continuation in text for text in _assistant_texts(row))
+        ),
+        timeout=budget(10.0),
+    )
+
+    # The SDK runner passes prior messages as context. The continuation
+    # appends one new message and starts exactly one additional turn.
+    assert executed == [[original_message], [original_message, continuation_message]]
+    assert [
+        item["data"]["content"]
+        for item in completed["items"]
+        if item["type"] == "message" and item["data"]["role"] == "user"
+    ] == [original_input, continuation_input]
+    row = store.get_conversation(session_id)
+    assert row is not None and row.runner_id == _RUNNER_ID
+    assert row.labels[LABEL] == hold
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_isolated_session_status_cache")
+@pytest.mark.parametrize("tunnel_three_layer_stack", ["dispatch-notice"], indirect=True)
+async def test_dispatch_recovery_without_eta_reaches_mother_once(
+    tunnel_three_layer_stack: _TunnelStack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing recovery event and a pre-post failure still yield one mother turn."""
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+
+    stack = tunnel_three_layer_stack
+    app = stack.ap_app
+    mother_id = await _create_tunnel_session(stack.ap_client)
+    store = get_conversation_store()
+    # The isolated mother already has a title. Title inference uses the same
+    # harness double, independently of whether the mother's turn ran.
+    assert store.update_conversation(mother_id, title="Dispatch recovery")
+    host_id = "a" * 32
+    availability = app.state.dispatch_availability
+    sweeper = app.state.peer_sweeper
+    assert sweeper is not None
+    notice = "[System: dispatch available]"
+    executed: list[tuple[str, str]] = []
+    run_turn = _EchoHarness.run_turn
+    post_event = sweeper._post_event_impl
+    rejected_post = asyncio.Event()
+    post_attempts = 0
+
+    async def record_execution(
+        self: _EchoHarness, request: CreateResponseRequest, ctx: TurnContext
+    ) -> None:
+        executed.append((ctx.session_id, str(request.input)))
+        await run_turn(self, request, ctx)
+
+    async def refuse_before_post(
+        request: Any, session_id: str, body: SessionEventInput, **kwargs: Any
+    ) -> Any:
+        nonlocal post_attempts
+        post_attempts += 1
+        assert session_id == mother_id
+        assert notice in body.data["content"][0]["text"]
+        if post_attempts == 1:
+            rejected_post.set()
+            raise RuntimeError("temporary failure before posting the notice")
+        return await post_event(request, session_id, body, **kwargs)
+
+    monkeypatch.setattr(_EchoHarness, "run_turn", record_execution)
+    monkeypatch.setattr(sweeper, "_post_event_impl", refuse_before_post)
+    monkeypatch.setattr(app.state.host_registry, "get", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr("omnigent.server.dispatch_availability._SLOW_RECHECK_S", 0.01)
+    probe = AsyncMock(side_effect=[(False, None, None), (True, "pool-0", None)])
+    monkeypatch.setattr(availability, "_probe_routing_ready", probe)
+    key = (0, RESERVED_USER_LOCAL, mother_id, host_id)
+
+    try:
+        availability.record_dispatch_blocked(app, *key, work_type="work")
+        # Supply no recovery event. The first fallback still sees an outage.
+        await asyncio.wait_for(rejected_post.wait(), timeout=budget(10.0))
+        assert probe.await_count == 2
+        assert executed == []
+
+        await sweeper.start(app)
+        await _wait_for_tunnel_snapshot(
+            stack.ap_client,
+            f"/v1/sessions/{mother_id}",
+            lambda row: (
+                row["status"] == "idle" and any(notice in text for text in _assistant_texts(row))
+            ),
+            timeout=budget(10.0),
+        )
+        # Let the final tick own the sweep so no background post can race the assertions.
+        await sweeper.shutdown()
+        availability.notify_owner_recovery(app, 0, RESERVED_USER_LOCAL, host_id=host_id)
+        await sweeper._tick()
+
+        assert key not in availability._dispatch_tasks
+        assert key not in availability._dispatch_watches
+        assert probe.await_count == 2
+        assert post_attempts == 2
+        assert len(executed) == 1
+        assert executed[0][0] == mother_id and executed[0][1].count(notice) == 1
+        snapshot = (await stack.ap_client.get(f"/v1/sessions/{mother_id}")).json()
+        received = [
+            item
+            for item in snapshot["items"]
+            if item["type"] == "message"
+            and item["data"]["role"] == "user"
+            and notice in str(item["data"]["content"])
+        ]
+        assert len(received) == 1
+        assert store.list_child_conversation_ids_by_parent([mother_id])[mother_id] == []
+    finally:
+        await availability.shutdown()
+        await sweeper.shutdown()
 
 
 @pytest.mark.asyncio

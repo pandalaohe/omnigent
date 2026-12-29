@@ -1,5 +1,6 @@
 import { SelectionPopup } from "./SelectionPopup";
 import { QuotaWaitCancelProvider } from "./QuotaWaitCancelControl";
+import { LiveElicitationProvider } from "@/components/blocks/LiveElicitationProvider";
 import { EditSentMessageContext, useEditSentMessage, type SentMessage } from "./editSentMessage";
 import { SideChatSettings } from "./SideChatSettings";
 import {
@@ -657,11 +658,13 @@ export function SideChatPane({
               <EditSentMessageContext.Provider
                 value={readOnly || starting ? null : editSentMessage}
               >
-                {readOnly ? (
-                  bubbleList
-                ) : (
-                  <QuotaWaitCancelProvider>{bubbleList}</QuotaWaitCancelProvider>
-                )}
+                <LiveElicitationProvider>
+                  {readOnly ? (
+                    bubbleList
+                  ) : (
+                    <QuotaWaitCancelProvider>{bubbleList}</QuotaWaitCancelProvider>
+                  )}
+                </LiveElicitationProvider>
               </EditSentMessageContext.Provider>
               <WorkingIndicatorRow key={childId} show={showsWorkingRow} />
               {!showsWorkingRow && launch !== null && (

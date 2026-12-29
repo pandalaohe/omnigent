@@ -3,6 +3,7 @@ import { withBasePath } from "./basePath";
 import { databricksConnectUrl } from "./databricksIntegration";
 
 export interface RegistryService {
+  tool_mode?: "automatic" | "fixed";
   id: string;
   default?: boolean;
   source?: "file" | "settings";

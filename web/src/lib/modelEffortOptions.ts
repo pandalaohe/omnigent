@@ -46,10 +46,23 @@ export function findPiModelRow(
   model: string | null | undefined,
 ): NativeModelOption | undefined {
   if (!model) return rows.find((row) => row.isActive) ?? rows.find((row) => row.isDefault);
-  const exact = rows.find((row) => row.id === model || row.model === model);
-  if (exact) return exact;
-  const matching = rows.filter((row) => row.id.slice(row.id.indexOf("/") + 1) === model);
-  return matching.length === 1 ? matching[0] : undefined;
+  const exactId = rows.find((row) => row.id === model);
+  if (exactId) return exactId;
+  if (model.includes("/")) {
+    // Live gateway Pi rows can use unprefixed `id` with `provider/<id>` in `model`.
+    const byQualifiedModel = rows.filter((row) => {
+      if (row.model !== model || !row.id) return false;
+      const slash = row.model.indexOf("/");
+      return slash > 0 && row.model.slice(slash + 1) === row.id;
+    });
+    return byQualifiedModel.length === 1 ? byQualifiedModel[0] : undefined;
+  }
+  const suffixMatches = rows.filter((row) => {
+    if (!row.id) return false;
+    const slash = row.id.indexOf("/");
+    return slash > 0 && row.id.slice(slash + 1) === model;
+  });
+  return suffixMatches.length === 1 ? suffixMatches[0] : undefined;
 }
 
 export interface EffortLevelsOptions {

@@ -295,7 +295,6 @@ async function readParentApprovalPreference(
 }
 
 function ParentApprovalPreferenceSetting() {
-  const entry = APPROVAL_TIMEOUT_ENTRY;
   const confirmId = useId();
   const offerGuidanceId = useId();
   const declineGuidanceId = useId();
@@ -429,6 +428,7 @@ function ParentApprovalPreferenceSetting() {
     if (offerChanged) payload.offer_guidance = normalizedOffer;
     if (declineChanged) payload.decline_guidance = normalizedDecline;
     if (expands) payload.confirm_expansion = true;
+    let committedRevision: unknown;
     try {
       const response = await authenticatedFetch(parentApprovalPreferencePath, {
         method: "PATCH",
@@ -468,6 +468,8 @@ function ParentApprovalPreferenceSetting() {
         setFeedback(response.status === 409 ? "conflict" : "saveFailed");
         return;
       }
+      // An unavailable policy masks every level as hidden, even after a concurrent grant.
+      committedRevision = (await response.json().catch(() => null))?.revision;
     } catch {
       if (version === generation.current) {
         setConfirmExpansion(false);
@@ -481,10 +483,6 @@ function ParentApprovalPreferenceSetting() {
       const current = await readParentApprovalPreference();
       if (version !== generation.current) return;
       setPreference(current);
-      setDraft(current.levels ? cloneLevels(current.levels) : null);
-      setHighRiskDraft(normalizeHighRisk(current.high_risk_categories ?? []));
-      setOfferGuidanceDraft(current.offer_guidance ?? null);
-      setDeclineGuidanceDraft(current.decline_guidance ?? null);
       setConfirmExpansion(false);
       const levelsMatch =
         !levelsChanged ||
@@ -496,7 +494,26 @@ function ParentApprovalPreferenceSetting() {
       const offerMatches = !offerChanged || (current.offer_guidance ?? null) === normalizedOffer;
       const declineMatches =
         !declineChanged || (current.decline_guidance ?? null) === normalizedDecline;
-      const matches = levelsMatch && highRiskMatches && offerMatches && declineMatches;
+      const fullMatch =
+        revokeAll ||
+        !fullDraft ||
+        (current.has_explicit_levels === true &&
+          current.high_risk_categories?.length === 0 &&
+          parentApprovalClasses.every((cls) => current.levels?.[cls] === "approve"));
+      const matches =
+        current.revision === committedRevision &&
+        (!revokeAll || !current.enabled) &&
+        fullMatch &&
+        levelsMatch &&
+        highRiskMatches &&
+        offerMatches &&
+        declineMatches;
+      if (matches) {
+        setDraft(current.levels ? cloneLevels(current.levels) : null);
+        setHighRiskDraft(normalizeHighRisk(current.high_risk_categories ?? []));
+        setOfferGuidanceDraft(current.offer_guidance ?? null);
+        setDeclineGuidanceDraft(current.decline_guidance ?? null);
+      }
       setFeedback(
         rulesChanged.current ? "stale" : !matches ? "conflict" : revokeAll ? "revoked" : "saved",
       );
@@ -508,7 +525,9 @@ function ParentApprovalPreferenceSetting() {
   const busy = feedback === "loading" || feedback === "saving";
   const failed = feedback !== null && !busy && feedback !== "saved" && feedback !== "revoked";
   const constraint = preference && parentApprovalConstraints[preference.constraint];
-  const unavailable = preference?.constraint === "unavailable" && !preference.enabled;
+  const policyUnavailable = preference?.constraint === "unavailable";
+  // An unreadable policy can still have a saved grant that the owner can revoke.
+  const unavailable = policyUnavailable && !preference.enabled && !preference.has_explicit_levels;
   const savedLevels = preference?.levels;
   const legacyServer = preference !== null && !savedLevels;
   const supportsGuidance =
@@ -532,6 +551,14 @@ function ParentApprovalPreferenceSetting() {
   const supportsHighRisk = Array.isArray(preference?.available_high_risk_categories);
   const availableHighRisk = normalizeHighRisk(preference?.available_high_risk_categories ?? []);
   const savedHighRisk = normalizeHighRisk(preference?.high_risk_categories ?? []);
+  const supportsFull =
+    preference?.version === 2 &&
+    preference.high_risk_categories !== undefined &&
+    availableHighRisk.length === parentHighRiskCategories.length;
+  const fullDraft =
+    supportsFull &&
+    highRiskDraft.length === 0 &&
+    parentApprovalClasses.every((cls) => draft?.[cls] === "approve");
   const highRiskAdded = supportsHighRisk
     ? highRiskDraft.filter((cat) => !savedHighRisk.includes(cat))
     : [];
@@ -547,7 +574,8 @@ function ParentApprovalPreferenceSetting() {
   const anyDelegated = savedLevels
     ? parentApprovalClasses.some((cls) => savedLevels[cls] !== "hidden")
     : false;
-  const controlsDisabled = !savedLevels || !draft || busy || unavailable || feedback === "stale";
+  const controlsDisabled =
+    !savedLevels || !draft || busy || policyUnavailable || feedback === "stale";
   const saveDisabled =
     controlsDisabled ||
     !isDirty ||
@@ -556,11 +584,13 @@ function ParentApprovalPreferenceSetting() {
     declineGuidanceError !== null ||
     (expansionPending && !confirmExpansion);
   const statusKey =
-    preference?.constraint === "none"
-      ? "parentApprovalOn"
-      : anyDelegated
-        ? "parentApprovalLimited"
-        : "parentApprovalOff";
+    preference?.constraint === "routing_off"
+      ? "parentApprovalOff"
+      : preference?.constraint === "none"
+        ? "parentApprovalOn"
+        : anyDelegated
+          ? "parentApprovalLimited"
+          : "parentApprovalOff";
   const levelOptions = parentApprovalLevels.map((value) => ({
     value,
     label: interfaceText(parentLevelLabelKey[value]),
@@ -575,8 +605,23 @@ function ParentApprovalPreferenceSetting() {
       <div className="space-y-1">
         <div className="text-ui font-medium">{interfaceText("parentApprovalPreferenceLabel")}</div>
         <p className="text-sm text-muted-foreground">{interfaceText("parentApprovalScope")}</p>
-        <p className="text-xs text-muted-foreground">{interfaceText("parentApprovalLegend")}</p>
       </div>
+
+      {preference && !failed && feedback !== "loading" && (
+        <div className="space-y-1 rounded-md bg-muted/60 px-3 py-2 text-sm" aria-live="polite">
+          {!policyUnavailable && <p className="font-medium">{interfaceText(statusKey)}</p>}
+          {constraint && <p className="text-muted-foreground">{interfaceText(constraint)}</p>}
+          {preference.has_explicit_levels && !policyUnavailable && (
+            <p data-testid="parent-approval-coverage">
+              {preference.eligible_classes.length
+                ? interfaceText("parentApprovalCoverage", {
+                    classes: preference.eligible_classes.join(", "),
+                  })
+                : interfaceText("parentApprovalNone")}
+            </p>
+          )}
+        </div>
+      )}
 
       {legacyServer ? (
         <p
@@ -590,13 +635,41 @@ function ParentApprovalPreferenceSetting() {
         savedLevels &&
         draft && (
           <>
+            {supportsFull && (
+              <div className="space-y-2">
+                <Button
+                  {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "parentFull")}
+                  type="button"
+                  className="min-h-11 h-auto max-w-full whitespace-normal md:min-h-8"
+                  disabled={
+                    controlsDisabled ||
+                    failed ||
+                    fullDraft ||
+                    preference.constraint === "routing_off"
+                  }
+                  onClick={() => {
+                    applyBulk("approve");
+                    editHighRiskDraft([]);
+                  }}
+                >
+                  {APPROVAL_TIMEOUT_ENTRY.parts.parentFull}
+                </Button>
+                <p className="text-sm text-muted-foreground">
+                  {interfaceText("parentApprovalFullEffect")}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {interfaceText("parentApprovalPersonal")}
+                </p>
+              </div>
+            )}
+            <p className="text-xs text-muted-foreground">{interfaceText("parentApprovalLegend")}</p>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-medium text-muted-foreground">
                 {interfaceText("parentApprovalBulkLabel")}
               </span>
               <div className="flex flex-wrap gap-1.5">
                 <Button
-                  {...settingsControlProps(entry, "parentBulkHidden")}
+                  {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "parentBulkHidden")}
                   type="button"
                   variant="outline"
                   size="sm"
@@ -604,10 +677,10 @@ function ParentApprovalPreferenceSetting() {
                   disabled={controlsDisabled}
                   onClick={() => applyBulk("hidden")}
                 >
-                  {entry.parts.parentBulkHidden}
+                  {APPROVAL_TIMEOUT_ENTRY.parts.parentBulkHidden}
                 </Button>
                 <Button
-                  {...settingsControlProps(entry, "parentBulkAdvice")}
+                  {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "parentBulkAdvice")}
                   type="button"
                   variant="outline"
                   size="sm"
@@ -615,10 +688,10 @@ function ParentApprovalPreferenceSetting() {
                   disabled={controlsDisabled}
                   onClick={() => applyBulk("advice")}
                 >
-                  {entry.parts.parentBulkAdvice}
+                  {APPROVAL_TIMEOUT_ENTRY.parts.parentBulkAdvice}
                 </Button>
                 <Button
-                  {...settingsControlProps(entry, "parentBulkApprove")}
+                  {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "parentBulkApprove")}
                   type="button"
                   variant="outline"
                   size="sm"
@@ -626,7 +699,7 @@ function ParentApprovalPreferenceSetting() {
                   disabled={controlsDisabled}
                   onClick={() => applyBulk("approve")}
                 >
-                  {entry.parts.parentBulkApprove}
+                  {APPROVAL_TIMEOUT_ENTRY.parts.parentBulkApprove}
                 </Button>
               </div>
             </div>
@@ -658,8 +731,8 @@ function ParentApprovalPreferenceSetting() {
                   </div>
                   <div className="shrink-0">
                     <Segmented<ParentApprovalLevel>
-                      {...settingsControlProps(entry, parentClassPartKey[cls])}
-                      label={entry.parts[parentClassPartKey[cls]]}
+                      {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, parentClassPartKey[cls])}
+                      label={APPROVAL_TIMEOUT_ENTRY.parts[parentClassPartKey[cls]]}
                       value={draft[cls]}
                       compact
                       disabled={controlsDisabled}
@@ -690,7 +763,7 @@ function ParentApprovalPreferenceSetting() {
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     <Button
-                      {...settingsControlProps(entry, "parentHighRiskClearAll")}
+                      {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "parentHighRiskClearAll")}
                       type="button"
                       variant="outline"
                       size="sm"
@@ -699,10 +772,10 @@ function ParentApprovalPreferenceSetting() {
                       disabled={controlsDisabled || highRiskDraft.length === 0}
                       onClick={() => editHighRiskDraft([])}
                     >
-                      {entry.parts.parentHighRiskClearAll}
+                      {APPROVAL_TIMEOUT_ENTRY.parts.parentHighRiskClearAll}
                     </Button>
                     <Button
-                      {...settingsControlProps(entry, "parentHighRiskSelectAll")}
+                      {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "parentHighRiskSelectAll")}
                       type="button"
                       variant="outline"
                       size="sm"
@@ -711,7 +784,7 @@ function ParentApprovalPreferenceSetting() {
                       disabled={controlsDisabled || sameHighRisk(highRiskDraft, availableHighRisk)}
                       onClick={() => editHighRiskDraft(availableHighRisk)}
                     >
-                      {entry.parts.parentHighRiskSelectAll}
+                      {APPROVAL_TIMEOUT_ENTRY.parts.parentHighRiskSelectAll}
                     </Button>
                   </div>
                 </div>
@@ -724,7 +797,10 @@ function ParentApprovalPreferenceSetting() {
                         className="flex min-h-11 cursor-pointer items-center gap-2 rounded border border-border/70 px-2.5 py-1.5 text-xs md:min-h-9"
                       >
                         <input
-                          {...settingsControlProps(entry, parentHighRiskLabelKey[cat])}
+                          {...settingsControlProps(
+                            APPROVAL_TIMEOUT_ENTRY,
+                            parentHighRiskLabelKey[cat],
+                          )}
                           type="checkbox"
                           data-testid={`parent-high-risk-${cat}`}
                           checked={checked}
@@ -763,6 +839,9 @@ function ParentApprovalPreferenceSetting() {
                 className="space-y-1 rounded-md bg-muted/60 px-3 py-2 text-xs"
               >
                 <p className="font-medium">{interfaceText("parentApprovalChangesTitle")}</p>
+                {fullDraft && expansionPending && (
+                  <p>{interfaceText("parentApprovalFullEffect")}</p>
+                )}
                 <ul className="space-y-0.5 text-muted-foreground">
                   {changes.map(({ cls, from, to }) => (
                     <li key={cls}>
@@ -800,7 +879,7 @@ function ParentApprovalPreferenceSetting() {
                 className="flex min-h-11 cursor-pointer items-start gap-2.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200"
               >
                 <input
-                  {...settingsControlProps(entry, "parentConfirmExpansion")}
+                  {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "parentConfirmExpansion")}
                   id={confirmId}
                   type="checkbox"
                   checked={confirmExpansion}
@@ -844,7 +923,7 @@ function ParentApprovalPreferenceSetting() {
                     {interfaceText("parentOfferGuidanceHint")}
                   </p>
                   <Textarea
-                    {...settingsControlProps(entry, "parentOfferGuidance")}
+                    {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "parentOfferGuidance")}
                     id={offerGuidanceId}
                     data-testid="parent-offer-guidance-input"
                     rows={3}
@@ -855,6 +934,7 @@ function ParentApprovalPreferenceSetting() {
                       const next = event.target.value.replaceAll("\0", "");
                       const defaultText = preference.default_offer_guidance ?? "";
                       setOfferGuidanceDraft(next === defaultText ? null : next);
+                      setConfirmExpansion(false);
                       setServerGuidanceErrors((prev) =>
                         prev?.offer ? { ...prev, offer: undefined } : prev,
                       );
@@ -863,7 +943,7 @@ function ParentApprovalPreferenceSetting() {
                   />
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Button
-                      {...settingsControlProps(entry, "parentOfferGuidanceReset")}
+                      {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "parentOfferGuidanceReset")}
                       type="button"
                       variant="outline"
                       size="sm"
@@ -871,15 +951,16 @@ function ParentApprovalPreferenceSetting() {
                       disabled={controlsDisabled || offerGuidanceDraft === null}
                       onClick={() => {
                         setOfferGuidanceDraft(null);
+                        setConfirmExpansion(false);
                         setServerGuidanceErrors((prev) =>
                           prev?.offer ? { ...prev, offer: undefined } : prev,
                         );
                       }}
                     >
-                      {entry.parts.parentOfferGuidanceReset}
+                      {APPROVAL_TIMEOUT_ENTRY.parts.parentOfferGuidanceReset}
                     </Button>
                     <Button
-                      {...settingsControlProps(entry, "parentOfferGuidanceClear")}
+                      {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "parentOfferGuidanceClear")}
                       type="button"
                       variant="outline"
                       size="sm"
@@ -887,12 +968,13 @@ function ParentApprovalPreferenceSetting() {
                       disabled={controlsDisabled || offerGuidanceDraft === ""}
                       onClick={() => {
                         setOfferGuidanceDraft("");
+                        setConfirmExpansion(false);
                         setServerGuidanceErrors((prev) =>
                           prev?.offer ? { ...prev, offer: undefined } : prev,
                         );
                       }}
                     >
-                      {entry.parts.parentOfferGuidanceClear}
+                      {APPROVAL_TIMEOUT_ENTRY.parts.parentOfferGuidanceClear}
                     </Button>
                   </div>
                   {offerGuidanceError && (
@@ -920,7 +1002,7 @@ function ParentApprovalPreferenceSetting() {
                     {interfaceText("parentDeclineGuidanceHint")}
                   </p>
                   <Textarea
-                    {...settingsControlProps(entry, "parentDeclineGuidance")}
+                    {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "parentDeclineGuidance")}
                     id={declineGuidanceId}
                     data-testid="parent-decline-guidance-input"
                     rows={3}
@@ -931,6 +1013,7 @@ function ParentApprovalPreferenceSetting() {
                       const next = event.target.value.replaceAll("\0", "");
                       const defaultText = preference.default_decline_guidance ?? "";
                       setDeclineGuidanceDraft(next === defaultText ? null : next);
+                      setConfirmExpansion(false);
                       setServerGuidanceErrors((prev) =>
                         prev?.decline ? { ...prev, decline: undefined } : prev,
                       );
@@ -939,7 +1022,10 @@ function ParentApprovalPreferenceSetting() {
                   />
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Button
-                      {...settingsControlProps(entry, "parentDeclineGuidanceReset")}
+                      {...settingsControlProps(
+                        APPROVAL_TIMEOUT_ENTRY,
+                        "parentDeclineGuidanceReset",
+                      )}
                       type="button"
                       variant="outline"
                       size="sm"
@@ -947,15 +1033,19 @@ function ParentApprovalPreferenceSetting() {
                       disabled={controlsDisabled || declineGuidanceDraft === null}
                       onClick={() => {
                         setDeclineGuidanceDraft(null);
+                        setConfirmExpansion(false);
                         setServerGuidanceErrors((prev) =>
                           prev?.decline ? { ...prev, decline: undefined } : prev,
                         );
                       }}
                     >
-                      {entry.parts.parentDeclineGuidanceReset}
+                      {APPROVAL_TIMEOUT_ENTRY.parts.parentDeclineGuidanceReset}
                     </Button>
                     <Button
-                      {...settingsControlProps(entry, "parentDeclineGuidanceClear")}
+                      {...settingsControlProps(
+                        APPROVAL_TIMEOUT_ENTRY,
+                        "parentDeclineGuidanceClear",
+                      )}
                       type="button"
                       variant="outline"
                       size="sm"
@@ -963,12 +1053,13 @@ function ParentApprovalPreferenceSetting() {
                       disabled={controlsDisabled || declineGuidanceDraft === ""}
                       onClick={() => {
                         setDeclineGuidanceDraft("");
+                        setConfirmExpansion(false);
                         setServerGuidanceErrors((prev) =>
                           prev?.decline ? { ...prev, decline: undefined } : prev,
                         );
                       }}
                     >
-                      {entry.parts.parentDeclineGuidanceClear}
+                      {APPROVAL_TIMEOUT_ENTRY.parts.parentDeclineGuidanceClear}
                     </Button>
                   </div>
                   {declineGuidanceError && (
@@ -982,17 +1073,17 @@ function ParentApprovalPreferenceSetting() {
 
             <div className="flex flex-wrap items-center gap-2">
               <Button
-                {...settingsControlProps(entry, "saveParentApprovalPreference")}
+                {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "saveParentApprovalPreference")}
                 type="button"
                 size="sm"
                 className="min-h-11 md:min-h-8"
                 disabled={saveDisabled}
                 onClick={() => void submitChanges()}
               >
-                {entry.parts.saveParentApprovalPreference}
+                {APPROVAL_TIMEOUT_ENTRY.parts.saveParentApprovalPreference}
               </Button>
               <Button
-                {...settingsControlProps(entry, "cancelParentApprovalPreference")}
+                {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "cancelParentApprovalPreference")}
                 type="button"
                 variant="outline"
                 size="sm"
@@ -1007,10 +1098,13 @@ function ParentApprovalPreferenceSetting() {
                   setConfirmExpansion(false);
                 }}
               >
-                {entry.parts.cancelParentApprovalPreference}
+                {APPROVAL_TIMEOUT_ENTRY.parts.cancelParentApprovalPreference}
               </Button>
               <Button
-                {...settingsControlProps(entry, "revokeAllParentApprovalPreference")}
+                {...settingsControlProps(
+                  APPROVAL_TIMEOUT_ENTRY,
+                  "revokeAllParentApprovalPreference",
+                )}
                 type="button"
                 variant="destructive"
                 size="sm"
@@ -1018,18 +1112,11 @@ function ParentApprovalPreferenceSetting() {
                 disabled={busy || !savedLevels || unavailable}
                 onClick={() => void submitChanges({ revokeAll: true })}
               >
-                {entry.parts.revokeAllParentApprovalPreference}
+                {APPROVAL_TIMEOUT_ENTRY.parts.revokeAllParentApprovalPreference}
               </Button>
             </div>
           </>
         )
-      )}
-
-      {preference && !failed && feedback !== "loading" && (
-        <div className="space-y-1 rounded-md bg-muted/60 px-3 py-2 text-xs">
-          <p className="font-medium">{interfaceText(statusKey)}</p>
-          {constraint && <p className="text-muted-foreground">{interfaceText(constraint)}</p>}
-        </div>
       )}
 
       <p className="text-xs text-muted-foreground">{interfaceText("parentApprovalLimits")}</p>
@@ -1044,7 +1131,7 @@ function ParentApprovalPreferenceSetting() {
           {feedback && interfaceText(parentApprovalFeedback[feedback])}
         </p>
         <Button
-          {...settingsControlProps(entry, "reloadParentApprovalPreference")}
+          {...settingsControlProps(APPROVAL_TIMEOUT_ENTRY, "reloadParentApprovalPreference")}
           type="button"
           variant="outline"
           size="sm"
@@ -1057,7 +1144,7 @@ function ParentApprovalPreferenceSetting() {
             setReload((value) => value + 1);
           }}
         >
-          {entry.parts.reloadParentApprovalPreference}
+          {APPROVAL_TIMEOUT_ENTRY.parts.reloadParentApprovalPreference}
         </Button>
       </div>
     </div>
@@ -1139,6 +1226,7 @@ export function ApprovalTimeoutSettings() {
   const preferences = useApprovalTimeoutPreferences();
   const { policy } = preferences;
   const [minutesDraft, setMinutesDraft] = useState(preferences.timeoutMinutes.toString());
+  const [showDelegation, setShowDelegation] = useState(false);
 
   useEffect(() => {
     setMinutesDraft(preferences.timeoutMinutes.toString());
@@ -1367,11 +1455,13 @@ export function ApprovalTimeoutSettings() {
               size="sm"
               data-testid="open-advanced-parent-delegation"
               className="min-h-11 md:min-h-7"
-              onClick={() => writePolicyPatch({ mode: "advanced" })}
+              aria-expanded={showDelegation}
+              onClick={() => setShowDelegation(!showDelegation)}
             >
               {APPROVAL_TIMEOUT_ENTRY.parts.openAdvancedDelegation}
             </Button>
           </div>
+          {showDelegation && <ParentApprovalPreferenceSetting />}
         </div>
       ) : (
         <div

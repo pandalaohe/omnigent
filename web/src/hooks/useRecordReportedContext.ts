@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 
 import { useChatStore } from "@/store/chatStore";
 import {
+  readUsageContextPreferences,
   usageContextSourceFromKey,
   usageContextSourceKey,
   writeReportedContext,
@@ -22,7 +23,7 @@ interface Observation {
  * recording its own session on the same source, is not one.
  */
 export function useRecordReportedContext(
-  preferences: UsageContextPreferences,
+  preferences: UsageContextPreferences | null,
   sourceKey: string,
 ): void {
   const conversationId = useChatStore((state) => state.conversationId);
@@ -44,7 +45,7 @@ export function useRecordReportedContext(
       last.reading === reading
     )
       return;
-    writeReportedContext(latestPreferences.current, readingKey, {
+    writeReportedContext(latestPreferences.current ?? readUsageContextPreferences(), readingKey, {
       contextWindow: reading.contextWindow,
       autoCompactTokenLimit: reading.autoCompactTokenLimit,
     });

@@ -10,6 +10,7 @@ export interface ProviderUsageWindow {
   usedPercent: number;
   durationMinutes?: number;
   resetsAt?: number;
+  freshUntil?: number;
 }
 
 /** Provider-neutral account allowance snapshot produced by a harness adapter. */
@@ -191,7 +192,16 @@ export function providerUsageLimitsFromWire(value: unknown): ProviderUsageLimits
       ...(typeof window.duration_mins === "number"
         ? { durationMinutes: window.duration_mins }
         : {}),
-      ...(typeof window.resets_at === "number" ? { resetsAt: window.resets_at } : {}),
+      ...(typeof window.resets_at === "number" &&
+      Number.isFinite(window.resets_at) &&
+      window.resets_at > 0
+        ? { resetsAt: window.resets_at }
+        : {}),
+      ...(typeof window.fresh_until === "number" &&
+      Number.isFinite(window.fresh_until) &&
+      window.fresh_until > 0
+        ? { freshUntil: window.fresh_until }
+        : {}),
     });
   }
   return {
@@ -306,7 +316,7 @@ export function providerUsageLimitsFromCodex(
     if (windows.length === 0) continue;
     return {
       provider: "Codex",
-      scope: bucket.limit_name ?? bucket.limit_id,
+      scope: snapshot.session_provider || (bucket.limit_name ?? bucket.limit_id),
       ...(typeof snapshot.pool === "string" && snapshot.pool ? { pool: snapshot.pool } : {}),
       capturedAt: snapshot.captured_at,
       groupObservedAt: snapshot.groupObservedAt,

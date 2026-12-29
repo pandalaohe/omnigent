@@ -685,10 +685,7 @@ function resolveEffectiveSelectionModel({
     return raw ? effectiveCatalogModelFor(rows, agentControls, harness, raw) || raw : undefined;
   }
   if (serverDefaultModel) {
-    return (
-      rows.find((option) => option.id === serverDefaultModel || option.model === serverDefaultModel)
-        ?.id ?? serverDefaultModel
-    );
+    return effectiveCatalogModelFor(rows, null, harness, serverDefaultModel) || serverDefaultModel;
   }
   return rows.find((option) => option.isDefault)?.id;
 }

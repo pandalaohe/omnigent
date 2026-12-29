@@ -8,6 +8,7 @@ import {
   matchItem,
 } from "@/components/ui/quick-pick/itemRanking";
 import { matchText, type MatchRange } from "@/components/ui/quick-pick/match";
+import { ownValue } from "@/lib/toolValue";
 import type { SettingsSectionId } from "@/shell/settingsNav";
 
 import type { SettingsAvailability, SettingsEntry } from "./catalog/types";
@@ -58,8 +59,20 @@ export function settingsSearchTargets(
     };
     const parts = Object.entries(entry.parts ?? {}).map(([part, name]): SettingsSearchTarget => {
       // A part reached through another control is placed under that control, by its catalog name.
+      const revealAction = entry.revealAction ? ownValue(entry.revealAction, part) : undefined;
+      const revealActionRegion =
+        revealAction && entry.regions ? ownValue(entry.regions, revealAction.region) : undefined;
+      const revealActionLabel =
+        revealAction && revealActionRegion?.rowActions
+          ? ownValue(revealActionRegion.rowActions, revealAction.action)
+          : undefined;
       const reveal = settingsRevealPart(entry, part);
-      const opener = reveal === part || reveal === "" ? undefined : entry.parts?.[reveal ?? ""];
+      const opener =
+        typeof revealActionLabel === "string"
+          ? revealActionLabel
+          : reveal === part || reveal === ""
+            ? undefined
+            : entry.parts?.[reveal ?? ""];
       return {
         key: settingsControlId(entry, part),
         entry,

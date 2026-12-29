@@ -696,6 +696,7 @@ class HarnessProcessManager:
         # Only fires when the replaced process had an in-flight response; invoked
         # outside the spawn lock so the callback can re-enter get_client without deadlock.
         self._on_harness_respawn: Callable[[str, str, str], Awaitable[None]] | None = None
+        self.on_ag_worker_start: Callable[[str, httpx.AsyncClient, str], None] | None = None
 
     def set_respawn_hook(self, hook: Callable[[str, str, str], Awaitable[None]] | None) -> None:
         """Register the runner-side respawn→resync hook.
@@ -1184,6 +1185,13 @@ class HarnessProcessManager:
                         f"conversation {conversation_id!r}"
                     )
                 self._entries[conversation_id] = entry
+                if self.on_ag_worker_start is not None:
+                    from omnigent.usage.ag_router import BINDING_ENV
+
+                    if BINDING_ENV in entry.acp_config:
+                        self.on_ag_worker_start(
+                            conversation_id, entry.client, entry.acp_config[BINDING_ENV]
+                        )
             # Use ``time.monotonic()`` directly rather than
             # ``asyncio.get_running_loop().time()`` so the value is
             # comparable across event loops. ``get_client`` may be

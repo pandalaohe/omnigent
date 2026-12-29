@@ -18,6 +18,7 @@ import { ConversationScrollLockContext } from "@/components/ai-elements/conversa
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
 import { BlockRenderer, mayDefineReferenceLink, rendersOnlyWorkedFold } from "./BlockRenderer";
+import { LiveElicitationProvider } from "./LiveElicitationProvider";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 
 afterEach(cleanup);
@@ -1176,7 +1177,9 @@ describe("BlockRenderer dispatch", () => {
           { kind: "text", itemId: "m1", text: "Waiting on you.", final: true },
         ];
         const parkedView = render(
-          <BlockRenderer items={parked} sessionStatus="idle" foldNarration />,
+          <LiveElicitationProvider>
+            <BlockRenderer items={parked} sessionStatus="idle" foldNarration />
+          </LiveElicitationProvider>,
         );
         expect(screen.getByRole("button", { name: "Worked" })).toBeDefined();
         expect(screen.queryByText("Need approval.")).toBeNull();
@@ -1186,13 +1189,15 @@ describe("BlockRenderer dispatch", () => {
         // A fold that has shown stays latched, so mount the parked turn fresh.
         parkedView.unmount();
         render(
-          <BlockRenderer
-            items={parked}
-            sessionStatus="idle"
-            isLastAssistant
-            hasPendingElicitation
-            foldNarration
-          />,
+          <LiveElicitationProvider>
+            <BlockRenderer
+              items={parked}
+              sessionStatus="idle"
+              isLastAssistant
+              hasPendingElicitation
+              foldNarration
+            />
+          </LiveElicitationProvider>,
         );
         expect(screen.queryByTestId("turn-worked-fold")).toBeNull();
         expect(screen.getByText("Need approval.")).toBeDefined();
@@ -1663,9 +1668,11 @@ describe("BlockRenderer dispatch", () => {
         { kind: "text", itemId: "m1", text: "All done.", final: true },
       ];
       render(
-        <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
-          <BlockRenderer items={items} sessionStatus="idle" />
-        </FileViewerContext.Provider>,
+        <LiveElicitationProvider>
+          <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+            <BlockRenderer items={items} sessionStatus="idle" />
+          </FileViewerContext.Provider>
+        </LiveElicitationProvider>,
       );
       expect(screen.getByTestId("turn-worked-fold")).toBeDefined();
       expect(screen.getByTestId("approval-card").getAttribute("data-state")).toBe("pending");
@@ -1948,13 +1955,15 @@ describe("BlockRenderer dispatch", () => {
         view.unmount();
 
         render(
-          turn([
-            tool(1, "Bash"),
-            marker("e1", "started", "Say hello", 4),
-            elicitation("pending", null),
-            tool(2, "Bash"),
-            text("m1", "Waiting on you."),
-          ]),
+          <LiveElicitationProvider>
+            {turn([
+              tool(1, "Bash"),
+              marker("e1", "started", "Say hello", 4),
+              elicitation("pending", null),
+              tool(2, "Bash"),
+              text("m1", "Waiting on you."),
+            ])}
+          </LiveElicitationProvider>,
         );
         expect(screen.getAllByTestId("turn-worked-fold")).toHaveLength(2);
         expect(screen.getByTestId("approval-card").getAttribute("data-state")).toBe("pending");
@@ -3443,5 +3452,139 @@ describe("BlockRenderer pull request references", () => {
     expect(await within(prose).findByText("review")).toBeVisible();
     expect(prose).toHaveTextContent("Merged in #5551234");
     expect(within(prose).queryByRole("link")).not.toBeInTheDocument();
+  });
+});
+
+describe("elicitation live vs read-only boundary", () => {
+  it("renders responded cards read-only and hides pending cards without LiveElicitationProvider", () => {
+    const items: RenderItem[] = [
+      {
+        kind: "elicitation",
+        itemId: "el_pending",
+        elicitationId: "elc_pending",
+        message: "Claude wants to call Bash",
+        phase: "pre_tool_use",
+        policyName: "claude_native_permission",
+        contentPreview: "",
+        requestedSchema: {},
+        status: "pending",
+        response: null,
+      },
+      {
+        kind: "elicitation",
+        itemId: "el_async_q",
+        elicitationId: "answered:call_async",
+        message: "",
+        phase: "pre_tool_use",
+        policyName: "codex_native_permission",
+        contentPreview: "",
+        requestedSchema: {},
+        status: "responded",
+        asyncKind: "question",
+        askUserQuestion: {
+          questions: [{ question: "Which target?", options: [{ label: "Alpha" }] }],
+        },
+        response: { action: "accept", content: { "Which target?": "Alpha" } },
+      },
+      {
+        kind: "elicitation",
+        itemId: "el_fallback",
+        elicitationId: "answered:call_fallback",
+        message: "",
+        phase: "pre_tool_use",
+        policyName: "claude_native_permission",
+        contentPreview: "",
+        requestedSchema: {},
+        status: "responded",
+        askUserQuestion: {
+          questions: [
+            { question: "Public choice", options: [{ label: "Yes" }] },
+            { question: "API token", options: [], isSecret: true },
+          ],
+        },
+        response: {
+          action: "accept",
+          _meta: { answerFallback: true },
+          content: { "Public choice": "Yes", "API token": "secret-value" },
+        },
+      },
+      {
+        kind: "elicitation",
+        itemId: "el_plan_ok",
+        elicitationId: "answered:call_plan_ok",
+        message: "",
+        phase: "pre_tool_use",
+        policyName: "claude_native_permission",
+        contentPreview: "",
+        requestedSchema: {},
+        status: "responded",
+        exitPlanMode: { plan: "Step 1" },
+        response: { action: "accept" },
+      },
+      {
+        kind: "elicitation",
+        itemId: "el_plan_no",
+        elicitationId: "answered:call_plan_no",
+        message: "",
+        phase: "pre_tool_use",
+        policyName: "claude_native_permission",
+        contentPreview: "",
+        requestedSchema: {},
+        status: "responded",
+        exitPlanMode: { plan: "Step 1" },
+        response: { action: "decline", content: { feedback: "Split step 1" } },
+      },
+    ];
+
+    render(
+      <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+        <BlockRenderer items={items} sessionStatus="idle" />
+      </FileViewerContext.Provider>,
+    );
+
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reject" })).toBeNull();
+    expect(screen.queryByText("Claude wants to call Bash")).toBeNull();
+
+    const answered = screen.getByTestId("answered-question");
+    fireEvent.click(within(answered).getByRole("button"));
+    expect(within(answered).getByText("Answer").nextElementSibling).toHaveTextContent("Alpha");
+    expect(screen.getByText("Submitted")).toBeVisible();
+    const fallback = screen.getByTestId("answered-card-fallback");
+    expect(fallback).toHaveTextContent("Yes");
+    expect(fallback).toHaveTextContent("[redacted]");
+    expect(fallback).not.toHaveTextContent("secret-value");
+    expect(screen.getByText("Plan approved")).toBeVisible();
+    expect(screen.getByText("Plan rejected")).toBeVisible();
+    expect(screen.getByTestId("plan-rejection-feedback")).toHaveTextContent("Split step 1");
+  });
+
+  it("renders interactive pending approval controls inside LiveElicitationProvider", () => {
+    const items: RenderItem[] = [
+      {
+        kind: "elicitation",
+        itemId: "el_live",
+        elicitationId: "elc_live",
+        message: "Claude wants to call Bash",
+        phase: "pre_tool_use",
+        policyName: "claude_native_permission",
+        contentPreview: "",
+        requestedSchema: {},
+        status: "pending",
+        response: null,
+      },
+    ];
+
+    render(
+      <LiveElicitationProvider>
+        <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+          <BlockRenderer items={items} sessionStatus="idle" />
+        </FileViewerContext.Provider>
+      </LiveElicitationProvider>,
+    );
+
+    expect(screen.getByTestId("approval-card")).toHaveAttribute("data-state", "pending");
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Reject" })).toBeEnabled();
   });
 });

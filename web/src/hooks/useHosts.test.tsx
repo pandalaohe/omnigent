@@ -940,6 +940,58 @@ describe("useCodexRateLimits", () => {
       windows: [{ usedPercent: 20 }],
     });
   });
+
+  it("preserves observation-bound session_provider metadata and rejects invalid names", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({
+          session_provider: "alpha",
+          route_expires_at: 1_900_086_400,
+          pool: "pool-alpha",
+          provider_usage_limits: {
+            provider: "Codex",
+            scope: "alpha",
+            pool: "pool-alpha",
+            captured_at: 1_900_000_000,
+            windows: [{ label: "5h", aria_label: "5 hour", used_percent: 0 }],
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        mockResponse({
+          session_provider: "INVALID NAME",
+          route_expires_at: -5,
+          pool: null,
+          provider_usage_limits: null,
+        }),
+      );
+    const { result, rerender } = renderHook(
+      ({ bindingKey }: { bindingKey: string }) =>
+        useCodexRateLimits("host-a", true, {
+          sessionId: "conv_obs",
+          model: "cxrouter/model-m1",
+          historyGeneration: 1,
+          bindingKey,
+        }),
+      { initialProps: { bindingKey: "r1" }, wrapper },
+    );
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(fetchMock.mock.calls[0][1]).toMatchObject({ signal: expect.any(AbortSignal) });
+    expect(result.current.data).toMatchObject({
+      session_provider: "alpha",
+      route_expires_at: 1_900_086_400,
+      pool: "pool-alpha",
+      provider_usage_limits: {
+        provider: "Codex",
+        scope: "alpha",
+        windows: [{ usedPercent: 0 }],
+      },
+    });
+    rerender({ bindingKey: "r2" });
+    await waitFor(() => expect(result.current.data?.session_provider).toBeNull());
+    expect(result.current.data?.route_expires_at).toBe(0);
+    expect(result.current.data?.provider_usage_limits).toBeNull();
+  });
 });
 
 describe("Host CLI retention hooks", () => {

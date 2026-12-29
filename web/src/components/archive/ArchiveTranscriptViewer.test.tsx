@@ -1,11 +1,15 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type { ComponentProps } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import type * as ChatBubblePartsModule from "@/components/chat/chatBubbleParts";
 import type { Conversation } from "@/hooks/useConversations";
 import type { AnyBlock, BlockContext } from "@/lib/blocks";
+import type * as ItemsToBlocksModule from "@/lib/itemsToBlocks";
 import type * as RenderItemsModule from "@/lib/renderItems";
+import type * as RoutingModule from "@/lib/routing";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ArchiveTranscriptViewer } from "./ArchiveTranscriptViewer";
@@ -25,14 +29,22 @@ vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   searchSessionItems: mocks.searchItems,
 }));
 vi.mock("@/lib/clipboard", () => ({ copyText: mocks.copyText }));
-vi.mock("@/lib/routing", () => ({
+vi.mock("@/lib/routing", async (importOriginal) => ({
+  ...(await importOriginal<typeof RoutingModule>()),
   useNavigate: () => vi.fn(),
   useRebasePath: () => (path: string) => path,
 }));
-vi.mock("@/lib/itemsToBlocks", () => ({
-  itemsToBlocks: (items: { type?: string }[]) =>
-    items.filter((item) => item.type !== "resource_event"),
-}));
+vi.mock("@/lib/itemsToBlocks", async (importOriginal) => {
+  const actual = await importOriginal<typeof ItemsToBlocksModule>();
+  return {
+    itemsToBlocks: (items: { type?: string }[]) => {
+      if (items.some((item) => item.type === "function_call")) {
+        return actual.itemsToBlocks(items as unknown as Parameters<typeof actual.itemsToBlocks>[0]);
+      }
+      return items.filter((item) => item.type !== "resource_event");
+    },
+  };
+});
 vi.mock("@/lib/renderItems", async (importOriginal) => {
   const actual = await importOriginal<typeof RenderItemsModule>();
   return {
@@ -51,12 +63,19 @@ vi.mock("@/lib/renderItems", async (importOriginal) => {
     },
   };
 });
-vi.mock("@/pages/ChatPage", () => ({
-  BubbleView: ({ bubble }: { bubble: { itemId: string } }) => (
-    <div>Rendered message {bubble.itemId}</div>
-  ),
-  collectBubbleMarkdown: () => "assistant text",
-}));
+vi.mock("@/components/chat/chatBubbleParts", async (importOriginal) => {
+  const actual = await importOriginal<typeof ChatBubblePartsModule>();
+  return {
+    ...actual,
+    BubbleView: (props: ComponentProps<typeof actual.BubbleView>) =>
+      props.bubble.kind === "assistant" ? (
+        <actual.BubbleView {...props} />
+      ) : (
+        <div>Rendered message {props.bubble.itemId}</div>
+      ),
+    collectBubbleMarkdown: () => "assistant text",
+  };
+});
 
 const conversation = {
   id: "conv_archive",
@@ -434,5 +453,77 @@ describe("ArchiveTranscriptViewer", () => {
     expect(screen.getByText("2026-09")).toBeInTheDocument();
     expect(screen.getByText(/Opening intent: verify FTS parity/)).toBeInTheDocument();
     expect(mocks.fetchPage).not.toHaveBeenCalled();
+  });
+
+  it("plays back persisted answered question and plan cards read-only without live controls", async () => {
+    mocks.fetchPage.mockResolvedValueOnce({
+      hasMore: false,
+      items: [
+        {
+          id: "fc_ask",
+          type: "function_call",
+          response_id: "resp_1",
+          call_id: "call_ask",
+          name: "AskUserQuestion",
+          status: "completed",
+          arguments: JSON.stringify({
+            questions: [{ question: "Which mode?", options: [{ label: "Fast" }] }],
+          }),
+        },
+        {
+          id: "fco_ask",
+          type: "function_call_output",
+          response_id: "resp_1",
+          call_id: "call_ask",
+          output: '"Which mode?"="Fast"',
+        },
+        {
+          id: "fc_plan",
+          type: "function_call",
+          response_id: "resp_2",
+          call_id: "call_plan",
+          name: "ExitPlanMode",
+          status: "completed",
+          arguments: JSON.stringify({ plan: "Ship v1" }),
+        },
+        {
+          id: "fco_plan",
+          type: "function_call_output",
+          response_id: "resp_2",
+          call_id: "call_plan",
+          output: "Please split into two patches.",
+        },
+        {
+          id: "fc_async",
+          type: "function_call",
+          response_id: "resp_3",
+          call_id: "call_async",
+          name: "request_user_input_async",
+          status: "completed",
+          arguments: JSON.stringify({
+            questions: [{ question: "Deploy region?", options: [{ label: "us-east" }] }],
+          }),
+        },
+        {
+          id: "fco_async",
+          type: "function_call_output",
+          response_id: "resp_3",
+          call_id: "call_async",
+          output: "us-east",
+        },
+      ],
+    });
+    renderViewer();
+
+    expect(await screen.findByText("Submitted")).toBeVisible();
+    expect(screen.getByText("Plan rejected")).toBeVisible();
+    expect(screen.getByTestId("plan-rejection-feedback")).toHaveTextContent(
+      "Please split into two patches.",
+    );
+    const answered = screen.getByTestId("answered-question");
+    fireEvent.click(answered.querySelector("button")!);
+    expect(within(answered).getByText("Answer").nextElementSibling).toHaveTextContent("us-east");
+    expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reject" })).toBeNull();
   });
 });

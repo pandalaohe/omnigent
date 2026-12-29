@@ -7102,6 +7102,15 @@ class HostProcess:
         agy_acp_ready = bool(agy_acp_harnesses)
         route_configured = configured_map | ({"ag-acp": True} if agy_acp_ready else {})
         routes = await asyncio.to_thread(read_host_routes, route_configured)
+        from omnigent.host.cxrouter_completion_observations import (
+            completion_observations_enabled,
+            has_completion_observations_file,
+        )
+        from omnigent.host.frames import CAP_CODEX_COMPLETION_OBSERVATIONS
+
+        has_completion_obs = await asyncio.to_thread(
+            lambda: completion_observations_enabled() or has_completion_observations_file()
+        )
         hello = HostHelloFrame(
             version=VERSION,
             frame_protocol_version=1,
@@ -7131,6 +7140,7 @@ class HostProcess:
                     if self._host_terminals_supported()
                     else []
                 ),
+                *([CAP_CODEX_COMPLETION_OBSERVATIONS] if has_completion_obs else []),
             ],
             supervised=supervisor,
             started_at=self._started_at,
@@ -7355,24 +7365,48 @@ class HostProcess:
     ) -> None:
         """Relay configured launcher admission and the local Codex relay route."""
         from omnigent.config import load_effective_config
+        from omnigent.host.cxrouter_completion_observations import (
+            completion_observations_enabled,
+            has_completion_observations_file,
+            read_completion_observations,
+        )
         from omnigent.host.cxrouter_live_route import LiveRoute, read_live_route
         from omnigent.host.harness_admission import probe_harness_admission
 
-        def probe() -> tuple[dict[str, HarnessAdmission], LiveRoute | None]:
+        def probe() -> tuple[dict[str, HarnessAdmission], LiveRoute | None, dict[str, Any] | None]:
+            if completion_observations_enabled():
+                obs = read_completion_observations()
+                # Mid-connection opt-in before first snapshot file still fails closed.
+                completion_obs = obs if obs is not None else {}
+            elif has_completion_observations_file():
+                # Producer opted out while a stale snapshot remains: emit fail-closed clear.
+                completion_obs = {}
+            else:
+                completion_obs = None
             return (
                 probe_harness_admission(load_effective_config(ignore_invalid_user_config=True)),
                 read_live_route(),
+                completion_obs,
             )
 
         reported = False
         while True:
             try:
-                reports, live_route = await asyncio.to_thread(probe)
+                reports, live_route, completion_observations = await asyncio.to_thread(probe)
                 # An empty frame clears what this tunnel reported before.
-                if reports or live_route is not None or reported:
-                    frame = HostHarnessAdmissionFrame(reports, live_route)
+                if (
+                    reports
+                    or live_route is not None
+                    or completion_observations is not None
+                    or reported
+                ):
+                    frame = HostHarnessAdmissionFrame(reports, live_route, completion_observations)
                     await self._send_text(ws, self._encode_frame(frame))
-                    reported = bool(reports) or live_route is not None
+                    reported = (
+                        bool(reports)
+                        or live_route is not None
+                        or completion_observations is not None
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception:

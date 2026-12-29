@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { McpRegistryConnections, McpRegistryPicker } from "./McpRegistry";
@@ -159,9 +159,10 @@ beforeEach(() => {
 
 describe("MCP admin management UI", () => {
   it.each([
+    ["active", "Connected · Automatic renewal supported"],
     ["non_refreshable", "cannot refresh automatically"],
     ["refresh_due", "renew access on next use"],
-    ["unknown", "connection status is unknown"],
+    ["unknown", "Renewal status unknown"],
   ])("shows account status %s and its expiry", async (oauthStatus, message) => {
     vi.mocked(listAdminMcpServices).mockResolvedValue({
       services: [OAUTH_ENV_SERVICE],
@@ -180,7 +181,17 @@ describe("MCP admin management UI", () => {
     });
     renderConnections();
     expect(await screen.findByText(new RegExp(message))).toBeVisible();
-    expect(screen.getByText(/Account access expires:/)).toBeVisible();
+    const timing = screen.getByText(/Current access token expires/);
+    expect(timing).not.toBeVisible();
+    if (oauthStatus === "non_refreshable") {
+      expect(screen.getByText(/Edit the service/)).toBeVisible();
+    }
+    fireEvent.click(screen.getByText("Token details"));
+    expect(timing).toBeVisible();
+    if (oauthStatus === "active") {
+      expect(screen.getByText(/short-lived/)).toBeVisible();
+    }
+    expect(registryRequest).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("link", { name: "Reconnect" })).toBeVisible();
   });
 
@@ -205,6 +216,121 @@ describe("MCP admin management UI", () => {
     expect(screen.getByText("No tools selected yet.")).toBeVisible();
     expect(screen.getByRole("link", { name: "Reconnect" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Disconnect" })).toBeVisible();
+  });
+
+  it("guides a member without assuming the provider supports offline access", async () => {
+    mocks.isAdmin = false;
+    vi.mocked(registryRequest).mockResolvedValue({
+      data: [{ ...OAUTH_ENV_SERVICE, connected: true, oauth_status: "non_refreshable" }],
+    });
+    renderConnections();
+    expect(await screen.findByText(/Ask your administrator/)).toBeVisible();
+    expect(screen.queryByText("Token details")).toBeNull();
+    expect(screen.queryByText(/offline_access/)).toBeNull();
+    expect(listAdminMcpServices).not.toHaveBeenCalled();
+  });
+
+  it("shows renewal details without inventing a missing token expiry", async () => {
+    mocks.isAdmin = false;
+    vi.mocked(registryRequest).mockResolvedValue({
+      data: [{ ...OAUTH_ENV_SERVICE, connected: true, oauth_status: "active" }],
+    });
+    renderConnections();
+    fireEvent.click(await screen.findByText("Token details"));
+    expect(screen.getByText(/short-lived/)).toBeVisible();
+    expect(screen.queryByText(/Current access token expires/)).toBeNull();
+  });
+
+  it("keeps a saved comma-bearing scope intact when appending manual scopes", async () => {
+    const service = {
+      ...OAUTH_ENV_SERVICE,
+      oauth: { ...OAUTH_ENV_SERVICE.oauth!, scopes: ["read,write"] },
+    };
+    vi.mocked(saveAdminMcpService).mockResolvedValue({ service, capabilities: CAPS_FULL });
+    render(
+      <McpServiceForm
+        open
+        mode="edit"
+        initial={service}
+        capabilities={CAPS_FULL}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Scopes"), {
+      target: { value: "read,write, offline_access,profile" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(saveAdminMcpService).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(saveAdminMcpService).mock.calls[0][1].oauth?.scopes).toEqual([
+      "read,write",
+      "offline_access",
+      "profile",
+    ]);
+  });
+
+  it("warns about discovered binding changes and lets editors restore the saved grant", async () => {
+    const service = {
+      ...OAUTH_ENV_SERVICE,
+      oauth: { ...OAUTH_ENV_SERVICE.oauth!, scopes: ["read,write", "offline_access"] },
+    };
+    vi.mocked(saveAdminMcpService).mockResolvedValue({ service, capabilities: CAPS_FULL });
+    vi.mocked(discoverAdminMcpOAuth).mockResolvedValue({
+      ...service.oauth,
+      authorize_url: "https://new.example.test/authorize",
+      token_url: "https://new.example.test/token",
+      resource: service.url,
+      scopes_supported: ["read", "offline_access"],
+      supports_dynamic_registration: false,
+    });
+    render(
+      <McpServiceForm
+        open
+        mode="edit"
+        initial={service}
+        capabilities={CAPS_FULL}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    const scopes = screen.getByLabelText("Scopes");
+    expect(screen.queryByText(/everyone.*reconnect/i)).toBeNull();
+    const url = screen.getByLabelText("URL");
+    fireEvent.change(url, { target: { value: "https://new.example.test/mcp" } });
+    fireEvent.click(screen.getByRole("button", { name: "Discover OAuth" }));
+    await waitFor(() =>
+      expect(screen.getByLabelText("Token URL")).toHaveValue("https://new.example.test/token"),
+    );
+    fireEvent.change(url, { target: { value: service.url } });
+    fireEvent.click(screen.getByRole("button", { name: "Discover OAuth" }));
+    const offline = await screen.findByRole("checkbox", { name: "offline_access" });
+    expect(screen.getByText(/everyone.*reconnect/i)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Restore connection" }));
+    expect(screen.getByLabelText("Token URL")).toHaveValue(service.oauth.token_url);
+    expect(offline).toBeChecked();
+    fireEvent.change(scopes, { target: { value: "offline_access,  read,write read,write" } });
+    expect(screen.queryByText(/everyone.*reconnect/i)).toBeNull();
+    fireEvent.click(offline);
+    expect(scopes).toHaveValue("read,write");
+    expect(screen.getByText(/everyone.*reconnect/i)).toBeVisible();
+    vi.mocked(discoverAdminMcpOAuth).mockRejectedValueOnce(new Error("Discovery failed"));
+    fireEvent.click(screen.getByRole("button", { name: "Discover OAuth" }));
+    expect(await screen.findByText("Discovery failed")).toBeVisible();
+    expect(scopes).toHaveValue("read,write");
+    expect(saveAdminMcpService).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Restore scopes" }));
+    expect(scopes).toHaveValue("read,write offline_access");
+    expect(screen.queryByText(/everyone.*reconnect/i)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(saveAdminMcpService).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(saveAdminMcpService).mock.calls[0][1].oauth).toMatchObject({
+      scopes: ["read,write", "offline_access"],
+      resource: service.oauth.resource,
+      authorize_url: service.oauth.authorize_url,
+      token_url: service.oauth.token_url,
+      client_id: service.oauth.client_id,
+      dynamic_registration: false,
+    });
   });
 
   it("preserves selected scopes through discovery and submits only explicit choices", async () => {
@@ -238,6 +364,15 @@ describe("MCP admin management UI", () => {
     fireEvent.click(screen.getByRole("button", { name: "Discover OAuth" }));
     const offline = await screen.findByRole("checkbox", { name: "offline_access" });
     expect(offline).not.toBeChecked();
+    expect(offline).toHaveAttribute("data-settings-row-action", "select");
+    expect(offline).toHaveAttribute("aria-describedby", "mcp-offline-hint");
+    expect(offline.closest("[data-settings-region-row]")).not.toBeNull();
+    expect(offline.closest("[data-settings-region]")).toHaveAttribute(
+      "data-settings-region",
+      "mcp-services:scopes",
+    );
+    expect(screen.getAllByText(/Allow background access while you’re away/i)).toHaveLength(1);
+    expect(offline).toHaveAccessibleDescription(/Recommended.*background.*provider/i);
     fireEvent.click(offline);
     fireEvent.click(screen.getByRole("button", { name: "Discover OAuth" }));
     await waitFor(() => expect(discoverAdminMcpOAuth).toHaveBeenCalledTimes(2));
@@ -438,6 +573,103 @@ describe("MCP admin management UI", () => {
     fireEvent.click(screen.getByRole("switch", { name: "Docs search" }));
     expect(toggle).toHaveBeenCalledWith("docs", true);
   });
+
+  it("reloads the active service on 409 conflict without reopening after cancel or clobbering another draft", async () => {
+    let resolveReload!: (value: {
+      services: AdminMcpService[];
+      capabilities: AdminMcpCapabilities;
+    }) => void;
+    let pendingReload!: Promise<{
+      services: AdminMcpService[];
+      capabilities: AdminMcpCapabilities;
+    }>;
+    const docsV1: AdminMcpService = { ...MANAGED_API_KEY, revision: "rev-1" };
+    const docsV2: AdminMcpService = {
+      ...MANAGED_API_KEY,
+      revision: "rev-2",
+      description: "Updated externally",
+    };
+    vi.mocked(registryRequest).mockResolvedValue({ data: [] });
+    vi.mocked(saveAdminMcpService).mockRejectedValue(
+      new McpAdminFieldError("Saved elsewhere.", { tools: "Saved elsewhere." }, 409),
+    );
+    const deferReload = () => {
+      pendingReload = new Promise((resolve) => {
+        resolveReload = resolve;
+      });
+      return pendingReload;
+    };
+    vi.mocked(listAdminMcpServices)
+      .mockResolvedValueOnce({
+        services: [docsV1, OAUTH_ENV_SERVICE],
+        capabilities: CAPS_FULL,
+      })
+      .mockResolvedValueOnce({
+        services: [docsV2, OAUTH_ENV_SERVICE],
+        capabilities: CAPS_FULL,
+      })
+      .mockImplementationOnce(deferReload)
+      .mockImplementationOnce(deferReload);
+
+    renderConnections();
+    const openEdit = async (title: string) => {
+      const card = (await screen.findByText(title)).closest(".rounded-md") as HTMLElement;
+      fireEvent.click(within(card).getByRole("button", { name: "Edit" }));
+      return within(await screen.findByRole("dialog"));
+    };
+
+    // (a) Active editor refreshes on reload.
+    let dialog = await openEdit("Docs search");
+    fireEvent.click(dialog.getByRole("button", { name: "Save changes" }));
+    fireEvent.click(await dialog.findByRole("button", { name: "Reload saved settings" }));
+    await waitFor(() =>
+      expect(screen.getByLabelText("Description")).toHaveValue("Updated externally"),
+    );
+
+    // (b) Canceling while reload is pending keeps the dialog closed.
+    dialog = within(screen.getByRole("dialog"));
+    fireEvent.click(dialog.getByRole("button", { name: "Save changes" }));
+    fireEvent.click(await dialog.findByRole("button", { name: "Reload saved settings" }));
+    await waitFor(() => expect(listAdminMcpServices).toHaveBeenCalledTimes(3));
+    fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await act(async () => {
+      resolveReload({
+        services: [{ ...docsV2, revision: "rev-3", description: "Late reload" }, OAUTH_ENV_SERVICE],
+        capabilities: CAPS_FULL,
+      });
+      await pendingReload;
+    });
+    await screen.findByText("Late reload");
+    await act(async () => {});
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // (c) Switching to another service while reload is pending preserves that service and draft.
+    dialog = await openEdit("Docs search");
+    fireEvent.click(dialog.getByRole("button", { name: "Save changes" }));
+    fireEvent.click(await dialog.findByRole("button", { name: "Reload saved settings" }));
+    await waitFor(() => expect(listAdminMcpServices).toHaveBeenCalledTimes(4));
+    fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const otherDialog = await openEdit("Linear");
+    fireEvent.change(otherDialog.getByLabelText("Description"), {
+      target: { value: "My Linear draft" },
+    });
+    await act(async () => {
+      resolveReload({
+        services: [
+          { ...docsV2, revision: "rev-4", description: "Late reload 2" },
+          OAUTH_ENV_SERVICE,
+        ],
+        capabilities: CAPS_FULL,
+      });
+      await pendingReload;
+    });
+    await screen.findByText("Late reload 2");
+    await act(async () => {});
+    expect(screen.getByLabelText("Name")).toHaveValue("Linear");
+    expect(screen.getByLabelText("Description")).toHaveValue("My Linear draft");
+  });
 });
 
 describe("McpServiceForm", () => {
@@ -557,12 +789,12 @@ describe("McpServiceForm", () => {
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
     const searchCheckbox = await screen.findByRole("checkbox", { name: "search_docs" });
     const pageCheckbox = screen.getByRole("checkbox", { name: "get_page" });
-    expect(searchCheckbox).not.toBeChecked();
-    expect(pageCheckbox).not.toBeChecked();
+    expect(searchCheckbox).toBeChecked();
+    expect(pageCheckbox).toBeChecked();
 
     // Untick all tools, then re-test: unticked exclusions MUST remain unticked.
     fireEvent.click(searchCheckbox);
-    fireEvent.click(searchCheckbox);
+    fireEvent.click(pageCheckbox);
     expect(searchCheckbox).not.toBeChecked();
     expect(pageCheckbox).not.toBeChecked();
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));

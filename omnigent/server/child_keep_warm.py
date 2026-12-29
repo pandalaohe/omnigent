@@ -1034,7 +1034,7 @@ class ChildKeepWarmSweeper:
         liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None,
         forward_control: Callable[[str, dict[str, Any]], Awaitable[bool]],
         host_ok: Callable[[Conversation], bool],
-        notify_line: Callable[[str, str], Awaitable[None]] | None = None,
+        notify_line: Callable[[str, str], Awaitable[object]] | None = None,
         interval: float = _TICK_INTERVAL_S,
         clock: Callable[[], int] = now_epoch,
     ) -> None:

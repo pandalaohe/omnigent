@@ -20,6 +20,7 @@ from omnigent.server.permission_tiers import (
 )
 from omnigent.server.routes._sessions import orchestration
 from omnigent.spec.types import Phase, PolicyAction
+from omnigent.stores.mcp_service_store import StoredMcpService
 from tests.server.helpers import create_test_session
 from tests.server.integration.test_mcp_registry import app as app
 from tests.server.integration.test_mcp_registry import launch_registry as launch_registry
@@ -42,8 +43,11 @@ def backend(app, launch_registry, monkeypatch, request):
         app.state.mcp_gateway_backend = backend
     else:
 
-        async def execute(service, user, state, *, tool=None, arguments=None):
+        async def execute(
+            service, user, state, *, tool=None, arguments=None, expected_service=None
+        ):
             entry = launch_registry.service(service, user)
+            assert expected_service == entry
             if tool is None:
                 return await backend.list_tools(entry, user)
             return await backend.call_tool(entry, user, tool, arguments)
@@ -271,6 +275,32 @@ async def test_gateway_approval_preserves_transformed_arguments(
             backend.call_tool.assert_not_awaited()
     finally:
         orchestration._pending_policy_ask_writes.pop(eid, None)
+
+
+@pytest.mark.parametrize("backend", ["custom"], indirect=True)
+async def test_existing_session_cannot_call_a_revoked_or_unlisted_tool(
+    client, backend, launch_registry, monkeypatch
+):
+    entry = StoredMcpService(
+        id="tracker",
+        title="Tracker",
+        url="https://tracker.example.test/mcp",
+        auth="none",
+        tool_mode="automatic",
+    )
+    launch_registry.apply_settings_services([entry])
+    session_id = await selected_session(client)
+    policy(monkeypatch)
+    assert "result" in (await rpc(client, session_id)).json()
+    launch_registry.apply_settings_services(
+        [entry.model_copy(update={"excluded_tools": ["read_ticket"]})]
+    )
+    listed = await rpc(client, session_id, "tools/list", {})
+    assert [tool["name"] for tool in listed.json()["result"]["tools"]] == ["delete_ticket"]
+    assert "error" in (await rpc(client, session_id)).json()
+    unknown = await rpc(client, session_id, params={"name": "unknown", "arguments": {}})
+    assert "error" in unknown.json()
+    backend.call_tool.assert_awaited_once()
 
 
 @pytest.mark.parametrize("backend", ["custom"], indirect=True)

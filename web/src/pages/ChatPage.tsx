@@ -116,7 +116,11 @@ import { useSessionNavigationPreferences } from "@/hooks/useSessionNavigationPre
 import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import { useRecordReportedContext } from "@/hooks/useRecordReportedContext";
 import { useStableProviderUsageLimits } from "@/hooks/useStableProviderUsageLimits";
-import { usageContextSourceKey } from "@/lib/usageContextPreferences";
+import {
+  USAGE_CONTEXT_CHANGED_EVENT,
+  USAGE_CONTEXT_STORAGE_KEY,
+  usageContextSourceKey,
+} from "@/lib/usageContextPreferences";
 import { type Agent, useSessionAgent, useAgents } from "@/hooks/useAgents";
 import { isAcpHarness, useFileMentionHarnesses } from "@/lib/agentLabels";
 import { useCanStartSideChat, usePermissions, useSessionOwner } from "@/hooks/usePermissions";
@@ -442,6 +446,7 @@ import {
   formatProviderUsageLimits,
   providerUsageLimitsFromCodex,
   type FormattedProviderUsageLimits,
+  type ProviderUsageLimitsSnapshot,
 } from "@/lib/providerUsageLimits";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { RewindPicker } from "@/components/RewindPicker";
@@ -1130,7 +1135,15 @@ export function ChatPage() {
     labels: activeSession ? (activeSession.labels ?? {}) : (activeConv?.labels ?? {}),
     harness: activeSession?.harness ?? null,
   });
-  const codexRateLimitHostId = activeSession?.hostId ?? activeSession?.effectiveHostId ?? null;
+  const historyGeneration = useChatStore((state) => state.historyGeneration);
+  const codexRateLimitHostId =
+    sessionMetadataStale ||
+    activeSessionError ||
+    activeSession?.id !== sessionConvId ||
+    liveness.kind === "host_offline" ||
+    liveness.kind === "host_asleep"
+      ? null
+      : (activeSession?.hostId ?? activeSession?.effectiveHostId ?? null);
   const codexRateLimitModel =
     sessionModelOverride ??
     sessionLlmModel ??
@@ -1139,12 +1152,19 @@ export function ChatPage() {
     activeSession?.launched ??
     activeSession?.requested ??
     null;
-  const { data: codexRateLimits } = useCodexRateLimits(
+  const codexRateLimitBindingKey = [
+    activeSession?.runnerId ?? "",
+    activeSession?.labels?.["omnigent.session_choice"] ?? "",
+    activeSession?.labels?.["omnigent.provider_override"] ?? "",
+  ].join("\u001f");
+  const quotaQuery = useCodexRateLimits(
     codexRateLimitHostId,
     fallbackPickerKind === "codex" && codexRateLimitHostId != null,
     {
       sessionId: sessionConvId ?? null,
       model: codexRateLimitModel,
+      historyGeneration,
+      bindingKey: codexRateLimitBindingKey,
     },
   );
   // A launching sandbox has no host to probe until it is bound, so fall back to
@@ -1644,7 +1664,15 @@ export function ChatPage() {
       showModels={showModels}
       modelPickerKind={modelPickerKind}
       codexModelOptions={codexModelOptions}
-      codexRateLimits={codexRateLimits}
+      codexRateLimits={
+        !quotaQuery.data ||
+        quotaQuery.isError ||
+        !sessionConvId ||
+        !codexRateLimitHostId ||
+        activeConversationId !== sessionConvId
+          ? { session_provider: null, pool: null, captured_at: 0, limits: [] }
+          : quotaQuery.data
+      }
       inferenceConfigured={inferenceConfigured}
       inferenceError={inferenceError}
       modelsFromLaunchPreview={modelsFromLaunchPreview}
@@ -2992,7 +3020,7 @@ function ProviderUsageLimitsStatus({ value }: { value: FormattedProviderUsageLim
       <TooltipTrigger asChild>
         <span
           data-testid="composer-provider-usage-limits"
-          className="whitespace-nowrap text-xs tabular-nums text-muted-foreground"
+          className="shrink-0 whitespace-nowrap text-xs tabular-nums text-muted-foreground"
           aria-label={value.ariaLabel}
         >
           {value.text}
@@ -3022,25 +3050,143 @@ export {
  * peeks below; skips render when empty. Session cost lives in the header
  * agent-info popover, and the host badge in the composer toolbar.
  */
-function ComposerStatusLine({
+function readShowProviderUsageLimitsPreference(): boolean {
+  try {
+    const raw = localStorage.getItem(USAGE_CONTEXT_STORAGE_KEY);
+    if (!raw) return true;
+    const parsed = JSON.parse(raw) as { showProviderUsageLimits?: unknown };
+    return typeof parsed.showProviderUsageLimits === "boolean"
+      ? parsed.showProviderUsageLimits
+      : true;
+  } catch {
+    return true;
+  }
+}
+
+function useShowProviderUsageLimitsPreference(): boolean {
+  const [show, setShow] = useState(readShowProviderUsageLimitsPreference);
+  useEffect(() => {
+    const refresh = () => setShow(readShowProviderUsageLimitsPreference());
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === USAGE_CONTEXT_STORAGE_KEY) refresh();
+    };
+    window.addEventListener(USAGE_CONTEXT_CHANGED_EVENT, refresh);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(USAGE_CONTEXT_CHANGED_EVENT, refresh);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+  return show;
+}
+
+function useLiveUsageLimits(
+  snapshot: ProviderUsageLimitsSnapshot | null,
+  expiresAt?: number | null,
+) {
+  const [deadlineTick, refreshDeadline] = useState(0);
+  const nowSeconds = Date.now() / 1000;
+  const expired = expiresAt != null && expiresAt <= nowSeconds;
+  const rawLimits = expired ? null : snapshot;
+  const liveWindows =
+    rawLimits?.windows.filter(
+      (win) =>
+        (win.resetsAt === undefined || win.resetsAt > nowSeconds) &&
+        (win.freshUntil === undefined || win.freshUntil > nowSeconds),
+    ) ?? [];
+  const nextDeadlineSeconds = [
+    ...(expiresAt && expiresAt > nowSeconds ? [expiresAt] : []),
+    ...liveWindows.flatMap((win) => [
+      ...(win.resetsAt && win.resetsAt > nowSeconds ? [win.resetsAt] : []),
+      ...(win.freshUntil && win.freshUntil > nowSeconds ? [win.freshUntil] : []),
+    ]),
+  ].reduce<number | null>((min, value) => (min === null || value < min ? value : min), null);
+  useEffect(() => {
+    if (nextDeadlineSeconds === null) return;
+    const delay = Math.ceil(nextDeadlineSeconds * 1000 - Date.now());
+    const timer = window.setTimeout(
+      () => refreshDeadline((tick) => tick + 1),
+      Math.min(Math.max(delay, 0) + 1, 2_147_483_647),
+    );
+    return () => window.clearTimeout(timer);
+  }, [nextDeadlineSeconds, deadlineTick]);
+  const liveSnapshot =
+    rawLimits && liveWindows.length > 0 ? { ...rawLimits, windows: liveWindows } : null;
+  return { formatted: formatProviderUsageLimits(liveSnapshot, nowSeconds), expired };
+}
+
+function ObservationComposerStatusLine({
   codexRateLimits,
+  effectiveModel,
   keyboardOpen = false,
 }: {
-  codexRateLimits?: CodexRateLimitsSnapshot | null;
+  codexRateLimits: CodexRateLimitsSnapshot;
+  effectiveModel: string | null;
   keyboardOpen?: boolean;
 }) {
+  const conversationId = useChatStore((s) => s.conversationId);
+  const codexPlanMode = useChatStore((s) => s.codexPlanMode);
+  const showProviderUsageLimits = useShowProviderUsageLimitsPreference();
+  const { formatted: formattedRateLimits, expired } = useLiveUsageLimits(
+    providerUsageLimitsFromCodex(codexRateLimits, effectiveModel),
+    codexRateLimits.route_expires_at,
+  );
+  const sessionProvider = expired ? null : (codexRateLimits.session_provider ?? null);
+  const showPlanMode = !!conversationId && codexPlanMode;
+  const showRateLimits =
+    !!conversationId &&
+    showProviderUsageLimits &&
+    (formattedRateLimits != null || !!sessionProvider);
+  if (!showPlanMode && !showRateLimits) return null;
+
+  return (
+    <div
+      data-testid="composer-status-line"
+      className={cn(
+        "mx-auto -mt-4 flex w-full items-center justify-end gap-3 rounded-b-2xl px-4 pt-5.5",
+        keyboardOpen ? "pb-0" : "pb-1.5",
+        CHAT_COLUMN_WIDTH,
+      )}
+    >
+      <div className="flex min-w-0 items-center gap-3">
+        {showPlanMode && (
+          <span
+            data-testid="composer-plan-mode"
+            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-sm font-medium text-foreground"
+          >
+            <FileTextIcon className="ui-icon" />
+            <span>Plan mode</span>
+          </span>
+        )}
+        {showRateLimits && (sessionProvider || formattedRateLimits) && (
+          <span className="flex min-w-0 items-center gap-1.5">
+            {sessionProvider && (
+              <span
+                data-testid="composer-session-provider"
+                className="min-w-0 truncate text-xs text-muted-foreground"
+                title={sessionProvider}
+              >
+                {sessionProvider}
+              </span>
+            )}
+            {formattedRateLimits && <ProviderUsageLimitsStatus value={formattedRateLimits} />}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function useComposerUsageSource() {
   const conversationId = useChatStore((s) => s.conversationId);
   // A client-only temp id has no server session — gate the server-scoped hooks
   // below on it so they never fetch `/v1/sessions/temp:*` during the create
   // window (mirrors ChatPage's top-level `sessionConvId`).
   const sessionId = isTempConvId(conversationId) ? null : conversationId;
-  const sessionProviderUsageLimits = useChatStore((s) => s.providerUsageLimits);
   const llmModel = useChatStore((s) => s.llmModel);
   const sessionModelOverride = useChatStore((s) => s.sessionModelOverride);
   const sessionHarness = useChatStore((s) => s.sessionHarness);
   const boundAgentName = useChatStore((s) => s.boundAgentName);
-  const codexPlanMode = useChatStore((s) => s.codexPlanMode);
-  const usageContextPreferences = useUsageContextPreferences();
   // The session snapshot feeds `usageSourceKey` below, scoping a usage reading
   // to the host/agent/harness that produced it.
   const { session } = useSession(sessionId);
@@ -3053,12 +3199,72 @@ function ComposerStatusLine({
     model: llmModel,
   };
   const usageSourceKey = usageContextSourceKey(usageSource);
+  useRecordReportedContext(null, usageSourceKey);
+  return {
+    usageSourceKey,
+    isCodexSession,
+    effectiveModel,
+    sessionHarness,
+    boundAgentName,
+    providerHost: session?.hostId ?? session?.effectiveHostId,
+  };
+}
+
+function ComposerStatusLine({
+  codexRateLimits,
+  keyboardOpen = false,
+}: {
+  codexRateLimits?: CodexRateLimitsSnapshot | null;
+  keyboardOpen?: boolean;
+}) {
+  const source = useComposerUsageSource();
+  const { isCodexSession, effectiveModel } = source;
+  if (isCodexSession && codexRateLimits?.session_provider !== undefined) {
+    return (
+      <ObservationComposerStatusLine
+        codexRateLimits={codexRateLimits}
+        effectiveModel={effectiveModel}
+        keyboardOpen={keyboardOpen}
+      />
+    );
+  }
+  return (
+    <LegacyComposerStatusLine
+      source={source}
+      codexRateLimits={codexRateLimits}
+      keyboardOpen={keyboardOpen}
+    />
+  );
+}
+
+function LegacyComposerStatusLine({
+  source,
+  codexRateLimits,
+  keyboardOpen = false,
+}: {
+  source: ReturnType<typeof useComposerUsageSource>;
+  codexRateLimits?: CodexRateLimitsSnapshot | null;
+  keyboardOpen?: boolean;
+}) {
+  const {
+    usageSourceKey,
+    isCodexSession,
+    effectiveModel,
+    sessionHarness,
+    boundAgentName,
+    providerHost,
+  } = source;
+  const conversationId = useChatStore((s) => s.conversationId);
+  const sessionProviderUsageLimits = useChatStore((s) => s.providerUsageLimits);
+  const codexPlanMode = useChatStore((s) => s.codexPlanMode);
+  const usageContextPreferences = useUsageContextPreferences();
   const stableProviderUsageLimits = useStableProviderUsageLimits({
     preferences: usageContextPreferences,
     sourceKey: isCodexSession
       ? usageContextSourceKey({
-          ...usageSource,
-          hostId: session?.hostId ?? session?.effectiveHostId,
+          agentName: boundAgentName,
+          harness: sessionHarness,
+          hostId: providerHost,
           model: effectiveModel,
         })
       : usageSourceKey,
@@ -3070,8 +3276,11 @@ function ComposerStatusLine({
     pool: isCodexSession ? codexRateLimits?.pool : undefined,
     model: effectiveModel,
   });
-  useRecordReportedContext(usageContextPreferences, usageSourceKey);
-  const formattedRateLimits = formatProviderUsageLimits(stableProviderUsageLimits);
+  const isAg = stableProviderUsageLimits?.provider === "Antigravity";
+  const { formatted: agLimits } = useLiveUsageLimits(isAg ? stableProviderUsageLimits : null);
+  const formattedRateLimits = isAg
+    ? agLimits
+    : formatProviderUsageLimits(stableProviderUsageLimits);
   // The context ring, PR link and goal indicator live in the workspace bar.
   const showPlanMode = !!conversationId && codexPlanMode;
   const showRateLimits =

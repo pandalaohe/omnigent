@@ -297,6 +297,65 @@ async def test_probe_capability_drives_quiet_recommendation(
     assert result["quiet_turn_recommended"] is expected
 
 
+async def test_owner_resume_drives_quiet_recommendation_and_nudges_sweeper(db_uri: str) -> None:
+    class _StubSweeper:
+        def __init__(self) -> None:
+            self.nudges = 0
+            self._wake_wait_owner = object()
+
+        def nudge(self) -> None:
+            self.nudges += 1
+
+    store = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    sweeper = _StubSweeper()
+    app = _bare_app(
+        db_uri,
+        user_preferences_store=prefs,
+        host_registry=_StubRegistry(True),
+        child_idle=sweeper,
+    )
+    prefs.patch_namespace(_OWNER, "child_idle", {"enabled": False, "waitOwnerResumeEnabled": True})
+    parent = store.create_conversation()
+    permissions.grant(_OWNER, parent.id, LEVEL_OWNER)
+    child = store.create_conversation(
+        parent_conversation_id=parent.id,
+        runner_id=_RUNNER_ID,
+        host_id=_HOST,
+        workspace="/tmp/demo/project",
+    )
+    permissions.grant(_OWNER, child.id, LEVEL_OWNER)
+    top = store.create_conversation(
+        runner_id=_RUNNER_ID, host_id=_HOST, workspace="/tmp/demo/project"
+    )
+    permissions.grant(_OWNER, top.id, LEVEL_OWNER)
+
+    headers = {"X-Forwarded-Email": _OWNER, **_RUNNER_HEADERS}
+    async with _client(app, headers) as client:
+        child_res = (await client.put(f"/v1/sessions/{child.id}/wait", json=PROCESS_BODY)).json()
+        assert child_res["checkin_delivery"] == "off"
+        assert child_res["quiet_turn_recommended"] is True
+        assert sweeper.nudges == 1
+
+        top_res = (await client.put(f"/v1/sessions/{top.id}/wait", json=PROCESS_BODY)).json()
+        assert top_res["checkin_delivery"] == "off"
+        assert top_res["quiet_turn_recommended"] is True
+        assert sweeper.nudges == 2
+
+        prefs.patch_namespace(_OWNER, "child_idle", {"waitOwnerResumeEnabled": False})
+        dis_res = (await client.put(f"/v1/sessions/{top.id}/wait", json=PROCESS_BODY)).json()
+        assert dis_res["quiet_turn_recommended"] is False
+        assert sweeper.nudges == 2
+
+        prefs.patch_namespace(_OWNER, "child_idle", {"waitOwnerResumeEnabled": True})
+        app.state.host_registry = _StubRegistry(False)
+        unsup_res = (await client.put(f"/v1/sessions/{top.id}/wait", json=PROCESS_BODY)).json()
+        assert unsup_res["probe_supported"] is False
+        assert unsup_res["quiet_turn_recommended"] is False
+        assert sweeper.nudges == 2
+
+
 async def test_wait_tool_reaches_real_rest(client: httpx.AsyncClient, db_uri: str) -> None:
     store = SqlAlchemyConversationStore(db_uri)
     conv = _runner_session(db_uri)

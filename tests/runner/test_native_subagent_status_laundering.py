@@ -102,6 +102,322 @@ async def test_launch_reaper_checks_server_before_reporting_failure(status: str 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["pool_full", "host_load"])
+async def test_launch_reaper_keeps_startup_hold_children_launching(reason: str) -> None:
+    """Queued children stay launching past 300s without waking the parent."""
+    parent_id, child_id = uuid.uuid4().hex, uuid.uuid4().hex
+    swept = asyncio.Event()
+    payload: dict[str, Any] = {
+        "status": "idle",
+        "startup_hold": {
+            "reason": reason,
+            "host_id": "host_a",
+            "state": "queued",
+            "cancellable": True,
+            "since": 1,
+        },
+    }
+
+    class HoldServer(NullServerClient):
+        async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+            return httpx.Response(200, json=payload)
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        server_client=HoldServer(),  # type: ignore[arg-type]
+    )
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[parent_id] = inbox
+    entry = subagent_work.register_subagent_work(
+        parent_session_id=parent_id, child_session_id=child_id, agent="codex", title="queued"
+    )
+    entry.created_at -= 600
+
+    async def reconciled() -> None:
+        swept.set()
+
+    task = None
+    try:
+        task = asyncio.create_task(
+            subagent_work.run_subagent_launch_reaper(
+                interval_s=0.001,
+                child_status=app.state.subagent_child_status,
+                reconcile_pending=reconciled,
+            )
+        )
+        await asyncio.wait_for(swept.wait(), 5)
+        assert entry.status == "launching"
+        assert not entry.launch_timed_out
+        assert entry.startup_hold_observed_at is not None
+        assert inbox.empty()
+        # A releasing transition observed once budget elapses grants one full budget.
+        now = entry.startup_hold_observed_at + 305.0
+        assert (
+            subagent_work.reap_stalled_subagent_launches(
+                now=now, timeout_s=300.0, child_statuses={child_id: "releasing"}
+            )
+            == []
+        )
+        assert entry.status == "launching"
+        assert entry.releasing_observed_at == now
+        # Falling back to queued resets releasing_observed_at for the next release budget.
+        queued_again = now + 305.0
+        assert (
+            subagent_work.reap_stalled_subagent_launches(
+                now=queued_again, timeout_s=300.0, child_statuses={child_id: "queued"}
+            )
+            == []
+        )
+        assert entry.releasing_observed_at is None
+        second_release = queued_again + 305.0
+        assert (
+            subagent_work.reap_stalled_subagent_launches(
+                now=second_release, timeout_s=300.0, child_statuses={child_id: "releasing"}
+            )
+            == []
+        )
+        assert entry.releasing_observed_at == second_release
+        assert (
+            subagent_work.reap_stalled_subagent_launches(
+                now=second_release + 250.0,
+                timeout_s=300.0,
+                child_statuses={child_id: "releasing"},
+            )
+            == []
+        )
+        reaped = subagent_work.reap_stalled_subagent_launches(
+            now=second_release + 301.0, timeout_s=300.0, child_statuses={child_id: "releasing"}
+        )
+        assert reaped == [entry]
+        assert entry.status == "launch_unconfirmed"
+        assert inbox.get_nowait()["status"] == "launch_unconfirmed"
+        assert (
+            subagent_work.reap_stalled_subagent_launches(
+                now=now + 700.0, timeout_s=300.0, child_statuses={child_id: "releasing"}
+            )
+            == []
+        )
+    finally:
+        if task is not None:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        subagent_work.unregister_subagent_work(child_id)
+        subagent_work._session_inboxes_ref.pop(parent_id, None)
+
+
+@pytest.mark.asyncio
+async def test_launch_reaper_honors_release_retry_deadline_and_attempt_rollover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reaper polling loop respects retry_at and resets deadline on unseen attempt rollover."""
+    parent_id, child_id = uuid.uuid4().hex, uuid.uuid4().hex
+    clock = [1000.0]
+    payload: dict[str, Any] = {
+        "status": "idle",
+        "startup_hold": {
+            "reason": "releasing",
+            "host_id": "host_a",
+            "state": "releasing",
+            "release_attempt": "releasing@host_a@1000.0",
+            "retry_at": 1620.0,
+            "since": 1,
+        },
+    }
+    ticks = asyncio.Queue[float]()
+
+    class HoldServer(NullServerClient):
+        async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+            return httpx.Response(200, json=payload)
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        server_client=HoldServer(),  # type: ignore[arg-type]
+    )
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    subagent_work._session_inboxes_ref[parent_id] = inbox
+    entry = subagent_work.register_subagent_work(
+        parent_session_id=parent_id, child_session_id=child_id, agent="codex", title="rel"
+    )
+    entry.created_at = 600.0
+    monkeypatch.setattr(subagent_work.time, "time", lambda: clock[0])
+
+    async def reconciled() -> None:
+        ticks.put_nowait(clock[0])
+
+    task = asyncio.create_task(
+        subagent_work.run_subagent_launch_reaper(
+            interval_s=0.001,
+            child_status=app.state.subagent_child_status,
+            reconcile_pending=reconciled,
+        )
+    )
+    try:
+        # Poll 1: observes attempt 1 with retry_at=1620.0.
+        await asyncio.wait_for(ticks.get(), 5)
+        assert entry.status == "launching"
+        assert entry.releasing_attempt == "releasing@host_a@1000.0"
+        assert entry.releasing_retry_at == 1620.0
+        # Poll 2 at +301s: still inside the 600s+jitter retry window.
+        clock[0] = 1301.0
+        await asyncio.wait_for(ticks.get(), 5)
+        assert entry.status == "launching" and inbox.empty()
+        # Transient unreadable probe preserves the last known attempt and retry deadline.
+        saved_payload = dict(payload)
+        payload.clear()
+        clock[0] = 1331.0
+        await asyncio.wait_for(ticks.get(), 5)
+        assert entry.status == "launching" and inbox.empty()
+        assert entry.releasing_attempt == "releasing@host_a@1000.0"
+        assert entry.releasing_retry_at == 1620.0
+        payload.update(saved_payload)
+        # Unseen rollback to queued + second release attempt happens between polls.
+        payload["startup_hold"] = {
+            "reason": "releasing",
+            "host_id": "host_a",
+            "state": "releasing",
+            "release_attempt": "releasing@host_a@1500.0",
+            "retry_at": 1800.0,
+            "since": 1,
+        }
+        clock[0] = 1520.0
+        await asyncio.wait_for(ticks.get(), 5)
+        assert entry.releasing_attempt == "releasing@host_a@1500.0"
+        assert entry.releasing_observed_at == 1520.0
+        assert entry.status == "launching" and inbox.empty()
+        # 240s into attempt 2 (past attempt 1's retry_at=1620.0): must not alert early.
+        clock[0] = 1760.0
+        await asyncio.wait_for(ticks.get(), 5)
+        assert entry.status == "launching" and inbox.empty()
+        # Past attempt 2's budget and retry_at without a newer attempt: alerts once.
+        clock[0] = 1821.0
+        await asyncio.wait_for(ticks.get(), 5)
+        assert entry.status == "launch_unconfirmed"
+        assert inbox.get_nowait()["status"] == "launch_unconfirmed"
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        subagent_work.unregister_subagent_work(child_id)
+        subagent_work._session_inboxes_ref.pop(parent_id, None)
+
+
+@pytest.mark.asyncio
+async def test_remote_member_check_treats_startup_hold_as_live() -> None:
+    """Remote children waiting on a server startup hold are not marked failed."""
+    from omnigent.runner import app as runner_app
+
+    parent_id, child_id = uuid.uuid4().hex, uuid.uuid4().hex
+
+    class HoldServer(NullServerClient):
+        async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "status": "idle",
+                    "startup_hold": {
+                        "reason": "pool_full",
+                        "host_id": "host_b",
+                        "state": "queued",
+                    },
+                },
+            )
+
+    entry = subagent_work.register_subagent_work(
+        parent_session_id=parent_id,
+        child_session_id=child_id,
+        agent="codex",
+        title="remote-queued",
+        remote=True,
+        host_id="host_b",
+    )
+    entry.started_monotonic -= 600
+    try:
+        failed = await runner_app.check_remote_member_liveness(
+            server_client=HoldServer(),  # type: ignore[arg-type]
+            interval_s=1.0,
+        )
+        assert failed == []
+        assert entry.status == "launching"
+    finally:
+        subagent_work.unregister_subagent_work(child_id)
+
+
+@pytest.mark.asyncio
+async def test_malformed_startup_hold_probe_does_not_abort_sibling_sweep(monkeypatch) -> None:
+    """Malformed startup_hold fields and per-child probe errors never abort sibling checks."""
+    from omnigent.runner import app as runner_app
+
+    for payload in (
+        {"status": "created", "startup_hold": {"state": ["queued"]}},
+        {"status": "created", "startup_hold": {"reason": {"bad": 1}}},
+    ):
+        probe = runner_app._parse_session_launch_probe(payload)
+        assert probe.status == "created"
+    for bad_retry in (10**400, True, float("inf"), float("nan")):
+        probe = runner_app._parse_session_launch_probe(
+            {"status": "created", "startup_hold": {"state": "releasing", "retry_at": bad_retry}}
+        )
+        assert probe.status == "releasing"
+        assert probe.retry_at is None
+
+    parent_id, bad_id, good_id = uuid.uuid4().hex, uuid.uuid4().hex, uuid.uuid4().hex
+    now = 2000.0
+    bad_entry = subagent_work.register_subagent_work(
+        parent_session_id=parent_id, child_session_id=bad_id, agent="codex", title="bad"
+    )
+    good_entry = subagent_work.register_subagent_work(
+        parent_session_id=parent_id, child_session_id=good_id, agent="codex", title="good"
+    )
+    bad_entry.created_at = good_entry.created_at = now - 600.0
+    bad_entry.startup_hold_observed_at = good_entry.startup_hold_observed_at = now - 600.0
+    import time
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        subagent_work, "time", SimpleNamespace(time=lambda: now, monotonic=time.monotonic)
+    )
+    monkeypatch.setattr(subagent_work, "resolve_subagent_launch_timeout_s", lambda: 300.0)
+    sleeps = 0
+
+    class _Stop(BaseException):
+        pass
+
+    async def fake_sleep(_s: float) -> None:
+        nonlocal sleeps
+        sleeps += 1
+        if sleeps >= 2:
+            raise _Stop()
+
+    async def probe_child(cid: str) -> subagent_work.SubagentLaunchProbe:
+        if cid == bad_id:
+            raise OverflowError("bad probe")
+        return subagent_work.SubagentLaunchProbe(status="running")
+
+    monkeypatch.setattr(
+        subagent_work,
+        "asyncio",
+        SimpleNamespace(
+            sleep=fake_sleep,
+            CancelledError=asyncio.CancelledError,
+            TimeoutError=asyncio.TimeoutError,
+            Lock=asyncio.Lock,
+        ),
+    )
+    try:
+        with pytest.raises(_Stop):
+            await subagent_work.run_subagent_launch_reaper(
+                interval_s=0.001, child_status=probe_child
+            )
+        assert bad_entry.status == "launch_unconfirmed"
+        assert bad_entry.launch_timed_out is True
+        assert good_entry.status == "running"
+    finally:
+        subagent_work.unregister_subagent_work(bad_id)
+        subagent_work.unregister_subagent_work(good_id)
+
+
+@pytest.mark.asyncio
 async def test_trailing_idle_must_not_launder_failed_child_status() -> None:
     """
     A trailing watcher ``idle`` must not flip a ``failed`` child to ``completed``.

@@ -1,5 +1,9 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { APPROVAL_TIMEOUT_ENTRY } from "@/pages/settings/search/catalog/general";
+import { SettingsItem, useSettingsNavigationClock } from "@/pages/settings/search/SettingsItem";
 
 import {
   APPROVAL_TIMEOUT_STORAGE_KEY,
@@ -693,6 +697,107 @@ describe("ApprovalTimeoutSettings", () => {
     );
   });
 
+  it.each([false, true])(
+    "checks the revision on a masked revoke readback (conflict: %s)",
+    async (conflict) => {
+      const unavailable = {
+        ...initialPreference,
+        enabled: true,
+        levels: { C1: "hidden", C2: "hidden", C3: "hidden", C4: "hidden", C5: "hidden" },
+        eligible_classes: [],
+        constraint: "unavailable",
+      };
+      fetchPreference.mockResolvedValueOnce(Response.json(unavailable));
+      render(<ApprovalTimeoutSettings />);
+      fireEvent.click(screen.getByTestId("open-advanced-parent-delegation"));
+      const revoke = await screen.findByRole("button", { name: revokeAllLabel });
+      expect(screen.getByTestId("parent-level-C1-approve")).toBeDisabled();
+      expect(revoke).toBeEnabled();
+      const revoked = { ...unavailable, revision: "revoked", enabled: false };
+      fetchPreference
+        .mockResolvedValueOnce(Response.json(revoked))
+        .mockResolvedValueOnce(
+          Response.json(conflict ? { ...revoked, revision: "changed" } : revoked),
+        );
+      fireEvent.click(revoke);
+      if (conflict) {
+        await screen.findByText(/approval preference changed elsewhere/i);
+        expect(screen.queryByText("All parent delegation revoked.")).toBeNull();
+      } else {
+        await screen.findByText("All parent delegation revoked.");
+      }
+      expect(JSON.parse(String(fetchPreference.mock.calls[1][1]?.body))).toEqual({
+        expected_revision: "initial",
+        levels: unavailable.levels,
+      });
+    },
+  );
+
+  it("delegates all eligible classes from Simple only after consent", async () => {
+    const highRisk = [
+      "destructive_ops",
+      "external_actions",
+      "secrets_credentials",
+      "governance_controls",
+    ];
+    const start = {
+      ...initialPreference,
+      has_explicit_high_risk_categories: true,
+      high_risk_categories: highRisk,
+      available_high_risk_categories: highRisk,
+    };
+    const levels = { C1: "approve", C2: "approve", C3: "approve", C4: "approve", C5: "approve" };
+    const saved = {
+      ...start,
+      enabled: true,
+      levels,
+      high_risk_categories: [],
+      revision: "delegated",
+      eligible_classes: Object.keys(levels),
+      constraint: "none",
+    };
+    fetchPreference.mockResolvedValueOnce(Response.json(start));
+    render(<ApprovalTimeoutSettings />);
+    fireEvent.click(screen.getByTestId("open-advanced-parent-delegation"));
+    const full = await screen.findByRole("button", { name: "Delegate all eligible requests" });
+    const save = screen.getByRole("button", { name: saveLabel });
+    fireEvent.click(full);
+    expect(screen.getByTestId("parent-approval-diff")).toHaveTextContent("Hidden → Approve");
+    expect(screen.getByTestId("parent-approval-diff")).toHaveTextContent(
+      "Removed from high-risk overrides",
+    );
+    expect(screen.getByTestId("parent-high-risk-destructive_ops")).not.toBeChecked();
+    expect(screen.getByTestId("parent-approval-coverage")).toHaveTextContent("C1");
+    expect(screen.getByTestId("parent-approval-coverage")).not.toHaveTextContent("C2");
+    expect(save).toBeDisabled();
+    fireEvent.click(screen.getByLabelText(confirmLabel));
+    fireEvent.click(screen.getByTestId("parent-high-risk-destructive_ops"));
+    expect(save).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: cancelLabel }));
+    expect(screen.getByTestId("parent-high-risk-secrets_credentials")).toBeChecked();
+    expect(fetchPreference).toHaveBeenCalledTimes(1);
+    fireEvent.click(full);
+    fireEvent.click(screen.getByLabelText(confirmLabel));
+    fetchPreference.mockImplementation(async () => Response.json(saved));
+    fireEvent.click(save);
+    await screen.findByText("Parent approval preference saved.");
+    expect(JSON.parse(String(fetchPreference.mock.calls[1][1]?.body))).toEqual({
+      expected_revision: "initial",
+      levels,
+      high_risk_categories: [],
+      confirm_expansion: true,
+    });
+    expect(fetchPreference).toHaveBeenCalledTimes(3);
+    expect(localStorage.getItem(APPROVAL_TIMEOUT_STORAGE_KEY)).toBeNull();
+    cleanup();
+    render(<ApprovalTimeoutSettings />);
+    fireEvent.click(screen.getByTestId("open-advanced-parent-delegation"));
+    expect(await screen.findByTestId("parent-approval-coverage")).toHaveTextContent(
+      "C1, C2, C3, C4, C5",
+    );
+    expect(screen.getByRole("button", { name: saveLabel })).toBeDisabled();
+  });
+
   it("supports independent high-risk multi-select, explicit empty [], reload, and revokeAll reset", async () => {
     const allHighRisk = [
       "destructive_ops",
@@ -794,6 +899,7 @@ describe("ApprovalTimeoutSettings", () => {
     fireEvent.click(screen.getByRole("radio", { name: "Advanced" }));
     await waitFor(() => expect(screen.getByTestId("parent-high-risk-section")).toBeVisible());
     expect(screen.getByText("高危覆盖范围")).toBeVisible();
+    expect(screen.getByRole("button", { name: "母会话全面代批" })).toBeEnabled();
     expect(screen.getByTestId("parent-high-risk-clear-all")).toHaveTextContent(
       "全部取消（无高危）",
     );
@@ -801,5 +907,97 @@ describe("ApprovalTimeoutSettings", () => {
     expect(screen.getByTestId("parent-high-risk-saved-state")).toHaveTextContent(
       "无高危类别（[]）",
     );
+    expect(screen.getByRole("button", { name: "全部取消（无高危）" })).toHaveAttribute(
+      "data-settings-control",
+      "approval-timeout:parentHighRiskClearAll",
+    );
+    expect(screen.getByTestId("parent-level-C1-approve")).toBeInTheDocument();
+    expect(screen.getByRole("radiogroup", { name: "C1 · 常规本地" })).toHaveAttribute(
+      "data-settings-control",
+      "approval-timeout:parentLevelC1",
+    );
+  });
+
+  it("attaches catalog control ids to parent approval preference controls in English", async () => {
+    fetchPreference.mockResolvedValueOnce(
+      Response.json({
+        ...initialPreference,
+        has_explicit_high_risk_categories: true,
+        high_risk_categories: [],
+        available_high_risk_categories: [
+          "destructive_ops",
+          "external_actions",
+          "secrets_credentials",
+          "governance_controls",
+        ],
+        default_offer_guidance: "Default offer.",
+        default_decline_guidance: "Default decline.",
+        guidance_max_chars: 2000,
+      }),
+    );
+    const saveButton = await openParentApprovalPreference();
+    expect(saveButton).toHaveAttribute(
+      "data-settings-control",
+      "approval-timeout:saveParentApprovalPreference",
+    );
+    expect(screen.getByRole("button", { name: "All hidden" })).toHaveAttribute(
+      "data-settings-control",
+      "approval-timeout:parentBulkHidden",
+    );
+    expect(screen.getByTestId("parent-high-risk-destructive_ops")).toHaveAttribute(
+      "data-settings-control",
+      "approval-timeout:parentHighRiskDestructiveOps",
+    );
+    expect(screen.getByTestId("parent-offer-guidance-input")).toHaveAttribute(
+      "data-settings-control",
+      "approval-timeout:parentOfferGuidance",
+    );
+    expect(screen.getByTestId("parent-decline-guidance-input")).toHaveAttribute(
+      "data-settings-control",
+      "approval-timeout:parentDeclineGuidance",
+    );
+  });
+
+  it("reveals parent decline guidance directly in Advanced and falls back to mode in Simple", async () => {
+    function Harness() {
+      useSettingsNavigationClock();
+      return (
+        <SettingsItem entry={APPROVAL_TIMEOUT_ENTRY}>
+          <ApprovalTimeoutSettings />
+        </SettingsItem>
+      );
+    }
+    const target = "/settings/approvals#approval-timeout:parentDeclineGuidance";
+    const advancedPolicy = createDefaultApprovalCardPolicy();
+    advancedPolicy.mode = "advanced";
+    writeApprovalTimeoutPreferences({ policy: advancedPolicy });
+    fetchPreference.mockResolvedValueOnce(
+      Response.json({
+        ...initialPreference,
+        default_offer_guidance: "Default offer.",
+        default_decline_guidance: "Default decline.",
+        guidance_max_chars: 2000,
+      }),
+    );
+    render(
+      <MemoryRouter initialEntries={[target]}>
+        <Harness />
+      </MemoryRouter>,
+    );
+    const textarea = await screen.findByTestId("parent-decline-guidance-input");
+    await waitFor(() => expect(document.activeElement).toBe(textarea));
+
+    cleanup();
+    const simplePolicy = createDefaultApprovalCardPolicy();
+    simplePolicy.mode = "simple";
+    writeApprovalTimeoutPreferences({ policy: simplePolicy });
+    render(
+      <MemoryRouter initialEntries={[target]}>
+        <Harness />
+      </MemoryRouter>,
+    );
+    const simpleMode = await screen.findByTestId("approval-policy-mode-simple");
+    await waitFor(() => expect(document.activeElement).toBe(simpleMode));
+    expect(readApprovalTimeoutPreferences().policy.mode).toBe("simple");
   });
 });

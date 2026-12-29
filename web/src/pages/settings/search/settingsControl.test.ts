@@ -172,4 +172,19 @@ describe("settingsRevealPart", () => {
     });
     expect(settingsRevealPart(redirected, "note")).toBe("fix");
   });
+
+  it("keeps the part name when revealAction routes an overlay part to a region action", () => {
+    const entry = settingsEntry({
+      id: "fixture-row-action",
+      section: "general",
+      label: "Row action",
+      description: "d",
+      parts: { add: "Add", editOnly: "Edit only" },
+      presence: { editOnly: { overlay: "add", states: ["editing"] } },
+      regions: { rows: { rowActions: { edit: "Edit" } } },
+      revealAction: { editOnly: { region: "rows", action: "edit" } },
+    });
+    expect(settingsRevealPart(entry, "editOnly")).toBe("editOnly");
+    expect(settingsRevealPart(entry, "constructor")).toBe("constructor");
+  });
 });

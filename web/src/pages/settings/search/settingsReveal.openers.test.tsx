@@ -48,7 +48,17 @@ const TITLES = settingsEntry({
   parts: { save: "Save titles", retry: "Retry titles" },
   presence: { save: { states: ["loaded"] }, retry: { states: ["load failed"] } },
 });
-const ENTRIES: SettingsEntry[] = [SHORTCUT, AGENTS, TITLES];
+const SERVICES = settingsEntry({
+  id: "fixture.services",
+  section: "general",
+  label: "Managed services",
+  description: "Services with per-row editors.",
+  parts: { add: "Add service", reload: "Reload saved settings" },
+  presence: { reload: { overlay: "add", states: ["save conflict"] } },
+  regions: { services: { rowActions: { edit: "Edit" } } },
+  revealAction: { reload: { region: "services", action: "edit" } },
+});
+const ENTRIES: SettingsEntry[] = [SHORTCUT, AGENTS, TITLES, SERVICES];
 
 vi.mock("./catalog", () => ({
   settingsEntryById: (id: string) => ENTRIES.find((entry) => entry.id === id),
@@ -358,5 +368,36 @@ describe("a part shown only in some states", () => {
     const field = control("fixture.titles:") as HTMLTextAreaElement;
     field.disabled = false;
     await vi.waitFor(() => expect(document.activeElement).toBe(field));
+  });
+
+  it("waits for a revealAction row action instead of focusing the row's add button", async () => {
+    let showRow: () => void = () => {};
+    function LateServices() {
+      const [loaded, setLoaded] = useState(false);
+      showRow = () => setLoaded(true);
+      return (
+        <SettingsItem entry={SERVICES}>
+          <button type="button" {...settingsControlProps(SERVICES, "add")}>
+            Add service
+          </button>
+          {loaded && (
+            <div data-settings-region="fixture.services:services">
+              <div data-settings-region-row="">
+                <button type="button" data-settings-row-action="edit">
+                  Edit
+                </button>
+              </div>
+            </div>
+          )}
+        </SettingsItem>
+      );
+    }
+    chooseResult(SERVICES, "reload", <LateServices />);
+    expect(document.activeElement).not.toBe(control("fixture.services:add"));
+    expect(document.activeElement).toBe(document.body);
+    act(() => showRow());
+    await vi.waitFor(() =>
+      expect(document.activeElement).toHaveAttribute("data-settings-row-action", "edit"),
+    );
   });
 });

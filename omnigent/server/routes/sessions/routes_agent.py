@@ -730,7 +730,7 @@ def register_agent_routes(
             return response
 
         if method == "tools/call":
-            from omnigent.server.mcp_identity import mcp_policy_actor
+            from omnigent.server.mcp_identity import mcp_admin_actor, mcp_policy_actor
             from omnigent.tools.builtins.journal import JOURNAL_TOOLS
             from omnigent.tools.builtins.spaces import SPACE_TOOL_NAMES
 
@@ -755,7 +755,8 @@ def register_agent_routes(
                 from omnigent.server.auth import local_single_user_enabled
 
                 if auth_provider is not None and not local_single_user_enabled():
-                    actor_user_id = (actor or {}).get("user_id")
+                    actor_user_id = await mcp_admin_actor(request, conv, conversation_store)
+                    actor = _build_actor(actor_user_id)
                     if (
                         not isinstance(actor_user_id, str)
                         or not actor_user_id

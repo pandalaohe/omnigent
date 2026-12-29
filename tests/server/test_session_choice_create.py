@@ -14,7 +14,7 @@ import pytest
 from fastapi import FastAPI
 
 from omnigent.server.auth import RESERVED_USER_LOCAL
-from omnigent.server.host_load_queue import HostLoadQueue, start_allowed
+from omnigent.server.host_load_queue import HostLoadQueue, held_host, start_allowed
 from omnigent.server.routes.session_choice import create_session_choice_router
 from omnigent.server.session_choice import CHOICE_LABEL, SLOT_LABEL, ChoiceState, holds_slot
 from omnigent.server.session_choice_runtime import choice_record
@@ -577,9 +577,10 @@ async def test_drain_writes_only_after_admission_and_db_failure_preserves_create
     now = time.time()
     state.exhausted[(RESERVED_USER_LOCAL, "pool-0")] = now + 60
     state.exhausted[(RESERVED_USER_LOCAL, "pool-1")] = now + 60
-    held = await create(env)
-    assert held.status_code == 201, held.text
-    assert held.json()["session_choice"]["outcome"] == "hold"
+    refused = await create(env)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["outcome"] == "ask"
+    assert {item["why"] for item in refused.json()["detail"]["skipped"]} == {"exhausted"}
     assert env.prefs.session_choice_snapshot(RESERVED_USER_LOCAL).locks == {}
     del state.exhausted[(RESERVED_USER_LOCAL, "pool-1")]
     named = await create(
@@ -1168,9 +1169,9 @@ async def test_codex_route_pool_aliases_share_billing_refusals_and_running_count
         **attempt,
     )
     refused = await create(env)
-    assert refused.status_code == 201, refused.text
+    assert refused.status_code == 409, refused.text
     assert {
-        item["link"]["model"]: item["why"] for item in refused.json()["session_choice"]["skipped"]
+        item["link"]["model"]: item["why"] for item in refused.json()["detail"]["skipped"]
     } == dict.fromkeys((first_model, second_model), "stop")
     assert set(state_for(env.app).refusals) == {(owner, pool, json.dumps([HOST, agent, pool]))}
 
@@ -1194,7 +1195,6 @@ async def test_codex_default_route_is_admitted_against_its_actual_tile(
     choice_env, monkeypatch, prefix, limit
 ):
     from omnigent.server.session_choice import ProviderRefusal, provider_route, state_for
-    from omnigent.server.session_choice_runtime import release_choice
     from omnigent.usage.route_holds import RouteHold
     from tests.server.test_agent_quota import usage_report
 
@@ -1274,24 +1274,24 @@ async def test_codex_default_route_is_admitted_against_its_actual_tile(
             now=now,
         )
     response = await create(env)
+    if limit != "busy":
+        assert response.status_code == 409, response.text
+        choice = response.json()["detail"]
+        assert choice["outcome"] == "ask"
+        assert [
+            (item["link"]["model"], item["pool"], item["why"]) for item in choice["skipped"]
+        ] == [(model, "pool-secondary", "stop" if limit == "billing" else limit)]
+        return
     assert response.status_code == 201, response.text
     child = response.json()
     choice = child["session_choice"]
     assert (choice["outcome"], choice["pool"], choice["reason"]) == (
         "hold",
         "pool-secondary",
-        "stop" if limit == "billing" else limit,
+        "busy",
     )
     assert child["model_override"] == choice["model"] == model
     assert choice_record(env.store.get_conversation(child["id"]))["pool"] == "pool-secondary"
-    if limit in {"stop", "billing"}:
-        env.settings["codexRoutePools"][prefix] = "pool-replacement"
-        env.prefs.replace_session_choice(
-            RESERVED_USER_LOCAL,
-            env.settings,
-            env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
-        )
-        assert not await release_choice(env.app, env.store.get_conversation(child["id"]), HOST)
 
 
 @pytest.mark.asyncio
@@ -1844,9 +1844,9 @@ async def test_provider_quota_failure_blocks_pool_until_reset(
         env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
     )
     held = await create(env)
-    assert held.status_code == 201, held.text
-    assert held.json()["session_choice"]["outcome"] == "hold"
-    assert held.json()["session_choice"]["clears_at"] == reset
+    assert held.status_code == 409, held.text
+    assert held.json()["detail"]["code"] == "session_choice_ask"
+    assert held.json()["detail"]["clears_at"] == reset
     clock[0] = reset
     replay = await env.client.post(f"/v1/sessions/{first['id']}/events", json=payload)
     assert replay.status_code == 202, replay.text
@@ -1971,9 +1971,9 @@ async def test_codex_reviewer_quota_does_not_close_secondary_drain(
     assert state.exhausted == exhausted
     assert not env.prefs.session_choice_snapshot(owner).locks
     held = await create(env)
-    assert held.status_code == 201, held.text
-    assert held.json()["session_choice"]["outcome"] == "hold"
-    assert held.json()["session_choice"]["clears_at"] == now + 1200
+    assert held.status_code == 409, held.text
+    assert held.json()["detail"]["code"] == "session_choice_ask"
+    assert held.json()["detail"]["clears_at"] == now + 1200
 
 
 @pytest.mark.asyncio
@@ -3088,7 +3088,9 @@ async def test_user_named_host_hold_keeps_priority_at_release(
     env.app.state.system_status = None
     queue = HostLoadQueue(env.store)
     monkeypatch.setattr(queue, "_start", AsyncMock())
-    monkeypatch.setattr(env.app.state.host_load_inputs, "deliver_session", AsyncMock())
+    monkeypatch.setattr(
+        env.app.state.host_load_inputs, "deliver_session", AsyncMock(return_value=0)
+    )
     if stop_after_queue:
         env.settings["limits"]["pool-0"]["reserve"] = {
             "mode": "total",
@@ -3102,12 +3104,16 @@ async def test_user_named_host_hold_keeps_priority_at_release(
         )
         assert not await queue.release(env.app, held_id, HOST)
         queue._start.assert_not_awaited()
+        assert held_host(env.store.get_conversation(held_id)) is None
         env.settings["limits"]["pool-0"].pop("reserve")
         env.prefs.replace_session_choice(
             RESERVED_USER_LOCAL,
             env.settings,
             env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
         )
+        assert not await queue.release(env.app, held_id, HOST)
+        queue._start.assert_not_awaited()
+        return
     assert await queue.release(env.app, held_id, HOST)
     queue._start.assert_awaited_once()
     assert holds_slot(env.store.get_conversation(first.json()["id"]), time.time())
@@ -3496,11 +3502,20 @@ async def test_scoped_codex_limits_follow_an_explicit_route_pin(
         else:
             assert line is None
         stopped = await create(env)
-        assert stopped.status_code == 201, stopped.text
-        choice = stopped.json()["session_choice"]
-        assert (choice["outcome"], choice["reason"], choice["model"]) == ("hold", "stop", model)
-        assert choice["effectiveLimits"]["reserve.stopPct"]["sourceRuleId"] == "launch"
-        assert not await release_choice(env.app, held, HOST)
+        if mapped:
+            assert stopped.status_code == 409, stopped.text
+            choice = stopped.json()["detail"]
+            assert choice["code"] == "session_choice_ask"
+            assert choice["skipped"][0]["why"] == "stop"
+            assert (
+                choice["skipped"][0]["effectiveLimits"]["reserve.stopPct"]["sourceRuleId"]
+                == "launch"
+            )
+            assert not await release_choice(env.app, held, HOST)
+        else:
+            assert stopped.status_code == 409, stopped.text
+            assert stopped.json()["detail"]["skipped"][0]["why"] == "stop"
+            assert not await release_choice(env.app, held, HOST)
     else:
         env.store.set_session_live_status(first["id"], "idle")
         if mapped:
@@ -3604,14 +3619,13 @@ async def test_scoped_codex_limits_follow_a_plain_launch_model(
         line = stopped_line(env.app, reported)
         assert line is not None and line.state == "stop"
         stopped = await create(env)
-        assert stopped.status_code == 201, stopped.text
-        choice = stopped.json()["session_choice"]
-        assert (choice["outcome"], choice["reason"], choice["model"]) == (
-            "hold",
-            "stop",
-            "gpt-example",
+        assert stopped.status_code == 409, stopped.text
+        choice = stopped.json()["detail"]
+        assert choice["code"] == "session_choice_ask"
+        assert choice["skipped"][0]["why"] == "stop"
+        assert (
+            choice["skipped"][0]["effectiveLimits"]["reserve.stopPct"]["sourceRuleId"] == "launch"
         )
-        assert choice["effectiveLimits"]["reserve.stopPct"]["sourceRuleId"] == "launch"
         assert not await release_choice(env.app, held, HOST)
     else:
         env.store.set_session_live_status(first["id"], "idle")
@@ -7796,14 +7810,11 @@ async def test_cxrouter_create_admits_on_official_and_falls_back_to_krill_when_a
         now=now + 1,
     )
     held = await create(env)
-    assert held.status_code == 201, held.text
-    held_choice = held.json()["session_choice"]
-    assert held_choice["outcome"] == "hold"
-    assert held_choice["pool"] == "krill"
-    assert held_choice["reason"] == "reserve"
-    assert held_choice["legacyChecks"]["pool"] == "krill"
-    assert "poolLabel" not in held_choice
+    assert held.status_code == 409, held.text
+    held_choice = held.json()["detail"]
+    assert held_choice["code"] == "session_choice_ask"
     assert held_choice["skipped"][0]["why"] == "reserve"
+    assert held_choice["skipped"][0]["pool"] == "krill"
 
     # Official at reserve while krill is healthy -> admitted on krill without poolLabel.
     env.app.state.agent_quota_service.report_account(
@@ -8547,7 +8558,6 @@ async def test_cxrouter_release_keeps_inline_pause_after_route_removed_from_map(
     choice_env, monkeypatch
 ):
     from omnigent.host.cxrouter_live_route import LiveRoute
-    from omnigent.server.session_choice import state_for
     from tests.server.test_agent_quota import usage_report
 
     env = choice_env
@@ -8610,7 +8620,17 @@ async def test_cxrouter_release_keeps_inline_pause_after_route_removed_from_map(
         ),
         now=now,
     )
-    state_for(env.app).cooldowns[(owner, "codex-pro")] = now + 300
+    # Seed a concurrency hold (maxRunning=1 occupied) so the child queues without cooldown.
+    env.settings["limits"]["codex-pro"]["maxRunning"] = 1
+    env.prefs.replace_session_choice(
+        owner, env.settings, env.prefs.session_choice(owner)["revision"]
+    )
+    first = await create(env)
+    assert first.status_code == 201, first.text
+    first_id = first.json()["id"]
+    env.store.set_runner_id(first_id, "9" * 32)
+    env.store.touch_runner_liveness(["9" * 32], int(now))
+    env.store.set_session_live_status(first_id, "running")
     queued = await create(env)
     assert queued.status_code == 201, queued.text
     queued_id = queued.json()["id"]
@@ -8618,7 +8638,7 @@ async def test_cxrouter_release_keeps_inline_pause_after_route_removed_from_map(
     assert queued.json()["session_choice"]["pool"] == "codex-pro"
 
     # Remove official from codexRoutePools AND pause the cxrouter/* link inline.
-    state_for(env.app).cooldowns.clear()
+    env.store.set_session_live_status(first_id, "idle")
     env.settings["codexRoutePools"] = {"cxrouter": "krill"}
     env.settings["hosts"][HOST]["work"] = [[{"links": [{**link, "maxRunning": 0}]}]]
     env.prefs.replace_session_choice(
@@ -8740,17 +8760,31 @@ async def test_aliased_limits_persist_for_stop_release_and_single_pool_reasoned_
     env.store.touch_runner_liveness([bound_runner], int(now + 1))
     env.store.set_session_live_status(first_id, "running")
 
-    # Queued on cooldown -> queue release must still see prov-b's cap=1 while first is running.
+    # Cooldown wins over a concurrency hold. Recovery cannot replay the rejected create.
     state_for(env.app).cooldowns[(owner, "claude:prov-a/m1")] = now + 300
+    before_refusal = env.store.list_child_conversation_ids_by_parent([env.parent.id])
+    refused = await create(env)
+    assert refused.status_code == 409, refused.text
+    detail = refused.json()["detail"]
+    assert detail["code"] == "session_choice_ask"
+    assert {skip["why"] for skip in detail["skipped"]} == {"cooldown"}
+    assert env.store.list_child_conversation_ids_by_parent([env.parent.id]) == before_refusal
+
+    state_for(env.app).cooldowns.clear()
+    # A distinct, explicit create may queue on prov-b's cap while the first child runs.
     queued = await create(env)
     assert queued.status_code == 201, queued.text
     queued_id = queued.json()["id"]
     assert queued.json()["session_choice"]["outcome"] == "hold"
-    state_for(env.app).cooldowns.clear()
     queue = HostLoadQueue(env.store)
-    monkeypatch.setattr(queue, "_start", AsyncMock())
-    monkeypatch.setattr(env.app.state.host_load_inputs, "deliver_session", AsyncMock())
+    start = AsyncMock()
+    deliver = AsyncMock()
+    monkeypatch.setattr(queue, "_start", start)
+    monkeypatch.setattr(env.app.state.host_load_inputs, "deliver_session", deliver)
     assert not await queue.release(env.app, queued_id, HOST)
+    start.assert_not_awaited()
+    deliver.assert_not_awaited()
+    assert env.store.get_conversation(queued_id).labels[SLOT_LABEL].startswith("queued@")
 
     service.report_account(
         owner,

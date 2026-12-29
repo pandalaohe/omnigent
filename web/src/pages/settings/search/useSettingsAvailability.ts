@@ -21,6 +21,7 @@ import {
   supportsWidenWindowForRightSidebar,
 } from "@/lib/nativeBridge";
 import { usePaneCorners } from "@/shell/useFloatingPanes";
+import { sessionCollabAvailable } from "@/shell/settingsNav";
 import { useTabsSidebar } from "@/shell/useTabsSidebar";
 
 import type { SettingsAvailability } from "./catalog/types";
@@ -65,6 +66,7 @@ export function useSettingsAvailability(): SettingsAvailability {
   const floatingPanes = usePaneCorners().available;
   const workspaceTabs = useTabsSidebar();
   const blindCredentials = loaded?.features.blind_credentials === true;
+  const sessionCollab = sessionCollabAvailable(info);
   return useMemo(
     () => ({
       globalShortcut,
@@ -88,6 +90,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       floatingPanes,
       workspaceTabs,
       blindCredentials,
+      sessionCollab,
     }),
     [
       globalShortcut,
@@ -112,6 +115,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       floatingPanes,
       workspaceTabs,
       blindCredentials,
+      sessionCollab,
     ],
   );
 }

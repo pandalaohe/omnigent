@@ -23,6 +23,9 @@ export interface ChildStatusOptions {
   test?: ChildSessionDisplayActivity["test"];
   ahead?: number | null;
   needsResponse?: boolean;
+  queueReason?: ChildSessionDisplayActivity["queue_reason"];
+  background?: boolean;
+  target?: string | null;
 }
 
 export interface ChildStatusCopy {
@@ -60,13 +63,13 @@ const STATUS_COPY: Record<ChildActivity, Record<SupportedLanguage, ChildStatusCo
   peer: {
     en: { label: "Peer reply", details: "Waiting for another session" },
     "zh-CN": { label: "等其他会话", details: "等待另一会话返回结果" },
-    ja: { label: "他セッション待ち", details: "他セッション待ち" },
+    ja: { label: "他セッション待ち", details: "別のセッションの返信待ち" },
     ko: { label: "다른 세션 대기", details: "다른 세션 대기 중" },
   },
   awaiting: {
     en: { label: "Needs response", details: "Waiting for your reply" },
     "zh-CN": { label: "等你回复", details: "有问题或审批需要处理" },
-    ja: { label: "返信待ち", details: "返信待ち" },
+    ja: { label: "返信待ち", details: "質問または承認の対応待ち" },
     ko: { label: "답장 대기", details: "답장 필요" },
   },
   idle: {
@@ -82,16 +85,16 @@ const STATUS_COPY: Record<ChildActivity, Record<SupportedLanguage, ChildStatusCo
     ko: { label: "비정상 종료", details: "오류로 중지됨" },
   },
   done: {
-    en: { label: "Done", details: "Work finished" },
-    "zh-CN": { label: "已完成", details: "结果已交付" },
-    ja: { label: "完了", details: "作業完了" },
-    ko: { label: "완료", details: "작업 완료" },
+    en: { label: "Done", details: "Turn delivered" },
+    "zh-CN": { label: "已完成", details: "本轮已交付" },
+    ja: { label: "完了", details: "このターンを送信済み" },
+    ko: { label: "완료", details: "이번 턴 전달됨" },
   },
   launching: {
     en: { label: "Launching", details: "Starting up" },
     "zh-CN": { label: "启动中", details: "正在启动" },
-    ja: { label: "起動中", details: "起動中" },
-    ko: { label: "시작 중", details: "시작 중" },
+    ja: { label: "起動中", details: "セッションを起動しています" },
+    ko: { label: "시작 중", details: "세션을 시작하는 중" },
   },
   disconnected: {
     en: { label: "Disconnected", details: "Connection lost" },
@@ -100,21 +103,21 @@ const STATUS_COPY: Record<ChildActivity, Record<SupportedLanguage, ChildStatusCo
     ko: { label: "연결 끊김", details: "연결 손실" },
   },
   unverified: {
-    en: { label: "Unverified", details: "Status unconfirmed" },
-    "zh-CN": { label: "状态待确认", details: "原因待确认" },
-    ja: { label: "未確認", details: "状態未確認" },
-    ko: { label: "확인되지 않음", details: "상태 확인 필요" },
+    en: { label: "Unverified", details: "Insufficient evidence" },
+    "zh-CN": { label: "状态待确认", details: "证据不足" },
+    ja: { label: "未確認", details: "根拠不足" },
+    ko: { label: "확인되지 않음", details: "근거 부족" },
   },
   cancelled: {
     en: { label: "Cancelled", details: "Work cancelled" },
     "zh-CN": { label: "已取消", details: "工作已取消" },
-    ja: { label: "キャンセル済み", details: "キャンセル済み" },
+    ja: { label: "キャンセル済み", details: "作業をキャンセルしました" },
     ko: { label: "취소됨", details: "작업 취소됨" },
   },
   waiting: {
     en: { label: "Waiting", details: "Reason pending" },
     "zh-CN": { label: "等待中", details: "正在等待，原因待确认" },
-    ja: { label: "待機中", details: "理由不明" },
+    ja: { label: "待機中", details: "理由未確認" },
     ko: { label: "대기 중", details: "사유 확인 필요" },
   },
   pending: {
@@ -136,6 +139,11 @@ interface ParallelCopy {
   testQueued: string;
   testRunning: string;
   testWaiting: string;
+  backgroundWork: string;
+  queueHostLoad: string;
+  queuePoolFull: string;
+  queueReleasing: string;
+  peerTarget: (name: string) => string;
   ahead: (count: number) => string;
 }
 
@@ -145,6 +153,11 @@ const PARALLEL_COPY: Record<SupportedLanguage, ParallelCopy> = {
     testQueued: "Tests queued",
     testRunning: "Tests running",
     testWaiting: "Waiting on tests",
+    backgroundWork: "Background work running",
+    queueHostLoad: "Waiting for host capacity",
+    queuePoolFull: "Waiting for an available slot",
+    queueReleasing: "Starting from queue",
+    peerTarget: (name) => `Waiting for ${name}`,
     ahead: (count) => ` · #${count} ahead`,
   },
   "zh-CN": {
@@ -152,20 +165,35 @@ const PARALLEL_COPY: Record<SupportedLanguage, ParallelCopy> = {
     testQueued: "测试排队",
     testRunning: "测试中",
     testWaiting: "等测试结果",
+    backgroundWork: "后台工作运行中",
+    queueHostLoad: "等待主机负载回落",
+    queuePoolFull: "等待可用槽位",
+    queueReleasing: "正在出队启动",
+    peerTarget: (name) => `等 ${name} 回复`,
     ahead: (count) => ` · 前方 ${count} 项`,
   },
   ja: {
     needsResponse: "返信必要",
     testQueued: "テスト待ち",
     testRunning: "テスト中",
-    testWaiting: "テスト待ち",
+    testWaiting: "テスト結果待ち",
+    backgroundWork: "バックグラウンド作業中",
+    queueHostLoad: "ホスト負荷の低下待ち",
+    queuePoolFull: "空き枠待ち",
+    queueReleasing: "待機列から起動中",
+    peerTarget: (name) => `${name} の返信待ち`,
     ahead: (count) => ` · 前 #${count}`,
   },
   ko: {
     needsResponse: "답장 필요",
     testQueued: "테스트 대기",
     testRunning: "테스트 중",
-    testWaiting: "테스트 대기",
+    testWaiting: "테스트 결과 대기 중",
+    backgroundWork: "백그라운드 작업 실행 중",
+    queueHostLoad: "호스트 부하 완화 대기 중",
+    queuePoolFull: "사용 가능한 슬롯 대기 중",
+    queueReleasing: "대기열에서 시작 중",
+    peerTarget: (name) => `${name} 응답 대기`,
     ahead: (count) => ` · 앞 #${count}`,
   },
 };
@@ -182,12 +210,20 @@ export function childStatusText(
 ): ChildStatusCopy {
   const resolved = resolveSupportedLanguage(language);
   const copy = STATUS_COPY[activity][resolved];
+  const parallel = PARALLEL_COPY[resolved];
   let details = copy.details;
-  if (activity === "waiting" && options?.test === "waiting") {
-    details = PARALLEL_COPY[resolved].testWaiting;
+  if (activity === "waiting") {
+    if (options?.test === "waiting") details = parallel.testWaiting;
+    else if (options?.background) details = parallel.backgroundWork;
+  } else if (activity === "queued") {
+    if (options?.queueReason === "host_load") details = parallel.queueHostLoad;
+    else if (options?.queueReason === "pool_full") details = parallel.queuePoolFull;
+    else if (options?.queueReason === "releasing") details = parallel.queueReleasing;
+  } else if (activity === "peer") {
+    const target = options?.target?.trim();
+    if (target) details = parallel.peerTarget(target);
   }
   if (activity === "working") {
-    const parallel = PARALLEL_COPY[resolved];
     const parts: string[] = [];
     if (options?.needsResponse) parts.push(parallel.needsResponse);
     if (options?.test === "queued") parts.push(parallel.testQueued);
@@ -196,8 +232,8 @@ export function childStatusText(
     if (parts.length === 0) parts.push(copy.details);
     details = parts.join(" · ");
   }
-  if (options?.ahead != null && Number.isFinite(options.ahead)) {
-    details = `${details}${PARALLEL_COPY[resolved].ahead(options.ahead)}`;
+  if (options?.ahead != null && Number.isFinite(options.ahead) && options.ahead >= 0) {
+    details = `${details}${parallel.ahead(options.ahead)}`;
   }
   return { label: copy.label, details };
 }
@@ -272,7 +308,7 @@ export function StatusAvatar({
   label: string;
   details?: string;
 }) {
-  const title = details ? `${label}: ${details}` : label;
+  const title = details && details !== label ? `${label}: ${details}` : label;
   return (
     <span
       role="img"

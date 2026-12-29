@@ -2481,6 +2481,7 @@ def register_peer_routes(
     )
 
     from omnigent.server.child_idle import (
+        CHILD_IDLE_BATCH_LABEL,
         ChildIdleSweeper,
         NoticeOutcome,
         batch_claim_valid,
@@ -2709,12 +2710,148 @@ def register_peer_routes(
             else "accepted"
         )
 
+    async def _wake_wait_owner(owner: Conversation, text: str, attempt_id: str) -> NoticeOutcome:
+        from omnigent.server.owner_wake import (
+            begin_wait_send,
+            owner_wake_stable_id,
+            release_rejected_wait_send,
+        )
+        from omnigent.server.peer_sweeper import PeerSweeper
+        from omnigent.server.session_succession import scheduled_send_lock
+
+        async with scheduled_send_lock(owner.id):
+            fresh = await asyncio.to_thread(conversation_store.get_conversation, owner.id)
+            if (
+                fresh is None
+                or fresh.archived
+                or is_session_closed(fresh.labels, fresh.title)
+                or SUCCEEDED_BY_LABEL_KEY in fresh.labels
+                or fresh.cancel_fenced_generation is not None
+                or fresh.cancel_generation != owner.cancel_generation
+            ):
+                return "rejected"
+            if not _owns_idle_parent(fresh):
+                return "deferred"
+            state, online = await _true_state(fresh, receiver=True)
+            if online is False or state != "idle":
+                return "deferred"
+            acting_user = await asyncio.to_thread(
+                effective_owner_id, fresh, conversation_store, permission_store
+            )
+            request = PeerSweeper._synthetic_request(
+                fresh.id, child_idle._app, runtime_notice=True
+            )
+            request.state.notice_target = (fresh.id, fresh.runner_id)
+            if not await asyncio.to_thread(begin_wait_send, conversation_store, fresh, attempt_id):
+                return "uncertain"
+            sid = owner_wake_stable_id(attempt_id)
+            try:
+                result = await post_event_impl(
+                    request,
+                    fresh.id,
+                    SessionEventInput(
+                        type="message",
+                        data={
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": text}],
+                            "stable_id": sid,
+                            "_cancel_generation": owner.cancel_generation,
+                        },
+                    ),
+                    acting_user_id=acting_user,
+                )
+            except Exception:
+                _logger.warning("Owner wait wake acceptance uncertain", exc_info=True)
+                return "uncertain"
+            if isinstance(result, dict):
+                if result.get("reason") == "notice_target_changed":
+                    if result.get("queued") is not False or result.get("forwarded") is True:
+                        return "uncertain"
+                    after = await asyncio.to_thread(conversation_store.get_conversation, fresh.id)
+                    if (
+                        after is not None
+                        and after.cancel_fenced_generation is None
+                        and after.cancel_generation == owner.cancel_generation
+                    ):
+                        destination = await asyncio.to_thread(
+                            resolve_succeeded_by, conversation_store, fresh.id
+                        )
+                        await asyncio.to_thread(
+                            release_rejected_wait_send,
+                            conversation_store,
+                            destination,
+                            sid,
+                            fresh.id,
+                        )
+                    if (
+                        after is None
+                        or after.archived
+                        or is_session_closed(after.labels, after.title)
+                        or SUCCEEDED_BY_LABEL_KEY in after.labels
+                        or after.cancel_fenced_generation is not None
+                        or after.cancel_generation != owner.cancel_generation
+                    ):
+                        return "rejected"
+                    return "deferred"
+                if (
+                    result.get("forwarded") is False
+                    or result.get("denied") is True
+                    or result.get("reason") == "subtree_cancelled"
+                    or (result.get("queued") is False and "forwarded" not in result)
+                ):
+                    return "rejected"
+                if result.get("forwarded") is True or result.get("queued") is True:
+                    return "accepted"
+            return "uncertain"
+
+    async def _post_digest(
+        parent_id: str, text: str, claim: str, delivery_id: str
+    ) -> NoticeOutcome:
+        from omnigent.server.owner_wake import digest_stable_id
+        from omnigent.server.peer_sweeper import PeerSweeper
+
+        ready = await _ready_idle_notice(parent_id, claim)
+        if ready is None:
+            return "deferred"
+        _fresh, acting_user = ready
+        try:
+            result = await post_event_impl(
+                PeerSweeper._synthetic_request(parent_id, child_idle._app, runtime_notice=True),
+                parent_id,
+                SessionEventInput(
+                    type="message",
+                    data={
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": text}],
+                        "stable_id": digest_stable_id(delivery_id),
+                    },
+                ),
+                acting_user_id=acting_user,
+            )
+        except Exception:
+            _logger.warning("Digest delivery acceptance uncertain", exc_info=True)
+            return "uncertain"
+        if isinstance(result, dict) and result.get("delivery_outcome") == "held_discussion":
+            return "accepted"
+        if isinstance(result, dict) and result.get("forwarded") is False:
+            return "rejected"
+        if isinstance(result, dict) and result.get("forwarded") is True:
+            return "accepted"
+        return "uncertain"
+
+    async def _owner_ready(owner: Conversation) -> bool:
+        state, _online = await _true_state(owner, receiver=True)
+        return state == "idle"
+
     child_idle = ChildIdleSweeper(
         conversation_store=conversation_store,
         permission_store=permission_store,
         owns_parent=_owns_idle_parent,
         post_notice=_post_idle_notice,
         post_checkin=_post_idle_checkin,
+        wake_wait_owner=_wake_wait_owner,
+        post_digest=_post_digest,
+        owner_ready=_owner_ready,
         liveness_lookup=liveness_lookup,
         host_registry=host_registry,
         resume_child=_resume_frozen_child,
@@ -2761,14 +2898,51 @@ def register_peer_routes(
                 )
             ),
         )
-        app_state.test_run_notices = TestRunNotices(
+
+        test_run_notices: TestRunNotices | None = None
+
+        async def _test_run_parent_fallback(child: Conversation, text: str) -> NoticeOutcome:
+            if not child.parent_conversation_id:
+                return "rejected"
+            parent_id = child.parent_conversation_id
+            on_idle = (
+                test_run_notices.schedule_idle_retry if test_run_notices is not None else None
+            )
+            parent = await asyncio.to_thread(conversation_store.get_conversation, parent_id)
+            if parent is None or await asyncio.to_thread(child_idle._live_parent, parent) is None:
+                child_idle.watch_session_idle(parent_id, on_idle=on_idle)
+                return "deferred"
+            claim = await asyncio.to_thread(child_idle._claim_batch, parent_id)
+            if claim is None:
+                child_idle.watch_session_idle(parent_id, on_idle=on_idle)
+                return "deferred"
+            try:
+                ready = await _ready_idle_notice(parent_id, claim)
+                if ready is None:
+                    child_idle.watch_session_idle(parent_id, on_idle=on_idle)
+                    return "deferred"
+                _fresh, acting_user = ready
+                return await _deliver_idle_notice(parent_id, text, acting_user)
+            finally:
+                await asyncio.to_thread(
+                    conversation_store.compare_and_set_label,
+                    parent_id,
+                    CHILD_IDLE_BATCH_LABEL,
+                    claim,
+                    None,
+                )
+
+        test_run_notices = TestRunNotices(
             conversation_store=conversation_store,
             prefs_store=getattr(app_state, "user_preferences_store", None),
             owner_for=lambda conv: effective_owner_id(conv, conversation_store, permission_store),
             owns_parent=_owns_idle_parent,
             true_state=_true_state,
             post_event=post_event_impl,
+            parent_fallback=_test_run_parent_fallback,
+            on_matching_wait=child_idle.nudge_wait,
         )
+        app_state.test_run_notices = test_run_notices
         app_state.peer_sweeper = sweeper
         app_state.child_keep_warm = child_keep_warm
         app_state.child_idle = child_idle

@@ -318,6 +318,8 @@ _FAMILY_READ_BATCH_SIZE = 10
 _RECOVERY_LABEL_KEYS = tuple(
     RECOVERY_LABEL_PREFIX + field.name for field in fields(SessionRecovery)
 )
+# At most 500 recovery label rows per query.
+_RECOVERY_READ_BATCH_SIZE = 500 // len(_RECOVERY_LABEL_KEYS)
 
 _SESSION_TODOS_STATE_KEY = "_omnigent_native_plan_snapshot_v1"
 _RUNNER_BINDING_LIMIT = 200
@@ -1184,7 +1186,14 @@ def _transfer_checkin_labels(
             continue
         # Wait specs are executable and bound to the old session's process,
         # so they die with it instead of following the work to the successor.
-        if key.startswith(WAIT_LABEL_PREFIX):
+        if key.startswith(
+            (
+                WAIT_LABEL_PREFIX,
+                f"{CHECKIN_LABEL_PREFIX}dg.",
+                f"{CHECKIN_LABEL_PREFIX}trn.",
+                f"{CHECKIN_LABEL_PREFIX}trn_pending",
+            )
+        ):
             continue
         if key.startswith(FOLLOWUP_PREFIX):
             if key in target:
@@ -1384,13 +1393,21 @@ def _visible_search_match_predicate(pattern: str, dialect_name: str) -> Any:
 
 
 def _read_session_recovery(session: Session, conversation_id: str) -> SessionRecovery | None:
-    rows = session.execute(
-        select(SqlConversationLabel.key, SqlConversationLabel.value).where(
-            SqlConversationLabel.workspace_id == current_workspace_id(),
-            SqlConversationLabel.conversation_id == conversation_id,
-            SqlConversationLabel.key.in_(_RECOVERY_LABEL_KEYS),
+    rows = (
+        session.execute(
+            select(SqlConversationLabel.key, SqlConversationLabel.value).where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
+                SqlConversationLabel.conversation_id == conversation_id,
+                SqlConversationLabel.key.in_(_RECOVERY_LABEL_KEYS),
+            )
         )
-    ).all()
+        .tuples()
+        .all()
+    )
+    return _parse_session_recovery(rows)
+
+
+def _parse_session_recovery(rows: Sequence[tuple[str, str]]) -> SessionRecovery | None:
     if not rows:
         return None
     try:
@@ -2716,56 +2733,72 @@ class SqlAlchemyConversationStore(ConversationStore):
         }
 
     def get_session_activity(self, conversation_ids: list[str]) -> dict[str, SessionActivity]:
-        """One ``SELECT`` per database for the ids' activity and usage."""
+        """Fetch one page per query, joining metadata only on the same engine."""
         if not conversation_ids:
             return {}
-        unique_ids = list(set(conversation_ids))
-        with self._conv_session("get_session_activity") as session:
-            updated = session.execute(
-                select(
-                    SqlConversation.id, SqlConversation.updated_at, SqlConversation.archived
-                ).where(
-                    SqlConversation.workspace_id == current_workspace_id(),
-                    SqlConversation.id.in_(unique_ids),
-                )
-            ).all()
-            current_runs = dict(
-                session.execute(
-                    select(SqlConversationLabel.conversation_id, SqlConversationLabel.value).where(
-                        SqlConversationLabel.workspace_id == current_workspace_id(),
-                        SqlConversationLabel.conversation_id.in_(unique_ids),
-                        SqlConversationLabel.key == SCHEDULED_TASK_RUN_LABEL_KEY,
-                    )
-                )
-                .tuples()
-                .all()
+        shared = self._conv_engine is self._engine
+        workspace = current_workspace_id()
+        metadata = (
+            SqlConversationMetadata.live_status,
+            SqlConversationMetadata.session_usage,
+            SqlConversationMetadata.pending_elicitation_count,
+            SqlConversationMetadata.runner_id,
+        )
+        query = (
+            select(
+                SqlConversation.id,
+                SqlConversation.updated_at,
+                SqlConversation.archived,
+                SqlConversationLabel.value.label("current_run_id"),
             )
+            .select_from(SqlConversation)
+            .outerjoin(
+                SqlConversationLabel,
+                and_(
+                    SqlConversationLabel.workspace_id == SqlConversation.workspace_id,
+                    SqlConversationLabel.conversation_id == SqlConversation.id,
+                    SqlConversationLabel.key == SCHEDULED_TASK_RUN_LABEL_KEY,
+                ),
+            )
+            .where(SqlConversation.workspace_id == workspace)
+        )
+        if shared:
+            query = query.add_columns(*metadata).outerjoin(
+                SqlConversationMetadata,
+                and_(
+                    SqlConversationMetadata.workspace_id == SqlConversation.workspace_id,
+                    SqlConversationMetadata.id == SqlConversation.id,
+                ),
+            )
+        # D1 permits 100 parameters, including the workspace and current-run key.
+        page_size = 98 if self._conv_engine.dialect.name == "cloudflare_d1" else 200
+        with self._conv_session("get_session_activity") as session:
+            updated = [
+                row
+                for ids in batched(dict.fromkeys(conversation_ids), page_size)
+                for row in session.execute(query.where(SqlConversation.id.in_(ids)))
+            ]
         if not updated:
             return {}
-        with self._session("get_session_activity") as session:
-            meta_rows = session.execute(
-                select(
-                    SqlConversationMetadata.id,
-                    SqlConversationMetadata.live_status,
-                    SqlConversationMetadata.session_usage,
-                    SqlConversationMetadata.pending_elicitation_count,
-                    SqlConversationMetadata.runner_id,
-                ).where(
-                    SqlConversationMetadata.workspace_id == current_workspace_id(),
-                    SqlConversationMetadata.id.in_([row.id for row in updated]),
-                )
-            ).all()
-        statuses = {row.id: row.live_status for row in meta_rows}
-        pending_counts = {row.id: row.pending_elicitation_count for row in meta_rows}
-        runner_ids = {row.id: row.runner_id for row in meta_rows}
-        costs = {
-            row.id: json.loads(row.session_usage).get("total_cost_usd")
-            for row in meta_rows
-            if row.session_usage
-        }
+        by_id = {}
+        if not shared:
+            page_size = 98 if self._engine.dialect.name == "cloudflare_d1" else 200
+            with self._session("get_session_activity") as session:
+                by_id = {
+                    row.id: row
+                    for ids in batched((r.id for r in updated), page_size)
+                    for row in session.execute(
+                        select(SqlConversationMetadata.id, *metadata).where(
+                            SqlConversationMetadata.workspace_id == workspace,
+                            SqlConversationMetadata.id.in_(ids),
+                        )
+                    )
+                }
         activity: dict[str, SessionActivity] = {}
         for row in updated:
-            status = statuses.get(row.id)
+            meta = row if shared else by_id.get(row.id)
+            status = meta.live_status if meta is not None else None
+            usage = meta.session_usage if meta is not None else None
             try:
                 live_status = decode_session_live_status(status) if status is not None else None
             except ValueError:
@@ -2774,11 +2807,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             activity[row.id] = SessionActivity(
                 updated_at=row.updated_at,
                 live_status=live_status,
-                total_cost_usd=costs.get(row.id),
-                pending_elicitation_count=pending_counts.get(row.id),
-                runner_id=runner_ids.get(row.id),
+                total_cost_usd=json.loads(usage).get("total_cost_usd") if usage else None,
+                pending_elicitation_count=meta.pending_elicitation_count
+                if meta is not None
+                else None,
+                runner_id=meta.runner_id if meta is not None else None,
                 archived=bool(row.archived),
-                current_run_id=current_runs.get(row.id),
+                current_run_id=row.current_run_id,
             )
         return activity
 
@@ -3248,11 +3283,18 @@ class SqlAlchemyConversationStore(ConversationStore):
         conversation_id: str,
         prefix: str,
         change: Callable[[dict[str, str]], LabelGroupChange],
+        *,
+        cancelled_pending_out: list[ConversationItem] | None = None,
     ) -> dict[str, str]:
         """Serialize a label group's read, validation and writes on its owner."""
         workspace_id = current_workspace_id()
 
-        def write(session: Session) -> dict[str, str]:
+        def write(
+            session: Session,
+        ) -> tuple[
+            dict[str, str],
+            list[tuple[str, int, int, str, int, str | None, str]],
+        ]:
             statement = select(SqlConversation.id).where(
                 SqlConversation.workspace_id == workspace_id,
                 SqlConversation.id == conversation_id,
@@ -3278,6 +3320,17 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ValueError("label group change contains a key outside its prefix")
             if any(len(value) > LABEL_VALUE_MAX_LEN for value in changes.upserts.values()):
                 raise ValueError("label value exceeds its storage limit")
+            deleted: list[tuple[str, int, int, str, int, str | None, str]] = []
+            has_settled_startup = False
+            settled_startup_label: str | None = None
+            if changes.cancel_pending_inputs:
+                _, settled_startup_label = self._settle_pending_inputs(
+                    session,
+                    conversation_id,
+                    cancel=True,
+                    deleted_out=deleted if cancelled_pending_out is not None else None,
+                )
+                has_settled_startup = True
             if changes.deletes:
                 session.execute(
                     delete(SqlConversationLabel).where(
@@ -3286,11 +3339,23 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             if changes.upserts:
                 _upsert_prepared_labels(session, conversation_id, changes.upserts, now_epoch())
-            return {
-                key: value for key, value in current.items() if key not in changes.deletes
+            result = dict(current)
+            if has_settled_startup and STARTUP_LABEL.startswith(prefix):
+                if settled_startup_label is None:
+                    result.pop(STARTUP_LABEL, None)
+                else:
+                    result[STARTUP_LABEL] = settled_startup_label
+            result = {
+                key: value for key, value in result.items() if key not in changes.deletes
             } | changes.upserts
+            return result, deleted
 
-        return run_write_transaction(self._conv_session_immediate, "mutate_label_group", write)
+        result, deleted = run_write_transaction(
+            self._conv_session_immediate, "mutate_label_group", write
+        )
+        if cancelled_pending_out is not None and deleted:
+            cancelled_pending_out.extend(self._decode_item_snapshots(deleted))
+        return result
 
     def list_label_values(self, key: str) -> dict[str, str]:
         """Read one discovery key without hydrating conversations or other labels."""
@@ -3418,6 +3483,83 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(
             self._conv_session_immediate, "mutate_wait_state_fenced", write
+        )
+
+    def mutate_wait_owner_wake_fenced(
+        self,
+        conversation_id: str,
+        *,
+        expected_spec_id: str,
+        expected_cancel_gen: int,
+        expected_archive_rev: int,
+        expected_host_id: str | None = None,
+        check_host_id: bool = False,
+        resolved_host_id: str | None = None,
+        expected_settled_pos: int | None = None,
+        expected_owner_wake_raw: str | None,
+        new_owner_wake_raw: str | None,
+        clear_wait: bool = False,
+        clear_on_stale: bool = False,
+        allow_terminal_fallback: bool = False,
+    ) -> Literal["ok", "replaced", "stale", "conflict"]:
+        """Compare-and-set a wait's owner-wake receipt inside the session write fence."""
+        owner_wake_key = f"{WAIT_LABEL_PREFIX}owner_wake"
+        workspace_id = current_workspace_id()
+
+        def write(session: Session) -> Literal["ok", "replaced", "stale", "conflict"]:
+            statement = select(SqlConversation).where(
+                SqlConversation.workspace_id == workspace_id,
+                SqlConversation.id == conversation_id,
+            )
+            if self._supports_for_update:
+                statement = statement.with_for_update()
+            row = session.scalar(statement)
+            if row is None:
+                return "stale"
+            current_labels = _fetch_labels(session, conversation_id)
+            spec = decode_wait_spec(current_labels)
+            if spec is None or spec.id != expected_spec_id:
+                return "replaced"
+            terminal_owner_state = (
+                row.archived
+                or is_session_closed(current_labels, row.title)
+                or SUCCEEDED_BY_LABEL_KEY in current_labels
+                or row.archive_revision != expected_archive_rev
+            )
+            stale = (
+                (not allow_terminal_fallback and terminal_owner_state)
+                or row.cancel_generation != expected_cancel_gen
+                or (expected_settled_pos is not None and row.next_position != expected_settled_pos)
+                or (check_host_id and expected_host_id != resolved_host_id)
+            )
+            if stale:
+                if clear_on_stale:
+                    _delete_wait_labels(session, conversation_id)
+                return "stale"
+            if current_labels.get(owner_wake_key) != expected_owner_wake_raw:
+                return "conflict"
+            if clear_wait:
+                _delete_wait_labels(session, conversation_id)
+                return "ok"
+            if new_owner_wake_raw is None:
+                session.execute(
+                    delete(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == workspace_id,
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key == owner_wake_key,
+                    )
+                )
+            else:
+                _upsert_prepared_labels(
+                    session,
+                    conversation_id,
+                    {owner_wake_key: new_owner_wake_raw},
+                    now_epoch(),
+                )
+            return "ok"
+
+        return run_write_transaction(
+            self._conv_session_immediate, "mutate_wait_owner_wake_fenced", write
         )
 
     def compare_and_set_label(
@@ -6684,6 +6826,36 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._conv_session("get_session_recovery") as session:
             return _read_session_recovery(session, conversation_id)
 
+    def get_session_recoveries(self, conversation_ids: list[str]) -> dict[str, SessionRecovery]:
+        if not conversation_ids:
+            return {}
+        if (
+            getattr(self.get_session_recovery, "__func__", None)
+            is not SqlAlchemyConversationStore.get_session_recovery
+        ):
+            return super().get_session_recoveries(conversation_ids)
+        grouped: dict[str, list[tuple[str, str]]] = {}
+        with self._conv_session("get_session_recoveries") as session:
+            for chunk in batched(dict.fromkeys(conversation_ids), _RECOVERY_READ_BATCH_SIZE):
+                rows = session.execute(
+                    select(
+                        SqlConversationLabel.conversation_id,
+                        SqlConversationLabel.key,
+                        SqlConversationLabel.value,
+                    ).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id.in_(chunk),
+                        SqlConversationLabel.key.in_(_RECOVERY_LABEL_KEYS),
+                    )
+                )
+                for conversation_id, key, value in rows:
+                    grouped.setdefault(conversation_id, []).append((key, value))
+        return {
+            conversation_id: recovery
+            for conversation_id, labels in grouped.items()
+            if (recovery := _parse_session_recovery(labels)) is not None
+        }
+
     def replace_session_recovery(
         self,
         conversation_id: str,
@@ -7515,74 +7687,149 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._session_immediate, "defer_annotation_input", write)
 
-    def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
+    def _decode_item_snapshots(
+        self,
+        snapshots: list[tuple[str, int, int, str, int, str | None, str]],
+    ) -> list[ConversationItem]:
+        """Decode raw deleted-item column tuples after the write lock is released."""
+        decoded = self._decode_item_data_batch([entry[6] for entry in snapshots])
+        items: list[ConversationItem] = []
+        for (
+            item_id,
+            raw_type,
+            raw_status,
+            response_id,
+            created_at,
+            created_by,
+            _,
+        ), data_json in zip(snapshots, decoded, strict=True):
+            item_type = decode_item_type(raw_type)
+            items.append(
+                ConversationItem(
+                    id=item_id,
+                    type=item_type,
+                    status=decode_item_status(raw_status),
+                    response_id=response_id,
+                    created_at=created_at,
+                    data=parse_item_data(item_type, json.loads(data_json)),
+                    created_by=created_by,
+                )
+            )
+        return items
+
+    def settle_pending_inputs(
+        self,
+        conversation_id: str,
+        *,
+        cancel: bool = False,
+        cancelled_out: list[ConversationItem] | None = None,
+    ) -> list[str]:
         """Settle startup and queued inputs under the same lock as claims and appends."""
 
-        def write(session: Session) -> list[str]:
+        def write(
+            session: Session,
+        ) -> tuple[
+            list[str],
+            list[tuple[str, int, int, str, int, str | None, str]],
+        ]:
             self._lock_conversation(session, conversation_id)
-            rows = list(
-                session.scalars(
-                    select(SqlConversationItem)
-                    .where(
-                        SqlConversationItem.workspace_id == current_workspace_id(),
-                        SqlConversationItem.conversation_id == conversation_id,
-                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
-                    )
-                    .order_by(SqlConversationItem.id)
-                    .limit(MAX_PENDING_INPUTS + 1)
-                )
+            deleted: list[tuple[str, int, int, str, int, str | None, str]] = []
+            submitted, _ = self._settle_pending_inputs(
+                session,
+                conversation_id,
+                cancel=cancel,
+                deleted_out=deleted if (cancel and cancelled_out is not None) else None,
             )
-            if len(rows) > MAX_PENDING_INPUTS:
-                raise OmnigentError("Too many startup inputs to settle", code=ErrorCode.CONFLICT)
-            incomplete = encode_item_status("incomplete")
-            submitted = [row.id for row in rows if row.status == incomplete]
-            remaining = rows
-            if cancel and rows:
-                receipts = {}
-                # Annotation admission requires metadata and inputs in the same database.
-                if self._engine is self._conv_engine:
-                    receipts = {
-                        receipt.item_id: receipt
-                        for receipt in session.scalars(
-                            select(SqlAnnotationReceipt)
-                            .where(
-                                SqlAnnotationReceipt.workspace_id == current_workspace_id(),
-                                SqlAnnotationReceipt.session_id == conversation_id,
-                                SqlAnnotationReceipt.item_id.in_([row.id for row in rows]),
-                            )
-                            .with_for_update()
-                        )
-                    }
-                submitted = [item_id for item_id in submitted if item_id not in receipts]
-                remaining = []
-                for row in rows:
-                    if (receipt := receipts.get(row.id)) is not None:
-                        if receipt.dispatch_phase == "ready":
-                            receipt.retry_required = True
-                        remaining.append(row)
-                    elif row.status == incomplete:
-                        remaining.append(row)
-                    else:
-                        session.delete(row)
-            label = session.get(
-                SqlConversationLabel, (current_workspace_id(), conversation_id, STARTUP_LABEL)
-            )
-            if not remaining:
-                if label is not None:
-                    session.delete(label)
-            else:
-                cancelled = cancel or (
-                    submitted and label is not None and label.value == "cancelled"
-                )
-                _upsert_labels(
-                    session,
-                    conversation_id,
-                    {STARTUP_LABEL: "cancelled" if cancelled else "ready"},
-                    now_epoch(),
-                )
-            return submitted
+            return submitted, deleted
 
-        return run_write_transaction(self._conv_session_immediate, "settle_pending_inputs", write)
+        submitted, deleted = run_write_transaction(
+            self._conv_session_immediate, "settle_pending_inputs", write
+        )
+        if cancelled_out is not None and deleted:
+            cancelled_out.extend(self._decode_item_snapshots(deleted))
+        return submitted
+
+    def _settle_pending_inputs(
+        self,
+        session: Session,
+        conversation_id: str,
+        *,
+        cancel: bool,
+        deleted_out: list[tuple[str, int, int, str, int, str | None, str]] | None = None,
+    ) -> tuple[list[str], str | None]:
+        rows = list(
+            session.scalars(
+                select(SqlConversationItem)
+                .where(
+                    SqlConversationItem.workspace_id == current_workspace_id(),
+                    SqlConversationItem.conversation_id == conversation_id,
+                    SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                )
+                .order_by(SqlConversationItem.id)
+                .limit(MAX_PENDING_INPUTS + 1)
+            )
+        )
+        if len(rows) > MAX_PENDING_INPUTS:
+            raise OmnigentError("Too many startup inputs to settle", code=ErrorCode.CONFLICT)
+        incomplete = encode_item_status("incomplete")
+        submitted = [row.id for row in rows if row.status == incomplete]
+        remaining = rows
+        if cancel and rows:
+            receipts = {}
+            # Annotation admission requires metadata and inputs in the same database.
+            if self._engine is self._conv_engine:
+                receipts = {
+                    receipt.item_id: receipt
+                    for receipt in session.scalars(
+                        select(SqlAnnotationReceipt)
+                        .where(
+                            SqlAnnotationReceipt.workspace_id == current_workspace_id(),
+                            SqlAnnotationReceipt.session_id == conversation_id,
+                            SqlAnnotationReceipt.item_id.in_([row.id for row in rows]),
+                        )
+                        .with_for_update()
+                    )
+                }
+            submitted = [item_id for item_id in submitted if item_id not in receipts]
+            remaining = []
+            for row in rows:
+                if (receipt := receipts.get(row.id)) is not None:
+                    if receipt.dispatch_phase == "ready":
+                        receipt.retry_required = True
+                    remaining.append(row)
+                elif row.status == incomplete:
+                    remaining.append(row)
+                else:
+                    if deleted_out is not None:
+                        deleted_out.append(
+                            (
+                                row.id,
+                                row.type,
+                                row.status,
+                                row.response_id,
+                                row.created_at,
+                                row.created_by,
+                                row.data,
+                            )
+                        )
+                    session.delete(row)
+        label = session.get(
+            SqlConversationLabel, (current_workspace_id(), conversation_id, STARTUP_LABEL)
+        )
+        if not remaining:
+            if label is not None:
+                session.delete(label)
+            startup_label_value: str | None = None
+        else:
+            cancelled = cancel or (submitted and label is not None and label.value == "cancelled")
+            startup_label_value = "cancelled" if cancelled else "ready"
+            _upsert_labels(
+                session,
+                conversation_id,
+                {STARTUP_LABEL: startup_label_value},
+                now_epoch(),
+            )
+        return submitted, startup_label_value
 
     def transition_pending_input(
         self,

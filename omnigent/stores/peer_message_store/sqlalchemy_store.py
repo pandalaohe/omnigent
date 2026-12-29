@@ -3,20 +3,24 @@
 from __future__ import annotations
 
 import builtins
+import logging
 from collections.abc import Sequence
+from contextlib import ExitStack
 from itertools import batched
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy import asc, desc, exists, func, or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
+    SqlConversationItem,
     SqlConversationMetadata,
     SqlSessionPeerMessage,
     current_workspace_id,
     uuid_to_bytes,
 )
+from omnigent.db.enum_codecs import encode_item_status
 from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
@@ -24,8 +28,14 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.entities import SessionPeerMessage
+from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.peer_message_store import PeerMessageStore
 from omnigent.util.uuid import parse_uuid
+
+if TYPE_CHECKING:
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+_logger = logging.getLogger(__name__)
 
 
 class _PeerReceiverMissing(RuntimeError):
@@ -450,6 +460,86 @@ class SqlAlchemyPeerMessageStore(PeerMessageStore):
             return bool(result.rowcount)
 
         return run_write_transaction(self._session_immediate, "transition_peer_message", write)
+
+    def cancel_deferred_input(
+        self,
+        conversations: SqlAlchemyConversationStore,
+        receiver_id: str,
+        peer_id: str,
+        input_id: str,
+        expected_reason: str,
+    ) -> bool:
+        """Serialize cancellation with subtree fencing and a possible retry of a failed input."""
+        workspace = current_workspace_id()
+        split = conversations._conv_engine is not self._engine
+
+        def write(peer_session: Session) -> bool:
+            committed = False
+            stack = ExitStack()
+            try:
+                conv_session = (
+                    stack.enter_context(
+                        conversations._conv_session_immediate("fence_deferred_peer_cancel")
+                    )
+                    if split
+                    else peer_session
+                )
+                receiver = conversations._load_locked_conversation(conv_session, receiver_id)
+                if receiver is not None and receiver.cancel_fenced_generation is not None:
+                    return False
+                item = conv_session.execute(
+                    select(SqlConversationItem.response_id, SqlConversationItem.status).where(
+                        SqlConversationItem.workspace_id == workspace,
+                        SqlConversationItem.conversation_id == receiver_id,
+                        SqlConversationItem.id == input_id,
+                    )
+                ).one_or_none()
+                if item is not None and (
+                    item.response_id != PENDING_INPUT_RESPONSE_ID
+                    or item.status != encode_item_status("failed")
+                ):
+                    return False
+                now = now_epoch()
+                result = cast(
+                    "CursorResult[Any]",
+                    peer_session.execute(
+                        update(SqlSessionPeerMessage)
+                        .where(
+                            SqlSessionPeerMessage.workspace_id == workspace,
+                            SqlSessionPeerMessage.id == peer_id,
+                            SqlSessionPeerMessage.receiver_session_id == receiver_id,
+                            SqlSessionPeerMessage.state == "delivering",
+                            SqlSessionPeerMessage.reason == expected_reason,
+                        )
+                        .values(
+                            state="failed",
+                            reason="cancelled",
+                            updated_at=now,
+                            notice_owed_at=now,
+                        )
+                    ),
+                )
+                won = bool(result.rowcount)
+                if split and won:
+                    # The separate conversation row lock must outlast the peer commit.
+                    peer_session.commit()
+                    committed = True
+                    conv_session.rollback()
+                return won
+            finally:
+                if committed:
+                    try:
+                        stack.close()
+                    except Exception:
+                        _logger.warning(
+                            "Failed to close read-only conversation fence session "
+                            "after peer cancel commit",
+                            exc_info=True,
+                        )
+                else:
+                    stack.close()
+
+        return run_write_transaction(self._session_immediate, "cancel_deferred_peer", write)
 
     def list_notice_owed(self) -> list[SessionPeerMessage]:
         """Return every record whose back-notice has not posted yet."""

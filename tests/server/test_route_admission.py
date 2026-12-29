@@ -4763,16 +4763,22 @@ async def test_r2_f1_atomic_dual_route_cas_and_admit_create_rollback(
             ),
         },
     )
-    orig_cas = convs.compare_and_set_label
+    orig_cas = convs.mutate_label_group
     if case == "cas_false":
-        monkeypatch.setattr(convs, "compare_and_set_label", lambda *_a, **_kw: False)
+
+        def _lost_reservation(session_id, prefix, mutate):
+            return orig_cas(
+                session_id, prefix, lambda labels: mutate({**labels, SLOT_LABEL: "other"})
+            )
+
+        monkeypatch.setattr(convs, "mutate_label_group", _lost_reservation)
         assert await release_choice(app, queued, host) is False
     elif case == "cas_raises":
 
         def _boom(*_a, **_kw):
             raise RuntimeError("cas boom")
 
-        monkeypatch.setattr(convs, "compare_and_set_label", _boom)
+        monkeypatch.setattr(convs, "mutate_label_group", _boom)
         with pytest.raises(RuntimeError, match="cas boom"):
             await release_choice(app, queued, host)
     else:
@@ -4793,7 +4799,7 @@ async def test_r2_f1_atomic_dual_route_cas_and_admit_create_rollback(
             )
             return ok
 
-        monkeypatch.setattr(convs, "compare_and_set_label", _late_hold)
+        monkeypatch.setattr(convs, "mutate_label_group", _late_hold)
         assert await release_choice(app, queued, host) is False
         reloaded = convs.get_conversation(queued.id)
         assert reloaded is not None
@@ -5386,7 +5392,7 @@ async def test_r2_f1_cancel_during_release_cas_settles_and_reverts_label(
     entered_cas = threading.Event()
     allow_cas_finish = threading.Event()
     cas_settled = threading.Event()
-    orig_cas = convs.compare_and_set_label
+    orig_cas = convs.mutate_label_group
     first_call = True
 
     def _blocking_cas(*args, **kwargs):
@@ -5401,7 +5407,7 @@ async def test_r2_f1_cancel_during_release_cas_settles_and_reverts_label(
                 cas_settled.set()
         return orig_cas(*args, **kwargs)
 
-    monkeypatch.setattr(convs, "compare_and_set_label", _blocking_cas)
+    monkeypatch.setattr(convs, "mutate_label_group", _blocking_cas)
     task = asyncio.create_task(release_choice(app, queued, host))
     assert await asyncio.to_thread(entered_cas.wait, 5.0)
     task.cancel()
@@ -5730,7 +5736,7 @@ async def test_release_rechecks_expired_recovery_after_reservation(tmp_path, mon
     app, store, convs, queued, owner, host, t0, bound, live, *_ = _setup_dual_route_release_env(
         tmp_path, monkeypatch, "expired", hold_seconds=3600
     )
-    original = convs.compare_and_set_label
+    original = convs.mutate_label_group
     now = [t0 + 15]
     monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: now[0])
 
@@ -5739,7 +5745,7 @@ async def test_release_rechecks_expired_recovery_after_reservation(tmp_path, mon
         now[0] = t0 + 621
         return result
 
-    monkeypatch.setattr(convs, "compare_and_set_label", expire_after_reservation)
+    monkeypatch.setattr(convs, "mutate_label_group", expire_after_reservation)
     assert not await release_choice(app, queued, host)
     assert now[0] == t0 + 621
     assert convs.get_conversation(queued.id).labels[SLOT_LABEL] == queued.labels[SLOT_LABEL]

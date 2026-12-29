@@ -592,9 +592,9 @@ class SubtreeCancelCoordinator:
         for target in op.targets:
             tid = target.target_id
             if self._startup_inputs is not None:
-                await self._startup_inputs.cancel(tid)
+                await self._startup_inputs.cancel(tid, settle_peer_records=False)
             if self._host_load_inputs is not None:
-                await self._host_load_inputs.cancel(tid)
+                await self._host_load_inputs.cancel(tid, settle_peer_records=False)
             if self._host_load_queue is not None:
                 self._host_load_queue.cancel_session(tid)
             if self._peer_message_store is not None:
@@ -650,11 +650,27 @@ class SubtreeCancelCoordinator:
             await self._delete_wait_labels(tid, conv.labels)
 
     async def _delete_wait_labels(self, target_id: str, snapshot: Mapping[str, str]) -> None:
-        """Step 3: drop every wait spec so a cancelled target cannot keep probing."""
+        """Step 3: drop wait specs, TRN verify markers, and cancelled digest items."""
+        from omnigent.server.owner_wake import (
+            CHILD_IDLE_REVIEW_LABEL,
+            TRN_DISPOSITION_PREFIX,
+            TRN_VERIFY_PREFIX,
+            WAIT_REVIEWING_KEY,
+            purge_cancelled_digest_items,
+        )
+
+        conv = await asyncio.to_thread(self._conversation_store.get_conversation, target_id)
+        min_cancel_gen = conv.cancel_generation if conv is not None else 0
 
         def change(current: dict[str, str]) -> LabelGroupChange:
-            waits = {key for key in current if key.startswith(WAIT_LABEL_PREFIX)}
-            return LabelGroupChange({}, waits)
+            digest_change = purge_cancelled_digest_items(current, min_cancel_gen)
+            deletes = set(digest_change.deletes) | {
+                key
+                for key in current
+                if key.startswith((WAIT_LABEL_PREFIX, TRN_VERIFY_PREFIX))
+                or key in (WAIT_REVIEWING_KEY, CHILD_IDLE_REVIEW_LABEL)
+            }
+            return LabelGroupChange(digest_change.upserts, deletes)
 
         mutate = getattr(self._conversation_store, "mutate_label_group", None)
         try:
@@ -664,8 +680,18 @@ class SubtreeCancelCoordinator:
                 await asyncio.to_thread(mutate, target_id, CHECKIN_LABEL_PREFIX, change)
                 return
             for key in snapshot:
-                if key.startswith(WAIT_LABEL_PREFIX):
+                if key.startswith((WAIT_LABEL_PREFIX, TRN_VERIFY_PREFIX)) or key in (
+                    WAIT_REVIEWING_KEY,
+                    CHILD_IDLE_REVIEW_LABEL,
+                ):
                     await asyncio.to_thread(self._conversation_store.delete_label, target_id, key)
+            settled = {
+                key: value[1:]
+                for key, value in snapshot.items()
+                if key.startswith(TRN_DISPOSITION_PREFIX) and value.startswith("?")
+            }
+            if settled:
+                await asyncio.to_thread(self._conversation_store.set_labels, target_id, settled)
         except Exception:
             # Cleanup is best-effort and idempotent; a vanished target is settled
             # by the target-state reconciliation that follows this step.

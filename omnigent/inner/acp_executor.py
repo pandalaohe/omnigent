@@ -75,6 +75,7 @@ from urllib.parse import quote, unquote, urlparse
 
 if TYPE_CHECKING:
     from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+    from omnigent.usage.ag_receipts import Launch
 
 from omnigent._platform import IS_WINDOWS
 from omnigent._windows_launcher import (
@@ -2684,6 +2685,9 @@ class AcpExecutor(Executor):
         self._agy_runtime_temp_dir: Path | None = None
 
         self._proc: asyncio.subprocess.Process | None = None
+        self.ag_launch: Launch | None = None
+        self.ag_changed: Callable[[Launch | None], None] | None = None
+        self._ag_exits: set[asyncio.Task[None]] = set()
         self._queue: asyncio.Queue[_AcpJsonObject] = asyncio.Queue()
         self._prompt_frames: deque[_AcpJsonObject] | None = None
         self._last_prompt_receive_at: float | None = None
@@ -2869,7 +2873,25 @@ class AcpExecutor(Executor):
         env = self._build_spawn_env()
         try:
             # After the session reset, so a previous session's model never leaks in.
-            launch_argv = self._launch_argv(self._model_override_target(requested_model))
+            model = self._model_override_target(requested_model)
+            launch_argv = self._launch_argv(model)
+            from omnigent.usage.ag_receipts import LAUNCH_ENV, Launch
+            from omnigent.usage.ag_router import ACCOUNT_ENV, BINDING_ENV, launch_account
+
+            self.ag_launch = None
+            if self.ag_changed:
+                self.ag_changed(None)
+            env.pop(LAUNCH_ENV, None)
+            if binding := os.environ.get(BINDING_ENV):
+                if not self._is_agy_acp or {ACCOUNT_ENV, LAUNCH_ENV} & {
+                    name.upper() for name in getattr(self._config, "env_unset", ())
+                }:
+                    raise RuntimeError("AG member binding unavailable for this command")
+                env[ACCOUNT_ENV] = await asyncio.to_thread(
+                    launch_account, binding, model, launch_argv[0]
+                )
+                self.ag_launch = await asyncio.to_thread(Launch.prepare, env[ACCOUNT_ENV], binding)
+                env[LAUNCH_ENV] = self.ag_launch.launch_id
             resolved_argv: list[str] | None = None if launch_argv == self._argv else launch_argv
             if IS_WINDOWS:
                 resolved_argv, shim_env = resolve_windows_command_argv(
@@ -2916,15 +2938,30 @@ class AcpExecutor(Executor):
                 **spawn_options,
             )
         except BaseException:
+            self.ag_launch = None
+            if self.ag_changed:
+                self.ag_changed(None)
             self._cleanup_agy_runtime_temp_dir()
             self._close_workspace_fd()
             raise
+        if self.ag_launch is not None:
+            exit_task = asyncio.create_task(self._observe_ag_exit(self._proc, self.ag_launch))
+            self._ag_exits.add(exit_task)
+            exit_task.add_done_callback(self._ag_exits.discard)
         if IS_WINDOWS and isinstance(self._proc.pid, int):
             _proc.refresh_process_tree(self._proc)
         self._windows_reap_task = None
         self._stdout_eof_event = _AsyncioEvent()
         self._reader_task = asyncio.create_task(self._read_stdout())
         self._stderr_task = asyncio.create_task(self._read_stderr())
+
+    async def _observe_ag_exit(self, process: asyncio.subprocess.Process, launch: Launch) -> None:
+        exit_code = await process.wait()
+        if self.ag_launch is launch:
+            self.ag_launch = None
+            if self.ag_changed:
+                self.ag_changed(None)
+        await asyncio.to_thread(launch.finish, exit_code)
 
     def _now(self) -> float:
         if self._clock is not None:
@@ -3913,6 +3950,8 @@ class AcpExecutor(Executor):
         if self._proc is not proc or (proc is not None and proc.returncode is not None):
             raise RuntimeError(f"ACP {method} crossed process generation")
         self._session_id = session_id
+        if self.ag_changed and self.ag_launch:
+            self.ag_changed(self.ag_launch)
         if self._startup_session_updates:
             buffered = list(self._startup_session_updates)
             self._startup_session_updates.clear()
@@ -6595,6 +6634,8 @@ class AcpExecutor(Executor):
 
     def _reset_session_state(self) -> None:
         """Forget state that is only valid for the current ACP session."""
+        if self.ag_changed:
+            self.ag_changed(None)
         self._session_id = None
         self._session_context_established = False
         self._initial_model = None

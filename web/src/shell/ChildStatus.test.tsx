@@ -2,6 +2,7 @@ import { cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { StatusAvatar, childStatusText, childStatusTone, type ChildActivity } from "./ChildStatus";
+import { childStatus } from "./subagentStatus";
 
 afterEach(() => {
   cleanup();
@@ -67,15 +68,111 @@ describe("childStatusText", () => {
 
   it("distinguishes waiting from unverified in Chinese even without the status label", () => {
     expect(childStatusText("waiting", "zh-CN", { test: "waiting" }).details).toBe("等测试结果");
+    expect(childStatusText("waiting", "zh-CN", { background: true })).toEqual({
+      label: "等待中",
+      details: "后台工作运行中",
+    });
+    expect(childStatusText("done", "zh-CN")).toEqual({
+      label: "已完成",
+      details: "本轮已交付",
+    });
+    expect(childStatusText("done", "en")).toEqual({
+      label: "Done",
+      details: "Turn delivered",
+    });
     expect(childStatusText("unverified", "zh-CN")).toEqual({
       label: "状态待确认",
-      details: "原因待确认",
+      details: "证据不足",
+    });
+    expect(childStatusText("unverified", "en")).toEqual({
+      label: "Unverified",
+      details: "Insufficient evidence",
     });
     expect(childStatusText("disconnected", "zh-CN").label).toBe("已断开");
     expect(childStatusText("waiting", "zh-CN")).toEqual({
       label: "等待中",
       details: "正在等待，原因待确认",
     });
+  });
+
+  it("formats startup queue reasons and named peer targets without repeating labels", () => {
+    expect(childStatusText("queued", "en", { queueReason: "host_load" }).details).toBe(
+      "Waiting for host capacity",
+    );
+    expect(childStatusText("queued", "zh-CN", { queueReason: "host_load" }).details).toBe(
+      "等待主机负载回落",
+    );
+    expect(childStatusText("queued", "en", { queueReason: "pool_full" }).details).toBe(
+      "Waiting for an available slot",
+    );
+    expect(childStatusText("queued", "zh-CN", { queueReason: "pool_full" }).details).toBe(
+      "等待可用槽位",
+    );
+    expect(childStatusText("queued", "en", { queueReason: "releasing" }).details).toBe(
+      "Starting from queue",
+    );
+    expect(childStatusText("queued", "zh-CN", { queueReason: "releasing" }).details).toBe(
+      "正在出队启动",
+    );
+    expect(childStatusText("peer", "en", { target: "worker:review" }).details).toBe(
+      "Waiting for worker:review",
+    );
+    expect(childStatusText("peer", "zh-CN", { target: "worker:review" }).details).toBe(
+      "等 worker:review 回复",
+    );
+    expect(
+      childStatus(
+        {
+          id: "c_zh_bg",
+          title: "worker:alpha",
+          task_summary: null,
+          tool: "worker",
+          session_name: "alpha",
+          current_task_status: "completed",
+          busy: false,
+          last_message_preview: null,
+          pending_elicitations_count: 0,
+          display_activity: { state: "waiting", background: true, observed_at_ms: 1 },
+        },
+        "zh-CN",
+      ),
+    ).toEqual({
+      label: "等待中",
+      activity: "waiting",
+      details: "后台工作运行中",
+    });
+    expect(
+      childStatus(
+        {
+          id: "c_zh_peer",
+          title: "worker:alpha",
+          task_summary: null,
+          tool: "worker",
+          session_name: "alpha",
+          current_task_status: "in_progress",
+          busy: true,
+          last_message_preview: null,
+          pending_elicitations_count: 0,
+          display_activity: {
+            state: "peer",
+            reply_wait: true,
+            target: "worker:review",
+            observed_at_ms: 1,
+          },
+        },
+        "zh-CN",
+      ),
+    ).toEqual({
+      label: "等其他会话",
+      activity: "peer",
+      details: "等 worker:review 回复",
+    });
+    for (const language of ["en", "zh-CN", "ja", "ko"] as const) {
+      for (const activity of ACTIVITIES) {
+        const copy = childStatusText(activity, language);
+        expect(copy.details).not.toBe(copy.label);
+      }
+    }
   });
 
   it.each(ACTIVITIES)(
@@ -107,6 +204,7 @@ describe("childStatusText", () => {
     expect(childStatusText("working", "zh-CN", { needsResponse: true }).details).toBe("需回复");
     expect(childStatusText("test-queued", "en", { ahead: 2 }).details).toContain("#2");
     expect(childStatusText("working", "en", { test: "waiting" }).details).toBe("Waiting on tests");
+    expect(childStatusText("test-queued", "en", { ahead: -1 }).details).toBe("Waiting on tests");
   });
 });
 
@@ -142,10 +240,14 @@ describe("StatusAvatar", () => {
     },
   );
 
-  it("renders the label alone when details are omitted", () => {
-    const { getByTestId } = render(<StatusAvatar activity="launching" label="Launching" />);
-    const tile = getByTestId("subagent-status-avatar");
-    expect(tile).toHaveAttribute("aria-label", "Launching");
-    expect(tile).toHaveAttribute("title", "Launching");
+  it("renders the label alone when details are omitted or match the label", () => {
+    const { getByTestId, rerender } = render(
+      <StatusAvatar activity="launching" label="Launching" />,
+    );
+    expect(getByTestId("subagent-status-avatar")).toHaveAttribute("aria-label", "Launching");
+    expect(getByTestId("subagent-status-avatar")).toHaveAttribute("title", "Launching");
+    rerender(<StatusAvatar activity="launching" label="Launching" details="Launching" />);
+    expect(getByTestId("subagent-status-avatar")).toHaveAttribute("aria-label", "Launching");
+    expect(getByTestId("subagent-status-avatar")).toHaveAttribute("title", "Launching");
   });
 });

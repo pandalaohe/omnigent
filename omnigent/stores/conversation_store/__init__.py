@@ -135,6 +135,7 @@ class LabelGroupChange:
 
     upserts: dict[str, str]
     deletes: set[str]
+    cancel_pending_inputs: bool = False
 
 
 DeletionClaimResult = Literal["claimed", "locked", "busy", "not_found"]
@@ -1310,6 +1311,26 @@ class ConversationStore(ABC):
         """
         raise NotImplementedError
 
+    def mutate_wait_owner_wake_fenced(
+        self,
+        conversation_id: str,
+        *,
+        expected_spec_id: str,
+        expected_cancel_gen: int,
+        expected_archive_rev: int,
+        expected_host_id: str | None = None,
+        check_host_id: bool = False,
+        resolved_host_id: str | None = None,
+        expected_settled_pos: int | None = None,
+        expected_owner_wake_raw: str | None,
+        new_owner_wake_raw: str | None,
+        clear_wait: bool = False,
+        clear_on_stale: bool = False,
+        allow_terminal_fallback: bool = False,
+    ) -> Literal["ok", "replaced", "stale", "conflict"]:
+        """Compare-and-set a wait's single-claim owner-wake receipt under row lock."""
+        raise NotImplementedError
+
     def list_pending_inputs_page(
         self,
         conversation_id: str,  # noqa: ARG002
@@ -1350,11 +1371,18 @@ class ConversationStore(ABC):
         """Change delivery state, optionally fencing it by labels or a receipt deadline."""
         raise NotImplementedError
 
-    def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
+    def settle_pending_inputs(
+        self,
+        conversation_id: str,
+        *,
+        cancel: bool = False,
+        cancelled_out: list[ConversationItem] | None = None,
+    ) -> list[str]:
         """Atomically settle the startup label against current pending rows.
 
         With *cancel*, delete unsent inputs and retain cancellation for submitted
         inputs. Serialize with input claims, appends, and other settlement calls.
+        When *cancelled_out* is given, append deleted pending items after commit.
         Return the submitted input IDs that remain after settlement.
         """
         raise NotImplementedError
@@ -1370,6 +1398,14 @@ class ConversationStore(ABC):
         """Read private recovery intent; unsupported stores do not opt in."""
         del conversation_id
         return None
+
+    def get_session_recoveries(self, conversation_ids: list[str]) -> dict[str, SessionRecovery]:
+        """Read recovery intent for many sessions, omitting sessions without one."""
+        return {
+            conversation_id: recovery
+            for conversation_id in dict.fromkeys(conversation_ids)
+            if (recovery := self.get_session_recovery(conversation_id)) is not None
+        }
 
     def get_session_interruption_time(self, conversation_id: str) -> int | None:
         """Original disconnect-error timestamp, or None when unavailable."""
@@ -2821,6 +2857,8 @@ class ConversationStore(ABC):
         conversation_id: str,
         prefix: str,
         change: Callable[[dict[str, str]], LabelGroupChange],
+        *,
+        cancelled_pending_out: list[ConversationItem] | None = None,
     ) -> dict[str, str]:
         """Read and mutate a label prefix atomically, returning its final values.
 
@@ -2828,7 +2866,8 @@ class ConversationStore(ABC):
         key must start with ``prefix`` and values must fit the label column;
         invalid changes raise ``ValueError`` without persisting any changes.
         Upserts take precedence over deletions of the same key.
-        Missing conversations raise ``ConversationNotFoundError``.
+        When *cancelled_pending_out* is given, append deleted pending items
+        after commit. Missing conversations raise ``ConversationNotFoundError``.
         """
         ...
 

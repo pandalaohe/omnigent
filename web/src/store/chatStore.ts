@@ -14943,21 +14943,31 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         applyTerminalDeleted(event.sessionId, event.resourceId, event.instanceId);
       }
       return;
-    case "session_child_session_updated":
+    case "session_child_session_updated": {
       // Child status delta pushed to the parent stream — patch the
       // child-sessions cache in place (no refetch). Also covers the
       // snapshot-on-connect frames, which reuse this event shape.
-      applyChildSessionUpdated(event.conversationId, event.childSessionId, event.child);
+      const outcome = applyChildSessionUpdated(
+        event.conversationId,
+        event.childSessionId,
+        event.child,
+      );
       // A claude-native child's turn-complete delta carries busy=false but no
       // last_message_preview (its reply lives in the tmux pane, not the
       // runner's in-process history). Refetch the parent's child list so the
-      // server-computed preview lands instead of staying stale.
-      if (event.child.busy === false && event.child.last_message_preview === undefined) {
+      // server-computed preview lands instead of staying stale; stale wait
+      // notices and already-invalidated rows stay suppressed.
+      if (
+        outcome !== "ignored" &&
+        event.child.busy === false &&
+        event.child.last_message_preview === undefined
+      ) {
         queryClient?.invalidateQueries({
           queryKey: childSessionsQueryKey(event.conversationId),
         });
       }
       return;
+    }
     case "session_journal_appended":
       // A new journal entry for the Tasks tab; the cache drops duplicates by ID.
       if (queryClient) applyJournalEntry(queryClient, event.conversationId, event.entry);
@@ -15165,6 +15175,46 @@ function applyTerminalDeleted(sessionId: string, resourceId: string, instanceId?
   queryClient.setQueryData<TerminalInfo[]>(key, next);
 }
 
+const STALE_PARTIAL_PRESTART_STATUSES = new Set([
+  "launching",
+  "queued",
+  "launch_unconfirmed",
+  "waiting",
+]);
+
+const AFFIRMATIVE_PRESTART_DISPLAY_STATES = new Set(["launching", "queued"]);
+
+const POST_START_DISPLAY_STATES = new Set([
+  "working",
+  "testing",
+  "test-queued",
+  "parent",
+  "peer",
+  "awaiting",
+  "done",
+  "failed",
+  "cancelled",
+]);
+
+function isRefreshableChildRow(row: ChildSessionInfo): boolean {
+  const activity = row.display_activity;
+  return Boolean(
+    row.activityRefreshPending === true ||
+    (activity &&
+      (activity.test ||
+        activity.reply_wait ||
+        activity.queue_reason ||
+        activity.background ||
+        activity.state === "queued" ||
+        activity.state === "waiting" ||
+        activity.state === "done")) ||
+    row.current_task_status === "launching" ||
+    row.current_task_status === "queued" ||
+    row.current_task_status === "waiting" ||
+    row.current_task_status === "launch_unconfirmed",
+  );
+}
+
 /**
  * Merge a child-session delta into the parent's cached active list.
  *
@@ -15186,8 +15236,8 @@ function applyChildSessionUpdated(
   parentId: string,
   childId: string,
   child: Record<string, unknown>,
-): void {
-  if (queryClient === null) return;
+): "applied" | "stale_display" | "ignored" {
+  if (queryClient === null) return "ignored";
   const key = childSessionsQueryKey(parentId);
   const current = queryClient.getQueryData<ChildSessionInfo[]>(key) ?? [];
 
@@ -15253,7 +15303,7 @@ function applyChildSessionUpdated(
     // match, so an unarchive (`archived: false`) refreshes the past zone
     // too.
     queryClient.invalidateQueries({ queryKey: key });
-    return;
+    return "ignored";
   }
   if (patch.archived === true) {
     // Invalidation cancels only observed queries; an unmounted panel's
@@ -15267,16 +15317,32 @@ function applyChildSessionUpdated(
       removeRow();
       void client.invalidateQueries({ queryKey: key });
     });
-    return;
+    return "ignored";
   }
-  const lifecycleDelta = (
+  // Only explicit pre-start display states override a retained busy bit from an earlier turn.
+  const currentlyPostStart =
+    current[idx].display_activity != null &&
+    AFFIRMATIVE_PRESTART_DISPLAY_STATES.has(current[idx].display_activity.state)
+      ? false
+      : current[idx].busy ||
+        (current[idx].display_activity != null &&
+          POST_START_DISPLAY_STATES.has(current[idx].display_activity.state));
+  if (
+    child.display_activity === undefined &&
+    patch.busy !== true &&
+    patch.current_task_status != null &&
+    STALE_PARTIAL_PRESTART_STATUSES.has(patch.current_task_status) &&
+    currentlyPostStart
+  ) {
+    return "ignored";
+  }
+  const nonElicitationLifecycleDelta = (
     [
       "busy",
       "current_task_status",
       "last_task_error",
       "activity_unverified",
       "native_activity_unverified",
-      "pending_elicitations_count",
     ] as const
   ).some((field) => {
     if (child[field] === undefined) return false;
@@ -15288,23 +15354,72 @@ function applyChildSessionUpdated(
     }
     return patch[field] !== current[idx][field];
   });
+  const elicitationChanged =
+    child.pending_elicitations_count !== undefined &&
+    patch.pending_elicitations_count !== current[idx].pending_elicitations_count;
+  const lifecycleDelta = nonElicitationLifecycleDelta || elicitationChanged;
+  const quarantined =
+    (patch.activity_unverified ?? current[idx].activity_unverified) === true ||
+    (patch.native_activity_unverified ?? current[idx].native_activity_unverified) === true;
+  let clearRefreshPending = quarantined;
+  let clearActivityClearedAt = false;
   if (child.display_activity !== undefined) {
     const activity = parseChildDisplayActivity(child.display_activity);
-    if (activity && isOlderActivity(current[idx], activity)) return;
+    if (activity && isOlderActivity(current[idx], activity)) {
+      return activity.state === "done" ? "stale_display" : "ignored";
+    }
     patch.display_activity = activity;
     if (!activity && current[idx].display_activity) {
       patch.activityClearedAt = current[idx].display_activity.observed_at_ms;
     }
-  } else if (lifecycleDelta && current[idx].display_activity) {
-    // A genuinely new lifecycle edge supersedes display evidence. Repeated
-    // partial lifecycle deltas omit this field and must preserve the latest
-    // evidence that arrived in the full summary.
-    patch.display_activity = null;
-    patch.activityClearedAt = current[idx].display_activity.observed_at_ms;
+    if (activity?.state === "unverified" && !quarantined && isRefreshableChildRow(current[idx])) {
+      patch.activityRefreshPending = true;
+    } else {
+      clearRefreshPending = true;
+    }
+  } else if (lifecycleDelta) {
+    const clearedAt = current[idx].activityClearedAt;
+    if (quarantined || nonElicitationLifecycleDelta) {
+      clearRefreshPending = true;
+    }
+    if (current[idx].display_activity) {
+      const preserveUnresolvedRecovery =
+        !quarantined &&
+        current[idx].activityRefreshPending === true &&
+        current[idx].display_activity.state === "unverified" &&
+        !nonElicitationLifecycleDelta;
+      if (!preserveUnresolvedRecovery) {
+        // A genuinely new lifecycle edge supersedes display evidence. Repeated
+        // partial lifecycle deltas omit this field and must preserve the latest
+        // evidence that arrived in the full summary.
+        patch.display_activity = null;
+        patch.activityClearedAt = current[idx].display_activity.observed_at_ms;
+        clearRefreshPending = true;
+      } else if ((patch.pending_elicitations_count ?? 0) > 0) {
+        // Surface pending input via legacy awaiting while keeping recovery eligibility.
+        patch.display_activity = null;
+        patch.activityClearedAt = current[idx].display_activity.observed_at_ms;
+      }
+    } else if (
+      !quarantined &&
+      !nonElicitationLifecycleDelta &&
+      current[idx].activityRefreshPending === true &&
+      clearedAt !== undefined &&
+      elicitationChanged &&
+      (patch.pending_elicitations_count ?? 0) === 0
+    ) {
+      // Resume /child_activity polling once the interrupting prompt clears.
+      patch.display_activity = { state: "unverified", observed_at_ms: clearedAt };
+      clearActivityClearedAt = true;
+    }
   }
   const next = [...current];
-  next[idx] = { ...current[idx], ...patch };
+  const merged: ChildSessionInfo = { ...current[idx], ...patch };
+  if (clearRefreshPending) delete merged.activityRefreshPending;
+  if (clearActivityClearedAt) delete merged.activityClearedAt;
+  next[idx] = merged;
   queryClient.setQueryData<ChildSessionInfo[]>(key, next);
+  return "applied";
 }
 
 /**

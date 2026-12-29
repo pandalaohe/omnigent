@@ -55,6 +55,7 @@ from omnigent.update_check import _read_build_info
 if TYPE_CHECKING:
     from omnigent.runner.transports.ws_tunnel.registry import RunnerGenerationGuard, TunnelRegistry
     from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.host_load_queue import ReleasingContinuationContext
     from omnigent.stores.agent_store import AgentStore
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.file_store import FileStore
@@ -496,11 +497,26 @@ class RunnerSessionInitializer:
         store_slots: asyncio.Semaphore | None = None,
         trigger: str = "unspecified",
         input_stable_id: str | None = None,
+        releasing_continuation: ReleasingContinuationContext | None = None,
     ) -> httpx.Response:
         """Initialize once for the current connection and persisted snapshot."""
-        from omnigent.server.host_load_queue import require_start_allowed
+        from omnigent.server.host_load_queue import (
+            ReleasingContinuationContext,
+            require_start_allowed,
+        )
 
-        require_start_allowed(conversation)
+        # Only a typed same-session continuation context may pass while releasing@;
+        # forged truthy scalars fall back to strict deny.
+        verified_continuation = (
+            releasing_continuation
+            if isinstance(releasing_continuation, ReleasingContinuationContext)
+            else None
+        )
+        require_start_allowed(
+            conversation,
+            runner_client_available=runner_client is not None,
+            releasing_continuation=verified_continuation or False,
+        )
         runner_id = conversation.runner_id
         agent_id = conversation.agent_id
         if runner_id is None or agent_id is None:
@@ -514,6 +530,18 @@ class RunnerSessionInitializer:
         if self._model_resolution_resolver is not None:
             async with store_slots or nullcontext():
                 conversation = await self._model_resolution_resolver(conversation)
+        if verified_continuation is not None:
+            if conversation.runner_id != runner_id:
+                raise OmnigentError(
+                    "This session is queued until its host's load drops below the "
+                    "new-session line.",
+                    code=ErrorCode.CONFLICT,
+                )
+            require_start_allowed(
+                conversation,
+                runner_client_available=runner_client is not None,
+                releasing_continuation=verified_continuation,
+            )
         if RECOVERY_INPUT_LABEL in conversation.labels or (
             conversation.cancel_fenced_generation is not None
         ):
@@ -616,6 +644,29 @@ class RunnerSessionInitializer:
         decision = "reuse_completed" if task is not None and task.done() else "join_in_flight"
         created = task is None
         if created:
+            if verified_continuation is not None:
+                if self._conversation_store is not None:
+                    async with store_slots or nullcontext():
+                        fresh_conv = await asyncio.to_thread(
+                            self._conversation_store.get_conversation, conversation.id
+                        )
+                    if fresh_conv is None or fresh_conv.runner_id != runner_id:
+                        raise OmnigentError(
+                            "This session is queued until its host's load drops below the "
+                            "new-session line.",
+                            code=ErrorCode.CONFLICT,
+                        )
+                    require_start_allowed(
+                        fresh_conv,
+                        runner_client_available=runner_client is not None,
+                        releasing_continuation=verified_continuation,
+                    )
+                else:
+                    require_start_allowed(
+                        conversation,
+                        runner_client_available=runner_client is not None,
+                        releasing_continuation=verified_continuation,
+                    )
             decision = "start"
             task = self._start_post(
                 conversation,

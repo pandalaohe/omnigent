@@ -44,8 +44,14 @@ from omnigent.db.account_authority import (
 from omnigent.db.db_models import InvalidUuidError, current_workspace_id, uuid_to_bytes
 from omnigent.harness_accounts import HarnessAccounts
 from omnigent.harness_availability import HarnessAvailability
+from omnigent.host.cxrouter_completion_observations import (
+    CompletionObservationIndex,
+    parse_completion_observations_snapshot,
+    snapshot_digest,
+)
 from omnigent.host.cxrouter_live_route import LiveRoute
 from omnigent.host.frames import (
+    CAP_CODEX_COMPLETION_OBSERVATIONS,
     CAP_CODEX_SIDE_CHAT,
     CAP_KEEP_WARM,
     CAP_WAIT_PROBE_V1,
@@ -583,6 +589,7 @@ class HostConnection:
     # (monotonic receive time, canonical harness id → launcher admission).
     harness_admission: tuple[float, dict[str, HarnessAdmission]] | None = None
     codex_relay_route: tuple[float, LiveRoute] | None = None
+    completion_observations: CompletionObservationIndex | None = None
     diagnostics: TunnelDiagnostics = field(default_factory=TunnelDiagnostics)
     retirement_reason: str | None = None
     sender_end_reason: str | None = None
@@ -756,6 +763,7 @@ class HostRegistry:
         self._gateway_inference: dict[str, dict[str, bool]] = {}
         self._interactive_shells: dict[str, list[str]] = {}
         self._terminal_runners: dict[tuple[int, str], str] = {}
+        self._completion_marks: dict[tuple[int, str, str | None], tuple[int, bytes]] = {}
         self.launch_authorizer: (
             Callable[[str, str, str | None, str | None, bool, str | None], None] | None
         ) = None
@@ -837,6 +845,48 @@ class HostRegistry:
                 return None
             return current if is_newer else None
 
+    def record_completion_observations(
+        self,
+        conn: HostConnection,
+        report: object,
+        received: float,
+    ) -> bool:
+        """Accept only strictly advancing completion snapshots, keeping clears fail-closed."""
+        key = (conn.workspace_id, _canonical_host_id(conn.host_id), conn.owner)
+        snapshot = parse_completion_observations_snapshot(report) if report is not None else None
+        digest = (
+            snapshot_digest(report) if snapshot is not None and isinstance(report, dict) else b""
+        )
+        with self._lock:
+            if self._hosts.get(key[:2]) is not conn:
+                return False
+            if snapshot is None:
+                if report is not None or conn.completion_observations is not None:
+                    self._completion_marks.setdefault(key, (0, b""))
+                    conn.completion_observations = CompletionObservationIndex(
+                        None, received, owner=conn.owner
+                    )
+                return False
+            last_sequence, last_digest = self._completion_marks.get(key, (0, b""))
+            if snapshot.sequence < last_sequence:
+                return False
+            if snapshot.sequence == last_sequence:
+                current = conn.completion_observations
+                if (
+                    current is not None
+                    and current.snapshot is not None
+                    and current.sequence == last_sequence
+                    and digest == last_digest
+                ):
+                    conn.completion_observations = current.with_received(received)
+                    return True
+                return False
+            self._completion_marks[key] = (snapshot.sequence, digest)
+            conn.completion_observations = CompletionObservationIndex(
+                snapshot, received, digest=digest, owner=conn.owner
+            )
+            return True
+
     def register(
         self,
         host_id: str,
@@ -917,6 +967,15 @@ class HostRegistry:
                 _fail_pending_clones(old)
                 _fail_pending_wait_probes(old)
                 _fail_pending_harness_rpcs(old)
+            if (
+                CAP_CODEX_COMPLETION_OBSERVATIONS in hello.capabilities
+                or (ws_id, host_id, owner) in self._completion_marks
+            ):
+                if CAP_CODEX_COMPLETION_OBSERVATIONS in hello.capabilities:
+                    self._completion_marks.setdefault((ws_id, host_id, owner), (0, b""))
+                conn.completion_observations = CompletionObservationIndex(
+                    None, time.monotonic(), owner=conn.owner
+                )
             self._hosts[key] = conn
             if hello.interactive_shells is not None:
                 self._interactive_shells[host_id] = normalize_interactive_shells(
@@ -1070,6 +1129,23 @@ class HostRegistry:
         if conn is None:
             return None
         return conn.hello.installation_id
+
+    def completion_observations_for(
+        self,
+        host_id: str,
+        owner: str | None,
+        workspace_id: int | None = None,
+    ) -> CompletionObservationIndex | None:
+        """Return live observations, or an empty index for enrolled hosts across gaps."""
+        ws_id = current_workspace_id() if workspace_id is None else workspace_id
+        canon = _canonical_host_id(host_id)
+        with self._lock:
+            conn = self._hosts.get((ws_id, canon))
+            if conn is not None and conn.completion_observations is not None:
+                return conn.completion_observations
+            if (ws_id, canon, owner) in self._completion_marks:
+                return CompletionObservationIndex(None, time.monotonic(), owner=owner)
+            return None
 
     def host_supports_codex_side_chat(self, host_id: str, workspace_id: int | None = None) -> bool:
         """Whether the connected host's build can fork a codex `/side` chat.

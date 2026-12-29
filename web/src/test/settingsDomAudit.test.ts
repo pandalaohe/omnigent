@@ -892,6 +892,25 @@ describe("a select's hidden form value", () => {
   });
 });
 
+describe("a switch or checkbox's hidden form value", () => {
+  it("passes beside its own trigger with passive Radix styling, and fails otherwise", () => {
+    const passiveHidden =
+      '<input type="checkbox" aria-hidden="true" tabindex="-1" style="pointer-events: none; opacity: 0;">';
+    const clickableHidden = '<input type="checkbox" aria-hidden="true" tabindex="-1">';
+    const switchTrigger =
+      '<button role="switch" aria-labelledby="settings-fixture.sync-label" data-settings-control="fixture.sync"></button>';
+    const checkboxTrigger =
+      '<button role="checkbox" aria-labelledby="settings-fixture.sync-label" data-settings-control="fixture.sync"></button>';
+    const row = (body: string) => OWNED_ROW.replace(/<\/div>$/, `${body}</div>`);
+    expect(audit(row(`${switchTrigger}${passiveHidden}`))).toEqual([]);
+    expect(audit(row(`${checkboxTrigger}${passiveHidden}`))).toEqual([]);
+    expect(audit(row(`${checkboxTrigger}${clickableHidden}`))).toEqual([
+      'input "": has no owner in the Settings catalog',
+    ]);
+    expect(audit(row(passiveHidden))).toEqual(['input "": has no owner in the Settings catalog']);
+  });
+});
+
 describe("a data region's rows", () => {
   const region = (rows: string, value = "fixture.sync:items") =>
     `<div data-settings-region="${value}">${rows}</div>`;

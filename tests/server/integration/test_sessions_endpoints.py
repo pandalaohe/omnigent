@@ -33,6 +33,7 @@ from starlette.datastructures import Headers
 from omnigent import codex_approval_modes as codex_permissions
 from omnigent.entities import (
     USER_SESSION_TITLE_MAX_CHARS,
+    Conversation,
     ErrorData,
     FunctionCallData,
     MessageData,
@@ -49,6 +50,7 @@ from omnigent.runner.transports.ws_tunnel.frames import EventAckFrame, EventBatc
 from omnigent.runtime import inflight_text
 from omnigent.runtime.tool_output import MAX_TOOL_OUTPUT_BYTES
 from omnigent.server.background_session_titles import BackgroundTitleRequest
+from omnigent.server.host_load_queue import LABEL
 from omnigent.server.host_session_recovery import HostSessionRecoverer
 from omnigent.server.routes._sessions.helpers import (
     _merge_codex_permission_launch_args,
@@ -871,7 +873,10 @@ async def test_first_message_schedules_background_semantic_title(
     async def get_runner_client(
         _session_id: str,
         _runner_router: object,
+        *,
+        conversation: Conversation | None = None,
     ) -> httpx.AsyncClient:
+        assert conversation is None or conversation.id == _session_id
         return fake_runner
 
     monkeypatch.setattr(
@@ -941,7 +946,10 @@ async def test_create_titled_session_keeps_title_after_first_message(
     async def get_runner_client(
         _session_id: str,
         _runner_router: object,
+        *,
+        conversation: Conversation | None = None,
     ) -> httpx.AsyncClient:
+        assert conversation is None or conversation.id == _session_id
         return fake_runner
 
     monkeypatch.setattr(
@@ -1087,7 +1095,10 @@ async def test_sidebar_rename_wins_in_flight_background_title(
     async def get_runner_client(
         _session_id: str,
         _runner_router: object,
+        *,
+        conversation: Conversation | None = None,
     ) -> httpx.AsyncClient:
+        assert conversation is None or conversation.id == _session_id
         return fake_runner
 
     monkeypatch.setattr(
@@ -1160,7 +1171,10 @@ async def test_background_title_failure_does_not_break_subsequent_user_turn(
     async def get_runner_client(
         _session_id: str,
         _runner_router: object,
+        *,
+        conversation: Conversation | None = None,
     ) -> httpx.AsyncClient:
+        assert conversation is None or conversation.id == _session_id
         return fake_runner
 
     monkeypatch.setattr(
@@ -16005,6 +16019,56 @@ async def test_retry_session_reports_live_runner_noop_without_mutating_history(
     get_runner.assert_awaited()
     after = await client.get(f"/v1/sessions/{session['id']}")
     assert after.json()["items"] == before_items
+
+
+async def test_message_event_reaches_live_runner_while_startup_hold_is_releasing(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed-turn continuation uses the live runner during automatic release backoff."""
+    from omnigent.server.routes.sessions import routes_events
+
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.replace_runner_id(session["id"], "runner-held")
+    assert conv is not None
+    store.set_labels(conv.id, {LABEL: "releasing@host-held@pool-0@1"})
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/events"):
+            seen.append(json.loads(request.content))
+        return httpx.Response(202, json={"outcome": "queued"})
+
+    initialize = AsyncMock(return_value=True)
+    relay_ready = AsyncMock(return_value=None)
+    monkeypatch.setattr(routes_events, "_get_runner_client", AsyncMock())
+    runner_lookup = routes_events._get_runner_client
+    monkeypatch.setattr(routes_events, "_ensure_runner_session_initialized", initialize)
+    monkeypatch.setattr(routes_events, "_ensure_runner_relay_ready", relay_ready)
+    monkeypatch.setattr("omnigent.server.routes.sessions._ensure_runner_relay_ready", AsyncMock())
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://runner"
+    ) as runner:
+        runner_lookup.return_value = runner
+        response = await client.post(
+            f"/v1/sessions/{conv.id}/events",
+            json={
+                "type": "message",
+                "data": {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Please continue."}],
+                },
+            },
+        )
+
+    assert response.status_code == 202, response.text
+    assert len(seen) == 1, response.text
+    assert seen[0]["type"] == "message"
+    assert seen[0]["content"] == [{"type": "input_text", "text": "Please continue."}]
 
 
 async def test_retry_session_ensures_dead_required_native_terminal_once(

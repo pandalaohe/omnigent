@@ -3721,13 +3721,21 @@ def create_app(
 
         child_idle = getattr(app_inst.state, "child_idle", None)
         if child_idle is not None:
+            from omnigent.server.child_idle import register_idle_sweeper
+
             await child_idle.start(app_inst)
+            register_idle_sweeper(child_idle)
 
         from omnigent.server.quota_resume import QuotaResumes
 
         quota_resumes = QuotaResumes(conversation_store)
         app_inst.state.quota_resumes = quota_resumes
         await quota_resumes.start(app_inst)
+
+        await app_inst.state.host_load_queue.start(app_inst)
+        pending_opens = getattr(app_inst.state, "pending_session_opens", None)
+        if pending_opens is not None and hasattr(pending_opens, "start"):
+            await pending_opens.start(app_inst)
 
         from omnigent.server.child_context_pressure import register_child_context_notices
         from omnigent.server.routes._sessions.orchestration import (
@@ -4036,6 +4044,12 @@ def create_app(
             test_run_notices = getattr(app_inst.state, "test_run_notices", None)
             if test_run_notices is not None:
                 await test_run_notices.shutdown()
+            availability = getattr(app_inst.state, "dispatch_availability", None)
+            if availability is not None:
+                await availability.shutdown()
+            pending_opens = getattr(app_inst.state, "pending_session_opens", None)
+            if pending_opens is not None and hasattr(pending_opens, "shutdown"):
+                await pending_opens.shutdown()
             await app_inst.state.host_load_queue.shutdown()
             await host_registry.restarts.shutdown()
             if system_status_hub is not None:
@@ -4165,7 +4179,9 @@ def create_app(
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
     startup_inputs = (
-        ManagedStartupInputs(conversation_store, host_registry)
+        ManagedStartupInputs(
+            conversation_store, host_registry, peer_message_store=peer_message_store, app=app
+        )
         if isinstance(conversation_store, SqlAlchemyConversationStore)
         or (sandbox_config is not None and sandbox_config.managed_launch_supported)
         or (
@@ -4177,10 +4193,16 @@ def create_app(
         else None
     )
     app.state.startup_inputs = startup_inputs
+    from omnigent.server.dispatch_availability import DispatchAvailabilityNotices
     from omnigent.server.host_load_queue import HostLoadQueue
 
-    app.state.host_load_inputs = ManagedStartupInputs(conversation_store, host_registry)
-    app.state.host_load_queue = HostLoadQueue(conversation_store)
+    app.state.host_load_inputs = ManagedStartupInputs(
+        conversation_store, host_registry, peer_message_store=peer_message_store, app=app
+    )
+    app.state.host_load_queue = HostLoadQueue(
+        conversation_store, peer_message_store=peer_message_store, app=app
+    )
+    app.state.dispatch_availability = DispatchAvailabilityNotices(conversation_store)
     subtree_cancel_coordinator.bind_runtime(host_load_queue=app.state.host_load_queue)
     from omnigent.server.child_cap import ChildCapLocks
 
@@ -4191,7 +4213,9 @@ def create_app(
     factory_inputs = (
         startup_inputs
         if startup_inputs is not None or project_store is None
-        else ManagedStartupInputs(conversation_store, host_registry)
+        else ManagedStartupInputs(
+            conversation_store, host_registry, peer_message_store=peer_message_store, app=app
+        )
     )
 
     app.state.session_inputs = factory_inputs
@@ -6711,10 +6735,34 @@ def create_app(
                     on_attention_change=on_attention_change,
                 )
 
+        before_child_idle = None
+        if namespace == "child_idle":
+            from omnigent.server.user_preferences_store import read_child_idle_settings
+
+            before_child_idle = await asyncio.to_thread(read_child_idle_settings, store, owner)
+
         try:
             persisted = await asyncio.to_thread(write)
             if namespace == "usage_context":
                 agent_quota_service.invalidate_read_cache(owner)
+            elif namespace == "child_idle" and before_child_idle is not None:
+                sweeper = getattr(app.state, "child_idle", None)
+                if sweeper is not None and hasattr(sweeper, "notify_child_idle_settings_changed"):
+                    from omnigent.server.user_preferences_store import read_child_idle_settings
+
+                    try:
+                        after_child_idle = await asyncio.to_thread(
+                            read_child_idle_settings, store, owner
+                        )
+                        await sweeper.notify_child_idle_settings_changed(
+                            before_child_idle,
+                            after_child_idle,
+                        )
+                    except Exception:
+                        _logger.warning(
+                            "Could not notify child-idle sweeper after preference write",
+                            exc_info=True,
+                        )
         except UsageStorageUnavailableError as exc:
             raise StarletteHTTPException(status_code=503, detail=str(exc)) from exc
         except UserPreferencesUserNotFoundError as exc:
@@ -8988,8 +9036,9 @@ def create_app(
                 subtree_cancel_coordinator.trigger_pending(host_id=host_id),
             )
             pending = getattr(app.state, "pending_session_opens", None)
-            if pending is not None and host_registry.get(host_id) is not None:
-                pending.trigger(host_id)
+            live_conn = host_registry.get(host_id)
+            if pending is not None and live_conn is not None:
+                pending.trigger(live_conn.workspace_id, host_id)
             if startup_inputs is not None:
                 startup_inputs.host_changed(app, host_id)
             if factory_inputs is not None and factory_inputs is not startup_inputs:
@@ -9001,8 +9050,8 @@ def create_app(
             if connection is not None and host_session_recoverer is not None:
                 host_session_recoverer.schedule_retirement(connection)
             if connection is not None:
-                await app.state.host_load_queue.tick_host(
-                    system_status, app, connection.workspace_id, connection.host_id
+                app.state.host_load_queue.notify_host(
+                    app, connection.workspace_id, connection.host_id, reason="host_connected"
                 )
 
         model_refresh_limit = asyncio.Semaphore(4)
@@ -9011,6 +9060,23 @@ def create_app(
             if host_model_catalog_cache_store is not None:
                 await run_host_catalog_refresh(
                     connection, host_registry, host_model_catalog_cache_store, model_refresh_limit
+                )
+                app.state.host_load_queue.notify_host(
+                    app, connection.workspace_id, connection.host_id, reason="catalog_refresh"
+                )
+
+        def _on_resource_snapshot(conn: HostConnection, frame: Any) -> None:
+            prior = system_status.peek_host_load(conn.workspace_id, conn.host_id).get("level")
+            system_status.ingest(
+                host_id=conn.host_id,
+                workspace_id=conn.workspace_id,
+                frame=frame,
+                now=time.time(),
+            )
+            after = system_status.peek_host_load(conn.workspace_id, conn.host_id).get("level")
+            if prior == "new_session_hold" and after != "new_session_hold":
+                app.state.host_load_queue.notify_host(
+                    app, conn.workspace_id, conn.host_id, reason="load_cleared"
                 )
 
         app.include_router(
@@ -9021,12 +9087,7 @@ def create_app(
                 runner_exit_reports=runner_exit_reports,
                 on_runner_exited=_on_runner_exited,
                 on_runner_log_runaway=_keep_runner_log_dismissals,
-                on_resource_snapshot=lambda conn, frame: system_status.ingest(
-                    host_id=conn.host_id,
-                    workspace_id=conn.workspace_id,
-                    frame=frame,
-                    now=time.time(),
-                ),
+                on_resource_snapshot=_on_resource_snapshot,
                 on_session_recovery=(
                     host_session_recoverer.recover if host_session_recoverer is not None else None
                 ),

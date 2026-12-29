@@ -4337,13 +4337,32 @@ def _apply_child_delivery_outcome(
 
 _SERVER_CONFIRMED_RUNNING_STATUSES = frozenset({"running", "waiting", "in_progress"})
 _SERVER_PENDING_START_STATUSES = frozenset({"launching", "queued"})
+_STARTUP_HOLD_LABEL_KEYS = ("omnigent.startup.host_load", "omnigent.startup.session_choice")
+_STARTUP_HOLD_MARKER_PREFIXES = ("queued@", "releasing@")
 
 
 def _server_snapshot_pending_start(snapshot: Mapping[str, object]) -> bool:
     """Return whether *snapshot* reports an unstarted launch or queued start."""
-    return (
+    if (
         snapshot.get("status") in _SERVER_PENDING_START_STATUSES
         or snapshot.get("current_task_status") in _SERVER_PENDING_START_STATUSES
+    ):
+        return True
+    hold = snapshot.get("startup_hold")
+    has_hold = isinstance(hold, Mapping) and bool(hold)
+    if not has_hold:
+        labels = snapshot.get("labels")
+        has_hold = isinstance(labels, Mapping) and any(
+            isinstance(value, str) and value.startswith(_STARTUP_HOLD_MARKER_PREFIXES)
+            for key in _STARTUP_HOLD_LABEL_KEYS
+            if (value := labels.get(key)) is not None
+        )
+    if not has_hold:
+        return False
+    return (
+        snapshot.get("busy") is not True
+        and snapshot.get("status") not in _SERVER_CONFIRMED_RUNNING_STATUSES
+        and snapshot.get("current_task_status") not in _SERVER_CONFIRMED_RUNNING_STATUSES
     )
 
 
@@ -7523,7 +7542,11 @@ async def _complete_created_session(
                     if held
                     else {"status": "sent"}
                 )
-                if remote and not held:
+                if held:
+                    entry = _subagent_work.get_subagent_work(child_id)
+                    if entry is not None:
+                        entry.startup_hold_observed_at = time.time()
+                elif remote:
                     _subagent_work.mark_subagent_work_started(child_id)
 
     if initial_message is not None and initial_message.get("status") in {"failed", "pending"}:
@@ -10477,11 +10500,17 @@ async def _execute_mcp_service_tool(
     *,
     server_client: httpx.AsyncClient | None,
     conversation_id: str | None = None,
+    credential_turn: tuple[str, int, str | None] | None = None,
+    operation: str | None = None,
 ) -> str:
     """Proxy admin MCP service REST endpoints without exposing secret values."""
     if server_client is None:
         return json.dumps({"error": f"{tool_name} requires server access"})
     req_headers = {"X-Omnigent-Conversation-Id": conversation_id} if conversation_id else {}
+    if conversation_id and credential_turn and credential_turn[2] is None:
+        req_headers["X-Omnigent-MCP-Input"] = f"{credential_turn[1]}:{credential_turn[0]}"
+        if operation:
+            req_headers["X-Omnigent-MCP-Operation"] = operation
     try:
         args = json.loads(arguments) if arguments.strip() else {}
         if not isinstance(args, dict):
@@ -10529,6 +10558,7 @@ async def _execute_mcp_service_tool(
                     }
                 )
             allowed_test = {
+                "include_policy",
                 "service_id",
                 "url",
                 "auth",
@@ -10576,6 +10606,8 @@ async def _execute_mcp_service_tool(
                 )
             else:
                 body = {k: v for k, v in args.items() if k not in {"service_id", "takeover_file"}}
+                if "tools" not in body and "tool_mode" not in body and "revision" not in body:
+                    body.update(tool_mode="automatic", if_absent=True)
                 resp = await server_client.put(
                     f"/v1/mcp-registry/admin/services/{quote(sid, safe='')}",
                     json=body,
@@ -16309,6 +16341,8 @@ async def execute_tool(
                 arguments,
                 server_client=server_client,
                 conversation_id=conversation_id,
+                credential_turn=credential_turn,
+                operation=invocation_id,
             )
         elif tool_name in _PROJECT_SETTINGS_TOOLS:
             output = await _execute_project_settings_tool(

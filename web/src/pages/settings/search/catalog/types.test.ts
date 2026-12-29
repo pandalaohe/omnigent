@@ -325,4 +325,51 @@ describe("an entry family", () => {
     expect(isSettingsEntryFamily({ ...family })).toBe(false);
     expect(isSettingsEntryFamily(null)).toBe(false);
   });
+
+  it("reports unknown parts, regions, or actions in revealAction", () => {
+    const baseEntry: SettingsEntry = {
+      id: "fixture-reveal",
+      section: "general",
+      label: "Reveal",
+      description: "d",
+      parts: { editPart: "Edit part" },
+      regions: { items: { rowActions: { edit: "Edit" } } },
+    };
+    expect(
+      settingsEntryProblems({
+        ...baseEntry,
+        revealAction: { editPart: { region: "items", action: "edit" } },
+      }),
+    ).toEqual([]);
+    expect(
+      settingsEntryProblems({
+        ...baseEntry,
+        revealAction: { missing: { region: "items", action: "edit" } },
+      }),
+    ).toEqual(['fixture-reveal reveals "missing" through a row action, which isn\'t a part']);
+    expect(
+      settingsEntryProblems({
+        ...baseEntry,
+        revealAction: { editPart: { region: "nope", action: "edit" } },
+      }),
+    ).toEqual(["fixture-reveal:editPart's reveal region \"nope\" isn't declared"]);
+    expect(
+      settingsEntryProblems({
+        ...baseEntry,
+        revealAction: { editPart: { region: "items", action: "nope" } },
+      }),
+    ).toEqual(['fixture-reveal:editPart\'s reveal action "nope" isn\'t in region "items"']);
+    expect(
+      settingsEntryProblems({
+        ...baseEntry,
+        revealAction: { editPart: { region: "constructor", action: "edit" } },
+      }),
+    ).toEqual(["fixture-reveal:editPart's reveal region \"constructor\" isn't declared"]);
+    expect(
+      settingsEntryProblems({
+        ...baseEntry,
+        revealAction: { editPart: { region: "items", action: "constructor" } },
+      }),
+    ).toEqual(['fixture-reveal:editPart\'s reveal action "constructor" isn\'t in region "items"']);
+  });
 });

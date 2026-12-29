@@ -2,20 +2,29 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 from omnigent.db.utils import now_epoch
-from omnigent.entities.conversation import PeerInputOrigin
+from omnigent.entities.conversation import ConversationItem, PeerInputOrigin
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.sdk_peer_delivery import SDKPeerInput, sdk_attempt
 from omnigent.server.feature_flags import Feature
 from omnigent.server.peer_reach import evaluate_peer_send
+from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.peer_message_store import PeerMessageStore
     from omnigent.stores.permission_store import PermissionStore
+
+_logger = logging.getLogger(__name__)
+
+# Only startup owns a conversation item. A discussion's held ID is also a UUID.
+DEFERRED_STARTUP = "deferred:startup:"
 
 
 def confirmed_dispatch(response: dict[str, Any]) -> bool:
@@ -159,19 +168,183 @@ def bind_peer_input(
 
 
 def defer_input(
-    peers: PeerMessageStore | None, session_id: str, origin: PeerInputOrigin | None, input_id: str
-) -> None:
+    peers: PeerMessageStore | None,
+    session_id: str,
+    origin: PeerInputOrigin | None,
+    input_id: str,
+    *,
+    startup: bool = False,
+) -> bool:
     """Leave dispatch to the queue that just committed this input, never to both consumers."""
     if origin is None or not origin.peer_id or peers is None:
-        return
-    peers.transition(
+        return False
+    return peers.transition(
         origin.peer_id,
         "delivering",
-        f"deferred:{input_id}",
+        f"{DEFERRED_STARTUP}{input_id}" if startup else f"deferred:{input_id}",
         ("delivering",),
         expected_receiver_id=session_id,
         expected_reason=origin.attempt_reason,
     )
+
+
+def settle_deferred_input(
+    peers: PeerMessageStore,
+    conversations: ConversationStore,
+    session_id: str,
+    peer_id: str,
+    input_id: str,
+    expected_reason: str,
+) -> bool:
+    """Only the subtree coordinator may decide who receives a fenced cancellation."""
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.peer_message_store.sqlalchemy_store import SqlAlchemyPeerMessageStore
+
+    if isinstance(peers, SqlAlchemyPeerMessageStore) and isinstance(
+        conversations, SqlAlchemyConversationStore
+    ):
+        return peers.cancel_deferred_input(
+            conversations, session_id, peer_id, input_id, expected_reason
+        )
+    receiver = conversations.get_conversation(session_id)
+    if receiver is not None and receiver.cancel_fenced_generation is not None:
+        return False
+    item = conversations.get_item(session_id, input_id)
+    if item is not None and (
+        item.response_id != PENDING_INPUT_RESPONSE_ID or item.status != "failed"
+    ):
+        return False
+    return peers.transition(
+        peer_id,
+        "failed",
+        "cancelled",
+        ("delivering",),
+        expected_receiver_id=session_id,
+        expected_reason=expected_reason,
+        notice=True,
+    )
+
+
+async def _settle_and_notify_deferred(
+    peers: PeerMessageStore,
+    conversations: ConversationStore,
+    session_id: str,
+    input_id: str,
+    origin: PeerInputOrigin,
+    *,
+    app: Any = None,
+    receiver_title: str | None = None,
+    title_loaded: bool = False,
+) -> tuple[bool, str | None, bool]:
+    """Commit the terminal peer transition off-loop, then notify best-effort."""
+    if not origin.peer_id:
+        return False, receiver_title, title_loaded
+    try:
+        record = await asyncio.to_thread(peers.get, origin.peer_id)
+        if (
+            record is None
+            or record.sender_session_id != origin.source_id
+            or record.receiver_session_id != session_id
+            or record.state != "delivering"
+            or record.reason is None
+            or record.reason not in (f"deferred:{input_id}", f"{DEFERRED_STARTUP}{input_id}")
+        ):
+            return False, receiver_title, title_loaded
+        expected_reason: str = record.reason
+        won = await asyncio.to_thread(
+            settle_deferred_input,
+            peers,
+            conversations,
+            session_id,
+            origin.peer_id,
+            input_id,
+            expected_reason,
+        )
+    except Exception:
+        _logger.exception("Failed to settle deferred input %s in %s", input_id, session_id)
+        return False, receiver_title, title_loaded
+    if not won:
+        return False, receiver_title, title_loaded
+    sweeper = getattr(getattr(app, "state", None), "peer_sweeper", None)
+    if sweeper is not None:
+        try:
+            updated = await asyncio.to_thread(peers.get, origin.peer_id)
+            if updated is not None:
+                if not title_loaded:
+                    receiver = await asyncio.to_thread(conversations.get_conversation, session_id)
+                    receiver_title = receiver.title if receiver is not None else None
+                    title_loaded = True
+                await sweeper.notify(updated, receiver_title, app=app, flush=False)
+        except Exception:
+            _logger.warning(
+                "Deferred-peer cancel notice failed for session %s peer %s",
+                session_id,
+                origin.peer_id,
+                exc_info=True,
+            )
+    return True, receiver_title, title_loaded
+
+
+async def settle_cancelled_peer_inputs(
+    peers: PeerMessageStore | None,
+    conversations: ConversationStore,
+    session_id: str,
+    items: Iterable[ConversationItem],
+    *,
+    app: Any = None,
+) -> int:
+    """Settle deferred peer records for cancelled pending items once and notify best-effort."""
+    if peers is None:
+        return 0
+    targets: list[tuple[str, PeerInputOrigin]] = []
+    for item in items:
+        options = getattr(item.data, "startup_options", None)
+        origin = options.restored_peer_origin() if options is not None else None
+        if origin is not None and origin.peer_id:
+            targets.append((item.id, origin))
+    if not targets:
+        return 0
+    settled = 0
+    receiver_title: str | None = None
+    title_loaded = False
+    for input_id, origin in targets:
+        won, receiver_title, title_loaded = await _settle_and_notify_deferred(
+            peers,
+            conversations,
+            session_id,
+            input_id,
+            origin,
+            app=app,
+            receiver_title=receiver_title,
+            title_loaded=title_loaded,
+        )
+        if won:
+            settled += 1
+    return settled
+
+
+async def defer_pending_input(
+    peers: PeerMessageStore | None,
+    conversations: ConversationStore,
+    session_id: str,
+    origin: PeerInputOrigin | None,
+    saved: ConversationItem,
+    *,
+    app: Any = None,
+) -> bool:
+    """Defer a peer record onto *saved*, settling it if *saved* was cancelled mid-handoff."""
+    deferred = await asyncio.to_thread(
+        defer_input, peers, session_id, origin, saved.id, startup=True
+    )
+    if deferred and peers is not None and origin is not None and origin.peer_id:
+        current = await asyncio.to_thread(conversations.get_item, session_id, saved.id)
+        if current is None or (
+            current.response_id == PENDING_INPUT_RESPONSE_ID and current.status == "failed"
+        ):
+            await _settle_and_notify_deferred(
+                peers, conversations, session_id, saved.id, origin, app=app
+            )
+    return deferred
 
 
 def resume_input(
@@ -194,7 +367,7 @@ def resume_input(
         or record.sender_session_id != origin.source_id
     ):
         raise OmnigentError("Peer input unavailable", code=ErrorCode.FORBIDDEN)
-    if record.reason == f"deferred:{input_id}":
+    if record.reason in (f"deferred:{input_id}", f"{DEFERRED_STARTUP}{input_id}"):
         restored_reason = origin.attempt_reason or f"input:{input_id}"
         if not peers.transition(
             origin.peer_id,

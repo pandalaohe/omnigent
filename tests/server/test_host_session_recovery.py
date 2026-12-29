@@ -750,6 +750,92 @@ async def test_opt_out_then_reenable_does_not_revive_old_episode(recovery: Any) 
     assert recovery.store.get_session_recovery(recovery.conv.id).phase == "stopped"
 
 
+@pytest.mark.asyncio
+async def test_retirement_handles_interruption_while_stopping_an_earlier_turn(
+    recovery: Any,
+) -> None:
+    store, connection = recovery.store, recovery.connection
+    connection.hello.recover_interrupted_sessions = False
+    first = store.create_conversation(
+        host_id=connection.host_id, runner_id="first", workspace="/workspace"
+    )
+    record_turn(store, first.id, "first", "earlier-turn", finished=False)
+    store.list_host_conversation_ids = Mock(return_value=[first.id, recovery.conv.id])
+    write = store.replace_session_recovery
+
+    def interrupt_during_write(session_id: str, *args: Any, **kwargs: Any) -> bool:
+        if session_id == first.id:
+            recovery.service.record_interruption(recovery.conv)
+            assert store.get_session_recovery(recovery.conv.id).phase == "pending"
+        return write(session_id, *args, **kwargs)
+
+    store.replace_session_recovery = interrupt_during_write
+    await recovery.service.retire_disabled(connection)
+    assert store.get_session_recovery(first.id).phase == "stopped"
+    assert store.get_session_recovery(recovery.conv.id).phase == "stopped"
+    connection.hello.recover_interrupted_sessions = True
+    await recovery.service.recover(connection, [])
+    recovery.launch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race", ["reconnect", "opt-in", "new-turn"])
+async def test_retirement_rechecks_after_batch_read(recovery: Any, race: str) -> None:
+    store, connection = recovery.store, recovery.connection
+    connection.hello.recover_interrupted_sessions = False
+    read = store.get_session_recoveries
+    session_id = recovery.conv.id
+    original = store.get_session_recovery(session_id)
+    newer = replace(original, response_id="new-turn")
+
+    def race_after_read(ids: list[str]) -> Any:
+        page = read(ids)
+        assert page == {session_id: original}
+        if race == "reconnect":
+            recovery.service.hosts.get = Mock(return_value=Mock())
+        elif race == "opt-in":
+            connection.hello.recover_interrupted_sessions = True
+        else:
+            assert store.replace_session_recovery(session_id, original, newer)
+        return page
+
+    store.get_session_recoveries = Mock(side_effect=race_after_read)
+    await recovery.service.retire_disabled(connection)
+    store.get_session_recoveries.assert_called_once_with([session_id])
+    assert store.get_session_recovery(session_id) == (newer if race == "new-turn" else original)
+
+
+@pytest.mark.asyncio
+async def test_retirement_continues_past_an_empty_recovery_page(recovery: Any) -> None:
+    store, connection = recovery.store, recovery.connection
+    connection.hello.recover_interrupted_sessions = False
+    first = [f"{i:032x}" for i in range(500)]
+    last = [recovery.conv.id, "stopped", "failed"]
+    active = store.get_session_recovery(recovery.conv.id)
+    store.list_host_conversation_ids = Mock(side_effect=[first, last])
+    store.get_session_recoveries = Mock(
+        side_effect=[
+            {},
+            {
+                recovery.conv.id: active,
+                "stopped": replace(active, phase="stopped"),
+                "failed": replace(active, phase="failed"),
+            },
+        ]
+    )
+    store.replace_session_recovery = Mock(wraps=store.replace_session_recovery)
+    await recovery.service.retire_disabled(connection)
+    assert [c.kwargs["after"] for c in store.list_host_conversation_ids.call_args_list] == [
+        None,
+        first[-1],
+    ]
+    assert [c.args[0] for c in store.get_session_recoveries.call_args_list] == [first, last]
+    store.replace_session_recovery.assert_called_once_with(
+        recovery.conv.id, active, replace(active, phase="stopped")
+    )
+    assert store.get_session_recovery(recovery.conv.id).phase == "stopped"
+
+
 @pytest.mark.parametrize("stopped", [False, True])
 @pytest.mark.parametrize("input_kind", ["echo", "new-turn", "authored"])
 def test_native_input_echo_preserves_turn_evidence(

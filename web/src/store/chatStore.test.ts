@@ -17597,6 +17597,90 @@ describe("chatStore — handleSessionEvent (resource events)", () => {
       expect(client.getQueryData<ChildSessionInfo[]>(key)?.[0].display_activity).toBeNull();
     });
 
+    it("merges queue_reason and background flags, drops unknown optional fields, and rejects core malformed values", () => {
+      const key = childSessionsQueryKey("conv_parent");
+      client.setQueryData<ChildSessionInfo[]>(key, [
+        {
+          id: "conv_child1",
+          title: "worker:alpha",
+          task_summary: null,
+          tool: "worker",
+          session_name: "alpha",
+          current_task_status: null,
+          busy: false,
+          last_message_preview: null,
+          pending_elicitations_count: 0,
+        },
+      ]);
+      const queued = {
+        state: "queued",
+        observed_at_ms: 1_000,
+        queue_reason: "pool_full",
+        background: false,
+      } as const;
+      handleSessionEvent({
+        type: "session_child_session_updated",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child1",
+        child: { id: "conv_child1", display_activity: queued },
+      });
+      expect(client.getQueryData<ChildSessionInfo[]>(key)?.[0].display_activity).toEqual(queued);
+
+      const background = {
+        state: "waiting",
+        observed_at_ms: 1_500,
+        background: true,
+      } as const;
+      handleSessionEvent({
+        type: "session_child_session_updated",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child1",
+        child: { id: "conv_child1", display_activity: background },
+      });
+      expect(client.getQueryData<ChildSessionInfo[]>(key)?.[0].display_activity).toEqual(
+        background,
+      );
+
+      handleSessionEvent({
+        type: "session_child_session_updated",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child1",
+        child: {
+          id: "conv_child1",
+          display_activity: { state: "queued", observed_at_ms: 2_000, queue_reason: "bogus" },
+        },
+      });
+      expect(client.getQueryData<ChildSessionInfo[]>(key)?.[0].display_activity).toEqual({
+        state: "queued",
+        observed_at_ms: 2_000,
+      });
+
+      handleSessionEvent({
+        type: "session_child_session_updated",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child1",
+        child: {
+          id: "conv_child1",
+          display_activity: { state: "waiting", observed_at_ms: 2_500, background: "yes" },
+        },
+      });
+      expect(client.getQueryData<ChildSessionInfo[]>(key)?.[0].display_activity).toEqual({
+        state: "waiting",
+        observed_at_ms: 2_500,
+      });
+
+      handleSessionEvent({
+        type: "session_child_session_updated",
+        conversationId: "conv_parent",
+        childSessionId: "conv_child1",
+        child: {
+          id: "conv_child1",
+          display_activity: { state: "queued", observed_at_ms: 3_000, test: "bogus" },
+        },
+      });
+      expect(client.getQueryData<ChildSessionInfo[]>(key)?.[0].display_activity).toBeNull();
+    });
+
     it("clears previous delivered success on a lifecycle delta while keeping it on a preview delta", () => {
       const key = childSessionsQueryKey("conv_parent");
       const base: ChildSessionInfo = {

@@ -382,7 +382,7 @@ async def test_f7_6_host_load_release_and_recovery_fenced(db_uri: str) -> None:
     fake_app = SimpleNamespace(state=SimpleNamespace(host_load_inputs=fake_inputs))
     released = await queue.release(fake_app, conv.id, host_id)
     assert released is False
-    fake_inputs.cancel.assert_awaited_once_with(conv.id)
+    fake_inputs.cancel.assert_awaited_once_with(conv.id, app=fake_app)
     after = store.get_conversation(conv.id)
     assert after is not None and HOST_LOAD_LABEL not in after.labels
 

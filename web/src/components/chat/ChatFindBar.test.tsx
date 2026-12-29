@@ -703,7 +703,16 @@ describe("Transcript Find integration", () => {
   });
 
   it("surfaces older search failures and retries cleanly on click", async () => {
-    useChatStore.setState({ hasMoreHistory: true });
+    useChatStore.setState({
+      hasMoreHistory: true,
+      loadMoreHistory: async () => {
+        useChatStore.setState(({ blocks }) => ({
+          blocks: [makeUserBlock("u-older-retry", "only-in-older"), ...blocks],
+          oldestItemId: "u-older-retry",
+          hasMoreHistory: false,
+        }));
+      },
+    });
     const searchSpy = vi
       .spyOn(sessionsApi, "searchSessionItems")
       .mockRejectedValueOnce(new Error("network down"))
@@ -736,6 +745,7 @@ describe("Transcript Find integration", () => {
 
     await waitFor(() => expect(searchSpy).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(screen.getByTestId("chat-find-count")).toHaveTextContent("1 of 1"));
+    await waitFor(() => expect(screen.getByText("only-in-older")).toBeInTheDocument());
     expect(screen.queryByTestId("chat-find-retry")).toBeNull();
   });
 

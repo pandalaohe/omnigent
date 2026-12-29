@@ -328,6 +328,9 @@ function parseApprovalTriage(raw: unknown): ApprovalTriage | undefined {
     rootSessionId: value.root_session_id,
     mode: value.mode,
     state: value.state,
+    ...(typeof value.delegation_reason === "string"
+      ? { delegationReason: value.delegation_reason }
+      : {}),
     ...(typeof value.note === "string" ? { note: value.note } : {}),
     ...(value.recommend === "approve" || value.recommend === "decline"
       ? { recommend: value.recommend }

@@ -81,15 +81,18 @@ def env(db_uri: str):
             raise clock.error
         return clock.result
 
-    notices = TestRunNotices(
-        conversation_store=store,
-        owner_for=lambda conv: owners.get(conv.id, OWNER),
-        owns_parent=lambda parent: owns["value"],
-        true_state=true_state,
-        post_event=post_event,
-        prefs_store=prefs,
-        clock=lambda: clock.now,
-    )
+    def make_notices() -> TestRunNotices:
+        return TestRunNotices(
+            conversation_store=store,
+            owner_for=lambda conv: owners.get(conv.id, OWNER),
+            owns_parent=lambda parent: owns["value"],
+            true_state=true_state,
+            post_event=post_event,
+            prefs_store=prefs,
+            clock=lambda: clock.now,
+        )
+
+    notices = make_notices()
 
     def create(
         *,
@@ -116,6 +119,7 @@ def env(db_uri: str):
         owns=owns,
         state_calls=state_calls,
         notices=notices,
+        make_notices=make_notices,
         create=create,
     )
     asyncio.run(notices.shutdown())
@@ -306,6 +310,150 @@ async def test_successor_receives_when_old_session_moved(env, archived: bool):
     assert [post[0] for post in env.posts] == [new.id]
 
 
+async def test_rotation_during_readiness_defers_to_successor(env, monkeypatch):
+    old = env.create(title="old")
+    new = env.create(title="new")
+    result = _result(session=old.id)
+
+    async def rotate(session, **kwargs):
+        if session.id == old.id:
+            env.store.set_labels(old.id, {SUCCEEDED_BY_LABEL_KEY: new.id})
+            env.store.update_conversation(old.id, archived=True)
+        return "idle", True
+
+    monkeypatch.setattr(env.notices, "_true_state", rotate)
+    assert await _receive(env, result) == []
+    assert env.posts == []
+    await _tick(env)
+    assert await _receive(env, result) == [result.run]
+    assert [post[0] for post in env.posts] == [new.id]
+
+
+async def test_cold_runner_is_not_relaunched_for_notice(env):
+    session = env.create()
+    env.clock.online = False
+    assert await _receive(env, _result(session=session.id)) == []
+    assert env.posts == []
+    env.clock.online = True
+    await _tick(env)
+    assert [post[0] for post in env.posts] == [session.id]
+
+
+@pytest.mark.parametrize("phase", ["interrupted", "queued", "started"])
+async def test_repost_after_rotation_and_restart_keeps_one_attempt(env, phase, monkeypatch):
+    from omnigent.server.owner_wake import (
+        WAIT_TURN_VERIFY_TIMEOUT_S,
+        confirm_wake_turn_started,
+        decode_trn_verify_receipt,
+        trn_notice_stable_id,
+        trn_verify_key,
+    )
+    from omnigent.server.session_succession import commit_succession_move
+
+    old, new = env.create(), env.create()
+    result = _result(session=old.id)
+    if phase == "interrupted":
+
+        async def interrupt(*args, **kwargs):
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(env.notices, "_post_event", interrupt)
+        with pytest.raises(asyncio.CancelledError):
+            await _receive(env, result)
+    else:
+        assert await _receive(env, result) == []
+    if phase == "started":
+        stable_id = trn_notice_stable_id(result.run, result.environment_id)
+        assert confirm_wake_turn_started(env.store, old.id, stable_id)
+    await commit_succession_move(
+        env.store, old.id, new.id, "rotate", reverse_of=False, allow_empty=True
+    )
+    env.store.update_succession("rotate", expected_phase="moved", phase="done")
+    env.store.update_conversation(old.id, archived=True)
+    await env.notices.shutdown()
+    env.notices = env.make_notices()
+    try:
+        await _receive(env, result)
+        assert await _receive(env, result) == [result.run]
+        env.clock.now += WAIT_TURN_VERIFY_TIMEOUT_S + 1
+        await _tick(env)
+        assert [post[0] for post in env.posts] == ([] if phase == "interrupted" else [old.id])
+        labels = env.store.get_conversation(new.id).labels
+        marker = trn_verify_key(result.run, result.environment_id)
+        if phase == "started":
+            assert marker not in labels
+        else:
+            receipt = decode_trn_verify_receipt(labels[marker])
+            assert receipt is not None and receipt.st == "unverified"
+    finally:
+        await env.notices.shutdown()
+
+
+async def test_cancelled_notice_does_not_retry_in_next_generation(env):
+    session = env.create()
+    env.clock.result = {"queued": False, "reason": "subtree_cancelled"}
+    result = _result(session=session.id)
+    assert await _receive(env, result) == []
+    assert await _receive(env, result) == [result.run]
+    assert len(env.posts) == 1
+
+
+async def test_runner_refusal_after_cancel_is_not_retried(env, monkeypatch):
+    session = env.create()
+    result = _result(session=session.id)
+    attempts = []
+
+    async def cancel(request, session_id, event, **kwargs):
+        attempts.append(event.data["_cancel_generation"])
+        gen = env.store.install_subtree_cancel(session_id).op.root_generation
+        env.store.update_subtree_cancel_target(session_id, gen, session_id, state="confirmed")
+        env.store.settle_subtree_cancel_op(session_id, gen)
+        return {"forwarded": False}
+
+    monkeypatch.setattr(env.notices, "_post_event", cancel)
+    await _receive(env, result)
+    await _tick(env)
+    assert await _receive(env, result) == [result.run]
+    assert attempts == [0]
+
+
+async def test_event_admission_does_not_redirect_notice_to_unchecked_successor(env, monkeypatch):
+    from fastapi import FastAPI
+
+    from omnigent.server.feature_flags import FeatureFlags
+    from omnigent.server.routes.sessions import create_sessions_router
+
+    old, new = env.create(), env.create()
+    app = FastAPI()
+    app.state.feature_flags = FeatureFlags()
+    app.state.conversation_store = env.store
+    app.state.permission_store = None
+    create_sessions_router(env.store, SimpleNamespace(), app_state=app.state)
+    replies = []
+    post = env.notices._post_event
+
+    async def move_before_admission(request, session_id, event, **kwargs):
+        if session_id != old.id:
+            return await post(request, session_id, event, **kwargs)
+        # A different replica can commit a move without the local send lock.
+        env.store.reassign_live_children(
+            old.id, new.id, "remote", reverse_of=False, allow_empty=True
+        )
+        env.store.update_succession("remote", expected_phase="moved", phase="done")
+        request.scope["app"] = app
+        reply = await app.state.attention_post_event(request, session_id, event, **kwargs)
+        replies.append(reply.get("reason"))
+        return reply
+
+    monkeypatch.setattr(env.notices, "_post_event", move_before_admission)
+    result = _result(session=old.id)
+    await _receive(env, result)
+    await _tick(env)
+    assert replies == ["notice_target_changed"]
+    assert [post[0] for post in env.posts] == [new.id]
+    assert [check[0] for check in env.state_calls] == [old.id, new.id]
+
+
 @pytest.mark.parametrize("phase", ["moved", "rekeyed", "opened"])
 async def test_pre_release_succession_defers_until_done(env, phase: str):
     old = env.create(title="old")
@@ -450,6 +598,212 @@ async def test_absent_session_expired_and_unaddressed_results_are_consumed(env):
     assert await _receive(env, expired) == ["expired"]
     assert await _receive(env, _result(session="f" * 32, run="missing")) == ["missing"]
     assert env.posts == []
+
+
+async def test_unverified_timeout_then_succession_repost_keeps_single_fallback(env):
+    from omnigent.server.owner_wake import (
+        TRN_DISPOSITION_PREFIX,
+        WAIT_TURN_VERIFY_TIMEOUT_S,
+        trn_notice_stable_id,
+        trn_verify_key,
+    )
+    from omnigent.server.session_succession import commit_succession_move
+
+    old = env.create(title="old")
+    new = env.create(title="new")
+    fallbacks: list[tuple[str, str]] = []
+
+    async def record_fallback(target: Any, text: str) -> str:
+        fallbacks.append((target.id, text))
+        return "accepted"
+
+    def make_with_fallback() -> TestRunNotices:
+        return TestRunNotices(
+            conversation_store=env.store,
+            owner_for=lambda conv: env.owners.get(conv.id, OWNER),
+            owns_parent=lambda p: env.owns["value"],
+            true_state=env.notices._true_state,
+            post_event=env.notices._post_event,
+            prefs_store=env.prefs,
+            clock=lambda: env.clock.now,
+            parent_fallback=record_fallback,
+        )
+
+    await env.notices.shutdown()
+    env.notices = make_with_fallback()
+    result = _result(session=old.id, run="unverified-succ")
+    stable_id = trn_notice_stable_id(result.run, result.environment_id)
+    seen_key = TRN_DISPOSITION_PREFIX + stable_id
+    marker = trn_verify_key(result.run, result.environment_id)
+    try:
+        # Part A: top-level succession after unverified timeout settles disposition.
+        assert await _receive(env, result) == []
+        env.clock.now += WAIT_TURN_VERIFY_TIMEOUT_S + 1
+        await _tick(env)
+        old_seen = env.store.get_conversation(old.id).labels.get(seen_key, "")
+        assert old_seen and not old_seen.startswith("?")
+
+        await commit_succession_move(
+            env.store, old.id, new.id, "rot-unverified", reverse_of=False, allow_empty=True
+        )
+        env.store.update_succession("rot-unverified", expected_phase="moved", phase="done")
+        env.store.update_conversation(old.id, archived=True)
+        await env.notices.shutdown()
+        env.notices = make_with_fallback()
+
+        await _receive(env, result)
+        assert await _receive(env, result) == [result.run]
+        env.clock.now += WAIT_TURN_VERIFY_TIMEOUT_S + 1
+        await _tick(env)
+        assert [post[0] for post in env.posts] == [old.id]
+        assert marker not in env.store.get_conversation(new.id).labels
+        new_seen = env.store.get_conversation(new.id).labels.get(seen_key, "")
+        assert new_seen and not new_seen.startswith("?")
+
+        # Part B: child single parent fallback after unverified timeout + pruned marker + restart.
+        parent = env.create(title="parent")
+        child = env.create(title="child", parent_conversation_id=parent.id)
+        child_result = _result(session=child.id, run="unverified-child")
+        child_seen_key = TRN_DISPOSITION_PREFIX + trn_notice_stable_id(
+            child_result.run, child_result.environment_id
+        )
+        child_marker = trn_verify_key(child_result.run, child_result.environment_id)
+        assert await _receive(env, child_result) == []
+        env.clock.now += WAIT_TURN_VERIFY_TIMEOUT_S + 1
+        await _tick(env)
+        assert [fb[0] for fb in fallbacks] == [child.id]
+        child_seen = env.store.get_conversation(child.id).labels.get(child_seen_key, "")
+        assert child_seen and not child_seen.startswith("?")
+
+        env.store.delete_label(child.id, child_marker)
+        await env.notices.shutdown()
+        env.notices = make_with_fallback()
+        await _receive(env, child_result)
+        assert await _receive(env, child_result) == [child_result.run]
+        env.clock.now += WAIT_TURN_VERIFY_TIMEOUT_S + 1
+        await _tick(env)
+        assert [fb[0] for fb in fallbacks] == [child.id]
+        assert [post[0] for post in env.posts] == [old.id, child.id]
+        assert child_marker not in env.store.get_conversation(child.id).labels
+    finally:
+        await env.notices.shutdown()
+
+
+async def test_cancel_while_awaiting_verify_settles_disposition_without_repost_fallback(env):
+    from omnigent.server.owner_wake import (
+        TRN_DISPOSITION_PREFIX,
+        WAIT_TURN_VERIFY_TIMEOUT_S,
+        trn_notice_stable_id,
+        trn_verify_key,
+    )
+    from omnigent.server.subtree_cancel import SubtreeCancelCoordinator
+
+    parent = env.create(title="parent")
+    session = env.create(title="child", parent_conversation_id=parent.id)
+    fallbacks: list[tuple[str, str]] = []
+
+    async def record_fallback(target: Any, text: str) -> str:
+        fallbacks.append((target.id, text))
+        return "accepted"
+
+    def make_with_fallback() -> TestRunNotices:
+        return TestRunNotices(
+            conversation_store=env.store,
+            owner_for=lambda conv: env.owners.get(conv.id, OWNER),
+            owns_parent=lambda p: env.owns["value"],
+            true_state=env.notices._true_state,
+            post_event=env.notices._post_event,
+            prefs_store=env.prefs,
+            clock=lambda: env.clock.now,
+            parent_fallback=record_fallback,
+        )
+
+    await env.notices.shutdown()
+    env.notices = make_with_fallback()
+    result = _result(session=session.id, run="cancel-awaiting")
+    stable_id = trn_notice_stable_id(result.run, result.environment_id)
+    seen_key = TRN_DISPOSITION_PREFIX + stable_id
+    marker = trn_verify_key(result.run, result.environment_id)
+    try:
+        assert await _receive(env, result) == []
+        assert marker in env.store.get_conversation(session.id).labels
+
+        coordinator = SubtreeCancelCoordinator(
+            conversation_store=env.store,
+            runner_router=SimpleNamespace(),
+        )
+        gen = env.store.install_subtree_cancel(session.id).op.root_generation
+        await coordinator._delete_wait_labels(
+            session.id, env.store.get_conversation(session.id).labels
+        )
+        env.store.update_subtree_cancel_target(session.id, gen, session.id, state="confirmed")
+        env.store.settle_subtree_cancel_op(session.id, gen)
+
+        settled = env.store.get_conversation(session.id).labels.get(seen_key, "")
+        assert settled and not settled.startswith("?")
+        assert marker not in env.store.get_conversation(session.id).labels
+
+        await env.notices.shutdown()
+        env.notices = make_with_fallback()
+        await _receive(env, result)
+        assert await _receive(env, result) == [result.run]
+        env.clock.now += WAIT_TURN_VERIFY_TIMEOUT_S + 1
+        await _tick(env)
+        assert [post[0] for post in env.posts] == [session.id]
+        assert marker not in env.store.get_conversation(session.id).labels
+        assert fallbacks == []
+    finally:
+        await env.notices.shutdown()
+
+
+async def test_clear_pre_send_marker_releases_disposition_across_concurrent_remote_move(
+    env, monkeypatch
+):
+    from omnigent.server.owner_wake import TRN_DISPOSITION_PREFIX, trn_notice_stable_id
+
+    old = env.create(title="old")
+    new = env.create(title="new")
+    result = _result(session=old.id, run="remote-clear-race")
+    stable_id = trn_notice_stable_id(result.run, result.environment_id)
+    seen_key = TRN_DISPOSITION_PREFIX + stable_id
+    moved = {"done": False}
+    orig_get = env.store.get_conversation
+    orig_post = env.notices._post_event
+
+    async def fail_unavailable(request: Any, session_id: str, event: Any, **kwargs: Any) -> Any:
+        if session_id == old.id:
+            env.clock.error = OmnigentError("runner down", code=ErrorCode.RUNNER_UNAVAILABLE)
+            raise env.clock.error
+        return await orig_post(request, session_id, event, **kwargs)
+
+    def get_then_move(cid: str):
+        conv = orig_get(cid)
+        if (
+            cid == old.id
+            and not moved["done"]
+            and conv is not None
+            and seen_key in conv.labels
+            and conv.labels[seen_key].startswith("?")
+            and env.clock.error is not None
+        ):
+            # Trigger only inside _clear_pre_send_marker after _post_event raised.
+            moved["done"] = True
+            env.clock.error = None
+            env.store.reassign_live_children(
+                old.id, new.id, "remote-clear", reverse_of=False, allow_empty=True
+            )
+            env.store.update_succession("remote-clear", expected_phase="moved", phase="done")
+            env.store.update_conversation(old.id, archived=True)
+        return conv
+
+    monkeypatch.setattr(env.notices, "_post_event", fail_unavailable)
+    monkeypatch.setattr(env.store, "get_conversation", get_then_move)
+    assert await _receive(env, result) == []
+    assert moved["done"] is True
+    assert seen_key not in env.store.get_conversation(new.id).labels
+    await _tick(env)
+    assert [post[0] for post in env.posts] == [new.id]
+    assert env.store.get_conversation(new.id).labels.get(seen_key, "").startswith("?")
 
 
 async def test_expiry_prunes_pending_and_clamps_to_24_hours(env):

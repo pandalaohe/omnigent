@@ -15,6 +15,13 @@ import {
 } from "@/lib/userPreferencesSync";
 import { HostColorsSettings, SessionCollabSettings } from "./SessionCollabSettings";
 
+const ui = vi.hoisted(() => ({ language: "en" as "en" | "zh-CN" }));
+vi.mock("@/lib/uiLanguage", () => ({
+  get uiLanguage() {
+    return ui.language;
+  },
+}));
+
 vi.mock("@/hooks/useHosts", () => ({
   useHosts: () => ({
     data: [
@@ -47,6 +54,7 @@ function renderSettings() {
 beforeEach(() => localStorage.clear());
 afterEach(() => {
   cleanup();
+  ui.language = "en";
   resetUserPreferencesSyncForTests();
 });
 
@@ -76,10 +84,16 @@ describe("SessionCollabSettings", () => {
     );
     renderSettings();
     const select = screen.getByRole("combobox", { name: "Between child sessions" });
+    expect(screen.getByRole("button", { name: "Restore default scope" })).toHaveAttribute(
+      "data-settings-control",
+      "session-peer-reach:restoreDefault",
+    );
     fireEvent.change(select, { target: { value: "tree" } });
     expect(await screen.findByRole("alert")).toHaveTextContent("Save failed.");
     expect(select).toHaveValue("owner");
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    const retryButton = screen.getByRole("button", { name: "Retry" });
+    expect(retryButton).toHaveAttribute("data-settings-control", "session-peer-reach:retry");
+    fireEvent.click(retryButton);
     await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(select).toBeEnabled());
     expect(select).toHaveValue("tree");
@@ -284,5 +298,75 @@ describe("SessionCollabSettings", () => {
     const firstName = within(screen.getAllByTestId("host-color-row")[0]).getByText("laptop");
     expect(firstName.className).toContain("wrap-anywhere");
     expect(firstName.className).not.toContain("truncate");
+  });
+
+  it("localizes peer reach controls and retry action in Chinese", async () => {
+    ui.language = "zh-CN";
+    vi.resetModules();
+    const zhSync = await import("@/lib/userPreferencesSync");
+    const { SESSION_PEER_REACH_ENTRY } = await import("@/pages/settings/search/catalog/general");
+    const { searchSettings, settingsSearchPath, settingsSearchTargets } =
+      await import("@/pages/settings/search/settingsSearchIndex");
+    const { SessionCollabSettings: ZhSessionCollabSettings } =
+      await import("./SessionCollabSettings");
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ detail: "rejected" }, { status: 422 }));
+    await zhSync.initializeUserPreferencesSync({ version: 1, settings: {} }, fetcher, "alice");
+    try {
+      render(
+        <MemoryRouter>
+          <ZhSessionCollabSettings reachReady />
+        </MemoryRouter>,
+      );
+      const targets = settingsSearchTargets(
+        [SESSION_PEER_REACH_ENTRY],
+        [{ id: "sessions", label: "Sessions" }],
+        {
+          globalShortcut: false,
+          floatingComposerShortcut: false,
+          widenWindowForRightSidebar: false,
+          inAppBrowser: false,
+          desktopAppHandoff: false,
+          adminView: false,
+          accountsEnabled: false,
+          customAgentControls: false,
+          archiveWorktreeCleanup: false,
+          mcpServices: false,
+          integrationProviders: { github: false, databricks: false },
+          projectKanban: false,
+          sessionTitleInstructions: false,
+          floatingPanes: false,
+          proactiveAgent: false,
+          taskBoardAttention: false,
+          workspaceTabs: false,
+          blindCredentials: false,
+          taskBoardTestNotices: false,
+          sessionCollab: true,
+        },
+      );
+      const zhMatch = searchSettings("不同会话树的父子会话", targets).find(
+        (result) => result.target.key === "session-peer-reach:crossTreeInitiator",
+      );
+      expect(zhMatch).toBeDefined();
+      expect(settingsSearchPath(zhMatch!.target)).toBe(
+        "/settings/sessions#session-peer-reach:crossTreeInitiator",
+      );
+      expect(screen.getByRole("combobox", { name: "不同会话树的父子会话" })).toHaveAttribute(
+        "data-settings-control",
+        "session-peer-reach:crossTreeInitiator",
+      );
+      expect(screen.getByRole("heading", { name: "会话间消息" })).toBeVisible();
+      const restore = screen.getByRole("button", { name: "恢复默认范围" });
+      expect(restore).toHaveAttribute("data-settings-control", "session-peer-reach:restoreDefault");
+      fireEvent.click(restore);
+      expect(await screen.findByRole("alert")).toHaveTextContent("保存失败。");
+      expect(screen.getByRole("button", { name: "重试" })).toHaveAttribute(
+        "data-settings-control",
+        "session-peer-reach:retry",
+      );
+    } finally {
+      zhSync.resetUserPreferencesSyncForTests();
+    }
   });
 });

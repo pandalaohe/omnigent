@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   AlertTriangleIcon,
   CheckCircle2Icon,
@@ -44,6 +44,7 @@ import {
   type AdminMcpCapabilities,
   type AdminMcpService,
 } from "@/lib/mcpRegistryAdmin";
+import { uiLanguage } from "@/lib/uiLanguage";
 import { cn } from "@/lib/utils";
 import { MCP_SERVICES_ENTRY } from "@/pages/settings/search/catalog/mcp";
 import { settingsControlProps } from "@/pages/settings/search/settingsControl";
@@ -113,10 +114,17 @@ function McpRegistryConnectionsPage({ scope, enabled }: { scope: string; enabled
   const adminServices = adminQuery.data?.services ?? [];
   const capabilities = adminQuery.data?.capabilities ?? DEFAULT_CAPABILITIES;
 
+  const formSessionRef = useRef(0);
   const [formState, setFormState] = useState<{
     mode: "add" | "edit";
     service: AdminMcpService | null;
   } | null>(null);
+  const updateFormState = (
+    nextFormState: { mode: "add" | "edit"; service: AdminMcpService | null } | null,
+  ) => {
+    formSessionRef.current += 1;
+    setFormState(nextFormState);
+  };
   const [removingService, setRemovingService] = useState<AdminMcpService | null>(null);
   const [removeBusy, setRemoveBusy] = useState(false);
   const [removeError, setRemoveError] = useState<string | null>(null);
@@ -140,6 +148,7 @@ function McpRegistryConnectionsPage({ scope, enabled }: { scope: string; enabled
             title: admin.title,
             description: admin.description,
             tools: admin.tools,
+            tool_mode: admin.tool_mode,
             default: admin.default,
             source: admin.source,
             status: admin.status === "unavailable" ? "unavailable" : member.status,
@@ -160,6 +169,7 @@ function McpRegistryConnectionsPage({ scope, enabled }: { scope: string; enabled
                 ? "configured"
                 : undefined,
           tools: admin.tools,
+          tool_mode: admin.tool_mode,
           default: admin.default,
           connect_provider: null,
         };
@@ -243,7 +253,7 @@ function McpRegistryConnectionsPage({ scope, enabled }: { scope: string; enabled
             onClick={() => {
               setBanner(null);
               setAdminError(null);
-              setFormState({ mode: "add", service: null });
+              updateFormState({ mode: "add", service: null });
             }}
           >
             <PlusIcon className="size-4" />
@@ -304,7 +314,7 @@ function McpRegistryConnectionsPage({ scope, enabled }: { scope: string; enabled
             onEdit={(svc) => {
               setBanner(null);
               setAdminError(null);
-              setFormState({ mode: "edit", service: svc });
+              updateFormState({ mode: "edit", service: svc });
             }}
             onManageHere={(id) => void handleTakeover(id)}
             onRemove={(svc) => {
@@ -335,7 +345,25 @@ function McpRegistryConnectionsPage({ scope, enabled }: { scope: string; enabled
 
       {formState && (
         <McpServiceForm
-          key={`${formState.mode}:${formState.service?.id ?? "new"}`}
+          key={`${formState.mode}:${formState.service?.id ?? "new"}:${formState.service?.revision ?? ""}`}
+          onReload={async () => {
+            const session = formSessionRef.current;
+            const targetId = formState.service?.id;
+            const result = await adminQuery.refetch();
+            if (formSessionRef.current !== session) return;
+            const fresh = result.data?.services.find((item) => item.id === targetId);
+            if (result.isError || !fresh) throw new Error(interfaceText("mcpAdminLoadFailed"));
+            setFormState((current) => {
+              if (
+                formSessionRef.current !== session ||
+                current?.mode !== "edit" ||
+                current.service?.id !== targetId
+              ) {
+                return current;
+              }
+              return { mode: "edit", service: fresh };
+            });
+          }}
           open
           mode={formState.mode}
           initial={formState.service}
@@ -343,9 +371,9 @@ function McpRegistryConnectionsPage({ scope, enabled }: { scope: string; enabled
             formState.service && memberById.get(formState.service.id)?.connected,
           )}
           capabilities={capabilities}
-          onClose={() => setFormState(null)}
+          onClose={() => updateFormState(null)}
           onSaved={(saved, savedMode) => {
-            setFormState(null);
+            updateFormState(null);
             setBanner(
               savedMode === "add"
                 ? interfaceText("mcpAddedBanner", { title: saved.title })
@@ -469,7 +497,9 @@ function ServiceConnection({
       : null;
   const reconnect = service.connected || oauthStatus === "reconnect";
   const expiry = service.expires_at == null ? null : new Date(service.expires_at * 1000);
-  const expiryText = expiry && Number.isFinite(expiry.getTime()) ? expiry.toLocaleString() : null;
+  const expiryText =
+    expiry && Number.isFinite(expiry.getTime()) ? expiry.toLocaleString(uiLanguage) : null;
+  const renewable = oauthStatus === "active" || oauthStatus === "refresh_due";
 
   async function run(action: () => Promise<void>) {
     setBusy(true);
@@ -532,7 +562,9 @@ function ServiceConnection({
           <span
             title={
               adminService.status === "available"
-                ? interfaceText("mcpStatusWorkingTooltip", { count: service.tools.length })
+                ? service.tool_mode === "automatic"
+                  ? interfaceText("mcpAutoSummary")
+                  : interfaceText("mcpStatusWorkingTooltip", { count: service.tools.length })
                 : (adminService.status_reason ?? interfaceText("mcpStatusUnavailable"))
             }
             aria-label={
@@ -553,7 +585,7 @@ function ServiceConnection({
               <AlertTriangleIcon className="size-4" />
             )}
           </span>
-        ) : (
+        ) : oauthStatus ? null : (
           <span className="shrink-0 text-xs text-muted-foreground">
             {serverManaged
               ? service.connected && service.status !== "unavailable"
@@ -566,26 +598,48 @@ function ServiceConnection({
         )}
       </div>
       {oauthStatusText && (
-        <p
-          className={cn(
-            "text-xs",
-            oauthStatus === "reconnect"
-              ? "font-medium text-amber-700 dark:text-amber-400"
-              : "text-muted-foreground",
+        <div className="space-y-1 text-xs text-muted-foreground">
+          <div className="flex flex-wrap items-baseline gap-x-3">
+            <p
+              className={cn(
+                (oauthStatus === "reconnect" || oauthStatus === "non_refreshable") &&
+                  "font-medium text-amber-700 dark:text-amber-400",
+              )}
+            >
+              {oauthStatusText}
+            </p>
+            {(renewable || expiryText) && (
+              <details className="min-w-0">
+                <summary
+                  data-settings-row-action="tokenDetails"
+                  className="cursor-pointer py-1 font-medium text-foreground"
+                >
+                  {interfaceText("mcpOAuthTokenDetails")}
+                </summary>
+                {expiryText && (
+                  <p>{interfaceText("mcpOAuthAccountExpires", { time: expiryText })}</p>
+                )}
+                {renewable && <p>{interfaceText("mcpOAuthRenewalHint")}</p>}
+              </details>
+            )}
+          </div>
+          {oauthStatus === "non_refreshable" && (
+            <p>
+              {interfaceText(
+                canManage && adminService?.source === "settings" && adminService.editable
+                  ? "mcpOAuthRenewalAdmin"
+                  : "mcpOAuthRenewalMember",
+              )}
+            </p>
           )}
-        >
-          {oauthStatusText}
-        </p>
-      )}
-      {oauthStatusText && expiryText && (
-        <p className="text-xs text-muted-foreground">
-          {interfaceText("mcpOAuthAccountExpires", { time: expiryText })}
-        </p>
+        </div>
       )}
       <p className="text-xs text-muted-foreground">
-        {service.tools.length > 0
-          ? interfaceText("mcpEnabledTools", { tools: service.tools.join(", ") })
-          : interfaceText("mcpNoToolsYet")}
+        {service.tool_mode === "automatic"
+          ? interfaceText("mcpAutoSummary")
+          : service.tools.length > 0
+            ? interfaceText("mcpEnabledTools", { tools: service.tools.join(", ") })
+            : interfaceText("mcpNoToolsYet")}
       </p>
       <div className="flex flex-wrap gap-2">
         {hasMemberRecord &&
@@ -624,7 +678,7 @@ function ServiceConnection({
                     )
               }
             >
-              {reconnect ? "Reconnect" : "Connect"}
+              {interfaceText(reconnect ? "mcpOAuthReconnect" : "mcpOAuthConnect")}
             </a>
           </Button>
         )}
@@ -692,7 +746,7 @@ function ServiceConnection({
                 })
               }
             >
-              Disconnect
+              {service.auth === "oauth" ? interfaceText("eventDisconnect") : "Disconnect"}
             </Button>
           )}
         {canManage && adminService?.source === "file" && (

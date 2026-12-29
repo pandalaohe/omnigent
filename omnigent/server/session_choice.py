@@ -84,6 +84,16 @@ if TYPE_CHECKING:
 
 CHOICE_LABEL = "omnigent.session_choice"
 SLOT_LABEL = "omnigent.startup.session_choice"
+QUOTA_OR_ROUTE_FAULT_WHYS = frozenset(
+    {
+        "exhausted",
+        "cooldown",
+        "pool_unavailable",
+        "reserve",
+        "stop",
+        "launcher_not_ready",
+    }
+)
 PAUSED_REASON = "Paused (maxRunning is 0)"
 # A pool a pick skipped or that answered busy is retried after this long; the
 # selector prunes expired cooldowns on every pass.
@@ -1399,6 +1409,9 @@ class ChoiceRequest:
     quota_resolutions: Mapping[tuple[str, str | None], QuotaResolution] = field(
         default_factory=dict
     )
+    member_resolutions: Mapping[tuple[str, str | None, str | None], QuotaResolution] = field(
+        default_factory=dict
+    )
     recoverable_route_holds: Mapping[tuple[str, str | None, str, str], float] = field(
         default_factory=dict
     )
@@ -1407,6 +1420,13 @@ class ChoiceRequest:
     recoverable_model_scoped: frozenset[tuple[str, str | None, str, str]] = frozenset()
     check_running: bool = True
     discussion_seat: bool = False
+    only_agent: str | None = None
+
+    def quota_for_link(self, link: Link) -> QuotaResolution | None:
+        key = (link.agent_id, link.model)
+        return self.member_resolutions.get(
+            (*key, link._bound_raw_pool or link.meter), self.quota_resolutions.get(key)
+        )
 
 
 @dataclass(frozen=True)
@@ -1518,7 +1538,7 @@ def _readings_for_candidate(
 ) -> Mapping[str, UsageAccountView]:
     product = request.products.get(link.agent_id, link.agent_id)
     configured_pool = pool_of(settings, link, product, request.provider_groups)
-    claimed = request.quota_resolutions.get((link.agent_id, link.model))
+    claimed = request.quota_for_link(link)
     injected_view: UsageAccountView | None = None
     m_prefix, m_sep, _ = (link.model or "").partition("/")
     proxied_link = bool(m_sep and m_prefix and m_prefix != product)
@@ -1693,6 +1713,11 @@ def candidate_lines(
     if reading is not None and reading.group is not None:
         pick_id = reading.group.pick
         group_member_ids = {m.id for m in reading.group.members}
+        # An explicit AG member narrows selection, never the group's reserve.
+        if product == "antigravity" and pool in group_member_ids and reading.id != pool:
+            limits.append(
+                _pool_limits_for(settings, link, product, request.provider_groups, pool=reading.id)
+            )
         if limits[0].reserve is not None and (
             pool in group_member_ids
             or (effective_raw is not None and effective_raw in group_member_ids)
@@ -2092,6 +2117,31 @@ def _evaluate_pool_candidate(
     )
     if failure is not None:
         return failure, lines
+    if include_admission_and_cooldown:
+        if (
+            router_skip := pool_block_skip(
+                link,
+                pool,
+                request,
+                cooldowns,
+                now,
+                raw_pool=raw_pool,
+                lines=lines,
+                admission_keys=admission_keys,
+            )
+        ) is not None:
+            return router_skip, lines
+        until = _pool_cooldown(pool, request, cooldowns)
+        if until > now:
+            return (
+                Skipped(link, "cooldown", until, pool=pool, raw_pool=raw_pool, lines=lines),
+                lines,
+            )
+    resolution = request.quota_for_link(link)
+    if resolution is not None and resolution.view is not None:
+        reason = resolution.view.reason
+        if reason in {"ag_member_unavailable", "ag_reading_stale", "ag_route_stale"}:
+            return Skipped(link, reason, pool=pool, raw_pool=raw_pool, lines=lines), lines
     if check_running and not user_named:
         cap = _legacy_max_running(
             settings,
@@ -2132,26 +2182,6 @@ def _evaluate_pool_candidate(
                     Skipped(link, "busy", now, ids, pool=pool, raw_pool=raw_pool, lines=lines),
                     lines,
                 )
-    if include_admission_and_cooldown:
-        if (
-            router_skip := pool_block_skip(
-                link,
-                pool,
-                request,
-                cooldowns,
-                now,
-                raw_pool=raw_pool,
-                lines=lines,
-                admission_keys=admission_keys,
-            )
-        ) is not None:
-            return router_skip, lines
-        until = _pool_cooldown(pool, request, cooldowns)
-        if until > now:
-            return (
-                Skipped(link, "cooldown", until, pool=pool, raw_pool=raw_pool, lines=lines),
-                lines,
-            )
     return None, lines
 
 
@@ -4148,6 +4178,11 @@ def plan_choice(
                 slots if locked is None else (locked, *(slot for slot in slots if slot != locked))
             )
             for slot in order:
+                if (
+                    request.only_agent is not None
+                    and row.links[slot].agent_id != request.only_agent
+                ):
+                    continue
                 link = _candidate_link(settings, row.links[slot], request)
                 evidence = link._model_resolution
                 if evidence and (
@@ -4359,18 +4394,18 @@ def plan_choice(
             new_lock,
             replacing_lock,
         )
-    holdable = [
-        item
-        for item in skipped
-        if item.why in {"busy", "reserve", "stop", "exhausted", "cooldown"}
-    ]
+    # Only temporary concurrency limits may queue child starts; quota or route
+    # faults take precedence and refuse without queuing even with clears_at.
+    holdable = [item for item in skipped if item.why == "busy"]
+    has_quota_or_route_fault = any(item.why in QUOTA_OR_ROUTE_FAULT_WHYS for item in skipped)
     if (
         holdable
+        and not has_quota_or_route_fault
         and work.if_full == "queue"
         and not request.independent
         and not request.discussion_seat
     ):
-        first = min(holdable, key=lambda item: (item.why != "busy", item.until or now))
+        first = min(holdable, key=lambda item: item.until or now)
         pool = first.pool or pool_of(
             settings,
             first.link,
@@ -4445,6 +4480,21 @@ def plan_choice(
             reason = f"{reason} ({warnings[0]})"
     elif any(item.why == "model_unavailable" for item in skipped):
         reason = "Choose a model for this Codex route"
+    if ask_clears_at is None:
+        import math
+
+        fault_dates = [
+            float(ts)
+            for item in skipped
+            if item.why in QUOTA_OR_ROUTE_FAULT_WHYS
+            for ts in (item.clears_at, item.until)
+            if isinstance(ts, (int, float))
+            and not isinstance(ts, bool)
+            and math.isfinite(ts)
+            and ts > now
+        ]
+        if fault_dates:
+            ask_clears_at = min(fault_dates)
     return ChoicePlan(
         Choice(
             "ask",

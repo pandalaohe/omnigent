@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -42,11 +43,14 @@ def resolve_selected_registry_tool(
         service = registry.services.get(config.name)
         if service is None:
             continue
-        for tool in service.tools:
-            if name == f"{config.name}__{tool}" and (config.tools is None or tool in config.tools):
-                if match is not None and (match[0].name, match[1]) != (config.name, tool):
-                    return None
-                match = config, tool
+        prefix = config.name + "__"
+        if not name.startswith(prefix):
+            continue
+        tool = name[len(prefix) :]
+        if service.permits_tool(tool) and (config.tools is None or tool in config.tools):
+            if match is not None and (match[0].name, match[1]) != (config.name, tool):
+                return None
+            match = config, tool
     return match
 
 
@@ -57,6 +61,7 @@ async def registry_tools(
     user_id: str | None,
 ) -> list[dict[str, Any]]:
     tools = []
+    await asyncio.to_thread(registry.sync_if_changed)
     user = registry_user({"run_as": user_id} if user_id else None)
     for config in spec.mcp_servers:
         if config.transport != "registry":
@@ -66,16 +71,13 @@ async def registry_tools(
             definitions = await gateway_backend(registry, request.app.state).list_tools(
                 service, user
             )
-            for tool in definitions:
-                if tool.name in service.tools and (
-                    config.tools is None or tool.name in config.tools
-                ):
-                    tools.append(
-                        {
-                            **tool.model_dump(by_alias=True, exclude_none=True),
-                            "name": f"{config.name}__{tool.name}",
-                        }
-                    )
+            for tool in service.filter_tools(definitions, config.tools):
+                tools.append(
+                    {
+                        **tool.model_dump(by_alias=True, exclude_none=True),
+                        "name": f"{config.name}__{tool.name}",
+                    }
+                )
         except ConnectionError:
             continue
         except Exception:  # noqa: BLE001 — SDK errors may contain upstream credentials
@@ -95,14 +97,24 @@ async def execute_registry_tool(
         registry = getattr(request.app.state, "mcp_registry", None) if request else None
         if registry is None or request is None or conv.archived:
             raise ConnectionError("Registry MCP is unavailable for this session")
+        if not name.startswith(config.name + "__"):
+            raise ConnectionError("Tool namespace does not match the selected service")
         tool = name[len(config.name) + 2 :]
         if config.tools is not None and tool not in config.tools:
             raise ConnectionError("Tool is not enabled for this session")
         user = registry_user({"run_as": credential_user} if credential_user else None)
+        await asyncio.to_thread(registry.sync_if_changed)
         service = registry.service(config.name, user)
-        if tool not in service.tools:
+        if not service.permits_tool(tool):
             raise ConnectionError("Tool is not allowed by the MCP registry")
         backend = gateway_backend(registry, request.app.state)
+        if service.tool_mode == "automatic" and not isinstance(backend, RegistryMcpBackend):
+            definitions = await backend.list_tools(service, user)
+            await asyncio.to_thread(registry.sync_if_changed)
+            if registry.service(config.name, user) != service or not any(
+                entry.name == tool for entry in definitions
+            ):
+                raise ConnectionError("Tool is unavailable for this account")
         html = None
         if service.apps_enabled and isinstance(backend, RegistryMcpBackend):
             result, html = await backend.call_tool_with_app(service, user, tool, arguments)

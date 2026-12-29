@@ -47,6 +47,7 @@ from omnigent.codex_approval_modes import (
     codex_permission_observation_from_payload,
     decode_codex_permission_observation,
 )
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import (
     generate_agent_id,
     generate_conversation_id,
@@ -1544,6 +1545,31 @@ async def apply_session_archive_transition(
         _prune_session_read_state(session_id)
         if (load_queue := getattr(request.app.state, "host_load_queue", None)) is not None:
             load_queue.cancel_session(session_id)
+            if updated.parent_conversation_id is not None:
+                from omnigent.runner.routing import routing_host_id
+
+                child_host = await asyncio.to_thread(routing_host_id, updated, conversation_store)
+                if child_host:
+                    load_queue.notify_host(
+                        request.app,
+                        current_workspace_id(),
+                        child_host,
+                        reason="child_archived",
+                    )
+        if (
+            pending_opens := getattr(request.app.state, "pending_session_opens", None)
+        ) is not None:
+            if hasattr(pending_opens, "cancel_for_sender"):
+                await pending_opens.cancel_for_sender(
+                    current_workspace_id(), session_id, updated.archive_revision
+                )
+        if (availability := getattr(request.app.state, "dispatch_availability", None)) is not None:
+            ws = current_workspace_id()
+            availability.cancel_parent(ws, session_id)
+            if not conv.archived and updated.parent_conversation_id is not None:
+                availability.notify_child_cap_slot_open(
+                    request.app, ws, updated.parent_conversation_id
+                )
         if (
             not conv.archived
             and (disc_coord := getattr(request.app.state, "discussion_coordinator", None))
@@ -2163,11 +2189,30 @@ def register_core_routes(
             open_children = await asyncio.to_thread(
                 conversation_store.count_counted_children, session_id
             )
+        if (availability := getattr(request.app.state, "dispatch_availability", None)) is not None:
+            if body.cap is None or (isinstance(body.cap, int) and body.cap > open_children):
+                availability.notify_child_cap_slot_open(
+                    request.app, current_workspace_id(), session_id
+                )
         return {
             "cap": body.cap if isinstance(body.cap, int) else None,
             "source": "session",
             "open_children": open_children,
         }
+
+    @router.post("/sessions/{session_id}/startup-hold/cancel", include_in_schema=False)
+    async def cancel_startup_hold(request: Request, session_id: str) -> dict[str, Any]:
+        user_id = _get_user_id(request, auth_provider)
+        await _require_access_and_level(
+            user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
+        )
+        load_queue = getattr(request.app.state, "host_load_queue", None)
+        if load_queue is None:
+            return {"cancelled": False, "state": "none"}
+        result = await load_queue.cancel_hold(session_id, app=request.app)
+        if result.get("cancelled"):
+            _publish_child_status_to_parent(session_id, None)
+        return result
 
     async def checkin_session(request: Request, session_id: str, level: int) -> Conversation:
         user_id = _get_user_id(request, auth_provider)
@@ -2296,13 +2341,31 @@ def register_core_routes(
 
     @router.get("/sessions/{session_id}/wait", include_in_schema=False)
     async def get_session_wait(request: Request, session_id: str) -> dict[str, Any]:
+        from omnigent.server.owner_wake import (
+            TRN_VERIFY_PREFIX,
+            decode_owner_wake_receipt,
+            decode_trn_verify_receipt,
+        )
+
         conv = await checkin_session(request, session_id, LEVEL_READ)
         meta = decode_wait_meta(conv.labels)
         state = decode_wait_state(conv.labels)
-        return {
+        result: dict[str, Any] = {
             "wait": dataclasses.asdict(meta) if meta else None,
             "state": dataclasses.asdict(state) if state else None,
         }
+        owner_wake = decode_owner_wake_receipt(conv.labels)
+        if owner_wake is not None:
+            result["owner_wake"] = dataclasses.asdict(owner_wake)
+        trn_rows = [
+            dataclasses.asdict(dec)
+            for key, raw in sorted(conv.labels.items())
+            if key.startswith(TRN_VERIFY_PREFIX)
+            and (dec := decode_trn_verify_receipt(raw)) is not None
+        ]
+        if trn_rows:
+            result["test_run_verifications"] = trn_rows
+        return result
 
     @router.delete("/sessions/{session_id}/wait", include_in_schema=False)
     async def clear_session_wait(request: Request, session_id: str) -> dict[str, bool]:
@@ -2424,24 +2487,43 @@ def register_core_routes(
             else:
                 probe_supported = conv.runner_id is None
 
+        from omnigent.server.session_collab import collab_owner_for
+        from omnigent.server.user_preferences_store import read_child_idle_settings
+
+        prefs_store = getattr(request.app.state, "user_preferences_store", None)
         checkin_delivery = "off"
         parent_id = conv.parent_conversation_id
         if parent_id:
             parent = await asyncio.to_thread(conversation_store.get_conversation, parent_id)
             if parent is not None and not parent.archived:
-                from omnigent.server.user_preferences_store import read_child_idle_settings
-
                 settings = await asyncio.to_thread(
                     read_child_idle_settings,
-                    getattr(request.app.state, "user_preferences_store", None),
+                    prefs_store,
                     await asyncio.to_thread(_get_session_owner_id, parent_id, permission_store)
                     or RESERVED_USER_LOCAL,
                 )
                 if settings.enabled:
                     checkin_delivery = "on"
-        quiet_turn_recommended = checkin_delivery == "on" and (
+        owner_settings = await asyncio.to_thread(
+            read_child_idle_settings,
+            prefs_store,
+            await asyncio.to_thread(collab_owner_for, conv, conversation_store, permission_store),
+        )
+        sweeper = getattr(request.app.state, "child_idle", None)
+        owner_resume_enabled = bool(
+            sweeper is not None
+            and getattr(sweeper, "_wake_wait_owner", None) is not None
+            and owner_settings.wait_owner_resume_enabled
+        )
+        quiet_turn_recommended = (checkin_delivery == "on" or owner_resume_enabled) and (
             probe_supported or spec.kind == "manual"
         )
+        if (
+            sweeper is not None
+            and owner_resume_enabled
+            and (probe_supported or spec.kind == "manual")
+        ):
+            sweeper.nudge()
         meta = decode_wait_meta(meta_json)
         return {
             "id": spec.id,
@@ -4130,6 +4212,17 @@ def register_core_routes(
                     conversation_store.count_counted_children, parent_session_id
                 )
                 if count >= cap:
+                    availability = getattr(request.app.state, "dispatch_availability", None)
+                    if availability is not None:
+                        cap_owner: str | None = None
+                        if permission_store is not None:
+                            cap_owner = await asyncio.to_thread(
+                                _get_session_owner_id, parent_session_id, permission_store
+                            )
+                        cap_owner = cap_owner or user_id or RESERVED_USER_LOCAL
+                        availability.record_child_cap_blocked(
+                            current_workspace_id(), parent_session_id, cap_owner
+                        )
                     raise HTTPException(
                         status_code=409,
                         detail={
@@ -10909,23 +11002,37 @@ def register_core_routes(
             await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
         if labels_to_set:
             initial_raw = labels_to_set.get("omnigent.initial_message")
-            queued_initial = False
             if isinstance(initial_raw, str):
+                from omnigent.server.host_load_queue import CANCELLED_LABEL
+                from omnigent.stores.conversation_store import LabelGroupChange
+
+                queued_initial = False
                 with contextlib.suppress(ValueError):
                     parsed_initial = json.loads(initial_raw)
                     queued_initial = (
                         isinstance(parsed_initial, dict)
                         and parsed_initial.get("status") == "queued"
                     )
-            if queued_initial:
-                assert isinstance(initial_raw, str)
-                other_labels = {
-                    k: v for k, v in labels_to_set.items() if k != "omnigent.initial_message"
+                internal_labels = {
+                    k: v for k, v in labels_to_set.items() if k.startswith("omnigent.")
                 }
-                if other_labels:
-                    await asyncio.to_thread(
-                        conversation_store.set_labels, session_id, other_labels
-                    )
+                other_labels = {k: v for k, v in labels_to_set.items() if k not in internal_labels}
+
+                def update_initial(labels: dict[str, str]) -> LabelGroupChange:
+                    upserts = dict(internal_labels)
+                    preserve = CANCELLED_LABEL in labels
+                    if queued_initial and not preserve:
+                        with contextlib.suppress(ValueError):
+                            existing = json.loads(labels.get("omnigent.initial_message", "null"))
+                            preserve = isinstance(existing, dict) and existing.get("status") in (
+                                "sent",
+                                "failed",
+                                "cancelled",
+                            )
+                    if preserve:
+                        upserts.pop("omnigent.initial_message", None)
+                    return LabelGroupChange(upserts, set())
+
                 held_inputs = getattr(request.app.state, "host_load_inputs", None)
                 barrier_ctx = (
                     held_inputs.session_barrier(session_id)
@@ -10933,43 +11040,16 @@ def register_core_routes(
                     else contextlib.nullcontext()
                 )
                 async with barrier_ctx:
-                    for _ in range(3):
-                        latest_for_initial = await asyncio.to_thread(
-                            conversation_store.get_conversation, session_id
-                        )
-                        existing_initial = (
-                            latest_for_initial.labels.get("omnigent.initial_message")
-                            if latest_for_initial is not None
-                            else None
-                        )
-                        existing_status: str | None = None
-                        if isinstance(existing_initial, str):
-                            with contextlib.suppress(ValueError):
-                                parsed_existing = json.loads(existing_initial)
-                                if isinstance(parsed_existing, dict):
-                                    status_val = parsed_existing.get("status")
-                                    if isinstance(status_val, str):
-                                        existing_status = status_val
-                        if existing_status in {"sent", "failed", "cancelled"}:
-                            break
-                        updated_label = (
-                            await asyncio.to_thread(
-                                conversation_store.insert_label_if_absent,
-                                session_id,
-                                "omnigent.initial_message",
-                                initial_raw,
-                            )
-                            if existing_initial is None
-                            else await asyncio.to_thread(
-                                conversation_store.compare_and_set_label,
-                                session_id,
-                                "omnigent.initial_message",
-                                existing_initial,
-                                initial_raw,
-                            )
-                        )
-                        if updated_label:
-                            break
+                    await asyncio.to_thread(
+                        conversation_store.mutate_label_group,
+                        session_id,
+                        "omnigent.",
+                        update_initial,
+                    )
+                if other_labels:
+                    await asyncio.to_thread(
+                        conversation_store.set_labels, session_id, other_labels
+                    )
             else:
                 await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
             # The result and its drain receipt can arrive after the idle edge.

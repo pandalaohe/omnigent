@@ -12,7 +12,7 @@ import time
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from starlette.datastructures import Headers
@@ -33,6 +33,7 @@ from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime import pending_inputs
 from omnigent.server.annotation_batch import AnnotationFailure
 from omnigent.server.host_registry import HostConnection, HostRegistry
+from omnigent.server.peer_input import settle_cancelled_peer_inputs
 from omnigent.server.permissions import ProjectSessionAccess, project_session_access_scope
 from omnigent.server.quota_resume import AUTOMATIC as QUOTA_RESUME_AUTOMATIC
 from omnigent.server.scheduled.telemetry import (
@@ -52,6 +53,9 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import host_is_live
+
+if TYPE_CHECKING:
+    from omnigent.stores.peer_message_store import PeerMessageStore
 
 _logger = logging.getLogger(__name__)
 # Terminal startup state of a launch withdrawn before it ran (a refused or
@@ -101,13 +105,18 @@ def _settled_startup(conv: Conversation) -> str | None:
     return None
 
 
-def automatic_kind(item: ConversationItem) -> str | None:
-    """What sent a saved input nobody typed, e.g. ``"ticket_update"``, or ``None``."""
-    options = (
+def saved_startup_options(item: ConversationItem) -> StartupInputOptions | None:
+    """Read the options that replay honors for a saved startup input."""
+    return (
         item.data.startup_options
         if isinstance(item.data, (MessageData, SlashCommandData))
         else None
     )
+
+
+def automatic_kind(item: ConversationItem) -> str | None:
+    """What sent a saved input nobody typed, e.g. ``"ticket_update"``, or ``None``."""
+    options = saved_startup_options(item)
     return options.automatic if options is not None else None
 
 
@@ -372,9 +381,18 @@ async def deliver_turn(
 class ManagedStartupInputs:
     """Recover pending conversation items on the replica connected to their host."""
 
-    def __init__(self, conversations: ConversationStore, hosts: HostRegistry) -> None:
+    def __init__(
+        self,
+        conversations: ConversationStore,
+        hosts: HostRegistry,
+        *,
+        peer_message_store: PeerMessageStore | None = None,
+        app: Any = None,
+    ) -> None:
         self.conversations = conversations
         self.hosts = hosts
+        self.peer_message_store = peer_message_store
+        self._app: Any = app
         _services.add(self)
         self.dispatch: StartupDispatch | None = None
         self.on_saved: Callable[[str, str], Awaitable[None]] | None = None
@@ -460,6 +478,7 @@ class ManagedStartupInputs:
         headers: Headers,
         first: bool = True,
         while_label: str | tuple[str, str] | None = None,
+        require_uncancelled_hold: bool = False,
         held_runner_id: str | None = None,
         automatic: str | None = None,
         runtime_notice: bool = False,
@@ -477,8 +496,11 @@ class ManagedStartupInputs:
             its replay keeps them.
         :param stable_id: A caller-supplied 32-hex stable identity for this input,
             overriding the first-input or event-carried identity when provided.
+        :param require_uncancelled_hold: Fence inline create inputs against a
+            cancelled startup hold, including writes that race the cancellation.
         """
         from omnigent.server.background_session_titles import background_session_titles_enabled
+        from omnigent.server.host_load_queue import CANCELLED_LABEL
         from omnigent.server.routes._sessions.helpers import (
             _build_new_item,
             _stable_id_reuse_is_exact_retry,
@@ -557,7 +579,13 @@ class ManagedStartupInputs:
             }
         )
         # Joined, so a create undone after a cancellation deletes this input too.
-        if while_label is not None:
+        if require_uncancelled_hold:
+            if while_label is not None:
+                raise ValueError("Held create input has a separate cancellation condition")
+            saved = await to_thread_joined(
+                self.conversations.append, session_id, [item], while_label=(CANCELLED_LABEL, None)
+            )
+        elif while_label is not None:
             saved = await to_thread_joined(
                 self.conversations.append, session_id, [item], while_label=while_label
             )
@@ -579,10 +607,25 @@ class ManagedStartupInputs:
                 raise OmnigentError(
                     "This input id already belongs to a different message", code=ErrorCode.CONFLICT
                 )
-        if first:
+
+        async def mark_saved(status: str) -> None:
+            labels_to_set = {STARTUP_LABEL: status}
+            if not require_uncancelled_hold:
+                await to_thread_joined(self.conversations.set_labels, session_id, labels_to_set)
+                return
+            from omnigent.stores.conversation_store import LabelGroupChange
+
+            def guarded_update(labels: dict[str, str]) -> LabelGroupChange:
+                if CANCELLED_LABEL in labels or (not first and STARTUP_LABEL in labels):
+                    return LabelGroupChange({}, set())
+                return LabelGroupChange(labels_to_set, set())
+
             await to_thread_joined(
-                self.conversations.set_labels, session_id, {STARTUP_LABEL: "pending"}
+                self.conversations.mutate_label_group, session_id, "omnigent.", guarded_update
             )
+
+        if first:
+            await mark_saved("pending")
         else:
             conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
             settled = None
@@ -611,9 +654,7 @@ class ManagedStartupInputs:
                     )
             elif conv is not None and STARTUP_LABEL not in conv.labels:
                 # The startup finished as this was saved; keep later messages behind it.
-                await asyncio.to_thread(
-                    self.conversations.set_labels, session_id, {STARTUP_LABEL: "ready"}
-                )
+                await mark_saved("ready")
         if self.on_saved is not None:
             await self.on_saved(session_id, saved[0].id)
         return saved[0]
@@ -637,6 +678,7 @@ class ManagedStartupInputs:
             still holds, or ``None`` for a create's launch.
         """
         undelivered = False
+        failed_items: list[ConversationItem] = []
         labels = {STARTUP_LABEL: "failed"}
         if move_claim is not None:
             labels[STARTUP_SETTLED_BY_LABEL] = move_claim
@@ -663,13 +705,23 @@ class ManagedStartupInputs:
                     )
                     continue
                 if item.status == "in_progress":
-                    undelivered |= await asyncio.to_thread(
+                    if await asyncio.to_thread(
                         self.conversations.transition_pending_input,
                         session_id,
                         item.id,
                         expected="in_progress",
                         status="failed",
-                    )
+                    ):
+                        undelivered = True
+                        failed_items.append(item)
+        if failed_items:
+            await settle_cancelled_peer_inputs(
+                self.peer_message_store,
+                self.conversations,
+                session_id,
+                failed_items,
+                app=self._app,
+            )
         reason = await reason() if callable(reason) else reason
         if undelivered:
             await self._report_failure(
@@ -714,6 +766,7 @@ class ManagedStartupInputs:
             with contextlib.suppress(ConversationNotFoundError):
                 await asyncio.to_thread(self.conversations.set_labels, session_id, labels)
         undelivered = False
+        failed_items: list[ConversationItem] = []
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
             if superseded:
                 options = getattr(item.data, "startup_options", None)
@@ -730,13 +783,23 @@ class ManagedStartupInputs:
                     self.conversations.defer_annotation_input, session_id, item.id
                 )
             elif item.status == "in_progress":
-                undelivered |= await asyncio.to_thread(
+                if await asyncio.to_thread(
                     self.conversations.transition_pending_input,
                     session_id,
                     item.id,
                     expected="in_progress",
                     status="failed",
-                )
+                ):
+                    undelivered = True
+                    failed_items.append(item)
+        if failed_items:
+            await settle_cancelled_peer_inputs(
+                self.peer_message_store,
+                self.conversations,
+                session_id,
+                failed_items,
+                app=self._app,
+            )
         if undelivered:
             await self._report_failure(
                 session_id, "launch_withdrawn", message, publish_status=False
@@ -840,6 +903,7 @@ class ManagedStartupInputs:
         return [item.id for item in preceding.data], [item.id for item in following.data]
 
     def host_changed(self, app: Any, host_id: str) -> None:
+        self._app = app
         key = (current_workspace_id(), host_id)
         connection = self.hosts.get(host_id)
         existing = self._workers.get(key)
@@ -987,6 +1051,7 @@ class ManagedStartupInputs:
 
         :param conv: The session, when the caller has just read it.
         """
+        self._app = app
         key = (current_workspace_id(), session_id)
         if (drain := self._drains.get(key)) is not None and not drain[0].done():
             drain[1].set()
@@ -1277,6 +1342,32 @@ class ManagedStartupInputs:
             start_fire_stage("input_validation", session_id=session_id)
             return await self._deliver_scoped(app, session_id, item, annotation=annotation)
 
+    async def _transition_and_settle_pending_input(
+        self,
+        session_id: str,
+        item: ConversationItem,
+        *,
+        status: str | None,
+        app: Any = None,
+    ) -> bool:
+        """Transition one pending input and settle its deferred peer record if it won."""
+        if not await asyncio.to_thread(
+            self.conversations.transition_pending_input,
+            session_id,
+            item.id,
+            expected="in_progress",
+            status=status,
+        ):
+            return False
+        await settle_cancelled_peer_inputs(
+            self.peer_message_store,
+            self.conversations,
+            session_id,
+            [item],
+            app=app if app is not None else self._app,
+        )
+        return True
+
     async def _deliver_scoped(
         self,
         app: Any,
@@ -1287,6 +1378,7 @@ class ManagedStartupInputs:
     ) -> Literal["submitted", "not_dispatched", "unconfirmed"]:
         if self.dispatch is None:
             return "not_dispatched"
+        self._app = app
         key = (current_workspace_id(), session_id)
         task = asyncio.current_task()
         assert task is not None
@@ -1312,19 +1404,11 @@ class ManagedStartupInputs:
             ):
                 return "not_dispatched"
             if withdrawn_move_input(conv, current):
-                await asyncio.to_thread(
-                    self.conversations.transition_pending_input,
-                    session_id,
-                    current.id,
-                    expected="in_progress",
-                    status="failed",
+                await self._transition_and_settle_pending_input(
+                    session_id, current, status="failed", app=app
                 )
                 return "not_dispatched"
-            options = (
-                item.data.startup_options
-                if isinstance(item.data, (MessageData, SlashCommandData))
-                else None
-            )
+            options = saved_startup_options(item)
             context = StartupInputContext(
                 app,
                 Headers(
@@ -1366,12 +1450,8 @@ class ManagedStartupInputs:
                 and options.cancel_generation is not None
                 and options.cancel_generation < live.cancel_generation
             ):
-                await asyncio.to_thread(
-                    self.conversations.transition_pending_input,
-                    session_id,
-                    item.id,
-                    expected="in_progress",
-                    status=None,
+                await self._transition_and_settle_pending_input(
+                    session_id, item, status=None, app=app
                 )
                 pending_inputs.mark_interrupted(
                     session_id, [pending_inputs.make_pending_id(session_id, item.id)]
@@ -1496,23 +1576,15 @@ class ManagedStartupInputs:
             from omnigent.errors import ErrorCode, OmnigentError
 
             if isinstance(exc, OmnigentError) and exc.code == ErrorCode.QUOTA_STOPPED:
-                await asyncio.to_thread(
-                    self.conversations.transition_pending_input,
-                    session_id,
-                    item.id,
-                    expected="in_progress",
-                    status="failed",
+                await self._transition_and_settle_pending_input(
+                    session_id, item, status="failed", app=app
                 )
                 await self._report_failure(session_id, item.id, exc.message)
                 return "not_dispatched"
             if (context is None or not context.submitted) and automatic_kind(item):
                 # Nobody typed it and what it said is kept elsewhere, so it's dropped.
-                await asyncio.to_thread(
-                    self.conversations.transition_pending_input,
-                    session_id,
-                    item.id,
-                    expected="in_progress",
-                    status=None,
+                await self._transition_and_settle_pending_input(
+                    session_id, item, status=None, app=app
                 )
                 return "not_dispatched"
             if context is not None and context.recovery_id is not None:
@@ -1526,12 +1598,8 @@ class ManagedStartupInputs:
                     )
                 return "unconfirmed"
             if context is None or not context.submitted:
-                await asyncio.to_thread(
-                    self.conversations.transition_pending_input,
-                    session_id,
-                    item.id,
-                    expected="in_progress",
-                    status="failed",
+                await self._transition_and_settle_pending_input(
+                    session_id, item, status="failed", app=app
                 )
             uncertain = bool(context and context.submitted)
             await self._report_failure(
@@ -1740,7 +1808,13 @@ class ManagedStartupInputs:
                 )
         return changed
 
-    async def cancel(self, session_id: str) -> bool:
+    async def cancel(
+        self,
+        session_id: str,
+        *,
+        settle_peer_records: bool = True,
+        app: Any = None,
+    ) -> bool:
         """Cancel saved inputs; return whether startup was cancelled before dispatch."""
         from omnigent.server.turn_recovery import cancel_turn_recovery
 
@@ -1756,8 +1830,17 @@ class ManagedStartupInputs:
             conv is not None and conv.labels.get(STARTUP_LABEL) == "pending"
         )
         key = (current_workspace_id(), session_id)
+        deleted: list[ConversationItem] = []
+        settle_kwargs: dict[str, Any] = (
+            {"cancelled_out": deleted}
+            if settle_peer_records and self.peer_message_store is not None
+            else {}
+        )
         interrupted = await to_thread_joined(
-            self.conversations.settle_pending_inputs, session_id, cancel=True
+            self.conversations.settle_pending_inputs,
+            session_id,
+            cancel=True,
+            **settle_kwargs,
         )
         task = self._deliveries.get(key)
         if task is not None:
@@ -1789,6 +1872,14 @@ class ManagedStartupInputs:
                     )
         if (drain := self._drains.get(key)) is not None and not drain[0].done():
             drain[1].set()
+        if deleted:
+            await settle_cancelled_peer_inputs(
+                self.peer_message_store,
+                self.conversations,
+                session_id,
+                deleted,
+                app=app if app is not None else self._app,
+            )
         return cancelled_before_dispatch and not await asyncio.to_thread(
             self.conversations.list_pending_inputs, session_id
         )

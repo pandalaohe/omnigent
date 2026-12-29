@@ -99,6 +99,7 @@ async def test_registry_tools_are_attached_discovered_and_executed_on_server(
     )
     assert called.json()["result"]["content"][0]["text"] == "Ticket TEST-123: ready", called.text
     assert execute.await_args.kwargs == {
+        "expected_service": registry.services["tracker"],
         "tool": "read_ticket",
         "arguments": {"ticket_id": "TEST-123"},
     }

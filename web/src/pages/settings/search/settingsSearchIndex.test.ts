@@ -4,6 +4,7 @@ import { SETTINGS_ENTRIES } from "./catalog";
 import type { SettingsAvailability, SettingsEntry } from "./catalog/types";
 import {
   searchSettings,
+  settingsSearchPath,
   type SettingsSearchMatcher,
   settingsSearchTargets,
   TEXT_TIER_BASE,
@@ -72,6 +73,7 @@ const SHOWN: SettingsAvailability = {
   workspaceTabs: true,
   blindCredentials: true,
   taskBoardTestNotices: true,
+  sessionCollab: true,
 };
 const HIDDEN: SettingsAvailability = {
   globalShortcut: false,
@@ -93,6 +95,7 @@ const HIDDEN: SettingsAvailability = {
   workspaceTabs: false,
   blindCredentials: false,
   taskBoardTestNotices: false,
+  sessionCollab: false,
 };
 
 const targets = settingsSearchTargets(
@@ -283,6 +286,7 @@ describe("availability", () => {
     ["proactive-agent", "proactiveAgent"],
     ["widen-window-for-right-sidebar", "widenWindowForRightSidebar"],
     ["pane-corners", "floatingPanes"],
+    ["session-peer-reach", "sessionCollab"],
   ] as const)("offers the catalog's %s only where %s is on", (id, gate) => {
     const offered = (availability: SettingsAvailability) =>
       settingsSearchTargets(SETTINGS_ENTRIES, SECTIONS, availability).map((target) => target.key);
@@ -318,5 +322,90 @@ describe("a dialog's parts", () => {
 
   it("is offered only where its row is", () => {
     expect(settingsSearchTargets([SHORTCUT], SECTIONS, HIDDEN)).toEqual([]);
+  });
+
+  it("indexes OAuth scope and connection restore actions separately under MCP services", () => {
+    const mcpTargets = settingsSearchTargets(
+      SETTINGS_ENTRIES,
+      [{ id: "mcp", label: "MCP" }],
+      SHOWN,
+    );
+    const scopeHits = searchSettings("Restore scopes", mcpTargets);
+    const connectionHits = searchSettings("Restore connection", mcpTargets);
+    const reloadHits = searchSettings("Reload saved settings", mcpTargets);
+    const scopeKeys = scopeHits.map((r) => r.target.key);
+    const connectionKeys = connectionHits.map((r) => r.target.key);
+    expect(scopeKeys).toContain("mcp-services:restoreOAuthScopes");
+    expect(connectionKeys).toContain("mcp-services:restoreOAuthConnection");
+    expect(scopeKeys).not.toContain("mcp-services:restoreOAuthConnection");
+    expect(connectionKeys).not.toContain("mcp-services:restoreOAuthScopes");
+    for (const [key, hits] of [
+      ["mcp-services:restoreOAuthScopes", scopeHits],
+      ["mcp-services:restoreOAuthConnection", connectionHits],
+      ["mcp-services:reloadSavedSettings", reloadHits],
+    ] as const) {
+      const target = hits.find((r) => r.target.key === key)!.target;
+      expect(target.place).toBe("Edit · Managed MCP services · MCP");
+      expect(settingsSearchPath(target)).toBe(`/settings/mcp#${key}`);
+    }
+  });
+});
+
+describe("Batch 80 settings search entries", () => {
+  it("indexes session peer reach and its parts only when session collaboration is enabled", () => {
+    const sections = [...SECTIONS, { id: "approvals", label: "Approvals" }] as const;
+    const shownTargets = settingsSearchTargets(SETTINGS_ENTRIES, sections, SHOWN);
+    const hiddenKeys = settingsSearchTargets(SETTINGS_ENTRIES, sections, HIDDEN).map(
+      (target) => target.key,
+    );
+    expect(shownTargets.map((target) => target.key)).toEqual(
+      expect.arrayContaining([
+        "session-peer-reach",
+        "session-peer-reach:childPeerReach",
+        "session-peer-reach:crossTreeInitiator",
+        "session-peer-reach:restoreDefault",
+        "session-peer-reach:retry",
+      ]),
+    );
+    expect(hiddenKeys).not.toContain("session-peer-reach");
+    expect(
+      searchSettings("Between child sessions", shownTargets).map((r) => r.target.key),
+    ).toContain("session-peer-reach:childPeerReach");
+    expect(
+      searchSettings("Restore default scope", shownTargets).map((r) => r.target.key),
+    ).toContain("session-peer-reach:restoreDefault");
+    expect(searchSettings("会话间消息", shownTargets).map((r) => r.target.key)).toContain(
+      "session-peer-reach",
+    );
+    expect(searchSettings("子会话", shownTargets).map((r) => r.target.key)).toContain(
+      "session-peer-reach",
+    );
+    expect(searchSettings("母会话代批", shownTargets).map((r) => r.target.key)).toContain(
+      "approval-timeout",
+    );
+    expect(searchSettings("拒绝续办指引", shownTargets).map((r) => r.target.key)).toContain(
+      "approval-timeout",
+    );
+    const declineMatch = shownTargets.find(
+      (target) => target.key === "approval-timeout:parentDeclineGuidance",
+    );
+    expect(declineMatch).toBeDefined();
+    expect(settingsSearchPath(declineMatch!)).toBe(
+      "/settings/approvals#approval-timeout:parentDeclineGuidance",
+    );
+    const parentLevelC1Match = searchSettings("C1 · Routine local", shownTargets).find(
+      (result) => result.target.key === "approval-timeout:parentLevelC1",
+    );
+    expect(parentLevelC1Match).toBeDefined();
+    expect(settingsSearchPath(parentLevelC1Match!.target)).toBe(
+      "/settings/approvals#approval-timeout:parentLevelC1",
+    );
+    const crossTreeMatch = shownTargets.find(
+      (target) => target.key === "session-peer-reach:crossTreeInitiator",
+    );
+    expect(crossTreeMatch).toBeDefined();
+    expect(settingsSearchPath(crossTreeMatch!)).toBe(
+      "/settings/sessions#session-peer-reach:crossTreeInitiator",
+    );
   });
 });

@@ -1,6 +1,7 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { authenticatedFetch } from "@/lib/identity";
+import { findPiModelRow } from "@/lib/modelEffortOptions";
 import { splitModelId } from "@/lib/modelReference";
 import {
   AGY_NATIVE_PERMISSION_TIERS,
@@ -8,6 +9,7 @@ import {
   canonicalNativeHarness,
   permissionModeConcept,
 } from "@/lib/nativeHarnessModes";
+import type { NativeModelOption } from "@/lib/types";
 
 export const AGENT_CONTROLS_QUERY_KEY = ["agent-controls"] as const;
 
@@ -250,7 +252,39 @@ function equivalentIdsForModel(
   return [model, ...others.map((other) => `${other}/${name}`)];
 }
 
-function findCatalogRow<T extends { id?: string | null; model?: string | null }>(
+export function isPiCatalogHarness(harness: string | null | undefined): boolean {
+  if (!harness) return false;
+  const canonical = canonicalNativeHarness(harness.trim().toLowerCase());
+  return canonical === "pi" || canonical === "pi-native";
+}
+
+export function isAgAcpCatalogHarness(harness: string | null | undefined): boolean {
+  if (!harness) return false;
+  const normalized = harness.trim().toLowerCase();
+  return normalized === "ag-acp" || normalized === "acp:ag-acp";
+}
+
+function matchPiCatalogRow<T extends { id?: string | null; model?: string | null }>(
+  rows: readonly T[],
+  model: string,
+): T | undefined {
+  if (!model) return undefined;
+  const piRows: NativeModelOption[] = [];
+  const originals = new Map<NativeModelOption, T>();
+  for (const row of rows) {
+    if (typeof row.id !== "string" || !row.id) continue;
+    const option: NativeModelOption = {
+      id: row.id,
+      ...(typeof row.model === "string" ? { model: row.model } : {}),
+    };
+    piRows.push(option);
+    originals.set(option, row);
+  }
+  const matched = findPiModelRow(piRows, model);
+  return matched ? originals.get(matched) : undefined;
+}
+
+function findLegacyCatalogRow<T extends { id?: string | null; model?: string | null }>(
   rows: readonly T[],
   candidate: string,
   providerAliases?: Readonly<Record<string, readonly string[]>> | null,
@@ -262,6 +296,36 @@ function findCatalogRow<T extends { id?: string | null; model?: string | null }>
   return undefined;
 }
 
+function findCatalogRow<T extends { id?: string | null; model?: string | null }>(
+  rows: readonly T[],
+  candidate: string,
+  providerAliases?: Readonly<Record<string, readonly string[]>> | null,
+  harness?: string | null,
+): T | undefined {
+  if (isPiCatalogHarness(harness)) {
+    for (const id of equivalentIdsForModel(candidate, providerAliases)) {
+      const match = matchPiCatalogRow(rows, id);
+      if (match !== undefined) return match;
+    }
+    return undefined;
+  }
+  if (isAgAcpCatalogHarness(harness)) {
+    return rows.find((row) => row.id === candidate);
+  }
+  return findLegacyCatalogRow(rows, candidate, providerAliases);
+}
+
+export function effectiveCatalogModelRow<T extends { id?: string | null; model?: string | null }>(
+  rows: readonly T[],
+  snapshot: AgentControlsSnapshot | null | undefined,
+  harness: string | null | undefined,
+  model: string | null | undefined,
+): T | undefined {
+  if (!model) return undefined;
+  const target = mappedModelForHarness(snapshot, harness, model) ?? model;
+  return findCatalogRow(rows, target, snapshot?.provider_aliases, harness);
+}
+
 export function effectiveCatalogModelFor(
   rows: readonly { id?: string | null; model?: string | null }[],
   snapshot: AgentControlsSnapshot | null | undefined,
@@ -270,7 +334,7 @@ export function effectiveCatalogModelFor(
 ): string {
   if (!model) return "";
   const target = mappedModelForHarness(snapshot, harness, model) ?? model;
-  const matched = findCatalogRow(rows, target, snapshot?.provider_aliases);
+  const matched = findCatalogRow(rows, target, snapshot?.provider_aliases, harness);
   if (matched !== undefined) {
     return matched.id ?? matched.model ?? target;
   }
@@ -288,7 +352,15 @@ export function isCatalogModelAvailable(
   if (target === model) {
     return rows.some((row) => row.id === model);
   }
-  return findCatalogRow(rows, target, snapshot?.provider_aliases) !== undefined;
+  if (isPiCatalogHarness(harness)) {
+    return equivalentIdsForModel(target, snapshot?.provider_aliases).some((id) =>
+      rows.some((row) => row.id === id),
+    );
+  }
+  if (isAgAcpCatalogHarness(harness)) {
+    return rows.some((row) => row.id === target);
+  }
+  return findLegacyCatalogRow(rows, target, snapshot?.provider_aliases) !== undefined;
 }
 
 const PI_SERVER_BUILTIN_LABELS: Record<string, string> = {

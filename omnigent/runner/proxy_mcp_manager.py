@@ -378,6 +378,7 @@ class ProxyMcpManager:
         execution_registry: McpExecutionRegistry | None = None,
         reattach_client_factory: Callable[[], httpx.AsyncClient] | None = None,
         discovery_cache: McpDiscoveryCache | None = None,
+        turn: tuple[str, int, str | None] | None = None,
     ) -> None:
         """Create a proxy manager bound to one session.
 
@@ -396,6 +397,8 @@ class ProxyMcpManager:
         :param discovery_cache: Shares ``schemas_for`` listings with the session's
             other discovery callers; ``None`` lists every route on each pass.
         """
+        # Only persisted input identifiers may travel on the MCP proxy.
+        self._admin_input = f"{turn[1]}:{turn[0]}" if turn and turn[2] is None else None
         self._session_id = session_id
         self._omnigent_client = ap_client
         self._publish_event = publish_event
@@ -610,6 +613,9 @@ class ProxyMcpManager:
         service = registry_prefixes[0] if len(registry_prefixes) == 1 else None
         wire_name = tool_name[len(service) + 2 :] if service is not None else tool_name
         url = f"/v1/mcp/{service}" if service is not None else self._mcp_url
+        headers = {"X-Omnigent-Session-Id": self._session_id} if service is not None else {}
+        if not managed and tool_name.startswith("sys_mcp_service_") and self._admin_input:
+            headers["X-Omnigent-MCP-Input"] = self._admin_input
 
         def _record_failure(
             exc: BaseException | None,
@@ -733,9 +739,7 @@ class ProxyMcpManager:
                     resp = await request_client.post(
                         url,
                         json=payload,
-                        headers={"X-Omnigent-Session-Id": self._session_id}
-                        if service is not None
-                        else {},
+                        headers=headers,
                         # Short connect timeout still fails fast on an unreachable
                         # server; the read timeout covers ordinary proxy request
                         # hangs. Sub-agent dispatch returns an async handle

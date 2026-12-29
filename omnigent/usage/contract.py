@@ -566,6 +566,7 @@ class UsageWindowView(BaseModel):
     past_reset: bool = False
     _read_at: float | None = PrivateAttr(default=None)
     _is_fresh: bool | None = PrivateAttr(default=None)
+    _fresh_until: float | None = PrivateAttr(default=None)
 
 
 class UsageHostView(BaseModel):
@@ -601,6 +602,9 @@ class GroupMemberView(BaseModel):
 
 
 class GroupView(BaseModel):
+    # Server-only evidence for re-evaluating the group under a link's limits.
+    _member_reads: dict[str, float] = PrivateAttr(default_factory=dict)
+    _router_fresh_until: float | None = PrivateAttr(default=None)
     bucket: str | None = None
     total: int
     usable: int

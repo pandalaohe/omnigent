@@ -1751,7 +1751,7 @@ def create_hosts_router(
         response.headers["Cache-Control"] = "private, no-store"
         conn = host_registry.get(host.host_id)
         snapshot = conn.hello.codex_rate_limits if conn is not None else None
-        now = now_epoch()
+        now = time.time()
         if session_id is None and model is None:
             return {"rate_limits": fresh_codex_rate_limits(snapshot, now=now)}
 
@@ -1784,15 +1784,114 @@ def create_hosts_router(
         quota_service = getattr(request.app.state, "agent_quota_service", None)
         if quota_service is None:
             return {"rate_limits": None, "provider_usage_limits": None, "pool": None}
-        return await asyncio.to_thread(
+        observations = host_registry.completion_observations_for(host.host_id, owner=host.user_id)
+        initial_context = (
+            await asyncio.to_thread(
+                quota_service.context, conv, owner_hint=user_id or RESERVED_USER_LOCAL
+            )
+            if conv is not None
+            else None
+        )
+        result = await asyncio.to_thread(
             quota_service.codex_rate_limits_for_session,
             owner_id=user_id or RESERVED_USER_LOCAL,
             host_id=host.host_id,
             conversation=conv,
             model=model,
             native_snapshot=snapshot,
+            completion_observations=observations,
             now=now,
         )
+        if conv is not None and (
+            observations is not None
+            or host_registry.completion_observations_for(host.host_id, owner=host.user_id)
+            is not None
+            or "session_provider" in result
+        ):
+            unavailable = {
+                "rate_limits": None,
+                "provider_usage_limits": None,
+                "pool": None,
+                "session_provider": None,
+            }
+            if conn is None or observations is None:
+                return unavailable
+            current = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
+            if current is None:
+                return unavailable
+            current_context = await asyncio.to_thread(
+                quota_service.context,
+                current,
+                owner_hint=user_id or RESERVED_USER_LOCAL,
+            )
+            # Single synchronous commit point after the final await (no yields before return).
+            live_conn = host_registry.get(host.host_id)
+            latest = host_registry.completion_observations_for(host.host_id, owner=host.user_id)
+            if live_conn is not conn or latest is None:
+                return unavailable
+            if (
+                current.host_id != conv.host_id
+                or current_context.host_id != host.host_id
+                or current.external_session_id != conv.external_session_id
+                or current.model_override != conv.model_override
+                or current.reported_model != conv.reported_model
+                or (
+                    initial_context is not None
+                    and (
+                        current_context.harness != initial_context.harness
+                        or current_context.model != initial_context.model
+                    )
+                )
+            ):
+                return unavailable
+            clean_model = model.strip() if isinstance(model, str) and model.strip() else None
+            expected_model = quota_service._expected_completion_model(current_context, clean_model)
+            check_now = time.time()
+            if observations.binding(
+                conv.external_session_id,
+                now=now,
+                expected_canonical_model=expected_model,
+            ) != latest.binding(
+                conv.external_session_id,
+                now=check_now,
+                expected_canonical_model=expected_model,
+            ):
+                return unavailable
+            if result.get("session_provider") is not None or result.get("pool") is not None:
+                fresh_row, _ = latest.lookup(
+                    current.external_session_id,
+                    now=check_now,
+                    expected_canonical_model=expected_model,
+                )
+                if fresh_row is None:
+                    return unavailable
+            limits = result.get("provider_usage_limits")
+            if isinstance(limits, dict) and isinstance(limits.get("windows"), list):
+                valid_windows = [
+                    win
+                    for win in limits["windows"]
+                    if isinstance(win, dict)
+                    and (win.get("resets_at") is None or win["resets_at"] > check_now)
+                    and (win.get("fresh_until") is None or win["fresh_until"] > check_now)
+                ]
+                if not valid_windows:
+                    return {
+                        "rate_limits": None,
+                        "provider_usage_limits": None,
+                        "pool": None,
+                        "session_provider": result.get("session_provider"),
+                        **(
+                            {"route_expires_at": result["route_expires_at"]}
+                            if "route_expires_at" in result
+                            else {}
+                        ),
+                    }
+                if len(valid_windows) != len(limits["windows"]):
+                    result = {
+                        **result,
+                        "provider_usage_limits": {**limits, "windows": valid_windows},
+                    }
+        return result
 
     @router.get("/hosts/{host_id}/harnesses/{harness}/model-options")
     async def get_host_model_options(

@@ -1658,9 +1658,20 @@ async def test_deferred_rechecks_owner(harness: _Harness, monkeypatch: pytest.Mo
 
 
 async def test_notify_line_uses_sender_notice_path(harness: _Harness) -> None:
-    await harness.sweeper.notify_line("sender", "peer result ready")
+    accepted = await harness.sweeper.notify_line("sender", "peer result ready")
+    assert accepted is True
     assert harness.post_event.calls[0]["session_id"] == "sender"
     assert harness.post_event.calls[0]["text"] == "peer result ready"
+
+
+async def test_notify_line_acceptance_does_not_claim_runner_observed_it(harness: _Harness) -> None:
+    harness.true_state.states["sender"] = "busy"
+
+    accepted = await harness.sweeper.notify_line("sender", "wait for idle")
+
+    assert accepted is True
+    assert harness.post_event.calls == []
+    assert harness.sweeper._parked["sender"] == [(None, "wait for idle")]
 
 
 async def test_steerable_receiver_delivers(harness: _Harness) -> None:

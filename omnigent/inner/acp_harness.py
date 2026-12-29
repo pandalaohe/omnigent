@@ -66,10 +66,11 @@ import os
 import subprocess
 import tempfile
 import time
+from collections.abc import AsyncIterator
 from typing import Any, TypedDict
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from omnigent.acp_cli_harnesses import is_antigravity_acp_command
 from omnigent.cli_invocation import cli_invocation
@@ -526,9 +527,26 @@ def create_app(extension: AcpExtension = NO_ACP_EXTENSION) -> FastAPI:
     label = os.environ.get(_ENV_NAME, "").strip() or "ACP agent"
     executor: AcpExecutor | None = None
 
+    from omnigent.usage.ag_receipts import Launch
+    from omnigent.usage.ag_router import BINDING_ENV
+
+    current: Launch | None = None
+    changed = asyncio.Event()
+
+    def observe(owner: AcpExecutor, attempt: Launch | None) -> None:
+        nonlocal current, changed
+        if owner is executor:
+            current = attempt
+            changed.set()
+            changed = asyncio.Event()
+
     def factory() -> Executor:
         nonlocal executor
         executor = _build_acp_executor(extension)
+        if os.environ.get(BINDING_ENV):
+            owner = executor
+            owner.ag_changed = lambda attempt: observe(owner, attempt)
+            observe(owner, None)
         return executor
 
     adapter = ExecutorAdapter(
@@ -538,6 +556,24 @@ def create_app(extension: AcpExtension = NO_ACP_EXTENSION) -> FastAPI:
         use_default_turn_watchdogs=False,
     )
     app = adapter.build()
+
+    # The ACP child can restart or exit while there is no turn stream.
+    async def leases() -> AsyncIterator[bytes]:
+        while True:
+            generation, attempt = changed, current
+            lease = await asyncio.to_thread(attempt.ready) if attempt else None
+            if generation is changed:
+                yield (json.dumps(lease) + "\n").encode()
+                await generation.wait()
+
+    if os.environ.get(BINDING_ENV):
+
+        @app.get("/v1/sessions/{conversation_id}/ag-lease")
+        async def ag_lease(conversation_id: str, request: Request) -> Response:
+            if (denied := adapter._check_auth(request)) is not None:
+                return denied
+            adapter._check_conversation_id(request, conversation_id)
+            return StreamingResponse(leases(), media_type="application/x-ndjson")
 
     @app.get("/v1/model-options")
     async def model_options(request: Request) -> Response:

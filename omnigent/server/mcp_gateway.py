@@ -29,20 +29,33 @@ class RegistryMcpBackend:
         self.app_state = app_state
 
     async def list_tools(self, service: McpService, user_id: str) -> list[Tool]:
-        return await self.registry.execute(service.id, user_id, self.app_state)
+        return await self.registry.execute(
+            service.id, user_id, self.app_state, expected_service=service
+        )
 
     async def call_tool(
         self, service: McpService, user_id: str, tool: str, arguments: dict[str, Any]
     ) -> CallToolResult:
         return await self.registry.execute(
-            service.id, user_id, self.app_state, tool=tool, arguments=arguments
+            service.id,
+            user_id,
+            self.app_state,
+            tool=tool,
+            arguments=arguments,
+            expected_service=service,
         )
 
     async def call_tool_with_app(
         self, service: McpService, user_id: str, tool: str, arguments: dict[str, Any]
     ) -> tuple[CallToolResult, str | None]:
         return await self.registry.execute(
-            service.id, user_id, self.app_state, tool=tool, arguments=arguments, with_app=True
+            service.id,
+            user_id,
+            self.app_state,
+            tool=tool,
+            arguments=arguments,
+            with_app=True,
+            expected_service=service,
         )
 
 

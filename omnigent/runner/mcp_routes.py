@@ -243,6 +243,16 @@ def register_mcp_routes(
             input_responses = cast(_JsonObject | None, params.get("inputResponses"))
             request_state = cast(str | None, params.get("requestState"))
             credential_turn = credential_turns.get(session_id)
+            if tool_name.startswith("sys_mcp_service_") and "_omnigent_mcp_input" in params:
+                if (
+                    credential_turn is None
+                    or credential_turn[2] is not None
+                    or params["_omnigent_mcp_input"]
+                    != f"{credential_turn[1]}:{credential_turn[0]}"
+                ):
+                    return JSONResponse(
+                        content={"error": {"code": -32600, "message": "MCP turn changed"}}
+                    )
             retained_operation = body.get("_omnigent_retained_operation")
             retained_id = (
                 retained_operation.get("id") if isinstance(retained_operation, dict) else None

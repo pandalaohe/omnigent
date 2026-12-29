@@ -1240,11 +1240,21 @@ async def _phase_open(
             if child.runner_id is not None
             else None
         )
-        child_states[child.id] = (
-            _session_status_from_cache(child.id, child.live_status)
-            if client is not None
-            else "runner offline — send a message to restart it"
+        from omnigent.server.host_load_queue import presentation as _startup_hold_presentation
+
+        live_status = (
+            _session_status_from_cache(child.id, child.live_status) if client is not None else None
         )
+        hold = _startup_hold_presentation(child)
+        if hold is not None and live_status not in {"running", "waiting"}:
+            reason = hold.get("reason") or hold.get("state") or "queued"
+            pool = hold.get("pool")
+            detail = f"{reason}, pool={pool}" if isinstance(pool, str) and pool else str(reason)
+            child_states[child.id] = f"queued ({detail}) — wait for startup; do not resend"
+        elif live_status is not None:
+            child_states[child.id] = live_status
+        else:
+            child_states[child.id] = "runner offline — send a message to restart it"
     from omnigent.server.succession_journal import carry_plan
 
     plan_text, unanswered = await carry_plan(conversation_store, receipt)

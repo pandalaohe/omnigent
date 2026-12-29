@@ -163,6 +163,68 @@ def test_mutate_label_group_preserves_siblings_and_literal_prefix(
     assert reloaded.labels == {"group_%.a": "new", "group_%.c": "界" * 256, "groupXX.a": "keep"}
 
 
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+def test_mutate_label_group_cancel_pending_returns_settled_startup_label(
+    request: pytest.FixtureRequest, store_fixture: str
+) -> None:
+    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID, STARTUP_LABEL
+
+    store = request.getfixturevalue(store_fixture)
+    conv = store.create_conversation()
+    item = NewConversationItem(
+        type="message",
+        status="in_progress",
+        response_id=PENDING_INPUT_RESPONSE_ID,
+        data=MessageData(role="user", content=[{"type": "input_text", "text": "queued"}]),
+    )
+    saved = store.append(conv.id, [item])[0]
+    store.set_labels(conv.id, {STARTUP_LABEL: "pending", "omnigent.startup.host_load": "queued@h"})
+
+    returned = store.mutate_label_group(
+        conv.id,
+        "omnigent.",
+        lambda _labels: LabelGroupChange(
+            {"omnigent.startup.cancelled": "1"},
+            {"omnigent.startup.host_load"},
+            cancel_pending_inputs=True,
+        ),
+    )
+    reloaded = store.get_conversation(conv.id)
+    assert reloaded is not None
+    assert returned == {k: v for k, v in reloaded.labels.items() if k.startswith("omnigent.")}
+    assert STARTUP_LABEL not in returned
+
+    conv2 = store.create_conversation()
+    saved2 = store.append(conv2.id, [item])[0]
+    store.transition_pending_input(
+        conv2.id, saved2.id, expected="in_progress", status="incomplete"
+    )
+    store.set_labels(
+        conv2.id, {STARTUP_LABEL: "pending", "omnigent.startup.host_load": "queued@h"}
+    )
+    returned2 = store.mutate_label_group(
+        conv2.id,
+        "omnigent.",
+        lambda _labels: LabelGroupChange(
+            {"omnigent.startup.cancelled": "1"},
+            {"omnigent.startup.host_load"},
+            cancel_pending_inputs=True,
+        ),
+    )
+    reloaded2 = store.get_conversation(conv2.id)
+    assert reloaded2 is not None
+    assert returned2 == {k: v for k, v in reloaded2.labels.items() if k.startswith("omnigent.")}
+    assert returned2[STARTUP_LABEL] == "cancelled"
+
+    returned_narrow = store.mutate_label_group(
+        conv2.id,
+        "omnigent.startup.",
+        lambda _labels: LabelGroupChange({"omnigent.startup.cancelled": "1"}, set(), True),
+    )
+    assert STARTUP_LABEL not in returned_narrow
+    assert saved.id != saved2.id
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -952,8 +1014,10 @@ def test_get_conversations_empty_input_skips_query(
 
 
 @pytest.mark.parametrize("cost", [None, 0.0, 1.234])
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
 def test_get_session_activity(
-    conversation_store: SqlAlchemyConversationStore,
+    request: pytest.FixtureRequest,
+    store_fixture: str,
     cost: float | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -963,6 +1027,7 @@ def test_get_session_activity(
     # An app built by an earlier test leaves liveness wired; its background refresh of
     # these writes would run on this engine inside the counted read.
     monkeypatch.setattr(session_live_state, "_liveness_store", None)
+    conversation_store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
     a = conversation_store.create_conversation(title="alpha")
     b = conversation_store.create_conversation(title="beta")
     conversation_store.set_session_live_status(a.id, "waiting")
@@ -978,22 +1043,15 @@ def test_get_session_activity(
     conversation_store.set_session_usage(child.id, {"total_cost_usd": 5.0})
     conversation_store.update_conversation(b.id, archived=True)
 
-    statements: list[str] = []
-
-    def record_query(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
-        statements.append(statement.lower())
-
-    event.listen(conversation_store._engine, "before_cursor_execute", record_query)
-    try:
+    engines = [conversation_store._conv_engine, conversation_store._engine]
+    with recorded_statements(engines=engines, own_work_only=True) as statements:
         result = conversation_store.get_session_activity(
             [a.id, b.id, child.id, a.id, "5eca720dc2bc6cdc3a99028d7bd0f917"]
         )
-    finally:
-        event.remove(conversation_store._engine, "before_cursor_execute", record_query)
 
-    reads = [statement for statement in statements if statement.startswith("select")]
+    reads = [s.lower() for s in statements if s.startswith("SELECT ")]
     # Only the current-run label is read, never the session's full label set.
-    assert len(reads) == 3
+    assert len(reads) == len(set(engines))
     label_reads = [statement for statement in reads if "conversation_labels" in statement]
     assert len(label_reads) == 1
     assert re.search(r"\bkey\W* = ", label_reads[0])
@@ -1014,6 +1072,31 @@ def test_get_session_activity(
     assert result[a.id].current_run_id == "run_current"
     assert result[b.id].current_run_id is None
     assert conversation_store.get_session_activity([]) == {}
+
+
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+def test_activity_keeps_missing_metadata_and_isolates_workspaces(
+    request: pytest.FixtureRequest, store_fixture: str
+) -> None:
+    from omnigent.db.db_models import SqlConversationMetadata, workspace_scope
+
+    store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
+    orphan = store.create_conversation()
+    store.set_labels(orphan.id, {SCHEDULED_TASK_RUN_LABEL_KEY: "orphan-run"})
+    with store._session("remove_metadata") as session:
+        session.query(SqlConversationMetadata).filter_by(id=orphan.id).delete()
+    known = store.create_conversation()
+    store.set_runner_id(known.id, "runner")
+    ids = [orphan.id, *(f"{i:032x}" for i in range(1000)), known.id, orphan.id]
+    result = store.get_session_activity(ids)
+    assert set(result) == {orphan.id, known.id}
+    assert result[orphan.id].current_run_id == "orphan-run"
+    assert result[orphan.id].live_status is None
+    assert result[orphan.id].total_cost_usd is None
+    assert result[orphan.id].runner_id is None
+    assert result[known.id].runner_id == "runner"
+    with workspace_scope(42):
+        assert store.get_session_activity([orphan.id, known.id]) == {}
 
 
 def test_get_session_list_state_reads_only_rollup_fields(

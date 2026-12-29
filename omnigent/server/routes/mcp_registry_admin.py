@@ -10,7 +10,10 @@ secret values in success or error responses.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import re
+import secrets
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -20,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider, local_single_user_enabled
-from omnigent.server.mcp_identity import mcp_policy_actor
+from omnigent.server.mcp_identity import matches_admin_dispatch, mcp_admin_actor
 from omnigent.server.mcp_oauth_discovery import discover_oauth_metadata, register_oauth_client
 from omnigent.server.mcp_registry import (
     ADMIN_KEY_PROVIDER_PREFIX,
@@ -34,6 +37,7 @@ from omnigent.server.mcp_registry import (
     list_available_mcp_env_names,
     resolve_oauth_callback_base,
     service_to_stored_record,
+    stored_record_to_service,
 )
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._origin import require_trusted_origin
@@ -48,6 +52,7 @@ from omnigent.stores.mcp_service_store import (
     ServiceConflictError,
     StoredMcpService,
     StoredOAuthConfig,
+    mcp_service_revision,
 )
 from omnigent.util.ssrf import host_is_internal
 
@@ -90,6 +95,13 @@ class AdminMcpServiceWrite(BaseModel):
     token_env: str | None = None
     oauth: AdminOAuthInput | None = None
     tools: list[str] = Field(default_factory=list)
+    tool_mode: Literal["fixed", "automatic"] | None = None
+    revision: str | None = Field(None, max_length=64)
+    catalog_revision: str | None = Field(None, max_length=64)
+    exclude_tools: list[str] = Field(default_factory=list, max_length=4096)
+    restore_tools: list[str] = Field(default_factory=list, max_length=4096)
+    confirm_destination: StrictBool = False
+    disable_all: StrictBool = False
     default: StrictBool = False
     timeout: int = 60
     allow_http: StrictBool | None = None
@@ -103,6 +115,7 @@ class AdminMcpServiceTestInput(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid")
+    include_policy: StrictBool = False
     id: str | None = None
     url: str | None = None
     auth: Literal["none", "api_key", "oauth", "env", "bearer", "github", "databricks"] | None = (
@@ -176,6 +189,20 @@ def _resolve_callback_base(registry: McpRegistry, request: Request) -> str | Non
     )
 
 
+def _same_catalog_oauth(saved: StoredOAuthConfig | None, draft: StoredOAuthConfig | None) -> bool:
+    if saved is None or draft is None:
+        return saved is draft
+    # Scope order is immaterial to consent. Keep every other stored field bound.
+    return (
+        set(saved.scopes) == set(draft.scopes)
+        and saved.model_copy(update={"scopes": draft.scopes}) == draft
+    )
+
+
+def _catalog_revision(actor: str, url: str, names: list[str]) -> str:
+    return hashlib.sha256(json.dumps([actor, url, sorted(names)]).encode()).hexdigest()
+
+
 def _serialize_admin_service(
     registry: McpRegistry, entry: McpService, snap: CatalogSnapshot
 ) -> dict[str, Any]:
@@ -208,6 +235,8 @@ def _serialize_admin_service(
         "secret_set": (entry.id in snap.api_key_available) if entry.auth == "api_key" else False,
         "oauth": oauth_view,
         "tools": list(entry.tools),
+        "tool_mode": entry.tool_mode or "fixed",
+        "revision": entry.revision,
         "default": entry.id in snap.config.default_services,
         "timeout": entry.timeout,
         "allow_http": entry.allow_http,
@@ -254,14 +283,12 @@ def create_mcp_registry_admin_router(
                     code=ErrorCode.FORBIDDEN,
                 )
             conv = await asyncio.to_thread(conversation_store.get_conversation, conv_id)
-            if conv is None:
-                raise OmnigentError(
-                    "Admin privileges required to manage MCP services",
-                    code=ErrorCode.FORBIDDEN,
-                )
-            actor = mcp_policy_actor(request, conv, user_id)
-            actor_uid = (actor or {}).get("user_id")
-            if not isinstance(actor_uid, str) or not actor_uid:
+            actor_uid = await mcp_admin_actor(request, conv, conversation_store)
+            if (
+                not actor_uid
+                or conv is None
+                or not await matches_admin_dispatch(request, conv, actor_uid)
+            ):
                 raise OmnigentError(
                     "Admin privileges required to manage MCP services",
                     code=ErrorCode.FORBIDDEN,
@@ -464,14 +491,45 @@ def create_mcp_registry_admin_router(
             raise _field_error({"url": str(exc)}) from None
 
         actor_id = await _actor(request)
-        try:
-            tools = await registry.test_draft(
-                draft,
-                actor_id,
-                request.app.state,
-                explicit_secret=body.secret,
-                stored_service_id=body.id if existing is not None else None,
+        if existing and not existing.permits(actor_id):
+            raise HTTPException(403, "This service is unavailable for this account")
+        saved_connection = existing is not None and (
+            body.model_fields_set <= {"id", "include_policy"}
+            or (
+                body.include_policy
+                and existing.url == url
+                and existing.auth == auth
+                and not body.secret
+                and existing.token_env == draft.token_env
+                and existing.header == draft.header
+                and existing.header_format == draft.header_format
+                and (
+                    (not existing.oauth and not draft.oauth)
+                    or (
+                        existing.oauth
+                        and draft.oauth
+                        and existing.oauth.consent_binding(url) == draft.oauth.consent_binding(url)
+                    )
+                )
             )
+        )
+        try:
+            if existing and saved_connection:
+                tools = await registry.execute(
+                    existing.id,
+                    actor_id,
+                    request.app.state,
+                    expected_service=existing,
+                    admin_catalog=True,
+                )
+            else:
+                tools = await registry.test_draft(
+                    draft,
+                    actor_id,
+                    request.app.state,
+                    explicit_secret=body.secret,
+                    stored_service_id=body.id if existing is not None else None,
+                )
         except McpUpstreamError as exc:
             raise HTTPException(502, str(exc), headers=_NO_STORE) from None
         except ConnectionError as exc:
@@ -482,7 +540,24 @@ def create_mcp_registry_admin_router(
                 "MCP connection failed. Check the URL, credentials, and server connectivity.",
                 headers=_NO_STORE,
             ) from None
-        return {"tools": [t.name for t in tools]}
+        names = [t.name for t in tools]
+        if existing and saved_connection:
+            registry.subscribers.changed(
+                getattr(request.app.state, "runner_router", None), existing.id, actor_id
+            )
+        if not body.include_policy:
+            return {"tools": names}
+        await asyncio.to_thread(registry.sync_if_changed)
+        if existing is not None and registry.snapshot().services.get(existing.id) != existing:
+            raise _field_error(
+                {"tools": "Service changed. Reload before editing."}, status_code=409
+            )
+        exclusions = existing.excluded_tools if existing and saved_connection else frozenset()
+        return {
+            "tools": names,
+            "excluded_tools": [name for name in names if name in exclusions],
+            "catalog_revision": _catalog_revision(actor_id, url, names),
+        }
 
     @router.post(
         "/mcp-registry/admin/services/{service_id}/takeover",
@@ -521,6 +596,7 @@ def create_mcp_registry_admin_router(
             raise HTTPException(422, str(exc), headers=_NO_STORE) from None
 
         await asyncio.to_thread(registry.reload_from_store)
+        registry.subscribers.changed(getattr(request.app.state, "runner_router", None), service_id)
         snap = registry.snapshot()
         entry = snap.services[service_id]
         return {
@@ -558,6 +634,25 @@ def create_mcp_registry_admin_router(
             if file_match is not None
             else None
         )
+        revision = mcp_service_revision(existing_settings)
+        if (
+            body.revision is not None
+            or (
+                existing_settings
+                and (
+                    body.tool_mode is not None
+                    or existing_settings.tool_mode == "automatic"
+                    or existing_settings.excluded_tools
+                )
+            )
+        ) and body.revision != revision:
+            raise _field_error(
+                {"tools": "Settings changed. Reload before saving."}, status_code=409
+            )
+        if existing_effective and not existing_settings and body.tool_mode == "automatic":
+            raise _field_error(
+                {"tools": "Take over this file service before enabling automatic selection."}
+            )
         if body.if_absent and (existing_settings is not None or file_match is not None):
             raise _field_error(
                 {"id": f"A service with ID {service_id!r} already exists."},
@@ -600,9 +695,25 @@ def create_mcp_registry_admin_router(
             errors["header"] = "Enter a valid HTTP header name."
 
         cleaned_tools = list(dict.fromkeys(t.strip() for t in body.tools if t.strip()))
-        if len(cleaned_tools) > _MAX_TOOLS:
+        mode = body.tool_mode or "fixed"
+        previous_mode = existing_effective.tool_mode if existing_effective else None
+        switching = previous_mode is not None and previous_mode != mode
+        changing_url = bool(existing_effective and existing_effective.url != url)
+        if body.disable_all and (body.tool_mode != "fixed" or body.tools):
+            errors["tools"] = "Disabling all tools requires an empty fixed list."
+        elif previous_mode == "automatic" and body.tool_mode is None:
+            errors["tools"] = "This service requires a policy-aware editor."
+        elif changing_url and body.tool_mode and not body.confirm_destination:
+            errors["tools"] = "Confirm the tool selection for the new destination."
+        elif mode == "automatic" and body.tools:
+            errors["tools"] = "Choose a fixed list or automatic selection, not both."
+        elif mode == "fixed" and (body.exclude_tools or body.restore_tools):
+            errors["tools"] = "Edit exclusions only in automatic mode."
+        elif mode == "fixed" and body.tool_mode and "tools" not in body.model_fields_set:
+            errors["tools"] = "Supply a fixed list. An empty list disables every tool."
+        elif len(cleaned_tools) > _MAX_TOOLS:
             errors["tools"] = f"Select at most {_MAX_TOOLS} tools."
-        elif body.auth != "oauth" and not cleaned_tools:
+        elif body.tool_mode is None and body.auth != "oauth" and not cleaned_tools:
             errors["tools"] = "Choose at least one tool (run Test connection first)."
 
         has_stored_key = await asyncio.to_thread(registry.admin_key_row_exists, service_id)
@@ -845,12 +956,76 @@ def create_mcp_registry_admin_router(
             oauth=stored_oauth if body.auth == "oauth" else None,
             allowed_users=preserved_allowed_users,
             tools=cleaned_tools,
+            tool_mode=mode,
+            policy_generation=secrets.token_hex(16) if body.tool_mode else "",
             default=body.default,
             allow_http=allow_http,
             apps_enabled=preserved_apps_enabled,
             timeout=body.timeout,
         )
 
+        actor_id = await _actor(request)
+        excluded = set(existing_effective.excluded_tools if existing_effective else ())
+        additions = set(body.exclude_tools)
+        restored = set(body.restore_tools)
+        if (switching and not body.disable_all) or additions or restored:
+            if preserved_allowed_users is not None and actor_id not in preserved_allowed_users:
+                raise HTTPException(403, "This service is unavailable for this account")
+            if not body.catalog_revision or additions & restored:
+                raise _field_error(
+                    {"tools": "Refresh the complete tool list before changing selection."}
+                )
+            try:
+                if (
+                    existing_settings
+                    and not changing_url
+                    and (
+                        existing_settings.auth == record.auth
+                        and not new_api_secret
+                        and existing_settings.token_env == record.token_env
+                        and existing_settings.header == record.header
+                        and existing_settings.header_format == record.header_format
+                        and _same_catalog_oauth(existing_settings.oauth, record.oauth)
+                    )
+                ):
+                    discovered = await registry.execute(
+                        service_id,
+                        actor_id,
+                        request.app.state,
+                        admin_catalog=True,
+                        expected_service=stored_record_to_service(existing_settings),
+                    )
+                else:
+                    if existing_settings:
+                        raise _field_error(
+                            {"tools": "Save the changed connection before editing its catalog."}
+                        )
+                    discovered = await registry.test_draft(
+                        stored_record_to_service(record),
+                        actor_id,
+                        request.app.state,
+                        explicit_secret=new_api_secret,
+                        stored_service_id=None,
+                    )
+            except ConnectionError as exc:
+                raise _field_error({"tools": str(exc)}) from None
+            names = [t.name for t in discovered]
+            visible = set(names)
+            if body.catalog_revision != _catalog_revision(actor_id, url, names) or (
+                not (additions | restored) <= visible
+            ):
+                raise _field_error(
+                    {"tools": "Catalog changed. Refresh tools before saving."}, status_code=409
+                )
+            if switching and mode == "automatic" and existing_effective:
+                excluded.update(visible - set(existing_effective.tools))
+            if switching and mode == "fixed" and not set(cleaned_tools) <= visible - excluded:
+                raise _field_error(
+                    {"tools": "Freeze only enabled tools from the current catalog."}
+                )
+            excluded.update(additions)
+            excluded.difference_update(restored)
+        record.excluded_tools = sorted(excluded)
         cred_ops: list[CredentialWriteOp] = []
         require_clear_for: list[str] = []
         revoke_user_providers: list[str] = []
@@ -922,7 +1097,6 @@ def create_mcp_registry_admin_router(
             ):
                 revoke_user_providers.extend([f"mcp:{service_id}", f"mcp-pending:{service_id}"])
 
-        actor_id = await _actor(request)
         cipher = registry.store._cipher if registry.store is not None else None
         try:
             await asyncio.to_thread(
@@ -933,6 +1107,7 @@ def create_mcp_registry_admin_router(
                     credential_ops=cred_ops,
                     cipher=cipher,
                     if_absent=body.if_absent,
+                    expected_revision=revision,
                     file_service_ids=registry.file_service_ids(),
                     max_services=MAX_MCP_REGISTRY_SERVICES,
                     require_explicit_clear_for=require_clear_for,
@@ -951,6 +1126,7 @@ def create_mcp_registry_admin_router(
             raise _field_error({"id": str(exc)}) from None
 
         await asyncio.to_thread(registry.reload_from_store)
+        registry.subscribers.changed(getattr(request.app.state, "runner_router", None), service_id)
         snap = registry.snapshot()
         entry = snap.services[service_id]
         return {
@@ -1029,6 +1205,7 @@ def create_mcp_registry_admin_router(
             raise HTTPException(404, f"MCP service {service_id!r} not found", headers=_NO_STORE)
 
         await asyncio.to_thread(registry.reload_from_store)
+        registry.subscribers.changed(getattr(request.app.state, "runner_router", None), service_id)
         reverted = registry.file_service(service_id) is not None
         return {"deleted": True, "reverted_to_file": reverted}
 

@@ -380,6 +380,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_instructions import with_session_instructions
 from omnigent.server.session_metadata_logging import harness_attributes
+from omnigent.server.session_quota_reads import display_agent
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
 from omnigent.session_default_modes import CODEX_NATIVE_PERMISSION_DEFAULT_ARGS
 from omnigent.spec.tar_utils import ExtractionError
@@ -2894,7 +2895,7 @@ def _resolve_llm_model(
                 agent_store = _agent_store
             if agent_store is None:
                 return None
-            agent = agent_store.get(conv.agent_id)
+            agent = display_agent(agent_store, conv.agent_id)
         if agent is None:
             return None
         if agent_cache is None:
@@ -2994,7 +2995,7 @@ def _resolve_harness_impl(
                 agent_store = _agent_store
             if agent_store is None:
                 return None
-            agent = agent_store.get(conv.agent_id)
+            agent = display_agent(agent_store, conv.agent_id)
         if agent is None:
             return None
         if agent_cache is None:
@@ -7354,7 +7355,10 @@ def _publish_child_status_to_parent(session_id: str, status: str | None) -> None
 
         items = items_by_child.get(conv.id, [])
         latest = items[0] if items else None
-        summary.display_activity = ChildDisplay().project(conv, summary, latest)
+        authorized = {conv.id} if not conv.archived else set()
+        summary.display_activity = ChildDisplay(authorized_session_ids=authorized).project(
+            conv, summary, latest
+        )
         event = SessionChildSessionUpdatedEvent(
             type="session.child_session.updated",
             conversation_id=parent_id,
@@ -7627,6 +7631,17 @@ def _publish_status(
                 status == "idle" and previous_status in (None, "running", "waiting")
             ),
         )
+    if status == "idle" and (
+        previous_status in ("running", "waiting")
+        or (not persist_live_status and previous_status is None)
+    ):
+        from omnigent.server.child_idle import notify_session_idle
+
+        if persist_live_status and session_live_state.conversation_store() is not None:
+            # Run after the FIFO live-state worker commits the idle row mirror.
+            session_live_state.submit("notify_idle_edge", notify_session_idle, session_id)
+        else:
+            notify_session_idle(session_id)
     if previous_status != status:
         _publish_child_status_to_parent(session_id, status)
     # Event-driven scheduled-run completion. A terminal edge (idle = the turn
@@ -13729,6 +13744,27 @@ async def _stream_live_events(
                     )
                 if caller_is_agent and event_type == "response.elicitation_request":
                     event = project_elicitation_for_caller(event, is_agent=True)
+                if event_type == "session.ag_launch":
+                    # Never broadcast the runner's lease or another viewer's account.
+                    service = getattr(request.app.state, "agent_quota_service", None)
+                    limits = None
+                    if service is not None and conversation_store is not None:
+                        try:
+                            current = await asyncio.to_thread(
+                                conversation_store.get_conversation, session_id
+                            )
+                            if current is not None:
+                                limits = await asyncio.to_thread(
+                                    service.ag_provider_limits, current, stream_user_id
+                                )
+                        except Exception:  # noqa: BLE001 — advisory reads must not end the stream
+                            _logger.warning("AG usage read unavailable for %s", session_id)
+                    event_type = "session.usage"
+                    event = {
+                        "type": event_type,
+                        "conversation_id": session_id,
+                        "provider_usage_limits": limits,
+                    }
                 validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
                 if event_type == "session.child_session.updated":
                     try:
@@ -13737,7 +13773,8 @@ async def _stream_live_events(
                         if error.code == ErrorCode.NOT_FOUND:
                             continue
                         raise
-                payload = validated.model_dump()
+                # Partial usage messages clear only keys explicitly sent as null.
+                payload = validated.model_dump(exclude_unset=event_type == "session.usage")
                 if event_type == "session.journal.appended":
                     payload = await _redact_stream_journal_event(
                         request,
@@ -16973,11 +17010,14 @@ def _child_session_summary_from_conversation(
     # Children aren't pinnable, but strip any per-user ``omnigent.pinned.<user>``
     # keys so a shared child's summary never exposes another viewer's pin.
     # ``drop_server_secret_labels`` keeps the artifact-link secret server-side.
+    from omnigent.server.owner_wake import is_internal_checkin_label_key
+
     raw_labels = drop_server_secret_labels(conv.labels)
     raw_labels = {
         k: v
         for k, v in raw_labels.items()
         if not k.startswith((f"{PINNED_LABEL_KEY}.", f"{MUTED_LABEL_KEY}."))
+        and not is_internal_checkin_label_key(k)
     }
     labels = labels_with_closed_status(raw_labels, conv.title)
     tool: str | None

@@ -24,6 +24,8 @@ export interface ChildSessionError {
   message: string;
 }
 
+const queueReasonSchema = z.enum(["host_load", "pool_full", "releasing"]);
+
 /** Server-derived activity evidence rendered by the child-status badge. */
 const activitySchema = z.object({
   state: z.enum([
@@ -50,11 +52,54 @@ const activitySchema = z.object({
   needs_response: z.boolean().optional(),
   reply_wait: z.boolean().optional(),
   target: z.string().nullish(),
+  queue_reason: queueReasonSchema.nullish(),
+  background: z.boolean().optional(),
 });
 export type ChildSessionDisplayActivity = z.infer<typeof activitySchema>;
 
+function needsActivityRefresh(activity: ChildSessionDisplayActivity | null | undefined): boolean {
+  return Boolean(
+    activity &&
+    (activity.test ||
+      activity.reply_wait ||
+      activity.queue_reason ||
+      activity.background ||
+      activity.state === "queued" ||
+      activity.state === "waiting" ||
+      activity.state === "done"),
+  );
+}
+
+function shouldRefreshActivity(row: ChildSessionInfo): boolean {
+  return (
+    needsActivityRefresh(row.display_activity) ||
+    (row.activityRefreshPending === true && row.display_activity?.state === "unverified")
+  );
+}
+
+function withDisplayActivity(
+  row: ChildSessionInfo,
+  displayActivity: ChildSessionDisplayActivity,
+): ChildSessionInfo {
+  const next: ChildSessionInfo = { ...row, display_activity: displayActivity };
+  delete next.activityRefreshPending;
+  return next;
+}
+
 export function parseChildDisplayActivity(value: unknown): ChildSessionDisplayActivity | null {
-  return activitySchema.safeParse(value).data ?? null;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const candidate: Record<string, unknown> = { ...(value as Record<string, unknown>) };
+  if (
+    candidate.queue_reason !== undefined &&
+    candidate.queue_reason !== null &&
+    !queueReasonSchema.safeParse(candidate.queue_reason).success
+  ) {
+    delete candidate.queue_reason;
+  }
+  if (candidate.background !== undefined && typeof candidate.background !== "boolean") {
+    delete candidate.background;
+  }
+  return activitySchema.safeParse(candidate).data ?? null;
 }
 
 /**
@@ -149,6 +194,8 @@ export interface ChildSessionInfo {
   display_activity?: ChildSessionDisplayActivity | null;
   /** Cache-local timestamp retained when a partial update invalidates evidence. */
   activityClearedAt?: number;
+  /** Cache-local flag keeping rows omitted from `/child_activity` eligible for recovery. */
+  activityRefreshPending?: boolean;
 }
 
 /**
@@ -560,13 +607,10 @@ export function useChildSessions(
     refetchOnMount: false,
     refetchInterval: pollMs ?? false,
   });
-  // One shared query per parent with observed waits. A regular list refresh
+  // One shared query per parent with refreshable rows. A regular list refresh
   // can reconcile runners and is deliberately not used as a display timer.
   const waits = useMemo(
-    () =>
-      (data ?? [])
-        .filter((row) => row.display_activity?.test || row.display_activity?.reply_wait)
-        .map((row) => row.id),
+    () => (data ?? []).filter(shouldRefreshActivity).map((row) => row.id),
     [data],
   );
   const refresh = useQuery({
@@ -600,14 +644,16 @@ export function useChildSessions(
       const initial = new Map(before?.map((row) => [row.id, row]));
       queryClient.setQueryData<ChildSessionInfo[]>(queryKey, (rows) =>
         rows?.map((row) => {
-          if (
-            row !== initial.get(row.id) ||
-            !(row.display_activity?.test || row.display_activity?.reply_wait)
-          )
-            return row;
+          if (row !== initial.get(row.id) || !shouldRefreshActivity(row)) return row;
           const next = observations.get(row.id);
-          if (!next) return markChildDisplayActivityUnverified(row);
-          return isOlderActivity(row, next) ? row : { ...row, display_activity: next };
+          if (!next) {
+            return { ...markChildDisplayActivityUnverified(row), activityRefreshPending: true };
+          }
+          if (isOlderActivity(row, next)) return row;
+          const updated = withDisplayActivity(row, next);
+          return next.state === "unverified"
+            ? { ...updated, activityRefreshPending: true }
+            : updated;
         }),
       );
       return null;
@@ -618,9 +664,7 @@ export function useChildSessions(
     if (error) return data.map(markChildDisplayActivityUnverified);
     if (!refresh.error) return data;
     return data.map((row) =>
-      row.display_activity?.test || row.display_activity?.reply_wait
-        ? markChildDisplayActivityUnverified(row)
-        : row,
+      shouldRefreshActivity(row) ? markChildDisplayActivityUnverified(row) : row,
     );
   }, [data, error, refresh.error]);
   return {

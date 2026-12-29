@@ -251,6 +251,18 @@ def create_session_choice_router(
             )
         except UserPreferencesUserNotFoundError as exc:
             raise HTTPException(401, "Account no longer exists") from exc
+        if body.off:
+            availability = getattr(request.app.state, "dispatch_availability", None)
+            if availability is not None:
+                from omnigent.db.db_models import current_workspace_id
+
+                availability.notify_owner_recovery(
+                    request.app,
+                    current_workspace_id(),
+                    owner,
+                    pools=(body.tile,),
+                    reason="floor_changed",
+                )
         return await read_floors(request)
 
     @router.post("/me/session-choice/preview")
@@ -687,6 +699,17 @@ def create_session_choice_router(
                     if result["settings"]
                     else SessionChoice(),
                 )
+                from omnigent.db.db_models import current_workspace_id
+
+                ws = current_workspace_id()
+                if (load_queue := getattr(request.app.state, "host_load_queue", None)) is not None:
+                    load_queue.notify_owner_pool(request.app, ws, owner, reason="settings_saved")
+                if (
+                    availability := getattr(request.app.state, "dispatch_availability", None)
+                ) is not None:
+                    availability.notify_owner_recovery(
+                        request.app, ws, owner, reason="settings_saved"
+                    )
             return result
         except ChoiceRevisionConflict as exc:
             raise HTTPException(409, str(exc)) from exc

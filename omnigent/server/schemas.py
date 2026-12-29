@@ -1189,6 +1189,8 @@ class ChildDisplayActivity(BaseModel):
     needs_response: bool = False
     reply_wait: bool = False
     target: str | None = None
+    queue_reason: Literal["host_load", "pool_full", "releasing"] | None = None
+    background: bool = False
 
 
 class ChildSessionSummary(BaseModel):

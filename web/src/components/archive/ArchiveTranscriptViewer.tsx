@@ -39,7 +39,7 @@ import { getSessionDeepLink, type SessionLinkTarget } from "@/lib/sessionLinks";
 import { useNavigate, useRebasePath } from "@/lib/routing";
 import { statusText } from "@/lib/statusFormat";
 import { cn } from "@/lib/utils";
-import { BubbleView, collectBubbleMarkdown } from "@/pages/ChatPage";
+import { BubbleView, collectBubbleMarkdown } from "@/components/chat/chatBubbleParts";
 import { TurnRail, type Turn } from "@/pages/TurnRail";
 import type { Conversation } from "@/hooks/useConversations";
 import { useIsAdmin } from "@/hooks/useIsAdmin";

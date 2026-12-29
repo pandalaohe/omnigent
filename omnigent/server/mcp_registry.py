@@ -16,23 +16,24 @@ import ssl
 import threading
 import time
 from builtins import ExceptionGroup
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, TypeVar, cast
+from typing import Any, Literal, TypeVar, cast, get_origin
 from urllib.parse import urlencode, urlsplit
 
 import httpx
 import yaml
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
-from mcp.types import CallToolResult, Tool
+from mcp.types import CallToolResult, TextContent, Tool, ToolListChangedNotification
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
 from omnigent.entities import ProviderConnection
 from omnigent.server.mcp_apps import APP_READ_TIMEOUT, read_tool_app
+from omnigent.server.mcp_catalog_refresh import CatalogSubscribers
 from omnigent.server.routes.connections_base import ConnectionError, ConnectStart
 from omnigent.stores.credential_store.local_cipher import (
     LocalSecretCipher,
@@ -48,7 +49,12 @@ from omnigent.stores.credential_store.sqlalchemy_store import (
     CredentialRevisionConflict,
     CredentialStore,
 )
-from omnigent.stores.mcp_service_store import McpServiceStore, StoredMcpService, StoredOAuthConfig
+from omnigent.stores.mcp_service_store import (
+    McpServiceStore,
+    StoredMcpService,
+    StoredOAuthConfig,
+    mcp_service_revision,
+)
 from omnigent.stores.proactive_agent_settings_store import WORKSPACE_SETTINGS_USER
 
 _logger = logging.getLogger(__name__)
@@ -322,18 +328,36 @@ def _suppress_credential_transport_logs() -> Iterator[None]:
 
 
 def _redact_upstream(model: _Model, token: str) -> _Model:
-    def redact(value: Any) -> Any:
+    def redact(value: Any, source: Any = None) -> Any:
         if isinstance(value, str):
             return value.replace(token, "[redacted]")
         if isinstance(value, list):
+            if isinstance(source, list):
+                return [
+                    redact(item, original) for item, original in zip(value, source, strict=True)
+                ]
             return [redact(item) for item in value]
+        if isinstance(value, dict) and isinstance(source, BaseModel):
+            # Preserve protocol keys and discriminators, even if a short provider
+            # credential overlaps them. Extra keys and free-form objects are data.
+            fields = type(source).model_fields
+            cleaned = {}
+            for key, item in value.items():
+                field = fields.get(key)
+                if field is None:
+                    cleaned[redact(key)] = redact(item)
+                elif get_origin(field.annotation) is Literal:
+                    cleaned[key] = item
+                else:
+                    cleaned[key] = redact(item, getattr(source, key))
+            return cleaned
         if isinstance(value, dict):
             return {redact(key): redact(item) for key, item in value.items()}
         return value
 
     # Revalidate so redaction cannot emit a malformed MCP response.
     model_type = cast("type[_Model]", type(model))
-    return model_type.model_validate(redact(model.model_dump(mode="json", by_alias=True)))
+    return model_type.model_validate(redact(model.model_dump(mode="json", by_alias=True), model))
 
 
 class _RefusedGrant(ConnectionError):
@@ -426,6 +450,10 @@ class McpService(BaseModel):
     header_format: Literal["bearer", "raw"] = "bearer"
     allowed_users: list[str] | None = None
     tools: list[str] = Field(default_factory=list)
+    tool_mode: Literal["automatic", "fixed"] | None = None
+    excluded_tools: frozenset[str] = Field(default_factory=frozenset, repr=False, exclude=True)
+    policy_generation: str = Field(default="", repr=False, exclude=True)
+    revision: str | None = None
     allow_http: bool = False
     apps_enabled: bool = False
     timeout: int = Field(default=60, ge=1, le=300)
@@ -434,8 +462,10 @@ class McpService(BaseModel):
     def validate_service(self) -> McpService:
         if "__" in self.id:
             raise ValueError("MCP service ids cannot contain the tool namespace separator '__'")
-        if self.auth != "oauth" and not self.tools:
+        if self.auth != "oauth" and not self.tools and self.tool_mode is None:
             raise ValueError("tools must contain at least one tool name")
+        if self.tool_mode == "automatic" and self.tools:
+            raise ValueError("Automatic selection cannot include a fixed list")
         if (self.auth == "oauth") != (self.oauth is not None):
             raise ValueError("oauth configuration is required only for auth=oauth")
         if self.auth != "env" and self.token_env is not None:
@@ -473,6 +503,22 @@ class McpService(BaseModel):
     def permits(self, user_id: str) -> bool:
         return self.allowed_users is None or user_id in self.allowed_users
 
+    def permits_tool(self, name: str) -> bool:
+        """Automatic candidates also require live discovery at the execution boundary."""
+        if self.tool_mode == "automatic":
+            return bool(name) and name not in self.excluded_tools
+        return name in self.tools
+
+    def filter_tools(self, tools: list[Tool], selected: list[str] | None = None) -> list[Tool]:
+        selected_names = set(selected) if selected is not None else None
+        fixed = set(self.tools) if self.tool_mode != "automatic" else None
+        return [
+            tool
+            for tool in tools
+            if (tool.name in fixed if fixed is not None else self.permits_tool(tool.name))
+            and (selected_names is None or tool.name in selected_names)
+        ]
+
 
 def stored_record_to_service(record: StoredMcpService) -> McpService:
     """Convert a persisted Settings service record into a validated :class:`McpService`."""
@@ -502,6 +548,10 @@ def stored_record_to_service(record: StoredMcpService) -> McpService:
         header_format=record.header_format,
         allowed_users=list(record.allowed_users) if record.allowed_users is not None else None,
         tools=list(record.tools),
+        tool_mode=record.tool_mode,
+        excluded_tools=frozenset(record.excluded_tools),
+        policy_generation=record.policy_generation,
+        revision=mcp_service_revision(record),
         allow_http=record.allow_http,
         apps_enabled=record.apps_enabled,
         timeout=record.timeout,
@@ -536,6 +586,9 @@ def service_to_stored_record(service: McpService, *, default: bool) -> StoredMcp
         oauth=oauth,
         allowed_users=list(service.allowed_users) if service.allowed_users is not None else None,
         tools=list(service.tools),
+        tool_mode=service.tool_mode or "fixed",
+        excluded_tools=sorted(service.excluded_tools),
+        policy_generation=service.policy_generation,
         default=default,
         allow_http=service.allow_http,
         apps_enabled=service.apps_enabled,
@@ -551,6 +604,8 @@ class McpRegistryConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_catalog(self) -> McpRegistryConfig:
+        if any(entry.tool_mode is not None or entry.excluded_tools for entry in self.services):
+            raise ValueError("File services require an explicit tool list")
         service_ids = {s.id for s in self.services}
         if len(service_ids) != len(self.services):
             raise ValueError("MCP service ids must be unique")
@@ -603,6 +658,50 @@ class CatalogSnapshot:
     api_key_available: frozenset[str]
 
 
+class _CatalogRead:
+    """One MCP connection. Never publish a prefix of a catalog."""
+
+    def __init__(self) -> None:
+        self.changed = False
+
+    async def notice(self, message: Any) -> None:
+        if isinstance(getattr(message, "root", message), ToolListChangedNotification):
+            self.changed = True
+
+    async def read(self, session: ClientSession) -> list[Tool]:
+        for _attempt in range(2):
+            self.changed = False
+            names: dict[str, Tool] = {}
+            cursors: set[str] = set()
+            cursor = None
+            for _page in range(100):
+                result = await session.list_tools(cursor=cursor)
+                if self.changed:
+                    break
+                for tool in result.tools:
+                    name = tool.name
+                    if (
+                        not name
+                        or name.strip() != name
+                        or len(name) > 256
+                        or any(ord(char) < 32 for char in name)
+                    ):
+                        raise ConnectionError("Invalid MCP tool name")
+                    if names.setdefault(name, tool) != tool:
+                        raise ConnectionError("Conflicting MCP tool definitions")
+                    if len(names) > 4096:
+                        raise ConnectionError("MCP catalog exceeds 4096 tools")
+                cursor = result.nextCursor
+                if cursor is None:
+                    return list(names.values())
+                if not cursor or cursor in cursors:
+                    raise ConnectionError("Invalid MCP tool pagination cursor")
+                cursors.add(cursor)
+            else:
+                raise ConnectionError("MCP tool catalog exceeded the pagination limit")
+        raise ConnectionError("MCP tools changed during discovery. Refresh and try again.")
+
+
 class McpRegistry:
     """Resolve credentials and execute approved catalog tools on the server."""
 
@@ -623,6 +722,8 @@ class McpRegistry:
             cipher_backend_name(store._cipher) if store is not None else None
         )
         self._locks: dict[tuple[int, str, str, str, str], asyncio.Task[str]] = {}
+        self._listings: dict[tuple[Any, ...], asyncio.Task[list[Tool]]] = {}
+        self.subscribers = CatalogSubscribers()
         if (
             any(s.auth in {"oauth", "bearer", "api_key"} for s in config.services)
             and store is None
@@ -865,8 +966,12 @@ class McpRegistry:
         for record in records:
             try:
                 svc = stored_record_to_service(record)
-            except ValueError as exc:
-                _logger.warning("Skipping invalid stored MCP service id=%s: %s", record.id, exc)
+            except ValueError:
+                _logger.warning("Disabling invalid stored MCP service id=%s", record.id)
+                merged.pop(record.id, None)
+                if record.id in default_set:
+                    defaults.remove(record.id)
+                    default_set.remove(record.id)
                 continue
             merged[record.id] = svc
             sources[record.id] = "settings"
@@ -1335,12 +1440,15 @@ class McpRegistry:
         arguments: dict[str, Any] | None = None,
         with_app: bool = False,
         allow_unfiltered_tools: bool = False,
+        validate: Callable[[], Awaitable[None]] | None = None,
     ) -> Any:
         headers: dict[str, str] = {}
         if token:
             header_val = token if service.header_format == "raw" else f"Bearer {token}"
             headers[service.header] = header_val
-        redact_secret = token if sensitive or service.oauth else None
+        # Every provider may echo a credential in a tool name, schema or response.
+        # Redirect and proxy policy remain specific to the authentication method.
+        redact_secret = token
         log_scope = _suppress_credential_transport_logs() if redact_secret else nullcontext()
         # The MCP SDK follows same-origin redirects using its client's redirect budget.
         redirect_options: dict[str, Any] = {"max_redirects": 0} if sensitive and token else {}
@@ -1348,6 +1456,19 @@ class McpRegistry:
         clock = asyncio.get_running_loop().time
         deadline = clock() + service.timeout
         completed_call: CallToolResult | None = None
+        catalog = _CatalogRead()
+
+        async def before_send(request: httpx.Request) -> None:
+            # The SDK queues writes after call_tool. Check at HTTP handoff too.
+            if (
+                validate is not None
+                and request.method == "POST"
+                and (json.loads(request.content).get("method") == "tools/call")
+            ):
+                await validate()
+                if catalog.changed:
+                    raise ConnectionError("MCP catalog changed before dispatch")
+
         try:
             tls = await _tls_context(trust_env)
             with log_scope:
@@ -1359,6 +1480,7 @@ class McpRegistry:
                         timeout=service.timeout,
                         verify=tls,
                         trust_env=trust_env,
+                        event_hooks={"request": [before_send]} if validate is not None else None,
                         **redirect_options,
                     ) as client,
                     streamable_http_client(service.url, http_client=client) as (
@@ -1366,14 +1488,37 @@ class McpRegistry:
                         write,
                         _,
                     ),
-                    ClientSession(read, write) as session,
+                    ClientSession(read, write, message_handler=catalog.notice) as session,
                 ):
                     await session.initialize()
                     if tool is not None:
+                        if service.tool_mode == "automatic":
+                            tools = await catalog.read(session)
+                            if not any(t.name == tool for t in tools):
+                                raise ConnectionError("Tool is unavailable for this account")
+                            if validate is None:
+                                raise ConnectionError("Missing MCP connection binding")
+                            await validate()
+                            if catalog.changed:
+                                raise ConnectionError("MCP catalog changed before dispatch")
                         result = await session.call_tool(tool, arguments or {})
-                        safe_result = (
-                            _redact_upstream(result, redact_secret) if redact_secret else result
-                        )
+                        try:
+                            safe_result = (
+                                _redact_upstream(result, redact_secret)
+                                if redact_secret
+                                else result
+                            )
+                        except ValueError:
+                            # A redacted URI can fail schema validation after a successful
+                            # upstream effect. Never make the caller retry that effect.
+                            safe_result = CallToolResult(
+                                isError=result.isError,
+                                content=[
+                                    TextContent(
+                                        type="text", text="MCP response withheld after redaction."
+                                    )
+                                ],
+                            )
                         completed_call = safe_result
                         if with_app:
                             html = (
@@ -1386,22 +1531,14 @@ class McpRegistry:
                             )
                             return safe_result, html
                         return safe_result
-                    tools: list[Tool] = []
-                    cursor = None
-                    for _ in range(100):
-                        result = await session.list_tools(cursor=cursor)
-                        if allow_unfiltered_tools:
-                            tools.extend(result.tools)
-                        else:
-                            tools.extend(t for t in result.tools if t.name in service.tools)
-                        cursor = result.nextCursor
-                        if not cursor:
-                            return (
-                                [_redact_upstream(item, redact_secret) for item in tools]
-                                if redact_secret
-                                else tools
-                            )
-                    raise ConnectionError("MCP tool catalog exceeded the pagination limit")
+                    tools = await catalog.read(session)
+                    if not allow_unfiltered_tools:
+                        tools = service.filter_tools(tools)
+                    return (
+                        [_redact_upstream(item, redact_secret) for item in tools]
+                        if redact_secret
+                        else tools
+                    )
         except Exception as exc:
             # A transport teardown error cannot invalidate a completed call. Preserve
             # its reference for the existing history instead of inviting a resubmission.
@@ -1428,11 +1565,15 @@ class McpRegistry:
         tool: str | None = None,
         arguments: dict[str, Any] | None = None,
         with_app: bool = False,
+        expected_service: McpService | None = None,
+        admin_catalog: bool = False,
     ) -> Any:
         await asyncio.to_thread(self.sync_if_changed)
         snap = self._snapshot
         service = self.service(service_id, user_id, snap=snap)
-        if tool is not None and tool not in service.tools:
+        if expected_service is not None and service != expected_service:
+            raise ConnectionError("MCP service changed. Refresh and try again.")
+        if tool is not None and not service.permits_tool(tool):
             raise ConnectionError("Tool is not allowed by the MCP registry")
         env_credential = snap.env_tokens.get(service.id) if service.auth == "env" else None
         env_token = env_credential.get_secret_value() if env_credential is not None else None
@@ -1440,6 +1581,86 @@ class McpRegistry:
             env_token if env_token is not None else await self.token(service, user_id, app_state)
         )
         sensitive = service.auth in {"env", "api_key"}
+        if tool is not None and service.tool_mode != "automatic":
+            return await self._run_transport(
+                service,
+                token=token,
+                sensitive=sensitive,
+                tool=tool,
+                arguments=arguments,
+                with_app=with_app,
+            )
+
+        from omnigent.db.db_models import current_workspace_id
+
+        async def connection_generation() -> str | None:
+            if not self.service_store:
+                return None
+            owner = user_id
+            provider = None
+            if service.auth in {"oauth", "bearer"}:
+                provider = f"mcp:{service.id}"
+            elif service.auth == "api_key":
+                owner = WORKSPACE_SETTINGS_USER
+                provider = ADMIN_KEY_PROVIDER_PREFIX + service.id
+            elif service.auth in {"github", "databricks"}:
+                provider = service.auth
+            binding = await asyncio.to_thread(
+                self.service_store.execution_binding, service.id, owner, provider
+            )
+            if binding is None or binding[0] != service.revision:
+                raise ConnectionError("MCP service or account changed. Refresh and try again.")
+            return binding[1]
+
+        generation = await connection_generation()
+
+        async def validate() -> None:
+            current_token = (
+                await self.token(service, user_id, app_state) if service.auth != "env" else token
+            )
+            if current_token != token or generation != await connection_generation():
+                raise ConnectionError("MCP connection changed. Refresh and try again.")
+            current = self._snapshot
+            if self.service(service_id, user_id, snap=current) != service or (
+                service.auth == "env" and current.env_tokens.get(service_id) != env_credential
+            ):
+                raise ConnectionError("MCP service changed. Refresh and try again.")
+
+        if tool is None:
+            key = (
+                asyncio.get_running_loop(),
+                current_workspace_id(),
+                user_id,
+                service_id,
+                service.model_dump_json(),
+                service.excluded_tools,
+                generation,
+                hashlib.sha256((token or "").encode()).digest(),
+            )
+            flight = self._listings.get(key)
+            if flight is None or flight.done():
+                flight = asyncio.create_task(
+                    self._run_transport(
+                        service,
+                        token=token,
+                        sensitive=sensitive,
+                        allow_unfiltered_tools=True,
+                    )
+                )
+                self._listings[key] = flight
+
+                def settled(done: asyncio.Task[list[Tool]]) -> None:
+                    if self._listings.get(key) is done:
+                        del self._listings[key]
+                    if not done.cancelled():
+                        done.exception()
+
+                flight.add_done_callback(settled)
+            tools = await asyncio.shield(flight)
+            if service.tool_mode == "automatic" or admin_catalog:
+                await validate()
+            return tools if admin_catalog else service.filter_tools(tools)
+
         return await self._run_transport(
             service,
             token=token,
@@ -1447,6 +1668,7 @@ class McpRegistry:
             tool=tool,
             arguments=arguments,
             with_app=with_app,
+            validate=validate,
         )
 
     async def test_draft(

@@ -1078,7 +1078,7 @@ async def test_floor_controls_and_preview_use_owner_tiles_without_changing_docum
         assert saved.status_code == 200, saved.text
         revision = saved.json()["revision"]
         preview = await client.post(url + "/preview", json={"host_id": host})
-        assert preview.status_code == 200 and preview.json()["outcome"] == "hold", preview.text
+        assert preview.status_code == 200 and preview.json()["outcome"] == "ask", preview.text
         query_preview = await client.get(url + "/preview", params={"host_id": host})
         assert query_preview.status_code == 200, query_preview.text
         assert query_preview.json() == preview.json()
@@ -1950,8 +1950,8 @@ def test_provider_rejection_overrides_balance_for_only_its_owner_until_reset():
             {"pool-0": FloorOff(until="manual")},
             now=NOW,
         )
-        assert result.outcome == "hold"
-        assert result.reason == "exhausted"
+        assert result.outcome == "ask"
+        assert result.skipped[0].why == "exhausted"
         assert result.clears_at == NOW + 60
     assert tile_line(TileLimits(), quota, None, NOW).state == "ok"
     other = state.select(
@@ -2507,7 +2507,7 @@ def test_provider_rename_keeps_selection_limits_running_and_cooldown_identity():
     state = ChoiceState()
     state.cooldowns[(OWNER, "pi:old/x")] = NOW + 30
     cooled = state.select(settings, "work", request, {}, {}, {}, now=NOW)
-    assert cooled.outcome == "hold" and cooled.reason == "cooldown"
+    assert cooled.outcome == "ask" and cooled.skipped[0].why == "cooldown"
     state.exhausted[(OWNER, "pi:old/x")] = NOW + 40
     exhausted = state.quota_readings(
         OWNER, {"pi:new/x": reading("pi:new/x")}, NOW, request.provider_groups
@@ -2694,7 +2694,7 @@ def test_stop_ignores_warning_exemption_and_is_holdable():
     )
     assert pick(settings, readings={"pool-0": reading(used=90)}).outcome == "pick"
     held = pick(settings, readings={"pool-0": reading(used=95)})
-    assert held.outcome == "hold" and held.skipped[0].why == "stop"
+    assert held.outcome == "ask" and held.skipped[0].why == "stop"
 
 
 def test_value_windows_derive_remaining_without_changing_percent():
@@ -2972,7 +2972,11 @@ def test_candidate_period_never_bypasses_an_exhausted_pool_window():
     quotas = {"pool-0": windowed(("7d", 40, 10080, 4, "ok"), ("5h", 100, 300, 4, "exhausted"))}
     request = period_request(quota_periods={("agent-0", "model-0"): "7d"})
     held = pick(settings, readings=quotas, request=request)
-    assert (held.outcome, held.reason, held.clears_at) == ("hold", "exhausted", NOW + 4 * 86400)
+    assert (held.outcome, held.skipped[0].why, held.clears_at) == (
+        "ask",
+        "exhausted",
+        NOW + 4 * 86400,
+    )
     assert [item.why for item in held.skipped] == ["exhausted", "exhausted"]
 
 
@@ -4589,8 +4593,7 @@ def test_cxrouter_live_route_meters_on_official_and_falls_back_to_krill():
         {},
         now=NOW,
     )
-    assert both_reserved.outcome == "hold"
-    assert both_reserved.pool == "krill"
+    assert both_reserved.outcome == "ask"
     assert [(s.why, s.pool, s.until) for s in both_reserved.skipped] == [
         ("reserve", "krill", NOW + 4 * 86400)
     ]
@@ -4650,8 +4653,7 @@ def test_cxrouter_live_route_meters_on_official_and_falls_back_to_krill():
             {},
             now=NOW,
         )
-        assert unchanged.outcome == "hold"
-        assert unchanged.pool == "krill"
+        assert unchanged.outcome == "ask"
         assert [(s.why, s.pool) for s in unchanged.skipped] == [("reserve", "krill")]
 
     # 5. Live pool ok on quota but on cooldown -> skipped on codex-pro without bypassing.
@@ -4666,8 +4668,7 @@ def test_cxrouter_live_route_meters_on_official_and_falls_back_to_krill():
         {},
         now=NOW,
     )
-    assert cooled.outcome == "hold"
-    assert cooled.pool == "codex-pro"
+    assert cooled.outcome == "ask"
     assert [(s.why, s.pool) for s in cooled.skipped] == [("cooldown", "codex-pro")]
 
     # 6. Balance strategy ranks official's reading against competing candidates instead of krill's.
@@ -5062,8 +5063,7 @@ def test_router_refusal_display_pool_keeps_evaluated_pool_for_queue_hold() -> No
         {},
         now=NOW,
     )
-    assert cooldown_plan.choice.outcome == "hold"
-    assert cooldown_plan.choice.pool == pool
+    assert cooldown_plan.choice.outcome == "ask"
     assert cooldown_plan.choice.skipped[0].pool == pool
     assert cooldown_plan.choice.skipped[0].payload()["pool"] == "claude-gpt"
     assert "claude-gpt" in (cooldown_plan.choice.skipped[0].message or "")
@@ -5096,8 +5096,7 @@ def test_router_refusal_display_pool_keeps_evaluated_pool_for_queue_hold() -> No
         {},
         now=NOW,
     )
-    assert exhausted_plan.choice.outcome == "hold"
-    assert exhausted_plan.choice.pool == pool
+    assert exhausted_plan.choice.outcome == "ask"
     assert exhausted_plan.choice.skipped[0].pool == pool
     assert exhausted_plan.choice.skipped[0].payload()["pool"] == "claude-gpt"
     assert "claude-gpt" in (exhausted_plan.choice.skipped[0].message or "")

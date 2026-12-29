@@ -106,11 +106,11 @@ function displayStatus(
     test: display.test,
     ahead: display.ahead,
     needsResponse: display.needs_response === true,
+    queueReason: display.queue_reason,
+    background: display.background === true,
+    target: display.state === "peer" ? display.target : undefined,
   };
   let detailOverride: string | undefined;
-  if (display.state === "peer" && display.target) {
-    detailOverride = display.target;
-  }
   if ((display.state === "failed" || display.state === "disconnected") && child.last_task_error) {
     detailOverride = sanitizedRecoveryDetail(child.last_task_error.message);
   }

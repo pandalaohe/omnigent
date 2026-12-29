@@ -676,8 +676,44 @@ def no_effort_model_entry(harness: str | None, model: str | None) -> NoEffortMod
     return None
 
 
+def pi_catalog_row(
+    rows: Iterable[Mapping[str, Any]], model: str, *, allow_missing_id: bool = False
+) -> Mapping[str, Any] | None:
+    """Prefer exact Pi IDs, accepting only an unambiguous provider alias."""
+    from omnigent.models.model_reference import split_model_id
+
+    provider, name = split_model_id(model)
+    matches = []
+    for row in rows:
+        row_id = row.get("id")
+        if not isinstance(row_id, str) or not row_id:
+            if allow_missing_id:
+                identity = next(
+                    (
+                        value
+                        for value in (row.get("model"), row.get("slug"))
+                        if isinstance(value, str) and value
+                    ),
+                    None,
+                )
+                if identity and (
+                    identity == model
+                    or ("/" not in model and split_model_id(identity)[1] == model)
+                ):
+                    matches.append(row)
+            continue
+        if row_id == model:
+            return row
+        if "/" in model:
+            if provider and name and row_id == name and row.get("model") == model:
+                matches.append(row)
+        elif split_model_id(row_id)[1] == model:
+            matches.append(row)
+    return matches[0] if len(matches) == 1 else None
+
+
 def _select_catalog_model_row(
-    catalog_models: object, model: str | None
+    catalog_models: object, model: str | None, *, harness: str | None
 ) -> Mapping[str, Any] | None:
     """Locate the catalog model row for *model* (or default row when unset)."""
     models = (
@@ -695,6 +731,17 @@ def _select_catalog_model_row(
         if len(models) == 1 and isinstance(models[0], Mapping):
             return models[0]
         return None
+    normalized_harness = harness.strip().lower() if isinstance(harness, str) else None
+    if normalized_harness in {"ag-acp", "acp:ag-acp"}:
+        return next(
+            (row for row in models if isinstance(row, Mapping) and row.get("id") == model),
+            None,
+        )
+    if normalized_harness in {"pi", "pi-native"}:
+        # Validation also accepts provider catalogs without an explicit id.
+        return pi_catalog_row(
+            (row for row in models if isinstance(row, Mapping)), model, allow_missing_id=True
+        )
     from omnigent.models.codex_model_vocabulary import comparable_model_id
 
     model_bare = _bare_model(model)
@@ -751,7 +798,13 @@ def resolve_model_effort_support(
     from omnigent.harness_plugins import harness_capabilities
 
     canonical = canonicalize_harness(harness) if harness is not None else None
-    row = _select_catalog_model_row(catalog_models, model)
+    if model is not None and isinstance(canonical, str) and canonical.strip().lower() == "ag-acp":
+        canonical = "ag-acp"
+    row = _select_catalog_model_row(
+        catalog_models,
+        model,
+        harness=canonical if canonical in {"pi", "pi-native"} else harness,
+    )
     if row is not None:
         if row.get("reasoning") is False:
             return ModelEffortSupport(

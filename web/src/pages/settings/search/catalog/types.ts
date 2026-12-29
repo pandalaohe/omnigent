@@ -156,6 +156,12 @@ export interface SettingsRegion {
   readonly rowOverlays?: Readonly<Record<string, SettingsRowOverlay>>;
 }
 
+/** A data-region row action that leads to an edit-only part, such as a row's Edit button. */
+export interface SettingsRegionActionRef {
+  readonly region: string;
+  readonly action: string;
+}
+
 /** A dialog a region's row action opens: what it shows is its row's data, never searchable. */
 export interface SettingsRowOverlay {
   /** By exact name. */
@@ -210,6 +216,8 @@ export interface SettingsAvailability {
   taskBoardTestNotices: boolean;
   /** The board and its organizer settings link are both available. */
   taskBoardOrganizer?: boolean;
+  /** The server enables session collaboration / peer reach settings. */
+  sessionCollab?: boolean;
 }
 
 export interface SettingsEntry {
@@ -246,6 +254,8 @@ export interface SettingsEntry {
    * control that opens the form. An overlay's parts are revealed through their overlay's opener.
    */
   reachedBy?: Readonly<Record<string, string>>;
+  /** Parts search reveals through a declared data-region row action instead of an overlay opener. */
+  revealAction?: Readonly<Record<string, SettingsRegionActionRef>>;
   /**
    * A part's visible sub-label where it differs from the control's name, such as "Contrast"
    * beside a slider named "Theme contrast", keyed by part ("" for the main control). Only its
@@ -276,6 +286,16 @@ export interface SettingsEntry {
 type DeclaredPart<Entry> = Entry extends { parts: infer Parts } ? keyof Parts & string : never;
 type PresenceKey<Entry> = Entry extends { presence: infer Presence } ? keyof Presence : never;
 type ReachedKey<Entry> = Entry extends { reachedBy: infer Reached } ? keyof Reached : never;
+type RevealActionKey<Entry> = Entry extends { revealAction: infer Actions } ? keyof Actions : never;
+type RegionActionOf<Entry> = Entry extends { regions: infer Regions }
+  ? {
+      [Region in keyof Regions & string]: Regions[Region] extends {
+        rowActions: infer RowActions;
+      }
+        ? { readonly region: Region; readonly action: keyof RowActions & string }
+        : never;
+    }[keyof Regions & string]
+  : never;
 type TemplateKey<Entry> = Entry extends { nameTemplates: infer Templates }
   ? keyof Templates
   : never;
@@ -354,6 +374,11 @@ interface CheckedEntry<Entry> {
         Entry extends { presence: Record<Part, { overlay: string }> }
         ? never
         : Opener<Entry, Part>
+      : never;
+  };
+  revealAction?: {
+    [Part in RevealActionKey<Entry>]: Part extends DeclaredPart<Entry>
+      ? RegionActionOf<Entry>
       : never;
   };
 }
@@ -587,6 +612,26 @@ export function settingsEntryProblems(entry: SettingsEntry): string[] {
       problems.push(`${entry.id}:${part} is in an overlay, so its overlay's opener reveals it`);
     }
     checkOpener(part, opener, false);
+  }
+  for (const [part, target] of Object.entries(entry.revealAction ?? {})) {
+    if (!parts.has(part)) {
+      problems.push(`${entry.id} reveals "${part}" through a row action, which isn't a part`);
+    }
+    const region =
+      entry.regions && Object.hasOwn(entry.regions, target.region)
+        ? entry.regions[target.region]
+        : undefined;
+    if (!region) {
+      problems.push(`${entry.id}:${part}'s reveal region "${target.region}" isn't declared`);
+    } else if (
+      !region.rowActions ||
+      !Object.hasOwn(region.rowActions, target.action) ||
+      region.rowActions[target.action] === undefined
+    ) {
+      problems.push(
+        `${entry.id}:${part}'s reveal action "${target.action}" isn't in region "${target.region}"`,
+      );
+    }
   }
   return problems;
 }

@@ -14,6 +14,7 @@ import time
 import uuid
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -265,7 +266,7 @@ async def test_session_choice_open_accepts_work_type_and_preserves_choice_fields
     assert response.json()["state"] == ("waiting_for_host" if waiting else "opened"), response.text
     if waiting:
         env["online"]["on"] = True
-        env["app"].state.pending_session_opens.trigger(HOST_ID)
+        env["app"].state.pending_session_opens.trigger(0, HOST_ID)
         assert await _wait_for(lambda: "body" in captured)
     assert captured["body"].work_type == "review"
     assert captured["body"].agent_id is None
@@ -742,7 +743,7 @@ async def test_pending_fire_into_an_occupied_root_opens(
     sid = waiting["session_id"]
     _holder(env, "holder")
     env["online"]["on"] = True
-    env["app"].state.pending_session_opens.trigger(HOST_ID)
+    env["app"].state.pending_session_opens.trigger(0, HOST_ID)
     assert await _wait_for(lambda: len(lines) == 1)
     assert lines == [f"[System: session {sid} opened on host {HOST_NAME}]"]
 
@@ -1318,7 +1319,7 @@ async def test_waiting_open_fires_on_host_trigger(
     assert waiting["state"] == "waiting_for_host"
     sid = waiting["session_id"]
     env["online"]["on"] = True
-    env["app"].state.pending_session_opens.trigger(HOST_ID)
+    env["app"].state.pending_session_opens.trigger(0, HOST_ID)
     assert await _wait_for(lambda: len(lines) == 1)
     assert lines == [f"[System: session {sid} opened on host {HOST_NAME}]"]
 
@@ -1361,11 +1362,16 @@ async def test_fire_revalidates_session_agent_ownership(
         "get",
         lambda aid: shared_agent if aid == shared_agent_id else real_get(aid),
     )
-    entry = env["app"].state.pending_session_opens._entries[sid]
-    entry.agent_id = shared_agent_id
+    pending = env["app"].state.pending_session_opens
+    if pending._store is not None:
+        pending._store.transition(
+            0, ALICE, sid, expected="waiting", updates={"agent_id": shared_agent_id}
+        )
+    else:
+        pending._entries[sid].agent_id = shared_agent_id
 
     env["online"]["on"] = True
-    env["app"].state.pending_session_opens.trigger(HOST_ID)
+    pending.trigger(0, HOST_ID)
     assert await _wait_for(lambda: len(lines) == 1)
     assert lines == [
         f"[System: session {sid} could not open on host {HOST_NAME}: agent_not_found]"
@@ -1414,7 +1420,7 @@ async def test_fire_and_expire_race_runs_once(
     sid = waiting["session_id"]
     pending = env["app"].state.pending_session_opens
     env["online"]["on"] = True
-    pending.trigger(HOST_ID)
+    pending.trigger(0, HOST_ID)
     pending._expire(sid)
     await asyncio.sleep(0.2)
     assert len(lines) == 1
@@ -1436,9 +1442,24 @@ async def test_fire_revalidates_the_host(
     async with await _client(env) as client:
         waiting = await _post(client, env["sender"].id, env["sender_token"], wait_for_host=True)
     sid = waiting["session_id"]
-    env["app"].state.pending_session_opens.trigger(HOST_ID)
-    assert await _wait_for(lambda: len(lines) == 1)
-    assert lines == [f"[System: session {sid} could not open on host {HOST_NAME}: host_offline]"]
+    pending = env["app"].state.pending_session_opens
+    pending.trigger(0, HOST_ID)
+    if pending._store is not None:
+        assert await _wait_for(
+            lambda: (
+                (rec := pending._store.get(0, ALICE, sid)) is not None
+                and rec.state == "waiting"
+                and rec.attempts == 1
+                and rec.last_reason == "host_offline"
+            )
+        )
+        assert lines == []
+        await pending.shutdown()
+    else:
+        assert await _wait_for(lambda: len(lines) == 1)
+        assert lines == [
+            f"[System: session {sid} could not open on host {HOST_NAME}: host_offline]"
+        ]
 
 
 @pytest.mark.asyncio
@@ -1911,6 +1932,270 @@ async def test_r2_7_open_receipt_does_not_mutate_stale_host_load_or_enqueue_tran
         assert hub.drain_level_changes() == []
     finally:
         hub.close()
+
+
+@pytest.mark.asyncio
+async def test_pending_open_inspect_cancel_and_no_retry_on_quota_refusal(
+    open_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Durable pending opens expose GET/cancel and terminate immediately on quota/route refusal."""
+    env = open_env
+    env["online"]["on"] = False
+    lines: list[str] = []
+
+    async def notify_line(_sender_id: str, line: str) -> None:
+        lines.append(line)
+
+    monkeypatch.setattr(env["app"].state.peer_sweeper, "notify_line", notify_line)
+    async with await _client(env) as client:
+        waiting = await _post(client, env["sender"].id, env["sender_token"], wait_for_host=True)
+        sid = waiting["session_id"]
+        info = await client.get(
+            f"/v1/sessions/{env['sender'].id}/open/{sid}",
+            headers=_headers(env["sender_token"]),
+        )
+        assert info.status_code == 200, info.text
+        assert info.json()["state"] == "waiting"
+        pending_path = f"/v1/sessions/{env['sender'].id}/open/{sid}"
+        for request, path in ((client.get, pending_path), (client.post, f"{pending_path}/cancel")):
+            denied = await request(path, headers={"X-Forwarded-Email": BOB})
+            assert denied.status_code == 403, denied.text
+
+        cancelled = await client.post(
+            f"/v1/sessions/{env['sender'].id}/open/{sid}/cancel",
+            headers=_headers(env["sender_token"]),
+        )
+        assert cancelled.status_code == 200, cancelled.text
+        assert cancelled.json() == {"cancelled": True, "state": "cancelled"}
+
+        waiting_refused = await _post(
+            client, env["sender"].id, env["sender_token"], wait_for_host=True
+        )
+        sid_refused = waiting_refused["session_id"]
+        pending = env["app"].state.pending_session_opens
+        open_entry = AsyncMock(
+            return_value={"error": "agent_exhausted", "reason": "agent_exhausted"}
+        )
+        monkeypatch.setattr(pending, "_open_entry", open_entry)
+        env["online"]["on"] = True
+        pending.trigger(0, HOST_ID)
+        assert await _wait_for(lambda: len(lines) == 1)
+        assert "agent_exhausted" in lines[0]
+        open_entry.assert_awaited_once()
+        assert open_entry.await_args.args[0].sid == sid_refused
+        final = pending._store.get(0, ALICE, sid_refused)
+        assert final is not None and final.state == "failed" and final.attempts == 0
+        assert final.body_json == ""
+        cancelled_row = pending._store.get(0, ALICE, sid)
+        assert cancelled_row is not None and cancelled_row.state == "cancelled"
+        assert cancelled_row.body_json == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restored", [False, True], ids=["archived", "restored"])
+async def test_archive_discovery_can_miss_a_concurrent_registration_but_it_cannot_open(
+    open_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, restored: bool
+) -> None:
+    env = open_env
+    env["online"]["on"] = False
+    pending = env["app"].state.pending_session_opens
+    sender_id = env["sender"].id
+    create = _patch_create(env, monkeypatch)
+    send = AsyncMock()
+    monkeypatch.setattr(env["peer"], "send", send)
+    register = pending.register
+    captured = {}
+
+    async def archive_before_insert(entry, ttl_s):
+        archived = env["conversations"].update_conversation(sender_id, archived=True)
+        assert archived is not None and archived.archived
+        assert await pending.cancel_for_sender(0, sender_id, archived.archive_revision) == 0
+        if restored:
+            env["conversations"].update_conversation(sender_id, archived=False)
+        captured["sid"] = entry.sid
+        return await register(entry, ttl_s)
+
+    monkeypatch.setattr(pending, "register", archive_before_insert)
+    async with await _client(env) as client:
+        waiting = await _post(
+            client, sender_id, env["sender_token"], wait_for_host=True, message="old request"
+        )
+    assert waiting.get("reason") == "sender_inactive", waiting
+    sid = captured["sid"]
+    cancelled = pending._store.get(0, ALICE, sid)
+    assert cancelled is not None and cancelled.state == "cancelled" and cancelled.body_json == ""
+    env["online"]["on"] = True
+    pending.trigger(0, HOST_ID)
+    await pending.shutdown()
+    assert not create
+    send.assert_not_awaited()
+    assert env["conversations"].get_conversation(sid) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restored", [False, True], ids=["archived", "restored"])
+async def test_reconnect_cancels_wait_when_sender_archive_cleanup_was_missed(
+    open_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, restored: bool
+) -> None:
+    env = open_env
+    env["online"]["on"] = False
+    pending = env["app"].state.pending_session_opens
+    sender_id = env["sender"].id
+    create = _patch_create(env, monkeypatch)
+    send = AsyncMock()
+    monkeypatch.setattr(env["peer"], "send", send)
+    async with await _client(env) as client:
+        waiting = await _post(
+            client, sender_id, env["sender_token"], wait_for_host=True, message="old request"
+        )
+    assert waiting["state"] == "waiting_for_host"
+    sid = waiting["session_id"]
+    # Archive is durable but its separate pending-open cleanup did not run.
+    env["conversations"].update_conversation(sender_id, archived=True)
+    if restored:
+        env["conversations"].update_conversation(sender_id, archived=False)
+    env["online"]["on"] = True
+    pending.trigger(0, HOST_ID)
+    assert await _wait_for(
+        lambda: pending._store.get(0, ALICE, sid).state in {"cancelled", "failed", "opened"}
+    )
+    await pending.shutdown()
+    final = pending._store.get(0, ALICE, sid)
+    assert final is not None and final.state == "cancelled" and final.body_json == ""
+    assert not create
+    send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_host_reconnect_recovers_expired_open_claim(
+    open_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = open_env
+    env["online"]["on"] = False
+    pending = env["app"].state.pending_session_opens
+    _patch_create(env, monkeypatch)
+    open_entry = AsyncMock(wraps=pending._open_entry)
+    monkeypatch.setattr(pending, "_open_entry", open_entry)
+    send = AsyncMock(wraps=env["peer"].send)
+    monkeypatch.setattr(env["peer"], "send", send)
+    async with await _client(env) as client:
+        waiting = await _post(
+            client,
+            env["sender"].id,
+            env["sender_token"],
+            wait_for_host=True,
+            message="resume once",
+        )
+        assert waiting["state"] == "waiting_for_host"
+        sid = waiting["session_id"]
+        # Simulate a different server dying after claiming the row.
+        assert (
+            pending._store.transition(
+                0,
+                ALICE,
+                sid,
+                expected="waiting",
+                updates={
+                    "state": "opening",
+                    "claim_id": "previous",
+                    "claim_until": time.time() - 1,
+                },
+            )
+            is not None
+        )
+        env["online"]["on"] = True
+        pending.trigger(0, HOST_ID)
+        pending.trigger(0, HOST_ID)
+        assert await _wait_for(lambda: pending._store.get(0, ALICE, sid).state == "opened")
+        await pending.shutdown()
+        open_entry.assert_awaited_once()
+        send.assert_awaited_once()
+        assert env["conversations"].get_conversation(sid) is not None
+
+
+@pytest.mark.asyncio
+async def test_pending_open_register_then_recheck_and_state_aware_peer_dedup(
+    open_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Host coming online mid-insert triggers once; existing peer receipt prevents replay."""
+
+    env = open_env
+    env["online"]["on"] = False
+    pending = env["app"].state.pending_session_opens
+    real_register = pending.register
+
+    async def flip_online_after_register(entry: Any, ttl_s: int) -> Any:
+        outcome = await real_register(entry, ttl_s)
+        env["online"]["on"] = True
+        return outcome
+
+    lines: list[str] = []
+
+    async def notify_line(_sender_id: str, line: str) -> None:
+        lines.append(line)
+
+    monkeypatch.setattr(pending, "register", flip_online_after_register)
+    monkeypatch.setattr(env["app"].state.peer_sweeper, "notify_line", notify_line)
+    _patch_create(env, monkeypatch)
+    async with await _client(env) as client:
+        waiting = await _post(client, env["sender"].id, env["sender_token"], wait_for_host=True)
+    assert waiting["state"] == "waiting_for_host"
+    assert await _wait_for(lambda: len(lines) == 1)
+
+    # State-aware peer receipt dedup: delivered skips peer.send completely.
+    existing_sid = uuid.uuid4().hex
+    env["conversations"].create_conversation(
+        conversation_id=existing_sid,
+        agent_id=env["agent_id"],
+        title="existing",
+        host_id=HOST_ID,
+        workspace="/repo",
+        project_id=env["project"].id,
+    )
+    env["permissions"].grant(ALICE, existing_sid, LEVEL_OWNER)
+    from omnigent.entities import SessionPeerMessage
+
+    now = int(time.time())
+    env["peers"].create(
+        SessionPeerMessage(
+            id=uuid.uuid4().hex,
+            sender_session_id=env["sender"].id,
+            receiver_session_id=existing_sid,
+            ref=existing_sid,
+            text="hi",
+            state="delivered",
+            created_at=now,
+            expires_at=now + 3600,
+        )
+    )
+    created_pm = env["peers"].find_sent(env["sender"].id, existing_sid, existing_sid, 0)
+    assert created_pm is not None
+    assert created_pm.state == "delivered"
+    peer_send_spy = AsyncMock()
+    monkeypatch.setattr(env["peer"], "send", peer_send_spy)
+    entry = routes_open._PendingOpen(
+        sid=existing_sid,
+        owner=ALICE,
+        create_user_id=ALICE,
+        sender_id=env["sender"].id,
+        host_id=HOST_ID,
+        host_name=HOST_NAME,
+        project_id=env["project"].id,
+        root_workspace="/repo",
+        agent_id=env["agent_id"],
+        body=routes_open.SessionOpenRequest(
+            project="Target",
+            host=HOST_NAME,
+            agent=env["agent_id"],
+            message="hi",
+        ),
+        created_at=int(time.time()),
+        workspace_id=0,
+    )
+    result = await pending._open_entry(entry)
+    assert result["state"] == "opened"
+    assert result["first_message"]["disposition"] == "delivered"
+    peer_send_spy.assert_not_awaited()
 
 
 @pytest.mark.asyncio

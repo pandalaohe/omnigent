@@ -132,6 +132,8 @@ CAP_HOST_TERMINAL_LINKS = "host_terminal_links_v1"
 CAP_CLONE_REPOSITORY = "clone_repository"
 # The host answers ``host.workspace_call`` (the workspace API through the server).
 CAP_WORKSPACE_API = "workspace_api"
+# The host publishes bounded, opt-in completion observations for native Codex:
+CAP_CODEX_COMPLETION_OBSERVATIONS = "codex_completion_observations_v1"
 # The host's runners accept session messages up to ``SESSION_MESSAGE_MAX_CHARS``
 # (32,000) instead of 8,000, so automations can send long instructions:
 CAP_LONG_SESSION_MESSAGES = "long_session_messages"
@@ -638,6 +640,7 @@ class HostHarnessAdmissionFrame:
 
     admission: dict[str, HarnessAdmission]
     codex_relay_route: LiveRoute | None = None
+    completion_observations: _JsonObject | None = None
 
 
 @dataclass
@@ -2601,7 +2604,10 @@ def encode_host_frame(frame: HostFrame) -> str:
             }
         )
     if isinstance(frame, HostHarnessAdmissionFrame):
-        return _encode_payload({"kind": HostFrameKind.HARNESS_ADMISSION.value, **asdict(frame)})
+        payload = asdict(frame)
+        if frame.completion_observations is None:
+            payload.pop("completion_observations", None)
+        return _encode_payload({"kind": HostFrameKind.HARNESS_ADMISSION.value, **payload})
     if isinstance(frame, HostCodexRateLimitsFrame):
         return _encode_payload(
             {
@@ -3675,6 +3681,14 @@ def decode_host_frame(text: str) -> HostFrame:
     """
     msg = _parse_frame_object(text)
     kind = _parse_host_frame_kind(msg)
+    if kind is HostFrameKind.HARNESS_ADMISSION and "completion_observations" in msg:
+        from omnigent.host.cxrouter_completion_observations import reject_duplicate_json_keys
+
+        # Reject duplicate keys inside completion observations fail-closed to {}.
+        try:
+            msg = json.loads(text, object_pairs_hook=reject_duplicate_json_keys)
+        except (ValueError, RecursionError):
+            msg = {**msg, "completion_observations": {}}
     return _decode_known_host_frame(kind, msg)
 
 
@@ -3773,7 +3787,11 @@ def _decode_known_host_frame(
         case HostFrameKind.HARNESS_READINESS:
             return _decode_harness_readiness(msg)
         case HostFrameKind.HARNESS_ADMISSION:
-            return _decode_harness_admission(msg.get("admission"), msg.get("codex_relay_route"))
+            return _decode_harness_admission(
+                msg.get("admission"),
+                msg.get("codex_relay_route"),
+                msg.get("completion_observations"),
+            )
         case HostFrameKind.CODEX_RATE_LIMITS:
             return HostCodexRateLimitsFrame(
                 codex_rate_limits=validate_codex_rate_limits_snapshot(msg.get("codex_rate_limits"))
@@ -4166,7 +4184,13 @@ def _optional_codex_rate_limits_snapshot(msg: _JsonObject) -> _JsonObject | None
         return None
 
 
-def _decode_harness_admission(raw: object, live_route: object) -> HostHarnessAdmissionFrame:
+def _decode_harness_admission(
+    raw: object,
+    live_route: object,
+    completion_observations: object = None,
+) -> HostHarnessAdmissionFrame:
+    from omnigent.host.cxrouter_completion_observations import parse_completion_observations
+
     if not isinstance(raw, dict) or len(raw) > ADMISSION_MAX_HARNESSES:
         raise ValueError("invalid harness admission frame")
     admission: dict[str, HarnessAdmission] = {}
@@ -4174,7 +4198,16 @@ def _decode_harness_admission(raw: object, live_route: object) -> HostHarnessAdm
         if not isinstance(harness, str) or not harness:
             raise ValueError("invalid harness admission frame")
         admission[harness] = HarnessAdmission.from_payload(report)
-    return HostHarnessAdmissionFrame(admission, parse_live_route(live_route, now=time.time()))
+    parsed_observations = (
+        parse_completion_observations(completion_observations)
+        if completion_observations is not None
+        else None
+    )
+    return HostHarnessAdmissionFrame(
+        admission,
+        parse_live_route(live_route, now=time.time()),
+        parsed_observations,
+    )
 
 
 def _decode_harness_readiness(msg: _JsonObject) -> HostHarnessReadinessFrame:

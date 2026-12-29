@@ -34,6 +34,7 @@ import {
   type AdminMcpAuth,
   type AdminMcpCapabilities,
   type AdminMcpService,
+  type McpCatalog,
 } from "@/lib/mcpRegistryAdmin";
 import { cn } from "@/lib/utils";
 import { MCP_SERVICES_ENTRY } from "@/pages/settings/search/catalog/mcp";
@@ -50,6 +51,7 @@ interface McpServiceFormProps {
   oauthConnected?: boolean;
   capabilities: AdminMcpCapabilities;
   onClose: () => void;
+  onReload?: () => Promise<void>;
   onSaved: (service: AdminMcpService, mode: "add" | "edit") => void;
 }
 
@@ -84,6 +86,22 @@ function parseListInput(raw: string): string[] {
   );
 }
 
+function parseScopes(raw: string, saved: ReadonlySet<string>): string[] {
+  // Prefer the longest saved scope at a delimiter before applying comma shorthand.
+  const opaque = [...saved].filter((s) => s.includes(",")).sort((a, b) => b.length - a.length);
+  if (!opaque.length) return parseListInput(raw);
+  const scopes = new Set<string>();
+  for (let word of raw.split(/\s+/)) {
+    while (word) {
+      const scope =
+        opaque.find((s) => word === s || word.startsWith(s + ",")) ?? word.split(",", 1)[0]!;
+      if (scope) scopes.add(scope);
+      word = word.slice(scope.length + 1);
+    }
+  }
+  return [...scopes];
+}
+
 function parseStrictTimeout(raw: string): number | null {
   const trimmed = raw.trim();
   if (!WHOLE_NUMBER_RE.test(trimmed)) return null;
@@ -99,6 +117,7 @@ export function McpServiceForm({
   oauthConnected = false,
   capabilities,
   onClose,
+  onReload,
   onSaved,
 }: McpServiceFormProps) {
   const isEdit = mode === "edit";
@@ -152,12 +171,18 @@ export function McpServiceForm({
   const [discoverError, setDiscoverError] = useState<string | null>(null);
 
   // Tools, default, timeout
-  const [discoveredTools, setDiscoveredTools] = useState<string[] | null>(
-    initial && initial.tools.length > 0 ? initial.tools : null,
-  );
+  const savedMode = initial ? (initial.tool_mode ?? "fixed") : "automatic";
+  const [toolMode, setToolMode] = useState(savedMode);
+  const [catalog, setCatalog] = useState<McpCatalog | null>(null);
+  const [previousTools, setPreviousTools] = useState<string[]>([]);
+  const [changes, setChanges] = useState(new Map<string, boolean>());
+  const oauthToolDraft = useRef(new Map<string, boolean>());
+  const [filter, setFilter] = useState("");
+  const [confirming, setConfirming] = useState(false);
+  const [disableAll, setDisableAll] = useState(false);
+  const [confirmedUrl, setConfirmedUrl] = useState("");
+  const [conflict, setConflict] = useState(false);
   const [selectedTools, setSelectedTools] = useState<string[]>(initial?.tools ?? []);
-  const selectedToolsRef = useRef(selectedTools);
-  selectedToolsRef.current = selectedTools;
   const [manualToolsText, setManualToolsText] = useState("");
   const [isDefault, setIsDefault] = useState(initial?.default ?? true);
   const [timeoutStr, setTimeoutStr] = useState(String(initial?.timeout ?? 60));
@@ -174,30 +199,119 @@ export function McpServiceForm({
   const [pasteWarning, setPasteWarning] = useState<string | null>(null);
   const [pasteError, setPasteError] = useState<string | null>(null);
 
+  const automatic = toolMode === "automatic";
+  const current = new Set(catalog?.tools ?? []);
+  const excluded = new Set(catalog?.excluded_tools ?? []);
+  const fixed = new Set(selectedTools);
+  const prior = new Set(previousTools);
+  const names = [
+    ...new Set([
+      ...current,
+      ...prior,
+      ...fixed,
+      ...(initial && url.trim() === initial.url ? initial.tools : []),
+    ]),
+  ];
+  const matches = names.filter((name) => name.toLowerCase().includes(filter.trim().toLowerCase()));
+  const fresh = Boolean(catalog && testNotice && !testError && !testing);
+  const isToolSelected = (name: string) =>
+    automatic ? (changes.get(name) ?? !excluded.has(name)) : fixed.has(name);
+  const selectable = (name: string) => !automatic || (fresh && current.has(name));
+  const availableMatches = matches.filter(selectable);
+  const changedUrl = Boolean(initial && url.trim() !== initial.url);
+  const dirty =
+    toolMode !== savedMode ||
+    changes.size > 0 ||
+    Boolean(manualToolsText.trim()) ||
+    selectedTools.length !== (initial?.tools.length ?? 0) ||
+    selectedTools.some((name, index) => initial?.tools[index] !== name);
+
+  function selectNames(targets: string[], checked: boolean) {
+    setDisableAll(false);
+    if (automatic) {
+      const next = new Map(changes);
+      for (const name of targets) next.set(name, checked);
+      setChanges(next);
+    } else {
+      const next = new Set(selectedTools);
+      for (const name of targets) {
+        if (checked) next.add(name);
+        else next.delete(name);
+      }
+      setSelectedTools([...next]);
+    }
+    clearFieldError("tools");
+  }
+
+  function restoreSelection() {
+    setDisableAll(false);
+    setToolMode(savedMode);
+    setChanges(new Map());
+    setSelectedTools(changedUrl ? [] : (initial?.tools ?? []));
+    setManualToolsText("");
+    setConfirming(false);
+    clearFieldError("tools");
+  }
+
   const savedOAuth = isEdit && initial?.auth === "oauth" ? initial.oauth : null;
+  // The server invalidates grants on scope set changes, regardless of order.
+  const savedScopes = new Set(savedOAuth?.scopes);
+  const selectedScopes = parseScopes(scopesText, savedScopes);
+  const scopesChanged =
+    auth === "oauth" &&
+    savedOAuth !== null &&
+    (savedScopes.size !== selectedScopes.length ||
+      selectedScopes.some((scope) => !savedScopes.has(scope)));
+  const destinationChanged =
+    savedOAuth !== null &&
+    (url.trim() !== initial?.url ||
+      authorizeUrl.trim() !== savedOAuth.authorize_url ||
+      tokenUrl.trim() !== savedOAuth.token_url ||
+      clientId.trim() !== savedOAuth.client_id ||
+      resource.trim() !== (savedOAuth.resource ?? ""));
+  const mergedTools = automatic
+    ? []
+    : [...new Set([...selectedTools, ...parseListInput(manualToolsText)])];
+  const disabling = disableAll && !automatic && mergedTools.length === 0;
+  const needsCatalog =
+    (isEdit && toolMode !== savedMode && !disabling) || (automatic && changes.size > 0);
+  const registrationChanged =
+    savedOAuth !== null && registrationUrl.trim() !== (savedOAuth.registration_url ?? "");
+  const mixedOAuthEdit =
+    needsCatalog &&
+    auth === "oauth" &&
+    (scopesChanged || destinationChanged || registrationChanged);
+  const restoreConnection = destinationChanged || (mixedOAuthEdit && registrationChanged);
   const oauthTestHint =
     auth !== "oauth"
       ? null
-      : !savedOAuth ||
-          url.trim() !== initial?.url ||
-          authorizeUrl.trim() !== savedOAuth.authorize_url ||
-          tokenUrl.trim() !== savedOAuth.token_url ||
-          clientId.trim() !== savedOAuth.client_id ||
-          parseListInput(scopesText).join(" ") !== savedOAuth.scopes.join(" ") ||
-          resource.trim() !== (savedOAuth.resource ?? "")
+      : !savedOAuth || destinationChanged || scopesChanged
         ? interfaceText("mcpOAuthToolsHint")
         : !oauthConnected
           ? interfaceText("mcpOAuthConnectBeforeTest")
           : null;
+  const showTest = !mixedOAuthEdit && !oauthTestHint;
 
   // Guard against stale async responses and silent re-selection of unticked tools.
   const testReqRef = useRef(0);
   const discoverReqRef = useRef(0);
   const clientIdRef = useRef(clientId);
   clientIdRef.current = clientId;
+  const lastUrl = useRef(url);
 
   useEffect(() => {
     testReqRef.current += 1;
+    setConfirming(false);
+    if (lastUrl.current !== url) {
+      lastUrl.current = url;
+      setCatalog(null);
+      setPreviousTools([]);
+      // OAuth edits block submitting catalog changes until the original connection is restored.
+      if (initial?.auth !== "oauth" || auth !== "oauth") setChanges(new Map());
+      setSelectedTools(initial && initial.url === url.trim() ? initial.tools : []);
+      setManualToolsText("");
+      setConfirmedUrl("");
+    }
     setTesting(false);
     setTestNotice(null);
     setTestError(null);
@@ -218,6 +332,7 @@ export function McpServiceForm({
     clientId,
     timeoutStr,
     oauthConnected,
+    initial,
   ]);
 
   useEffect(() => {
@@ -336,7 +451,9 @@ export function McpServiceForm({
 
     // Reset endpoint-dependent discovery/tool selections when overwriting an untested/tested draft.
     testReqRef.current += 1;
-    setDiscoveredTools(null);
+    setCatalog(null);
+    setPreviousTools([]);
+    setChanges(new Map());
     setSelectedTools([]);
     setManualToolsText("");
     setTestNotice(null);
@@ -441,10 +558,10 @@ export function McpServiceForm({
     try {
       const meta = await discoverAdminMcpOAuth(trimmed);
       if (reqId !== discoverReqRef.current) return;
+      setSupportedScopes(meta.scopes_supported);
       setAuthorizeUrl(meta.authorize_url);
       setTokenUrl(meta.token_url);
       setRegistrationUrl(meta.registration_url ?? "");
-      setSupportedScopes(meta.scopes_supported);
       if (meta.resource) setResource(meta.resource);
       if (!meta.supports_dynamic_registration || !meta.registration_url) {
         setDynamicRegistration(false);
@@ -461,6 +578,7 @@ export function McpServiceForm({
       );
     } catch (e) {
       if (reqId !== discoverReqRef.current) return;
+      setSupportedScopes([]);
       if (e instanceof McpAdminFieldError) {
         setFieldErrors((prev) => ({ ...prev, ...e.fieldErrors }));
       } else {
@@ -484,6 +602,7 @@ export function McpServiceForm({
     setTesting(true);
     try {
       const res = await testAdminMcpService({
+        include_policy: true,
         id: isEdit ? id : null,
         url: url.trim(),
         auth,
@@ -497,7 +616,7 @@ export function McpServiceForm({
                 authorize_url: authorizeUrl.trim(),
                 token_url: tokenUrl.trim(),
                 client_id: clientId.trim(),
-                scopes: parseListInput(scopesText),
+                scopes: selectedScopes,
                 resource: resource.trim() || null,
                 registration_url: registrationUrl.trim() || null,
               }
@@ -506,7 +625,8 @@ export function McpServiceForm({
       });
       if (reqId !== testReqRef.current) return;
       const uniqueTools = Array.from(new Set(res.tools));
-      setDiscoveredTools(Array.from(new Set([...uniqueTools, ...selectedToolsRef.current])));
+      setPreviousTools(catalog?.tools ?? []);
+      setCatalog({ ...res, tools: uniqueTools });
       setTestNotice(
         uniqueTools.length > 0
           ? interfaceText("mcpTestPassedCount", { count: uniqueTools.length })
@@ -528,7 +648,7 @@ export function McpServiceForm({
   function addManualTools() {
     const added = parseListInput(manualToolsText);
     if (!added.length) return;
-    setDiscoveredTools((prev) => Array.from(new Set([...(prev ?? []), ...added])));
+    setDisableAll(false);
     setSelectedTools((prev) => Array.from(new Set([...prev, ...added])));
     setManualToolsText("");
     clearFieldError("tools");
@@ -541,6 +661,7 @@ export function McpServiceForm({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (mixedOAuthEdit) return;
     setFormError(null);
     setFieldErrors({});
     const trimmedId = id.trim();
@@ -553,7 +674,29 @@ export function McpServiceForm({
       setFieldErrors({ timeout: interfaceText("mcpErrTimeoutInvalid") });
       return;
     }
-    const mergedTools = Array.from(new Set([...selectedTools, ...parseListInput(manualToolsText)]));
+    const excludeTools = [...changes].filter(([, enabled]) => !enabled).map(([name]) => name);
+    const restoreTools = [...changes].filter(([, enabled]) => enabled).map(([name]) => name);
+    if (initial && automatic && savedMode === "fixed") {
+      const original = new Set(initial.tools);
+      for (const name of current) {
+        if (!original.has(name) && !excluded.has(name) && !changes.has(name))
+          restoreTools.push(name);
+      }
+    }
+    const selectionError =
+      mergedTools.length > 64
+        ? "mcpToolLimit"
+        : changedUrl && confirmedUrl !== url.trim()
+          ? "mcpConfirmTools"
+          : needsCatalog && !fresh
+            ? "mcpCatalogStale"
+            : automatic && new TextEncoder().encode(JSON.stringify(excludeTools)).length > 16000
+              ? "mcpTooManyExclusions"
+              : null;
+    if (selectionError) {
+      setFieldErrors({ tools: interfaceText(selectionError) });
+      return;
+    }
     const hasTypedOauthSecret =
       replacingOauthSecret && !clearOauthSecret && Boolean(oauthSecretInput);
     const keepOauthSecretEnv =
@@ -582,13 +725,20 @@ export function McpServiceForm({
                 client_secret: hasTypedOauthSecret ? oauthSecretInput : null,
                 clear_client_secret: clearOauthSecret && initialOauthSecretStored,
                 client_secret_env: keepOauthSecretEnv ? initialOauthSecretEnv : null,
-                scopes: parseListInput(scopesText),
+                scopes: selectedScopes,
                 resource: resource.trim() || null,
                 registration_url: registrationUrl.trim() || null,
                 dynamic_registration: dynamicRegistration,
               }
             : null,
         tools: mergedTools,
+        tool_mode: toolMode,
+        revision: initial?.revision,
+        catalog_revision: needsCatalog ? catalog?.catalog_revision : undefined,
+        exclude_tools: automatic ? excludeTools : [],
+        restore_tools: automatic ? restoreTools : [],
+        confirm_destination: changedUrl && confirmedUrl === url.trim(),
+        disable_all: disabling,
         default: isDefault,
         timeout: timeoutVal,
         if_absent: !isEdit && !initial,
@@ -597,6 +747,7 @@ export function McpServiceForm({
     } catch (err) {
       if (err instanceof McpAdminFieldError) {
         setFieldErrors(err.fieldErrors);
+        setConflict(err.status === 409);
       } else {
         setFormError(err instanceof Error ? err.message : interfaceText("mcpSaveFailed"));
       }
@@ -872,6 +1023,10 @@ export function McpServiceForm({
                       title={opt.title}
                       aria-pressed={auth === opt.value}
                       onClick={() => {
+                        if (initial?.auth === "oauth" && auth !== opt.value) {
+                          if (auth === "oauth") oauthToolDraft.current = changes;
+                          setChanges(opt.value === "oauth" ? oauthToolDraft.current : new Map());
+                        }
                         setAuth(opt.value);
                         clearFieldError("auth");
                       }}
@@ -1149,32 +1304,36 @@ export function McpServiceForm({
                           className="space-y-1"
                         >
                           {supportedScopes.map((scope) => (
-                            <label
-                              key={scope}
-                              data-settings-region-row
-                              className="flex items-center gap-2"
-                            >
-                              <Checkbox
-                                data-settings-row-action="select"
-                                checked={parseListInput(scopesText).includes(scope)}
-                                onCheckedChange={(checked) => {
-                                  const selected = parseListInput(scopesText).filter(
-                                    (s) => s !== scope,
-                                  );
-                                  setScopesText(
-                                    (checked === true ? [...selected, scope] : selected).join(" "),
-                                  );
-                                }}
-                              />
-                              <span className="min-w-0 break-all">{scope}</span>
-                            </label>
+                            <div key={scope} data-settings-region-row>
+                              <label className="flex min-h-7 cursor-pointer items-center gap-2">
+                                <Checkbox
+                                  data-settings-row-action="select"
+                                  aria-describedby={
+                                    scope === "offline_access" ? "mcp-offline-hint" : undefined
+                                  }
+                                  checked={selectedScopes.includes(scope)}
+                                  onCheckedChange={(checked) => {
+                                    const selected = selectedScopes.filter((s) => s !== scope);
+                                    setScopesText(
+                                      (checked === true ? [...selected, scope] : selected).join(
+                                        " ",
+                                      ),
+                                    );
+                                  }}
+                                />
+                                <span className="min-w-0 break-all">{scope}</span>
+                              </label>
+                              {scope === "offline_access" && (
+                                <p id="mcp-offline-hint" className="pl-5 text-muted-foreground">
+                                  <strong className="font-medium text-foreground">
+                                    {interfaceText("mcpOAuthRecommended")}
+                                  </strong>{" "}
+                                  {interfaceText("mcpOAuthOfflineHint")}
+                                </p>
+                              )}
+                            </div>
                           ))}
                         </SettingsDataRegion>
-                        {supportedScopes.includes("offline_access") && (
-                          <p className="text-muted-foreground">
-                            {interfaceText("mcpOAuthOfflineHint")}
-                          </p>
-                        )}
                       </div>
                     )}
                   </div>
@@ -1459,9 +1618,10 @@ export function McpServiceForm({
             <div className="grid gap-1 sm:grid-cols-[132px_1fr] sm:items-start sm:gap-3">
               <span className="pt-1.5 text-sm font-medium">{interfaceText("mcpFieldTools")}</span>
               <div className="space-y-2">
-                {oauthTestHint ? (
+                {!mixedOAuthEdit && oauthTestHint && (
                   <p className="text-xs text-muted-foreground">{oauthTestHint}</p>
-                ) : (
+                )}
+                {showTest && (
                   <div className="flex flex-wrap items-center gap-2">
                     <Button
                       type="button"
@@ -1497,63 +1657,267 @@ export function McpServiceForm({
                   </p>
                 )}
 
-                {discoveredTools && discoveredTools.length > 0 ? (
-                  <div className="max-h-36 space-y-1 overflow-y-auto rounded-md border border-border p-2">
-                    {discoveredTools.map((toolName) => {
-                      const checked = selectedTools.includes(toolName);
-                      return (
+                {showTest && testError && (
+                  <p className="text-xs text-muted-foreground">
+                    {interfaceText(catalog ? "mcpCatalogStale" : "mcpNoCatalog")}
+                  </p>
+                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  <div
+                    role="group"
+                    aria-label={interfaceText("mcpSelectionMode")}
+                    className="inline-flex rounded-md border p-0.5"
+                  >
+                    {(["automatic", "fixed"] as const).map((choice) => (
+                      <Button
+                        key={choice}
+                        type="button"
+                        size="sm"
+                        {...settingsControlProps(
+                          MCP_SERVICES_ENTRY,
+                          choice === "automatic" ? "toolAuto" : "toolFixed",
+                        )}
+                        aria-label={undefined}
+                        aria-pressed={toolMode === choice}
+                        variant={toolMode === choice ? "secondary" : "ghost"}
+                        disabled={testing || (isEdit && choice !== savedMode && !fresh)}
+                        onClick={() => {
+                          setConfirming(false);
+                          if (choice === toolMode) return;
+                          setDisableAll(false);
+                          if (choice === "automatic" && initial && savedMode === "fixed") {
+                            setConfirming(true);
+                            return;
+                          }
+                          if (choice === "fixed" && savedMode === "automatic" && initial) {
+                            setSelectedTools([...current].filter(isToolSelected));
+                          }
+                          setChanges(new Map());
+                          setToolMode(choice);
+                          clearFieldError("tools");
+                        }}
+                      >
+                        {interfaceText(choice === "automatic" ? "mcpToolAuto" : "mcpToolFixed")}
+                      </Button>
+                    ))}
+                  </div>
+                  {dirty && (
+                    <span className="text-xs text-amber-700 dark:text-amber-300">
+                      {interfaceText("mcpUnsaved")}
+                    </span>
+                  )}
+                  {dirty && (
+                    <Button
+                      type="button"
+                      variant="link"
+                      size="sm"
+                      {...settingsControlProps(MCP_SERVICES_ENTRY, "restoreToolSelection")}
+                      aria-label={undefined}
+                      onClick={restoreSelection}
+                    >
+                      {interfaceText("mcpRestoreSelection")}
+                    </Button>
+                  )}
+                </div>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {interfaceText(automatic || confirming ? "mcpAutoWarning" : "mcpFixedHint")}
+                  {isEdit && !fresh && showTest && <> {interfaceText("mcpSwitchHint")}</>}
+                </p>
+                {confirming && (
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      {...settingsControlProps(MCP_SERVICES_ENTRY, "enableAutomaticTools")}
+                      aria-label={undefined}
+                      disabled={!fresh}
+                      onClick={() => {
+                        const decisions = new Map<string, boolean>();
+                        for (const name of current) {
+                          if (!fixed.has(name)) decisions.set(name, false);
+                          else if (!initial?.tools.includes(name)) decisions.set(name, true);
+                        }
+                        setChanges(decisions);
+                        setToolMode("automatic");
+                        setConfirming(false);
+                      }}
+                    >
+                      {interfaceText("mcpUseAutomatic")}
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      {...settingsControlProps(MCP_SERVICES_ENTRY, "keepFixedTools")}
+                      aria-label={undefined}
+                      onClick={() => setConfirming(false)}
+                    >
+                      {interfaceText("mcpSwitchBack")}
+                    </Button>
+                  </div>
+                )}
+                {initial && savedMode === "automatic" && automatic && !fresh && !testing && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    {...settingsControlProps(MCP_SERVICES_ENTRY, "disableAllTools")}
+                    aria-label={undefined}
+                    onClick={() => {
+                      setToolMode("fixed");
+                      setSelectedTools([]);
+                      setChanges(new Map());
+                      setManualToolsText("");
+                      setDisableAll(true);
+                    }}
+                  >
+                    {interfaceText("mcpDisableTools")}
+                  </Button>
+                )}
+                {disableAll && !fixed.size && !manualToolsText.trim() && (
+                  <p role="status" className="text-xs text-amber-800 dark:text-amber-300">
+                    {interfaceText("mcpDisableNotice")}
+                  </p>
+                )}
+                {changedUrl && (
+                  <label className="flex items-center gap-2 text-xs">
+                    <input
+                      type="checkbox"
+                      {...settingsControlProps(MCP_SERVICES_ENTRY, "confirmToolsForNewUrl")}
+                      aria-label={undefined}
+                      checked={confirmedUrl === url.trim()}
+                      onChange={(e) => setConfirmedUrl(e.target.checked ? url.trim() : "")}
+                    />
+                    {interfaceText("mcpConfirmTools")}
+                  </label>
+                )}
+                {names.length > 0 ? (
+                  <div className="min-w-0 rounded-md border border-border">
+                    <div className="space-y-1 border-b bg-muted/30 p-2">
+                      <Input
+                        type="search"
+                        {...settingsControlProps(MCP_SERVICES_ENTRY, "toolSearch")}
+                        aria-label={interfaceText("mcpToolSearch")}
+                        placeholder={interfaceText("mcpToolSearch")}
+                        value={filter}
+                        onChange={(e) => setFilter(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") e.preventDefault();
+                        }}
+                      />
+                      <div className="flex flex-wrap items-center gap-x-2 text-xs">
+                        <span aria-live="polite" className="mr-auto font-medium tabular-nums">
+                          {interfaceText("mcpToolCount", {
+                            selected: names.filter(
+                              (name) => (!automatic || current.has(name)) && isToolSelected(name),
+                            ).length,
+                            total: automatic ? current.size : names.length,
+                          })}
+                        </span>
+                        {[true, false].map((enable) => (
+                          <Button
+                            type="button"
+                            key={String(enable)}
+                            variant="link"
+                            className="h-8 px-0 text-xs"
+                            {...settingsControlProps(
+                              MCP_SERVICES_ENTRY,
+                              enable ? "selectToolMatches" : "clearToolMatches",
+                            )}
+                            aria-label={undefined}
+                            disabled={!availableMatches.length}
+                            onClick={() => selectNames(availableMatches, enable)}
+                          >
+                            {interfaceText(enable ? "mcpSelectMatches" : "mcpClearMatches")}
+                          </Button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="max-h-48 overflow-y-auto overscroll-contain px-2">
+                      {!matches.length && (
+                        <p className="py-3 text-xs">{interfaceText("mcpNoMatches")}</p>
+                      )}
+                      {matches.map((name) => (
                         <label
-                          key={toolName}
-                          className="flex cursor-pointer items-center gap-2 font-mono text-xs"
+                          key={name}
+                          className="flex min-h-8 cursor-pointer items-center gap-2 py-1 text-xs max-sm:min-h-10"
                         >
                           <input
                             type="checkbox"
-                            checked={checked}
-                            onChange={() => {
-                              setSelectedTools((prev) =>
-                                prev.includes(toolName)
-                                  ? prev.filter((item) => item !== toolName)
-                                  : [...prev, toolName],
-                              );
-                              clearFieldError("tools");
-                            }}
+                            className="size-4 shrink-0 accent-primary"
+                            aria-label={name}
+                            disabled={!selectable(name)}
+                            checked={isToolSelected(name) && (!automatic || current.has(name))}
+                            onChange={(e) => selectNames([name], e.target.checked)}
                           />
-                          <span className="truncate">{toolName}</span>
+                          <span className="min-w-0 flex-1 break-all font-mono">{name}</span>
+                          {catalog && !current.has(name) ? (
+                            <span className="text-muted-foreground">
+                              {interfaceText("mcpMissingTool")}
+                            </span>
+                          ) : prior.size > 0 && !prior.has(name) ? (
+                            <span className="text-emerald-700 dark:text-emerald-400">
+                              {interfaceText("mcpNewTool")}
+                            </span>
+                          ) : null}
                         </label>
-                      );
-                    })}
+                      ))}
+                    </div>
                   </div>
-                ) : !oauthTestHint && !testNotice ? (
+                ) : showTest && !testNotice ? (
                   <p className="text-xs text-muted-foreground">
                     {interfaceText("mcpToolsEmptyHint")}
                   </p>
                 ) : null}
-
-                <div className="flex gap-2">
-                  <Input
-                    aria-label={interfaceText("mcpManualToolsLabel")}
-                    className="font-mono text-xs"
-                    value={manualToolsText}
-                    placeholder={interfaceText("mcpManualToolsPlaceholder")}
-                    onChange={(e) => setManualToolsText(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        addManualTools();
-                      }
-                    }}
-                  />
+                {catalog && names.some((name) => !current.has(name)) && (
+                  <p className="text-xs text-muted-foreground">{interfaceText("mcpMissingHint")}</p>
+                )}
+                {!automatic && (
+                  <div className="flex gap-2">
+                    <Input
+                      aria-label={interfaceText("mcpManualToolsLabel")}
+                      className="font-mono text-xs"
+                      value={manualToolsText}
+                      placeholder={interfaceText("mcpManualToolsPlaceholder")}
+                      onChange={(e) => setManualToolsText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          addManualTools();
+                        }
+                      }}
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={!manualToolsText.trim()}
+                      onClick={addManualTools}
+                    >
+                      {interfaceText("mcpAddTool")}
+                    </Button>
+                  </div>
+                )}
+                {!automatic && fixed.size > 64 && (
+                  <p role="alert" className="text-xs text-destructive">
+                    {interfaceText("mcpToolLimit")}
+                  </p>
+                )}
+                {conflict && onReload && (
                   <Button
                     type="button"
-                    size="sm"
                     variant="outline"
-                    disabled={!manualToolsText.trim()}
-                    onClick={addManualTools}
+                    size="sm"
+                    {...settingsControlProps(MCP_SERVICES_ENTRY, "reloadSavedSettings")}
+                    aria-label={undefined}
+                    onClick={() =>
+                      void onReload().catch(() => setFormError(interfaceText("mcpAdminLoadFailed")))
+                    }
                   >
-                    {interfaceText("mcpAddTool")}
+                    {interfaceText("mcpReloadSelection")}
                   </Button>
-                </div>
-                {renderFieldError("tools")}
+                )}
+                {!mixedOAuthEdit && renderFieldError("tools")}
               </div>
             </div>
 
@@ -1598,6 +1962,51 @@ export function McpServiceForm({
             </div>
           </div>
 
+          {auth === "oauth" && initial && savedOAuth && (scopesChanged || restoreConnection) && (
+            <div className="flex items-center gap-2 border-t border-border px-5 py-2 text-xs text-amber-800 dark:text-amber-300">
+              <p role="status">
+                {(destinationChanged || scopesChanged) &&
+                  interfaceText(
+                    destinationChanged ? "mcpOAuthBindingWarning" : "mcpOAuthScopeWarning",
+                  )}
+                {mixedOAuthEdit && (
+                  <span className="block">{interfaceText("mcpOAuthSaveToolsFirst")}</span>
+                )}
+              </p>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                {...settingsControlProps(
+                  MCP_SERVICES_ENTRY,
+                  restoreConnection ? "restoreOAuthConnection" : "restoreOAuthScopes",
+                )}
+                aria-label={undefined}
+                disabled={saving}
+                onClick={() => {
+                  // A pending discovery must not overwrite an explicit restore.
+                  discoverReqRef.current += 1;
+                  setDiscovering(false);
+                  setDiscoverError(null);
+                  setScopesText(savedOAuth.scopes.join(" "));
+                  if (restoreConnection) {
+                    setUrl(initial.url);
+                    setAuthorizeUrl(savedOAuth.authorize_url);
+                    setTokenUrl(savedOAuth.token_url);
+                    setResource(savedOAuth.resource ?? "");
+                    setClientId(savedOAuth.client_id);
+                    setRegistrationUrl(savedOAuth.registration_url ?? "");
+                    setDynamicRegistration(false);
+                    setDiscoverNote(null);
+                  }
+                }}
+              >
+                {interfaceText(
+                  restoreConnection ? "mcpOAuthRestoreBinding" : "mcpOAuthRestoreScopes",
+                )}
+              </Button>
+            </div>
+          )}
           <DialogFooter className="mx-0 mb-0 shrink-0 border-t border-border px-5 py-3">
             <Button
               type="button"
@@ -1609,7 +2018,11 @@ export function McpServiceForm({
               {interfaceText("mcpCancel")}
             </Button>
             {isEdit ? (
-              <Button type="submit" disabled={saving} data-settings-dialog-action="Save changes">
+              <Button
+                type="submit"
+                disabled={saving || mixedOAuthEdit}
+                data-settings-dialog-action="Save changes"
+              >
                 {saving && <Loader2Icon className="size-3.5 animate-spin" />}
                 {interfaceText("mcpSaveChanges")}
               </Button>

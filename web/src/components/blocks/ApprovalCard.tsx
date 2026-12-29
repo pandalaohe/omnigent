@@ -2124,12 +2124,29 @@ export function ApprovalCard({
     );
   }
 
+  const adviceOnlyReason = () => {
+    switch (liveTriage?.delegationReason) {
+      case "decline_guidance_unavailable":
+        return interfaceText("approvalParentNoGuidance");
+      case "single_use_unavailable":
+        return interfaceText("approvalParentNoOnce");
+      case "high_risk_override":
+        return interfaceText("approvalParentHighRisk");
+      case "truncated_command":
+        return interfaceText("approvalParentTruncated");
+      default:
+        return interfaceText(
+          waitingForParent ? "approvalWaitingParent" : "approvalParentCanRecommend",
+        );
+    }
+  };
+
   const userOnlyReason =
     triage?.state === "user_only"
       ? interfaceText("approvalUserOnlyReason")
       : !blind && triage?.state === "unanswered"
         ? triage.mode === "note_only"
-          ? interfaceText(waitingForParent ? "approvalWaitingParent" : "approvalParentCanRecommend")
+          ? adviceOnlyReason()
           : interfaceText("approvalParentIncomplete")
         : null;
 

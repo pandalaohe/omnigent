@@ -86,6 +86,7 @@ import { discardNestedSessionDraft, type NestedSessionDraft } from "@/lib/nested
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 
+import type * as IdentityModule from "@/lib/identity";
 import { authenticatedFetch } from "@/lib/identity";
 import { composerContextToLabels } from "@/lib/composerContextAdapters";
 import { createBundledSession, getSessionSlim, launchRunner } from "@/lib/sessionsApi";
@@ -159,7 +160,8 @@ vi.mock("@/store/chatStore", () => ({
   useChatStore: () => null,
 }));
 
-vi.mock("@/lib/identity", () => ({
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof IdentityModule>()),
   authenticatedFetch: vi.fn(),
   getCurrentUserId: vi.fn(() => null),
   resolveIdentity: vi.fn(async () => null),

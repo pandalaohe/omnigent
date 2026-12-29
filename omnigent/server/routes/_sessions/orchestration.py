@@ -3520,6 +3520,7 @@ def _spawn_archive_fence(
 
 _VIEWER_FILTERED_LABEL_KEYS = frozenset(
     {
+        "omnigent.session_choice.ag_launch",
         PINNED_LABEL_KEY,
         MUTED_LABEL_KEY,
         MANAGED_REPO_LABEL_KEY,
@@ -3559,13 +3560,16 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
         canonical bare keys, and server-secret keys removed.
     """
     labels = drop_server_secret_labels(labels)
+    from omnigent.server.owner_wake import is_internal_checkin_label_key
     from omnigent.server.restart_resume import RESTART_RESUME_LABEL
     from omnigent.stores.conversation_store import (
         FAMILY_PIN_LABEL_PREFIX,
         LOOP_TIMER_LABEL_PREFIX,
     )
 
-    filtered_keys = _VIEWER_FILTERED_LABEL_KEYS | {RESTART_RESUME_LABEL}
+    filtered_keys = _VIEWER_FILTERED_LABEL_KEYS | {
+        RESTART_RESUME_LABEL,
+    }
     filtered_prefixes = (
         FAMILY_PIN_LABEL_PREFIX,
         # Server-owned and per user: a client copying its labels must never carry one.
@@ -3579,7 +3583,9 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
     cleaned = {
         k: v
         for k, v in labels.items()
-        if k not in filtered_keys and not k.startswith(filtered_prefixes)
+        if k not in filtered_keys
+        and not k.startswith(filtered_prefixes)
+        and not is_internal_checkin_label_key(k)
     }
     if len(cleaned) == len(labels):
         return cleaned
@@ -7927,8 +7933,23 @@ async def _persist_external_conversation_item_unlocked(
         )
         if delivery_confirmed and drained.runtime_notice and drained.stable_id is not None:
             from omnigent.server.child_approvals import confirm_offer_notice
+            from omnigent.server.owner_wake import confirm_wake_turn_started
 
             confirm_offer_notice(session_id, drained.stable_id)
+            try:
+                await asyncio.to_thread(
+                    confirm_wake_turn_started,
+                    conversation_store,
+                    session_id,
+                    drained.stable_id,
+                    response_id=persisted.response_id,
+                )
+            except Exception:  # noqa: BLE001 — wake confirmation must not abort echo publish
+                _logger.warning(
+                    "Wake turn confirmation skipped for session=%s",
+                    session_id,
+                    exc_info=True,
+                )
     _restore_drained_inputs(session_id, held_older, None)
     internal_input = (
         isinstance(persisted.data, MessageData)
@@ -12028,6 +12049,8 @@ async def _ensure_runner_session_initialized(
     require_success: bool = False,
     trigger: str = "session_ensure",
     input_stable_id: str | None = None,
+    allow_held_runner: bool = False,
+    releasing_continuation: Any = None,
 ) -> bool:
     """
     Drive — and wait for — the runner's session-init handshake.
@@ -12081,9 +12104,30 @@ async def _ensure_runner_session_initialized(
     :returns: ``True`` when a current runner explicitly confirmed its native
         terminal is ready; ``False`` for legacy or non-native responses.
     """
-    from omnigent.server.host_load_queue import require_start_allowed
+    from omnigent.server.host_load_queue import (
+        ReleasingContinuationContext,
+        releasing_continuation_allowed,
+        releasing_continuation_context_matches,
+        require_start_allowed,
+    )
 
-    require_start_allowed(conv)
+    verified_continuation: ReleasingContinuationContext | None = None
+    if releasing_continuation is not None:
+        if releasing_continuation_context_matches(conv, releasing_continuation):
+            verified_continuation = releasing_continuation
+    elif (
+        allow_held_runner
+        and conv.runner_id is not None
+        and releasing_continuation_allowed(conv, is_user_continuation=True)
+    ):
+        verified_continuation = ReleasingContinuationContext(
+            session_id=conv.id, runner_id=conv.runner_id
+        )
+    require_start_allowed(
+        conv,
+        runner_client_available=runner_client is not None,
+        releasing_continuation=verified_continuation or False,
+    )
     archive_states = await runner_archive_states_for_conversation(
         conv,
         conversation_store,
@@ -12104,6 +12148,7 @@ async def _ensure_runner_session_initialized(
                 trigger=trigger,
                 generation=generation,
                 input_stable_id=input_stable_id,
+                releasing_continuation=verified_continuation,
             )
         else:
             from omnigent.server.feature_flags import Feature, resolve_feature_flags
@@ -15116,6 +15161,8 @@ async def _dispatch_session_event_to_runner_impl(
     input_timing: Callable[[str], None] | None = None,
     discussion_wake: Mapping[str, Any] | None = None,
     blind_native_turn: str | None = None,
+    allow_held_runner: bool = False,
+    releasing_continuation: Any = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -15195,7 +15242,11 @@ async def _dispatch_session_event_to_runner_impl(
         persisted item id (non-native) or the pending-input id
         (claude-native message bypass).
     """
-    from omnigent.server.host_load_queue import require_start_allowed
+    from omnigent.server.host_load_queue import (
+        releasing_continuation_allowed,
+        releasing_continuation_context_matches,
+        require_start_allowed,
+    )
     from omnigent.server.session_journal import require_current_workflow_run
     from omnigent.server.subtree_cancel import (
         parse_cancel_generation_stamp,
@@ -15208,7 +15259,21 @@ async def _dispatch_session_event_to_runner_impl(
         return _SessionEventDispatchResult(item_id=None, pending_id=None, forwarded=False)
     if carried_stamp is None:
         body = body.model_copy(update={"data": {**body.data, "_cancel_generation": admitted_gen}})
-    require_start_allowed(conv)
+    # Only an explicitly admitted user continuation on a bound releasing@ session
+    # whose initial input has cleared may bypass the startup-hold guard.
+    continuation_allowed: bool | Any = False
+    if releasing_continuation is not None:
+        if releasing_continuation_allowed(
+            conv, body=body
+        ) and releasing_continuation_context_matches(conv, releasing_continuation):
+            continuation_allowed = releasing_continuation
+    elif allow_held_runner and releasing_continuation_allowed(conv, body=body):
+        continuation_allowed = True
+    require_start_allowed(
+        conv,
+        runner_client_available=runner_client is not None,
+        releasing_continuation=continuation_allowed,
+    )
     if runner_router is not None:
         await asyncio.to_thread(runner_router.require_runtime_support, conv)
     await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
@@ -17139,6 +17204,19 @@ async def _relay_runner_stream_once(
                             conversation_store,
                         )
                         continue
+                    if evt_type == "session.ag_launch":
+                        from omnigent.server.ag_admission import record_launch
+
+                        try:
+                            changed = await asyncio.to_thread(
+                                record_launch, conversation_store, session_id, runner_id, event
+                            )
+                            if changed:
+                                # The subscriber must resolve the member for its own viewer.
+                                session_stream.publish(session_id, {"type": "session.ag_launch"})
+                        except (ConversationNotFoundError, SQLAlchemyError, OSError, ValueError):
+                            _logger.warning("AG launch observation unavailable for %s", session_id)
+                        continue
                     if evt_type == "session.acp_session_id":
                         from omnigent.sdk_permission_modes import ACP_SESSION_ID_LABEL_KEY
 
@@ -17740,6 +17818,38 @@ async def _relay_runner_stream_once(
                         if conversation_store is not None and isinstance(
                             _slash_sid := input_attributes(event).get("input_stable_id"), str
                         ):
+                            if evt_type in (
+                                "response.in_progress",
+                                "response.completed",
+                            ) and not event.get("input_execution_skipped"):
+                                try:
+                                    from omnigent.server.owner_wake import (
+                                        confirm_wake_turn_started,
+                                    )
+
+                                    _wake_resp = event.get("response")
+                                    _wake_resp_id = (
+                                        _wake_resp.get("id")
+                                        if isinstance(_wake_resp, dict)
+                                        else None
+                                    )
+                                    await asyncio.to_thread(
+                                        confirm_wake_turn_started,
+                                        conversation_store,
+                                        session_id,
+                                        _slash_sid,
+                                        response_id=(
+                                            _wake_resp_id
+                                            if isinstance(_wake_resp_id, str)
+                                            else None
+                                        ),
+                                    )
+                                except Exception:  # noqa: BLE001
+                                    _logger.debug(
+                                        "Wake turn confirmation skipped for session=%s",
+                                        session_id,
+                                        exc_info=True,
+                                    )
                             try:
                                 _slash_vis = await asyncio.to_thread(
                                     conversation_store.get_item, session_id, _slash_sid
@@ -19824,6 +19934,14 @@ async def _post_system_message(
     if card_answer_wake is not None and not _can_wake_for_card_answer(conv):
         return False
     if approval_guard is not None and not await asyncio.to_thread(approval_guard):
+        return False
+    from omnigent.server.host_load_queue import start_allowed
+
+    if not start_allowed(conv):
+        _logger.debug(
+            "system message: session %s held by startup queue; skipping",
+            session_id,
+        )
         return False
     if (
         hold_for_discussion
@@ -23715,10 +23833,23 @@ async def _create_session_from_existing_agent_impl(
                 break
     choice_held = choice_admission is not None and choice_admission.choice.outcome == "hold"
     if (host_load_hold or choice_held) and body.initial_items:
+        from omnigent.stores.conversation_store import ConversationLabelConditionFailed
+
         for index, item in enumerate(body.initial_items):
-            await request.app.state.host_load_inputs.enqueue(
-                conv.id, item, user_id=user_id, headers=request.headers, first=index == 0
-            )
+            try:
+                await request.app.state.host_load_inputs.enqueue(
+                    conv.id,
+                    item,
+                    user_id=user_id,
+                    headers=request.headers,
+                    first=index == 0,
+                    require_uncancelled_hold=True,
+                )
+            except ConversationLabelConditionFailed:
+                conv = (
+                    await asyncio.to_thread(conversation_store.get_conversation, conv.id) or conv
+                )
+                break
 
     async def deliver_initial_items(target: Conversation, items: list[Any]) -> None:
         """Send *items* to *target*'s runner, or seed its history when it has none."""
@@ -24422,6 +24553,10 @@ async def _run_mcp_tools_call(
         *,
         step: str,
     ) -> dict[str, Any]:
+        if request is not None and namespaced_name.startswith("sys_mcp_service_"):
+            # Retained executions must also match the input the server authorized.
+            if origin := request.headers.get("X-Omnigent-MCP-Input"):
+                execute_params["_omnigent_mcp_input"] = origin
         body: dict[str, Any] = {"method": "tools/call", "params": execute_params}
         if permission_execution_binding is not None:
             body["_omnigent_permission"] = permission_execution_binding
@@ -24903,16 +25038,30 @@ async def _run_mcp_tools_call(
         if approval is not None and operation_id is not None and not reattaching:
             approval.runner_call = (conv.runner_id, arguments)
         try:
-            exec_resp = await runner_client.post(
-                f"/v1/sessions/{session_id}/mcp/execute",
-                json=_runner_execute_body(
-                    {"name": namespaced_name, "arguments": arguments},
-                    step="initial",
-                ),
-                # ``sys_session_send`` returns a launch handle immediately; this
-                # timeout now protects ordinary runner proxy hangs.
-                timeout=MCP_PROXY_FORWARD_TIMEOUT_S,
-            )
+            dispatch_scope: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
+            if request is not None and namespaced_name.startswith("sys_mcp_service_"):
+                from omnigent.server.mcp_identity import admin_dispatch
+
+                dispatch_scope = admin_dispatch(
+                    session_id,
+                    conv.runner_id,
+                    operation_id,
+                    request.headers.get("X-Omnigent-MCP-Input"),
+                    (actor or {}).get("run_as"),
+                    namespaced_name,
+                    arguments,
+                )
+            with dispatch_scope:
+                exec_resp = await runner_client.post(
+                    f"/v1/sessions/{session_id}/mcp/execute",
+                    json=_runner_execute_body(
+                        {"name": namespaced_name, "arguments": arguments},
+                        step="initial",
+                    ),
+                    # ``sys_session_send`` returns a launch handle immediately; this
+                    # timeout now protects ordinary runner proxy hangs.
+                    timeout=MCP_PROXY_FORWARD_TIMEOUT_S,
+                )
             exec_resp.raise_for_status()
             exec_data = exec_resp.json()
         except ConnectionError as exc:
@@ -26388,6 +26537,16 @@ async def _get_session_snapshot(
             # A connected legacy replacement cannot access the old thread.
             # Keep the inferred close in the snapshot so an upgrade can recover it.
             response.labels[CLOSED_LABEL_KEY] = CLOSED_LABEL_VALUE
+    if request is not None and response.session_choice:
+        checks = response.session_choice.get("legacyChecks")
+        if isinstance(checks, dict) and "agMember" in checks:
+            service = getattr(request.app.state, "agent_quota_service", None)
+            response.provider_usage_limits = None
+            if service is not None:
+                with contextlib.suppress(Exception):
+                    response.provider_usage_limits = await asyncio.to_thread(
+                        service.ag_provider_limits, conv, viewer_id
+                    )
     response.inference_configured = inference_configured
     response.inference_error = inference_error
     if is_acp_harness(harness) and runner_client is not None:
@@ -26422,7 +26581,15 @@ async def _get_session_snapshot(
     response.running_since = running_since
     from omnigent.server.host_load_queue import presentation
 
-    response.startup_hold = presentation(conv)
+    load_queue = (
+        getattr(request.app.state, "host_load_queue", None) if request is not None else None
+    )
+    scheduled_retry = (
+        load_queue.scheduled_release_at(conv.id)
+        if load_queue is not None and hasattr(load_queue, "scheduled_release_at")
+        else None
+    )
+    response.startup_hold = presentation(conv, retry_at=scheduled_retry)
     startup = (
         getattr(request.app.state, "startup_inputs", None) or session_inputs(request.app)
         if request is not None

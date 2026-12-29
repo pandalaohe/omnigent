@@ -39,13 +39,18 @@ export function useStableProviderUsageLimits({
   const cached =
     providerUsageLimitsForSource(preferences, storageKey) ??
     (storageKey !== sourceKey ? providerUsageLimitsForSource(preferences, sourceKey) : null);
-  const matchingCached = providerUsageLimitsMatchesSource(cached, source) ? cached : null;
+  // AG attribution is session-specific even when the source and model match.
+  const matchingCached =
+    cached?.provider !== "Antigravity" && providerUsageLimitsMatchesSource(cached, source)
+      ? cached
+      : null;
   const reading =
     matchingFresh && olderPoolReading(matchingFresh, matchingCached)
       ? matchingCached
       : matchingFresh;
 
   useEffect(() => {
+    if (reading?.provider === "Antigravity") return;
     if (reading) {
       writeLastProviderUsageLimits(preferences, storageKey, reading);
     } else if (pool && matchingCached?.windows.length) {

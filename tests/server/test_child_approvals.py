@@ -838,6 +838,7 @@ async def test_acp_policy_ask_only_delegates_single_use_options(tree, case):
         else:
             assert not params.get("acp_allow_once")
             assert params["triage"]["mode"] == "note_only"
+            assert params["triage"]["delegation_reason"] == "single_use_unavailable"
             assert await _answer(tree, elicitation_id=seen[0]) == {
                 "status": "refused",
                 "code": "user_only",
@@ -6638,11 +6639,9 @@ async def test_v2_multi_source_coverage_and_owner_only_boundaries(tree, db_uri, 
         assert eligible(child, root, f"elicit_refused_{idx}", payload, tree.store) is None
 
 
-async def test_v2_bulk_save_reload_acp_c2_approve_receipt_and_revoke(tree, db_uri, monkeypatch):
+def _parent_approval_settings(tree, db_uri, monkeypatch):
     from fastapi import FastAPI
 
-    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
-    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
     from omnigent.server.routes.parent_approval_preference import (
         create_parent_approval_preference_router,
     )
@@ -6660,7 +6659,83 @@ async def test_v2_bulk_save_reload_acp_c2_approve_receipt_and_revoke(tree, db_ur
     tree.store.set_runner_id(tree.child_id, tree.runner_id)
     tree.store.touch_runner_liveness([tree.runner_id], int(time.time()))
     _bind_demo_project(tree, monkeypatch)
+    return settings
 
+
+async def test_full_parent_choice_removes_advice_limit_for_new_requests_only(
+    tree, db_uri, monkeypatch
+):
+    settings = _parent_approval_settings(tree, db_uri, monkeypatch)
+    command = (
+        "python3 -c 'from pathlib import Path\nimport ast\n"
+        + "# inspect package imports only\n" * 150
+        + 'tree = ast.parse((Path("src") / "main.py").read_text())\n'
+        + "print([n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)])'"
+    )
+    path = "/v1/me/parent-approval-preference"
+    levels = dict.fromkeys(("C1", "C2", "C3", "C4", "C5"), "approve")
+    waiters = []
+
+    async def request_card(eid):
+        params = _claude_params(command, cwd="/opt/work/project")
+        waiters.append(_start_waiter(tree, eid, params))
+        await poll_until_async(
+            lambda: pending_elicitations.lookup(eid, conversation_id=tree.child_id), timeout_s=5
+        )
+        entry = pending_elicitations.lookup(eid, conversation_id=tree.child_id)
+        assert entry is not None
+        card = entry[1]["params"]
+        assert card["approval_class"]["code"] == "C2"
+        return card["triage"]
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=settings), base_url="http://test"
+    ) as browser:
+        initial = (await browser.get(path)).json()
+        change = {
+            "expected_revision": initial["revision"],
+            "levels": levels,
+            "high_risk_categories": ["destructive_ops"],
+            "confirm_expansion": True,
+        }
+        restricted = await browser.patch(path, json=change)
+        assert restricted.status_code == 200
+        try:
+            old = await request_card("elicit_limited")
+            assert old["mode"] == "note_only"
+            assert old["delegation_reason"] == "high_risk_override"
+            change.update(expected_revision=restricted.json()["revision"], high_risk_categories=[])
+            unconfirmed = await browser.patch(path, json={**change, "confirm_expansion": False})
+            assert unconfirmed.status_code == 422
+            assert (await browser.patch(path, json=change)).status_code == 200
+            saved = (await browser.get(path)).json()
+            assert saved["eligible_classes"] == list(levels)
+            assert saved["high_risk_categories"] == []
+            assert (await _answer(tree, elicitation_id="elicit_limited"))["status"] == "refused"
+            offer = await request_card("elicit_full")
+            assert (offer["mode"], offer["state"]) == ("answer", "offered")
+            assert await _answer(tree, elicitation_id="elicit_full") == {"status": "answered"}
+            result = await waiters[-1]
+            assert result is not None and result.action == "accept"
+            duplicate = await _answer(tree, elicitation_id="elicit_full")
+            assert duplicate["status"] == "already_resolved"
+            assert (await request_card("elicit_revoke"))["mode"] == "answer"
+            change.update(
+                expected_revision=saved["revision"], high_risk_categories=["destructive_ops"]
+            )
+            assert (await browser.patch(path, json=change)).status_code == 200
+            assert (await _answer(tree, elicitation_id="elicit_revoke"))["status"] == "refused"
+        finally:
+            for waiter in waiters:
+                waiter.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
+
+
+async def test_v2_bulk_save_reload_acp_c2_approve_receipt_and_revoke(tree, db_uri, monkeypatch):
+    from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    settings = _parent_approval_settings(tree, db_uri, monkeypatch)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=settings), base_url="http://test"
     ) as browser:

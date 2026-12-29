@@ -19,13 +19,18 @@ import {
 } from "./callingDefaultsApi";
 import {
   effectiveCatalogModelFor,
+  effectiveCatalogModelRow,
+  isAgAcpCatalogHarness,
   isCatalogModelAvailable,
+  isPiCatalogHarness,
   mappedModelForHarness,
   type AgentControlsSnapshot,
 } from "./agentControlsApi";
 import { readCallingLast, type CallingLastHostEntry } from "./callingDefaults";
 import { effortLevelsFor, findPiModelRow } from "./modelEffortOptions";
+import { canonicalNativeHarness } from "./nativeHarnessModes";
 import { reconcileSpeed } from "./speedTiers";
+import type { NativeModelOption } from "./types";
 
 export interface CallingSeedTouched {
   agent: boolean;
@@ -98,14 +103,36 @@ export function callingLastContext(
   };
 }
 
+function canonicalCatalogEffortHarness(harness: string | null): string | null {
+  if (!harness) return harness;
+  const normalized = harness.trim().toLowerCase();
+  const canonical = canonicalNativeHarness(normalized);
+  if (canonical === "pi" || canonical === "pi-native") return canonical;
+  if (normalized === "ag-acp" || normalized === "acp:ag-acp") return normalized;
+  return harness;
+}
+
+function findCatalogRowForTarget(
+  catalog: CallingDefaultsCatalogRow | undefined,
+  target: string | null,
+): NativeModelOption | undefined {
+  if (!target || !catalog || catalog.error || catalog.models.length === 0) return undefined;
+  if (isPiCatalogHarness(catalog.harness)) {
+    return findPiModelRow(catalog.models, target);
+  }
+  if (isAgAcpCatalogHarness(catalog.harness)) {
+    return catalog.models.find((row) => row.id === target);
+  }
+  return catalog.models.find((row) => row.id === target || row.model === target);
+}
+
 /**
  * A missing / stale / empty catalog cannot judge a value (matching the
  * server's `check_offered`), so an unverifiable value counts as offered.
  */
 function isModelOffered(catalog: CallingDefaultsCatalogRow | undefined, model: string): boolean {
   if (!catalog || catalog.error || catalog.models.length === 0) return true;
-  if (catalog.harness === "pi") return findPiModelRow(catalog.models, model) !== undefined;
-  return catalog.models.some((row) => row.id === model || row.model === model);
+  return findCatalogRowForTarget(catalog, model) !== undefined;
 }
 
 function isEffortOffered(
@@ -113,9 +140,16 @@ function isEffortOffered(
   harness: string | null,
   model: string | null,
   effort: string,
+  selectedRow?: NativeModelOption,
 ): boolean {
   if (!catalog || catalog.error || catalog.models.length === 0) return true;
-  const ladder = effortLevelsFor(harness, catalog.models, model);
+  const normalizedHarness = canonicalCatalogEffortHarness(harness);
+  const ladder =
+    selectedRow &&
+    selectedRow.id &&
+    (isPiCatalogHarness(normalizedHarness) || isAgAcpCatalogHarness(normalizedHarness))
+      ? effortLevelsFor(normalizedHarness, [selectedRow], selectedRow.id)
+      : effortLevelsFor(normalizedHarness, catalog.models, model);
   if (ladder === null || ladder.length === 0) return true;
   return ladder.includes(effort);
 }
@@ -248,13 +282,24 @@ export async function resolveCallingSeed(input: CallingSeedInput): Promise<Calli
     );
   };
 
+  const matchCatalogRow = (candidate: string | null): NativeModelOption | undefined => {
+    if (!candidate || !catalog || catalog.error || catalog.models.length === 0) {
+      return undefined;
+    }
+    return effectiveCatalogModelRow(
+      catalog.models,
+      input.agentControls,
+      resolution.harness,
+      candidate,
+    );
+  };
+
   const isSelectableModelOffered = (candidate: string): boolean => {
     if (!catalog || catalog.error || catalog.models.length === 0) return true;
     const mapped = mappedModelForHarness(input.agentControls, resolution.harness, candidate);
     if (mapped && mapped !== candidate) {
-      if (catalog.harness === "pi") {
-        const eff = effectiveModelFor(candidate) ?? mapped;
-        return isModelOffered(catalog, eff);
+      if (isPiCatalogHarness(catalog.harness)) {
+        return matchCatalogRow(candidate) !== undefined;
       }
       return isCatalogModelAvailable(
         catalog.models,
@@ -284,30 +329,38 @@ export async function resolveCallingSeed(input: CallingSeedInput): Promise<Calli
   }
   // Effort and speed belong to the concrete catalog row; only map a Default
   // when the server itself resolves a concrete default model on create.
-  const defaultCatalogModelId = catalog?.models.find((row) => row.isDefault)?.id ?? null;
+  const defaultCatalogRow = catalog?.models.find((row) => row.isDefault);
   const serverDefaultModel =
     resolution.default_model ??
     (resolution.sources.model === "agent_default" ? resolution.model : null);
-  const resolvedDefaultCatalogModel = serverDefaultModel
-    ? (catalog?.models.find(
-        (row) => row.id === serverDefaultModel || row.model === serverDefaultModel,
-      )?.id ?? serverDefaultModel)
-    : null;
-  const catalogSelectionModel =
-    model !== null
-      ? modelFromResolution
-        ? (resolution.model ?? effectiveModelFor(model))
-        : effectiveModelFor(model)
-      : ((modelFromResolution
-          ? (resolution.model ?? resolvedDefaultCatalogModel)
-          : resolvedDefaultCatalogModel) ?? defaultCatalogModelId);
+  let catalogSelectionModel: string | null;
+  let selectedCatalogRow: NativeModelOption | undefined;
+  if (modelFromResolution && resolution.model) {
+    catalogSelectionModel = resolution.model;
+    selectedCatalogRow = findCatalogRowForTarget(catalog, resolution.model);
+  } else if (model !== null) {
+    selectedCatalogRow = matchCatalogRow(model);
+    catalogSelectionModel = effectiveModelFor(model);
+  } else if (serverDefaultModel) {
+    selectedCatalogRow = findCatalogRowForTarget(catalog, serverDefaultModel);
+    catalogSelectionModel = selectedCatalogRow?.id ?? serverDefaultModel;
+  } else {
+    selectedCatalogRow = defaultCatalogRow;
+    catalogSelectionModel = defaultCatalogRow?.id ?? null;
+  }
 
   let effort: string | null;
   let effortFromResolution = false;
   if (touched.effort || (input.preserveAgent && current.effort !== "")) {
     if (
       current.effort === "" ||
-      isEffortOffered(catalog, resolution.harness, catalogSelectionModel, current.effort)
+      isEffortOffered(
+        catalog,
+        resolution.harness,
+        catalogSelectionModel,
+        current.effort,
+        selectedCatalogRow,
+      )
     ) {
       effort = current.effort === "" ? null : current.effort;
     } else {
@@ -317,7 +370,13 @@ export async function resolveCallingSeed(input: CallingSeedInput): Promise<Calli
     }
   } else if (
     carryEffort !== null &&
-    isEffortOffered(catalog, resolution.harness, catalogSelectionModel, carryEffort)
+    isEffortOffered(
+      catalog,
+      resolution.harness,
+      catalogSelectionModel,
+      carryEffort,
+      selectedCatalogRow,
+    )
   ) {
     effort = carryEffort;
   } else {

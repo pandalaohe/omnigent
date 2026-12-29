@@ -5,8 +5,12 @@ import { ErrorBanner } from "@/components/blocks/StatusBlocks";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { QuotaWaitCancelProvider } from "@/components/chat/QuotaWaitCancelControl";
 import { authenticatedFetch } from "@/lib/identity";
+import type * as IdentityModule from "@/lib/identity";
 
-vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof IdentityModule>()),
+  authenticatedFetch: vi.fn(),
+}));
 
 const fetchApi = vi.mocked(authenticatedFetch);
 

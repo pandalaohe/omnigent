@@ -15,6 +15,8 @@ export interface AdminMcpOAuthView {
 }
 
 export interface AdminMcpService {
+  tool_mode?: "automatic" | "fixed";
+  revision?: string | null;
   id: string;
   title: string;
   description: string;
@@ -64,6 +66,13 @@ export interface AdminMcpOAuthWrite {
 }
 
 export interface AdminMcpServiceWritePayload {
+  tool_mode?: "automatic" | "fixed";
+  revision?: string | null;
+  catalog_revision?: string;
+  exclude_tools?: string[];
+  restore_tools?: string[];
+  confirm_destination?: boolean;
+  disable_all?: boolean;
   title: string;
   description: string;
   url: string;
@@ -82,6 +91,7 @@ export interface AdminMcpServiceWritePayload {
 }
 
 export interface AdminMcpServiceTestPayload {
+  include_policy?: boolean;
   id?: string | null;
   url: string;
   auth: AdminMcpService["auth"];
@@ -154,10 +164,16 @@ export function discoverAdminMcpOAuth(
   });
 }
 
+export interface McpCatalog {
+  tools: string[];
+  excluded_tools?: string[];
+  catalog_revision?: string;
+}
+
 export function testAdminMcpService(
-  payload: AdminMcpServiceTestPayload | { id: string },
-): Promise<{ tools: string[] }> {
-  return adminRequest<{ tools: string[] }>("/services/test", {
+  payload: AdminMcpServiceTestPayload | { id: string; include_policy?: boolean },
+): Promise<McpCatalog> {
+  return adminRequest<McpCatalog>("/services/test", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),

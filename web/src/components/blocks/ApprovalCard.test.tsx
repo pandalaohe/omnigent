@@ -691,6 +691,30 @@ describe("ApprovalCard — binary approve/reject", () => {
           mode: "note_only",
           offer_id: "offer",
           root_session_id: "parent",
+          delegation_reason: "single_use_unavailable",
+        },
+      },
+      "This tool does not offer a single-use approval. Please decide yourself.",
+    ],
+    [
+      {
+        triage: {
+          state: "unanswered",
+          mode: "note_only",
+          offer_id: "offer",
+          root_session_id: "parent",
+          delegation_reason: "decline_guidance_unavailable",
+        },
+      },
+      "This runner cannot deliver decline guidance for this request. Please decide yourself.",
+    ],
+    [
+      {
+        triage: {
+          state: "unanswered",
+          mode: "note_only",
+          offer_id: "offer",
+          root_session_id: "parent",
         },
       },
       "The parent session can recommend a decision.",

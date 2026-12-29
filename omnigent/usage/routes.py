@@ -30,6 +30,8 @@ class HarnessRoutes:
     launcher: StrictBool = False
     official: StrictBool = False
     hints: dict[EndpointId, LoopbackHint] = field(default_factory=dict)
+    ag_observed_at: float = 0
+    ag_members: dict[str, list[str]] = field(default_factory=dict)
 
 
 _ROUTES_ADAPTER = TypeAdapter(dict[str, HarnessRoutes])
@@ -144,7 +146,10 @@ def read_harness_routes(product: str, config_home: Path) -> HarnessRoutes:
         url = ambient or _table(settings.get("env")).get("ANTHROPIC_BASE_URL")
         return _with_endpoints({"default": url}, official=not url)
     if product == "antigravity":
-        return HarnessRoutes(launcher=True)
+        from omnigent.usage.ag_router import host_members
+
+        observed_at, members = host_members()
+        return HarnessRoutes(launcher=True, ag_observed_at=observed_at, ag_members=members)
     if product == "pi":
         providers = _table(_json_config(config_home / "models.json").get("providers"))
         return _with_endpoints(

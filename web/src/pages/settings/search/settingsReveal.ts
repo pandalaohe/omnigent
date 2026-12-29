@@ -4,6 +4,7 @@
 
 import { computeAccessibleName } from "dom-accessibility-api";
 
+import { ownValue } from "@/lib/toolValue";
 import { settingsEntryById } from "./catalog";
 import { type SettingsEntry, settingsChoiceNamed, settingsRevealer } from "./catalog/types";
 import { type SettingsRevealTarget, settingsControlId } from "./settingsControl";
@@ -89,6 +90,20 @@ function partControl(row: HTMLElement, entry: SettingsEntry, part: string): HTML
   );
 }
 
+function regionActionControls(row: HTMLElement, entry: SettingsEntry, part: string): HTMLElement[] {
+  const ref = entry.revealAction ? ownValue(entry.revealAction, part) : undefined;
+  if (!ref) return [];
+  const regionId = settingsControlId(entry, ref.region);
+  return [
+    ...row.querySelectorAll<HTMLElement>(
+      `[data-settings-region="${CSS.escape(regionId)}"] [data-settings-row-action="${CSS.escape(ref.action)}"]`,
+    ),
+  ].filter(
+    (control) =>
+      control.closest("[data-settings-item]") === row && !control.closest(HIDDEN_FROM_FOCUS),
+  );
+}
+
 /**
  * What a reveal may focus, best first. The row (no part) and its main control (`""`) each name
  * one control and wait for it. A part that isn't usable right now, such as Save before an edit
@@ -118,6 +133,9 @@ function focusableCandidates(row: HTMLElement, entry: SettingsEntry, part?: stri
   }
   const main = partControl(row, entry, "");
   if (part === "") return main ? [main] : [];
+  if (entry.revealAction && ownValue(entry.revealAction, part) !== undefined) {
+    return [...new Set(regionActionControls(row, entry, part))];
+  }
   const own = partControl(row, entry, part);
   return [...new Set([own, main, ...ownedControls(row)].filter((control) => control !== null))];
 }
@@ -316,6 +334,11 @@ function isAskedFor(
   control: HTMLElement,
 ): boolean {
   if (part === undefined || part === "") return true;
+  if (entry.revealAction && ownValue(entry.revealAction, part) !== undefined) {
+    return regionActionControls(row, entry, part).some(
+      (candidate) => focusTarget(candidate) === control,
+    );
+  }
   const own = partControl(row, entry, part);
   return own !== null && focusTarget(own) === control;
 }

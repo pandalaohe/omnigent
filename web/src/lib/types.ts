@@ -48,6 +48,7 @@ export type ApprovalTriage =
       offerId: string;
       rootSessionId: string;
       mode: "answer" | "note_only";
+      delegationReason?: string;
       state: "offered" | "passed" | "unanswered";
       note?: string;
       recommend?: "approve" | "decline";

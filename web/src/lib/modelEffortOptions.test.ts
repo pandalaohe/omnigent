@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { NativeModelOption } from "@/lib/types";
 import {
   effortLevelsFor,
+  findPiModelRow,
   startEffortLevelsFor,
   reconcileEffortOnModelChange,
   reconcileStartEffortOnModelChange,
@@ -66,6 +67,100 @@ describe("effortLevelsFor", () => {
     expect(effortLevelsFor("pi", models, "second/available")).toEqual(["high", "max"]);
     expect(startEffortLevelsFor("pi", models, "no-reasoning")).toEqual(["none"]);
     expect(reconcileEffortOnModelChange("pi", models, "no-reasoning", "high")).toBeNull();
+  });
+
+  it("matches Pi nested, gateway, and alias rows without order-dependent collisions", () => {
+    const nested = [
+      {
+        id: "openrouter/anthropic/claude-sonnet",
+        model: "openrouter/anthropic/claude-sonnet",
+        efforts: ["low", "high"],
+      },
+      { id: "alpha/beta/shared", model: "beta/shared", efforts: ["high"] },
+    ];
+    expect(findPiModelRow(nested, "openrouter/anthropic/claude-sonnet")?.id).toBe(
+      "openrouter/anthropic/claude-sonnet",
+    );
+    expect(findPiModelRow(nested, "anthropic/claude-sonnet")).toBeUndefined();
+    expect(findPiModelRow(nested, "claude-sonnet")).toBeUndefined();
+    expect(effortLevelsFor("pi", nested, "anthropic/claude-sonnet")).toEqual([]);
+    expect(findPiModelRow(nested, "alpha/beta/shared")?.id).toBe("alpha/beta/shared");
+    expect(findPiModelRow(nested, "beta/shared")).toBeUndefined();
+    expect(findPiModelRow(nested, "shared")).toBeUndefined();
+    expect(effortLevelsFor("pi", nested, "beta/shared")).toEqual([]);
+
+    // Live gateway Pi rows can carry unprefixed `id` with `provider/<id>` in `model`.
+    const gateway = [
+      { id: "claude-sonnet-5-5", model: "omnigent/claude-sonnet-5-5", efforts: ["low", "high"] },
+      {
+        id: "moonshotai/kimi-k2.6",
+        model: "omnigent/moonshotai/kimi-k2.6",
+        efforts: ["low", "high"],
+      },
+    ];
+    expect(findPiModelRow(gateway, "claude-sonnet-5-5")?.id).toBe("claude-sonnet-5-5");
+    expect(findPiModelRow(gateway, "omnigent/claude-sonnet-5-5")?.id).toBe("claude-sonnet-5-5");
+    expect(findPiModelRow(gateway, "other/claude-sonnet-5-5")).toBeUndefined();
+    expect(findPiModelRow(gateway, "a/b/claude-sonnet-5-5")).toBeUndefined();
+    expect(findPiModelRow(gateway, "moonshotai/kimi-k2.6")?.id).toBe("moonshotai/kimi-k2.6");
+    expect(findPiModelRow(gateway, "omnigent/moonshotai/kimi-k2.6")?.id).toBe(
+      "moonshotai/kimi-k2.6",
+    );
+
+    const aliasRow = { id: "shared", model: "omnigent/shared", efforts: ["low"] };
+    const exactRow = {
+      id: "omnigent/shared",
+      model: "proxy/omnigent/shared",
+      efforts: ["high", "xhigh"],
+    };
+    for (const ordered of [
+      [aliasRow, exactRow],
+      [exactRow, aliasRow],
+    ]) {
+      expect(effortLevelsFor("pi", ordered, "omnigent/shared")).toEqual(["high", "xhigh"]);
+      expect(effortLevelsFor("pi", ordered, "shared")).toEqual(["low"]);
+    }
+
+    const dupGwA = { id: "one", model: "omnigent/one", efforts: ["low"] };
+    const dupGwB = { id: "one", model: "omnigent/one", efforts: ["high"] };
+    for (const ordered of [
+      [dupGwA, dupGwB],
+      [dupGwB, dupGwA],
+    ]) {
+      expect(findPiModelRow(ordered, "omnigent/one")).toBeUndefined();
+    }
+
+    const alphaShared = { id: "alpha/shared", model: "shared", efforts: ["high", "xhigh"] };
+    const betaShared = { id: "beta/shared", model: "shared", efforts: [] };
+    for (const ordered of [
+      [alphaShared, betaShared],
+      [betaShared, alphaShared],
+    ]) {
+      expect(effortLevelsFor("pi", ordered, "alpha/shared")).toEqual(["high", "xhigh"]);
+      expect(effortLevelsFor("pi", ordered, "beta/shared")).toEqual([]);
+      expect(findPiModelRow(ordered, "shared")).toBeUndefined();
+      expect(effortLevelsFor("pi", ordered, "shared")).toEqual([]);
+      expect(findPiModelRow(ordered, "other/shared")).toBeUndefined();
+    }
+
+    const prefixed = { id: "alpha/shared", efforts: ["high"] };
+    const bare = { id: "shared", efforts: ["low"] };
+    for (const ordered of [
+      [prefixed, bare],
+      [bare, prefixed],
+    ]) {
+      expect(effortLevelsFor("pi", ordered, "shared")).toEqual(["low"]);
+    }
+
+    expect(
+      findPiModelRow([{ id: "", model: "omnigent/", efforts: ["low"] }], "omnigent/"),
+    ).toBeUndefined();
+    const missingIdRow = {
+      model: "omnigent/one",
+      efforts: ["low"],
+    } as unknown as NativeModelOption;
+    expect(findPiModelRow([missingIdRow], "omnigent/one")).toBeUndefined();
+    expect(findPiModelRow([missingIdRow], "one")).toBeUndefined();
   });
 
   it("filters pi-native efforts per model and falls back when a model omits metadata", () => {

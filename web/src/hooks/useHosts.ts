@@ -86,6 +86,9 @@ export interface CodexRateLimitsSnapshot extends Pick<
   ProviderUsageLimitsSnapshot,
   "groupObservedAt" | "groupSnapshotAt"
 > {
+  /** Present (including null) for observation-bound responses. Never reuse local history. */
+  session_provider?: string | null;
+  route_expires_at?: number;
   captured_at: number;
   limits: CodexRateLimitBucket[];
   /** Resolved route pool id (`null` when explicitly isolated with no pool). */
@@ -95,6 +98,8 @@ export interface CodexRateLimitsSnapshot extends Pick<
 }
 
 export interface CodexRateLimitsOptions {
+  historyGeneration?: number;
+  bindingKey?: string | null;
   sessionId?: string | null;
   model?: string | null;
 }
@@ -528,7 +533,10 @@ export function useHostCliReleases(hostId: string | null, enabled = true) {
 
 function parseCodexRateLimitsResponse(body: unknown): CodexRateLimitsSnapshot | null {
   if (!isRecord(body)) return null;
-  const poolScoped = Object.hasOwn(body, "pool") || Object.hasOwn(body, "provider_usage_limits");
+  const poolScoped =
+    Object.hasOwn(body, "pool") ||
+    Object.hasOwn(body, "provider_usage_limits") ||
+    Object.hasOwn(body, "session_provider");
   if (!poolScoped) {
     return parseCodexRateLimitsSnapshot(body.rate_limits);
   }
@@ -536,6 +544,21 @@ function parseCodexRateLimitsResponse(body: unknown): CodexRateLimitsSnapshot | 
     typeof body.pool === "string" && body.pool.trim().length > 0 && body.pool.length <= 64
       ? body.pool.trim()
       : null;
+  const observation = Object.hasOwn(body, "session_provider")
+    ? {
+        session_provider:
+          typeof body.session_provider === "string" &&
+          /^[a-z0-9][a-z0-9._-]{0,39}$/.test(body.session_provider)
+            ? body.session_provider
+            : null,
+        route_expires_at:
+          typeof body.route_expires_at === "number" &&
+          Number.isFinite(body.route_expires_at) &&
+          body.route_expires_at > 0
+            ? body.route_expires_at
+            : 0,
+      }
+    : {};
   const providerLimits =
     body.provider_usage_limits != null
       ? providerUsageLimitsFromWire(body.provider_usage_limits)
@@ -560,6 +583,7 @@ function parseCodexRateLimitsResponse(body: unknown): CodexRateLimitsSnapshot | 
       : {};
   if (providerLimits) {
     return {
+      ...observation,
       captured_at: providerLimits.capturedAt,
       limits: [],
       pool,
@@ -573,6 +597,7 @@ function parseCodexRateLimitsResponse(body: unknown): CodexRateLimitsSnapshot | 
   const nativeLimits = parseCodexRateLimitsSnapshot(body.rate_limits);
   if (nativeLimits) {
     return {
+      ...observation,
       ...nativeLimits,
       ...groupOrder,
       pool,
@@ -583,6 +608,7 @@ function parseCodexRateLimitsResponse(body: unknown): CodexRateLimitsSnapshot | 
   if (pool && groupObservedAt !== undefined) {
     const capturedAt = Math.floor(groupObservedAt);
     return {
+      ...observation,
       captured_at: capturedAt,
       limits: [],
       pool,
@@ -596,6 +622,7 @@ function parseCodexRateLimitsResponse(body: unknown): CodexRateLimitsSnapshot | 
     };
   }
   return {
+    ...observation,
     captured_at: 0,
     limits: [],
     pool,
@@ -606,6 +633,7 @@ function parseCodexRateLimitsResponse(body: unknown): CodexRateLimitsSnapshot | 
 async function fetchCodexRateLimits(
   hostId: string,
   options?: CodexRateLimitsOptions,
+  signal?: AbortSignal,
 ): Promise<CodexRateLimitsSnapshot | null> {
   const params = new URLSearchParams();
   if (options?.sessionId) params.set("session_id", options.sessionId);
@@ -613,6 +641,7 @@ async function fetchCodexRateLimits(
   const query = params.toString();
   const res = await authenticatedFetch(
     `/v1/hosts/${encodeURIComponent(hostId)}/codex-rate-limits${query ? `?${query}` : ""}`,
+    { signal },
   );
   // Older servers and removed/offline Hosts have no usable snapshot. This is
   // an optional status indicator, so degrade by hiding it instead of surfacing
@@ -636,11 +665,24 @@ export function useCodexRateLimits(
   const sessionId = options?.sessionId ?? null;
   const model = options?.model ?? null;
   return useQuery({
-    queryKey: ["host-codex-rate-limits", hostId, sessionId, model],
-    queryFn: () => fetchCodexRateLimits(hostId as string, { sessionId, model }),
+    queryKey: [
+      "host-codex-rate-limits",
+      hostId,
+      sessionId,
+      model,
+      options?.historyGeneration,
+      options?.bindingKey ?? null,
+    ],
+    queryFn: ({ signal }) => fetchCodexRateLimits(hostId as string, { sessionId, model }, signal),
     enabled: enabled && hostId !== null,
-    staleTime: 30_000,
-    refetchInterval: enabled && hostId !== null ? 60_000 : false,
+    gcTime: sessionId ? 0 : undefined,
+    staleTime: sessionId ? 0 : 30_000,
+    refetchInterval: (query) => {
+      if (!enabled || !hostId) return false;
+      const expiry = query.state.data?.route_expires_at;
+      const remaining = expiry ? expiry * 1000 - Date.now() : 0;
+      return remaining > 0 ? Math.min(Math.max(remaining + 50, 250), 60_000) : 60_000;
+    },
     refetchOnWindowFocus: true,
     retry: false,
   });

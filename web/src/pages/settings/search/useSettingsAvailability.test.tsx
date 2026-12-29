@@ -100,3 +100,14 @@ it("leaves the New Agent row out, without asking the shell, while floating_compo
   expect(listsNewAgentRow(result.current)).toBe(false);
   expect(getDesktopFeatures).not.toHaveBeenCalled();
 });
+
+it.each([
+  [{}, false],
+  [{ session_peer_reach: true }, true],
+  [{ session_peer_messaging: true }, true],
+] as const)("sets sessionCollab availability for features %o", (features, expected) => {
+  const { result } = renderAvailability(false, false, {
+    features: { ...FALLBACK_SERVER_INFO.features, ...features },
+  });
+  expect(result.current.sessionCollab).toBe(expected);
+});

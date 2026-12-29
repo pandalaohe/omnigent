@@ -38,6 +38,9 @@ import {
 } from "@/lib/sessionCollabPreferences";
 import { cn } from "@/lib/utils";
 import { HOST_COLORS_ENTRY } from "@/pages/settings/search/catalog/appearance";
+import { SESSION_PEER_REACH_ENTRY } from "@/pages/settings/search/catalog/general";
+import { SettingsItem } from "@/pages/settings/search/SettingsItem";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 import { SettingsDataRegion } from "@/pages/settings/search/settingsOwnership";
 
 const HINTS = {
@@ -379,61 +382,65 @@ export function SessionCollabSettings({
           </div>
         </>
       )}
-      <h2 className="mt-3 text-ui font-medium">Messages between sessions</h2>
+      <h2 className="mt-3 text-ui font-medium">{interfaceText("peerReachTitle")}</h2>
       <div className="rounded-xl border border-border bg-card p-4">
-        {reach ? (
-          <>
-            <PeerReachSettings
-              preferences={reach}
-              disabled={disabled || reachPending || !reachReady}
-              ordinaryOnly={ordinaryOnly}
-              onChange={saveReach}
-            />
-            <button
-              type="button"
-              disabled={disabled || reachPending || !reachReady}
-              onClick={() => saveReach(PEER_REACH_DEFAULTS)}
-              className="mt-3 text-sm underline disabled:opacity-50"
-            >
-              Restore default scope
-            </button>
-          </>
-        ) : (
-          <p role="alert" className="text-sm text-destructive">
-            Could not load the session messaging settings. Refresh and try again.
-          </p>
-        )}
-        {!reachReady && (
-          <p className="mt-3 text-sm text-muted-foreground">
-            You can change the scope once earlier messages have been processed.
-          </p>
-        )}
-        {reachPending && (
-          <p role="status" className="mt-2 text-sm text-muted-foreground">
-            Saving…
-          </p>
-        )}
-        {reachError && (
-          <p role="alert" className="mt-2 text-sm text-destructive">
-            {"Save failed."}{" "}
-            <button
-              type="button"
-              className="underline disabled:opacity-50"
-              disabled={
-                !reachReady &&
-                ("childPeerReach" in reachError || "crossTreeInitiator" in reachError)
-              }
-              onClick={() => saveReach(reachError)}
-            >
-              Retry
-            </button>
-          </p>
-        )}
-        {reachScopeChanged && (
-          <p role="alert" className="mt-2 text-sm text-destructive">
-            The account or server changed. Choose your settings again.
-          </p>
-        )}
+        <SettingsItem entry={SESSION_PEER_REACH_ENTRY}>
+          {reach ? (
+            <>
+              <PeerReachSettings
+                preferences={reach}
+                disabled={disabled || reachPending || !reachReady}
+                ordinaryOnly={ordinaryOnly}
+                onChange={saveReach}
+              />
+              <button
+                type="button"
+                {...settingsControlProps(SESSION_PEER_REACH_ENTRY, "restoreDefault")}
+                disabled={disabled || reachPending || !reachReady}
+                onClick={() => saveReach(PEER_REACH_DEFAULTS)}
+                className="mt-3 text-sm underline disabled:opacity-50"
+              >
+                {interfaceText("peerReachRestoreDefault")}
+              </button>
+            </>
+          ) : (
+            <p role="alert" className="text-sm text-destructive">
+              {interfaceText("peerReachLoadFailed")}
+            </p>
+          )}
+          {!reachReady && (
+            <p className="mt-3 text-sm text-muted-foreground">
+              {interfaceText("peerReachNotReady")}
+            </p>
+          )}
+          {reachPending && (
+            <p role="status" className="mt-2 text-sm text-muted-foreground">
+              {interfaceText("peerReachSaving")}
+            </p>
+          )}
+          {reachError && (
+            <p role="alert" className="mt-2 text-sm text-destructive">
+              {interfaceText("peerReachSaveFailed")}{" "}
+              <button
+                type="button"
+                {...settingsControlProps(SESSION_PEER_REACH_ENTRY, "retry")}
+                className="underline disabled:opacity-50"
+                disabled={
+                  !reachReady &&
+                  ("childPeerReach" in reachError || "crossTreeInitiator" in reachError)
+                }
+                onClick={() => saveReach(reachError)}
+              >
+                {interfaceText("peerReachRetry")}
+              </button>
+            </p>
+          )}
+          {reachScopeChanged && (
+            <p role="alert" className="mt-2 text-sm text-destructive">
+              {interfaceText("peerReachScopeChanged")}
+            </p>
+          )}
+        </SettingsItem>
         {!ordinaryOnly && (
           <div className="mt-4 border-t border-border pt-4">
             <SettingRow label="Relay depth limit" hint={HINTS.relayDepth}>

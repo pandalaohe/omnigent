@@ -874,6 +874,10 @@ def account_group_view(
     )
 
     resolved_name = display_name or group_id
+    if router_fresh and declared_by == "router":
+        group_summary._member_reads = {
+            item.entry.id: item.read_at for item in counted if item.read_at is not None
+        }
     if not counted:
         return UsageAccountView(
             id=group_id,

@@ -21503,6 +21503,156 @@ async def test_r1_f8_create_startup_receipts_strip_internal_ids() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["queued", "releasing"])
+async def test_startup_hold_blocks_duplicate_send_and_steer_without_blocking_live_turns(
+    state: str,
+) -> None:
+    """Active startup_hold prevents duplicate child dispatch while idle, not while running."""
+    from omnigent.runner import subagent_work
+    from omnigent.runner.tool_dispatch import (
+        _reserve_continued_child_dispatch,
+        _server_snapshot_confirms_not_in_flight,
+        _server_snapshot_pending_start,
+    )
+
+    hold = {"reason": "pool_full" if state == "queued" else "releasing", "state": state}
+    idle_held = {"status": "idle", "busy": False, "startup_hold": hold}
+    assert _server_snapshot_pending_start(idle_held) is True
+    assert _server_snapshot_confirms_not_in_flight(idle_held) is False
+
+    running_held = {"status": "running", "busy": True, "startup_hold": hold}
+    assert _server_snapshot_pending_start(running_held) is False
+
+    parent_id, child_id = "conv_parent_hold", f"conv_child_hold_{state}"
+    entry = subagent_work.register_subagent_work(
+        parent_session_id=parent_id, child_session_id=child_id, agent="codex", title="held"
+    )
+    entry.launch_timed_out = True
+    entry.status = "launch_unconfirmed"
+    try:
+        res_send = await _reserve_continued_child_dispatch(
+            NullServerClient(),  # type: ignore[arg-type]
+            parent_session_id=parent_id,
+            child_session_id=child_id,
+            server_snapshot=idle_held,
+            delivery="queue",
+            starting_message="still starting",
+            agent="codex",
+            title="held",
+            child_display_title="held",
+            wrapper_label=None,
+            created_by=None,
+            remote=False,
+            host_id="host_a",
+            placement_label=None,
+        )
+        assert res_send.response == "still starting"
+        assert res_send.work_id is None
+        res_steer = await _reserve_continued_child_dispatch(
+            NullServerClient(),  # type: ignore[arg-type]
+            parent_session_id=parent_id,
+            child_session_id=child_id,
+            server_snapshot=idle_held,
+            delivery="steer",
+            starting_message="still starting",
+            agent="codex",
+            title="held",
+            child_display_title="held",
+            wrapper_label=None,
+            created_by=None,
+            remote=False,
+            host_id="host_a",
+            placement_label=None,
+        )
+        assert res_steer.response is not None and "turn_starting" in res_steer.response
+        assert subagent_work.get_subagent_work(child_id) is entry
+    finally:
+        subagent_work.unregister_subagent_work(child_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("label_key", "label_value"),
+    [
+        ("omnigent.startup.session_choice", "queued@host_a@pool_a@1"),
+        ("omnigent.startup.host_load", "releasing@host_a@100.0"),
+    ],
+)
+async def test_sys_session_send_named_child_blocks_duplicate_on_label_only_startup_hold(
+    monkeypatch: pytest.MonkeyPatch,
+    label_key: str,
+    label_value: str,
+) -> None:
+    """Named sys_session_send reads startup holds from child-list labels without startup_hold."""
+    from omnigent.runner import app as runner_app
+    from omnigent.runner import subagent_work
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    event_posts: list[str] = []
+    monkeypatch.setattr(runner_app, "get_session_agent_id", lambda _sid: "ag_parent")
+    parent_id, child_id = "conv_parent_label_hold", "conv_child_label_hold"
+    child_summary: dict[str, Any] = {
+        "id": child_id,
+        "sub_agent_name": "worker",
+        "title": "worker:held",
+        "status": "idle",
+        "busy": False,
+        "labels": {label_key: label_value},
+    }
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{parent_id}":
+            return httpx.Response(200, json={"labels": {}})
+        if (
+            request.method == "GET"
+            and request.url.path == f"/v1/sessions/{parent_id}/child_sessions"
+        ):
+            return httpx.Response(200, json={"data": [child_summary]})
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            event_posts.append(str(request.url))
+            return httpx.Response(202, json={"queued": True})
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    entry = subagent_work.register_subagent_work(
+        parent_session_id=parent_id, child_session_id=child_id, agent="worker", title="held"
+    )
+    entry.launch_timed_out = True
+    entry.status = "launch_unconfirmed"
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_handler), base_url="http://server"
+        ) as client:
+            # First with timed-out local entry, then with local tracking absent.
+            parent_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+            for clear_local in (False, True):
+                if clear_local:
+                    subagent_work.unregister_subagent_work(child_id)
+                out = await execute_tool(
+                    tool_name="sys_session_send",
+                    arguments=json.dumps({"agent": "worker", "title": "held", "args": "dup"}),
+                    server_client=client,
+                    conversation_id=parent_id,
+                    agent_spec=SimpleNamespace(sub_agents=[SimpleNamespace(name="worker")]),
+                    session_inbox=parent_inbox,
+                )
+                assert "is still starting its turn" in out, out
+                steer_out = await execute_tool(
+                    tool_name="sys_session_send",
+                    arguments=json.dumps(
+                        {"agent": "worker", "title": "held", "args": "dup", "delivery": "steer"}
+                    ),
+                    server_client=client,
+                    conversation_id=parent_id,
+                    agent_spec=SimpleNamespace(sub_agents=[SimpleNamespace(name="worker")]),
+                    session_inbox=parent_inbox,
+                )
+                assert "turn_starting" in steer_out, steer_out
+        assert event_posts == []
+    finally:
+        subagent_work.unregister_subagent_work(child_id)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("code", ["agent_stopped", "agent_reserved", "agent_excluded"])
 async def test_r2_4_runner_stop_reserve_exclude_preserve_f1_child_and_independent_shapes(
     code: str,

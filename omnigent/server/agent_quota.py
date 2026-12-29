@@ -27,7 +27,11 @@ from omnigent.db.account_authority import require_active_account
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.db.utils import run_write_transaction
 from omnigent.entities import Conversation
-from omnigent.host.frames import AntigravityUsageBuckets
+from omnigent.host.cxrouter_completion_observations import (
+    CompletionObservationIndex,
+    CompletionObservationRow,
+)
+from omnigent.host.frames import HARNESS_ADMISSION_MAX_AGE_S, AntigravityUsageBuckets
 from omnigent.quota_pace import (
     AgentQuota,
     QuotaTiers,
@@ -42,6 +46,7 @@ from omnigent.quota_pace import (
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.session_quota_reads import quota_reads
 from omnigent.server.usage_evidence import run_usage_cleanup
 from omnigent.server.user_preferences_store import (
     CollabSettings,
@@ -131,6 +136,8 @@ class QuotaContext:
     slot_active: bool = False
     model_override: str | None = None
     reported_model: str | None = None
+    harness: str | None = None
+    provider_override: str | None = None
 
 
 _DEFAULT_MAX_ACTIVE_ACCOUNTS = 128
@@ -1411,6 +1418,12 @@ class AgentQuotaService:
             slot_active = conversation.labels.get(SLOT_LABEL, "").startswith(
                 ("queued@", "admitted@", "releasing@")
             )
+        raw_provider_override = conversation.labels.get("omnigent.provider_override")
+        provider_override = (
+            raw_provider_override.strip()
+            if isinstance(raw_provider_override, str) and raw_provider_override.strip()
+            else None
+        )
         return QuotaContext(
             effective_owner,
             host_id,
@@ -1422,6 +1435,8 @@ class AgentQuotaService:
             slot_active=slot_active,
             model_override=conversation.model_override,
             reported_model=conversation.reported_model,
+            harness=harness,
+            provider_override=provider_override,
         )
 
     def _host_capabilities(self, owner_id: str, host_id: str | None) -> tuple[str, ...]:
@@ -3810,8 +3825,20 @@ class AgentQuotaService:
                 and int(window.resets_at) > 0
             ):
                 entry["resets_at"] = int(window.resets_at)
+            measured_at = window._read_at if window._read_at is not None else view.read_at
+            if view.product == "antigravity" and view.group:
+                deadlines = (
+                    measured_at + 3600,
+                    window._fresh_until,
+                    view.group._router_fresh_until,
+                )
+                entry["fresh_until"] = min(
+                    deadline for deadline in deadlines if deadline is not None
+                )
+                if entry["fresh_until"] <= now:
+                    continue
             windows.append(entry)
-            included_reads.append(window._read_at if window._read_at is not None else view.read_at)
+            included_reads.append(measured_at)
         if not windows:
             return None
         scope = ((view.display_name or account_id).strip() or account_id)[:64]
@@ -3910,6 +3937,49 @@ class AgentQuotaService:
             "windows": windows,
         }
 
+    def ag_session_member(
+        self, conversation: Conversation, requester: str | None, now: float
+    ) -> UsageAccountView | None:
+        from omnigent.server.ag_admission import bound_member, launch_matches
+        from omnigent.server.session_choice_runtime import choice_record
+
+        record = choice_record(conversation)
+        checks = record.get("legacyChecks") if record else None
+        binding = checks.get("agMember") if isinstance(checks, dict) else None
+        if not isinstance(binding, dict) or binding.get("pool") not in ("gemini", "claude-gpt"):
+            return None
+        if not launch_matches(conversation, binding.get("id")):
+            return None
+        context = self.context(conversation)
+        if (
+            context.product != "antigravity"
+            or not context.host_id
+            or (requester or RESERVED_USER_LOCAL) != context.owner_id
+            or context.model_override != binding.get("model")
+        ):
+            return None
+        view = self.resolve_quota_view(
+            context.owner_id,
+            binding["pool"],
+            None,
+            now,
+            host_id=context.host_id,
+            product="antigravity",
+            model=context.model_override,
+            is_launcher=True,
+        )
+        return bound_member(record, view, now)
+
+    def ag_provider_limits(
+        self, conversation: Conversation, requester: str | None
+    ) -> dict[str, Any] | None:
+        now = time.time()
+        member = self.ag_session_member(conversation, requester, now)
+        if member is None:
+            return None
+        snapshot = self._provider_usage_limits_from_view(member.id, member.id, member, now=now)
+        return {**snapshot, "provider": "Antigravity"} if snapshot else None
+
     def codex_rate_limits_for_session(
         self,
         *,
@@ -3918,6 +3988,8 @@ class AgentQuotaService:
         conversation: Conversation | None = None,
         model: str | None = None,
         native_snapshot: dict[str, Any] | None = None,
+        completion_observations: CompletionObservationIndex | None = None,
+        expected_host: str | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         """Resolve Codex rate limits for one session's active route pool."""
@@ -3926,14 +3998,18 @@ class AgentQuotaService:
         now = time.time() if now is None else now
         fresh_native = fresh_codex_rate_limits(native_snapshot, now=now)
         clean_model = model.strip() if isinstance(model, str) and model.strip() else None
+        resolved_host_id: str | None = host_id
+        stored_context: QuotaContext | None = None
         if conversation is not None:
             context = self.context(conversation, owner_hint=owner_id)
             if context.product != "codex":
                 return {"rate_limits": None, "provider_usage_limits": None, "pool": None}
+            resolved_host_id = context.host_id
             if context.host_id is not None and context.host_id != host_id:
                 return {"rate_limits": None, "provider_usage_limits": None, "pool": None}
             if context.host_id is None:
                 context = replace(context, host_id=host_id)
+            stored_context = context
             if clean_model is not None:
                 route, sep, name = clean_model.partition("/")
                 clean_is_routed = bool(sep and route and name)
@@ -3945,6 +4021,20 @@ class AgentQuotaService:
                     context = replace(context, model=clean_model)
         else:
             context = QuotaContext(owner_id, host_id, model=clean_model, product="codex")
+
+        if conversation is not None and completion_observations is not None:
+            assert stored_context is not None
+            return self._codex_completion_limits(
+                context=stored_context,
+                owner_id=owner_id,
+                host_id=host_id,
+                resolved_host_id=resolved_host_id,
+                conversation=conversation,
+                clean_model=clean_model,
+                completion_observations=completion_observations,
+                expected_host=expected_host,
+                now=now,
+            )
 
         (
             storage_available,
@@ -4157,6 +4247,19 @@ class AgentQuotaService:
         agents_payload: dict[str, dict[str, Any]] = {
             agent.key: asdict(quotas.get(agent.key, missing)) for agent in native_agents()
         }
+        if context.product == "antigravity" and is_detail_visible:
+            from omnigent.usage.ag_router import session_binding
+
+            if session_binding(conversation.labels):
+                member = self.ag_session_member(conversation, requester_id, now)
+                agents_payload["antigravity"] = asdict(missing)
+                if member and member.group:
+                    agents_payload["antigravity"] = {
+                        **asdict(_agent_quota_from_view(member)),
+                        "pool": member.id,
+                        "member": member.group.pick,
+                        "scope": member.display_name,
+                    }
         session_choice_payload: dict[str, Any] = {
             "enabled": active_on(choice, context.host_id or ""),
             "work_types": [work.id for work in choice.work_types],
@@ -4571,6 +4674,8 @@ class AgentQuotaService:
                 work_type_id=work_type_id,
                 host_id=host_id,
             )
+            if combined.group and router_fresh:
+                combined.group._router_fresh_until = float(sec_fresh_until)
             combined.plan = base_leaf.plan
             combined.band = base_leaf.band
             combined.details_url = base_leaf.details_url
@@ -7221,6 +7326,11 @@ class AgentQuotaService:
         window_views, quota = self._window_views(
             windows, fresh, now, tiers, deciding, readings=record.get("window_readings")
         )
+        if product == "antigravity":
+            timings = record.get("window_readings") or {}
+            for window in window_views:
+                timing = timings.get(window.id) or record
+                window._fresh_until = _finite_number(timing.get("fresh_until"))
         status = record.get("last_attempt_status")
         reason = None
         state = quota.state if fresh else "unknown"
@@ -7365,9 +7475,15 @@ class AgentQuotaService:
         if names is not None and host_id in names:
             return names[host_id]
         if self.host_store is not None:
+            reads = quota_reads()
+            key = (id(self.host_store), host_id)
+            if reads is not None and key in reads.host_names:
+                return reads.host_names[key]
             try:
                 host = self.host_store.get_host(host_id)
                 if host is not None:
+                    if reads is not None:
+                        reads.host_names[key] = host.name
                     if names is not None:
                         names[host_id] = host.name
                     return host.name
@@ -7670,3 +7786,365 @@ class AgentQuotaService:
         except Exception:
             _logger.warning("Quota snapshot unavailable for %s", conversation.id, exc_info=True)
             return ""
+
+    @staticmethod
+    def _is_completion_route_binding(account_id: str, record: dict[str, Any]) -> bool:
+        """Recognize reserved fixed-route declarations so they never count as quota pools."""
+        if not account_id.startswith(("codex-route-", "codex-rt-")):
+            return False
+        destination = re.fullmatch(r"codex-route-[a-z][a-z0-9]*-([a-z0-9][a-z0-9_-]*)", account_id)
+        if not destination and not re.fullmatch(
+            r"codex-rt-[a-z][a-z0-9-]{0,11}-[0-9a-f]{8}", account_id
+        ):
+            return False
+        report = record.get("report") or {}
+        host = report.get("host_id")
+        if (
+            not host
+            or report.get("schema_version") != 2
+            or any(report.get(k) for k in ("windows", "balances", "activity", "product", "models"))
+            or record.get("has_activity")
+            or record.get("activity_writer")
+            or record.get("last_windows")
+            or any(
+                report.get(k) for k in ("plan", "renews_at", "details_url", "band", "source_type")
+            )
+            or _record_parent_account_id(record)
+        ):
+            return False
+        sections = record.get("sections") or {}
+        route_section = sections.get("route") or {}
+        group_section = sections.get("account_group") or {}
+        if route_section.get("cleared") and group_section.get("cleared"):
+            return (
+                route_section.get("observed_at")
+                == group_section.get("observed_at")
+                == report.get("observed_at")
+            )
+        group = _has_active_account_group(record)
+        route = report.get("route") or {}
+        prefixes = route.get("model_prefixes") or []
+        return (
+            group is not None
+            and group.bucket is None
+            and group.hosts == [host]
+            and group.scope is not None
+            and group.scope.mode == "exclusive"
+            and group.scope.host_id == host
+            and len(group.members) == 1
+            and group.members[0].account_id is not None
+            and not group.members[0].windows
+            and not route_section.get("cleared")
+            and route.get("product") == "codex"
+            and route.get("launcher") is False
+            and route.get("host_id") == host
+            and route.get("host_ids") == [host]
+            and len(prefixes) == 1
+            and (destination is None or prefixes[0] == destination.group(1))
+            and prefixes[0] not in {"cxrouter", "unresolved"}
+            and not any(route.get(k) for k in ("models", "endpoint", "limit_codes"))
+        )
+
+    @staticmethod
+    def _expected_completion_model(context: QuotaContext, clean_model: str | None) -> str | None:
+        from omnigent.models.model_override import canonical_model_spelling
+
+        raw = context.model_override or context.reported_model or context.model or clean_model
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        bare = raw.strip().split("/", 1)[-1].strip()
+        if not bare:
+            return None
+        return canonical_model_spelling(bare)
+
+    def _completion_window_limits(
+        self,
+        account_id: str,
+        pool_id: str,
+        record: dict[str, Any],
+        *,
+        accounts: Sequence[tuple[str, dict[str, Any]]],
+        host_id: str,
+        canonical_model: str,
+        scope_label: str,
+        settings: CollabSettings,
+        model_groups: Mapping[str, frozenset[str]],
+        now: float,
+    ) -> dict[str, Any] | None:
+        from omnigent.usage.account_groups import model_matches
+
+        model_key = canonical_model.lower()
+
+        def applicable(kind: str, models: list[str] | None) -> bool:
+            if not models:
+                return kind != "weekly_model"
+            return any(model_matches(model_key, prefix) for prefix in models)
+
+        def strict_fresh_until(value: Any) -> float | None:
+            parsed = _finite_number(value)
+            if parsed is None or parsed <= now:
+                return None
+            return parsed
+
+        seen: set[str] = set()
+        current_id = account_id
+        current_rec = record
+        account_windows: list[UsageWindow] = []
+        readings: dict[str, Any] = {}
+        read_at: Any = None
+        record_fresh_until: float | None = None
+        chain_fresh_until: float | None = None
+        while (group := _has_active_account_group(current_rec)) is not None:
+            section = (current_rec.get("sections") or {}).get("account_group") or {}
+            unavailable_at = _finite_number(current_rec.get("last_unavailable_at")) or 0.0
+            section_fresh_until = strict_fresh_until(section.get("fresh_until"))
+            if (
+                current_id in seen
+                or current_rec.get("last_attempt_status") == "unavailable"
+                or section_fresh_until is None
+                or (_section_evidence_at(section, 0) or 0) <= unavailable_at
+            ):
+                return None
+            chain_fresh_until = (
+                section_fresh_until
+                if chain_fresh_until is None
+                else min(chain_fresh_until, section_fresh_until)
+            )
+            seen.add(current_id)
+            pick = group.host_picks.get(host_id)
+            if pick is None:
+                return None
+            member = next((item for item in group.members if item.member_id == pick), None)
+            if member is None:
+                return None
+            if member.inline_id is not None:
+                account_windows = list(member.windows)
+                read_at = section.get("observed_at")
+                record_fresh_until = chain_fresh_until
+                readings = {}
+                break
+            leaf = next((item for aid, item in accounts if aid == member.member_id), None)
+            if leaf is None:
+                return None
+            scope = resolve_pool_scope(
+                member.member_id, settings, record=leaf, model_groups=model_groups
+            )
+            if not _account_visible_for_host(leaf, host_id, scope)[0]:
+                return None
+            current_id = member.member_id
+            current_rec = leaf
+        else:
+            leaf_fresh_until = strict_fresh_until(current_rec.get("fresh_until"))
+            if (
+                self._freshness(current_rec, now) != "fresh"
+                or leaf_fresh_until is None
+                or current_rec.get("last_attempt_status") == "unavailable"
+            ):
+                return None
+            record_fresh_until = (
+                leaf_fresh_until
+                if chain_fresh_until is None
+                else min(chain_fresh_until, leaf_fresh_until)
+            )
+            read_at = current_rec.get("read_at")
+            read_at_num = _finite_number(read_at)
+            if read_at_num is None or read_at_num <= (
+                _finite_number(current_rec.get("last_unavailable_at")) or 0.0
+            ):
+                return None
+            raw = current_rec.get("report")
+            if raw is None:
+                return None
+            try:
+                report = parse_usage_report(raw)
+            except ValidationError:
+                return None
+            readings = current_rec.get("window_readings") or {}
+            # Project only windows owned by this exact matched registration.
+            account_windows = [
+                w for w in _account_windows(current_rec, report) if applicable(w.kind, w.models)
+            ]
+
+        read_at_num = _finite_number(read_at)
+        if read_at_num is None or read_at_num <= 0 or record_fresh_until is None:
+            return None
+        windows: list[dict[str, Any]] = []
+        used_labels: set[str] = set()
+        included_reads: list[float] = []
+        for window in account_windows:
+            if len(windows) >= 8:
+                break
+            if not applicable(window.kind, window.models):
+                continue
+            measured = readings.get(window.id)
+            window_fresh_until = record_fresh_until
+            if measured is not None:
+                if not _window_reading_fresh(measured, now):
+                    continue
+                measured_fresh = (
+                    strict_fresh_until(measured.get("fresh_until"))
+                    if "fresh_until" in measured
+                    else record_fresh_until
+                )
+                if measured_fresh is None:
+                    continue
+                window_fresh_until = min(window_fresh_until, measured_fresh)
+            if seen and window.window_minutes is None and window.kind in _KIND_MINUTES:
+                window = window.model_copy(update={"window_minutes": _KIND_MINUTES[window.kind]})
+            resets_num = _finite_number(window.resets_at)
+            if window.resets_at is not None and (resets_num is None or resets_num <= now):
+                continue
+            pct = _finite_number(window.percent_used)
+            used_val = _finite_number(window.used_value)
+            limit_val = _finite_number(window.limit_value)
+            if pct is not None:
+                used_percent = pct
+            elif used_val is not None and limit_val is not None and limit_val > 0:
+                used_percent = min(100.0, max(0.0, used_val / limit_val * 100.0))
+            else:
+                continue
+            label, aria_label = self._provider_window_labels(window)
+            if label in used_labels:
+                fallback = window.id.strip()[:16]
+                if not fallback or fallback in used_labels:
+                    continue
+                label = fallback
+                aria_label = (window.label or window.id).strip()[:64] or label
+            if not label or not aria_label:
+                continue
+            used_labels.add(label)
+            entry: dict[str, Any] = {
+                "label": label,
+                "aria_label": aria_label,
+                "used_percent": used_percent,
+                "fresh_until": (
+                    int(window_fresh_until)
+                    if float(window_fresh_until).is_integer()
+                    else window_fresh_until
+                ),
+            }
+            if type(window.window_minutes) is int and window.window_minutes > 0:
+                entry["duration_mins"] = window.window_minutes
+            if resets_num is not None and resets_num > 0:
+                entry["resets_at"] = (
+                    int(resets_num) if float(resets_num).is_integer() else resets_num
+                )
+            windows.append(entry)
+            cap_val = measured.get("captured_at") if isinstance(measured, dict) else read_at
+            cap_num = _finite_number(cap_val)
+            included_reads.append(cap_num if cap_num is not None else read_at_num)
+        if not windows:
+            return None
+        return {
+            "provider": "Codex",
+            "scope": scope_label,
+            "pool": pool_id[:64],
+            "captured_at": int(max(included_reads)),
+            "windows": windows,
+        }
+
+    def _codex_completion_limits(
+        self,
+        *,
+        context: QuotaContext,
+        owner_id: str,
+        host_id: str,
+        resolved_host_id: str | None,
+        conversation: Conversation,
+        clean_model: str | None,
+        completion_observations: CompletionObservationIndex,
+        expected_host: str | None,
+        now: float,
+    ) -> dict[str, Any]:
+        """Resolve native Codex footer limits strictly from ``collab.cx-completion/1``."""
+        from omnigent.models.model_reference import canonical_pool
+
+        empty: dict[str, Any] = {
+            "rate_limits": None,
+            "provider_usage_limits": None,
+            "pool": None,
+            "session_provider": None,
+        }
+        # Only codex-native binds Conversation.external_session_id to the relay thread.
+        if (
+            context.harness != "codex-native"
+            or resolved_host_id != host_id
+            or context.owner_id != owner_id
+            or (
+                completion_observations.owner is not None
+                and completion_observations.owner != owner_id
+            )
+            or time.monotonic() - completion_observations.received >= HARNESS_ADMISSION_MAX_AGE_S
+        ):
+            return empty
+        expected_model = self._expected_completion_model(context, clean_model)
+        row: CompletionObservationRow | None
+        row, _reason = completion_observations.lookup(
+            conversation.external_session_id,
+            now=now,
+            expected_host=expected_host,
+            expected_canonical_model=expected_model,
+        )
+        if row is None:
+            return empty
+        session_provider = row.provider_id if completion_observations.multiple else None
+        base: dict[str, Any] = {
+            **empty,
+            "session_provider": session_provider,
+            "route_expires_at": row.expires_at,
+        }
+        (
+            storage_available,
+            settings,
+            model_groups,
+            _tiers,
+            _candidates,
+            accounts,
+            _native_codex,
+        ) = self._snapshot_quota_inputs(context, all_hosts=False)
+        if not storage_available or row.pool_id is None or row.canonical_model is None:
+            return base
+        active_pool = canonical_pool(row.pool_id, model_groups)
+        mapped = settings.session_choice.codex_route_pools.get(row.provider_id)
+        if mapped is not None and canonical_pool(mapped, model_groups) != active_pool:
+            return base
+        matching: list[tuple[str, dict[str, Any]]] = []
+        for account_id, record in accounts:
+            if (
+                self._is_completion_route_binding(account_id, record)
+                or _record_is_archived(record)
+                or canonical_pool(account_id, model_groups) != active_pool
+            ):
+                continue
+            if _silent_account(record, now) and _has_active_account_group(record) is None:
+                continue
+            scope = resolve_pool_scope(
+                account_id, settings, record=record, model_groups=model_groups
+            )
+            if _account_visible_for_host(record, host_id, scope)[0]:
+                matching.append((account_id, record))
+        # Fail closed when zero or multiple Usage Board registrations match this pool.
+        if len(matching) != 1:
+            return base
+        matched_id, matched_record = matching[0]
+        reported_limits = self._completion_window_limits(
+            matched_id,
+            active_pool,
+            matched_record,
+            accounts=accounts,
+            host_id=host_id,
+            canonical_model=row.canonical_model,
+            scope_label=session_provider or "Codex",
+            settings=settings,
+            model_groups=model_groups,
+            now=now,
+        )
+        if reported_limits is None:
+            return base
+        return {
+            "rate_limits": None,
+            "provider_usage_limits": reported_limits,
+            "pool": active_pool,
+            "session_provider": session_provider,
+            "route_expires_at": row.expires_at,
+        }

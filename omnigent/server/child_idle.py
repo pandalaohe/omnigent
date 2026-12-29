@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import secrets
+import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
@@ -30,6 +31,32 @@ from omnigent.server.child_checkin import (
     settle_checkin_followups,
 )
 from omnigent.server.json_labels import decode_json_labels, encode_json_labels
+from omnigent.server.owner_wake import (
+    CHECKIN_DIGEST_DUE_KEY,
+    DIGEST_FAST_TICK_MIN_S,
+    TRN_VERIFY_PREFIX,
+    WAIT_OWNER_CLAIM_LEASE_S,
+    WAIT_OWNER_WAKE_KEY,
+    WAIT_TURN_VERIFY_TIMEOUT_S,
+    WAIT_UNCLAIMED_FALLBACK_S,
+    WaitOwnerWakeReceipt,
+    _digest_items_from_labels,
+    _recompute_digest_header,
+    build_digest_text,
+    build_owner_wait_wake_text,
+    build_uncertain_reconciliation_text,
+    claim_digest_batch,
+    decode_digest_header,
+    decode_owner_wake_receipt,
+    decode_trn_verify_receipt,
+    encode_owner_wake_receipt,
+    list_digest_scopes,
+    new_attempt_id,
+    owner_wake_stable_id,
+    reconcile_uncertain_digest_items,
+    settle_digest_batch,
+    wait_binding_intact,
+)
 from omnigent.server.routes._host_wait_probe import HostWaitProbeOutcome, probe_waits_on_host
 from omnigent.server.routes._sessions.common import _session_status_cache
 from omnigent.server.routes._sessions.helpers import (
@@ -50,6 +77,7 @@ from omnigent.server.session_overrides import (
 from omnigent.server.user_preferences_store import (
     ChildFreezeSettings,
     ChildIdleSettings,
+    child_idle_scan_schedule,
     read_child_idle_settings,
 )
 from omnigent.session_liveness import derive_liveness
@@ -622,6 +650,43 @@ class _IdleState:
         )
 
 
+_idle_sweepers_lock = threading.Lock()
+# custom-lint: disable-next=workspace-scoped-cache -- keyed by process-local sweeper object id
+_active_idle_sweepers: dict[int, ChildIdleSweeper] = {}
+_IDLE_SENTINEL = object()
+_MAX_NUDGED_WAITS = 256
+_MAX_AWAITING_IDLE_SESSIONS = 512
+
+
+def register_idle_sweeper(sweeper: ChildIdleSweeper) -> None:
+    """Register a live ``ChildIdleSweeper`` by identity for process-wide idle edges."""
+    with _idle_sweepers_lock:
+        _active_idle_sweepers[id(sweeper)] = sweeper
+
+
+def unregister_idle_sweeper(sweeper: ChildIdleSweeper) -> None:
+    """Remove ``sweeper`` without disturbing other live sweepers in this process."""
+    with _idle_sweepers_lock:
+        _active_idle_sweepers.pop(id(sweeper), None)
+
+
+def install_idle_sweeper(sweeper: ChildIdleSweeper | None) -> None:
+    """Register ``sweeper`` without clobbering peers, or clear all when ``None``."""
+    with _idle_sweepers_lock:
+        if sweeper is None:
+            _active_idle_sweepers.clear()
+        else:
+            _active_idle_sweepers[id(sweeper)] = sweeper
+
+
+def notify_session_idle(session_id: str) -> None:
+    """Notify every live sweeper if ``session_id`` has work deferred on a busy turn."""
+    with _idle_sweepers_lock:
+        sweepers = tuple(_active_idle_sweepers.values())
+    for sweeper in sweepers:
+        sweeper.notify_session_idle(session_id)
+
+
 class ChildIdleSweeper:
     """Observe only parents whose runner tunnel belongs to this replica."""
 
@@ -640,7 +705,15 @@ class ChildIdleSweeper:
             ]
             | None
         ) = None,
+        wake_wait_owner: Callable[[Conversation, str, str], Awaitable[NoticeOutcome]]
+        | None = None,
+        post_digest: Callable[[str, str, str, str], Awaitable[NoticeOutcome]] | None = None,
+        owner_ready: Callable[[Conversation], Awaitable[bool]] | None = None,
+        list_parent_stable_ids: Callable[[str], list[str]] | None = None,
+        drained_children_lookup: Callable[[str, list[str]], set[str]] | None = None,
         clock: Callable[[], int] = now_epoch,
+        mono_clock: Callable[[], float] | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] | None = None,
         interval: float = 60,
         host_registry: HostRegistry | None = None,
         host_store: Any = None,
@@ -658,10 +731,18 @@ class ChildIdleSweeper:
         self._owns_parent = owns_parent
         self._post_notice = post_notice
         self._post_checkin = post_checkin
+        self._wake_wait_owner = wake_wait_owner
+        self._post_digest = post_digest
+        self._owner_ready = owner_ready
+        self._list_parent_stable_ids = list_parent_stable_ids
+        self._drained_children_lookup = drained_children_lookup
         self._liveness_lookup = liveness_lookup
         self._resume_child = resume_child
         self._clock = clock
+        self._mono_clock = mono_clock
+        self._sleep_fn = sleep_fn
         self._interval = interval
+        self._wake_event = asyncio.Event()
         self._host_registry = host_registry
         self._host_store = host_store
         self._wait_probe_fn = wait_probe_fn or probe_waits_on_host
@@ -674,7 +755,18 @@ class ChildIdleSweeper:
         self._wait_tick_probe_budget_s = wait_tick_probe_budget_s
         self._app: Any = None
         self._task: asyncio.Task[None] | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._tick_lock = asyncio.Lock()
+        self._nudged_waits: dict[tuple[str, str], None] = {}
+        self._idle_watch_lock = threading.Lock()
+        self._awaiting_idle_sessions: dict[str, int | None] = {}
+        self._idle_waits: dict[int, set[str]] = {}
+        self._general_nudge = False
+        self._idle_callbacks: dict[str, list[Callable[[str], None]]] = {}
+        self._recompute_full_delay: bool = False
+
+    def _mono(self) -> float:
+        return self._mono_clock() if self._mono_clock is not None else time.monotonic()
 
     def _resolved_host_registry(self) -> HostRegistry | None:
         return self._host_registry or getattr(self._app.state, "host_registry", None)
@@ -688,21 +780,346 @@ class ChildIdleSweeper:
             self._task = asyncio.create_task(self._run(), name="child-idle-sweeper")
 
     async def shutdown(self) -> None:
+        unregister_idle_sweeper(self)
         task, self._task = self._task, None
         if task is not None:
             task.cancel()
             with suppress(asyncio.CancelledError):
                 await task
+        with self._idle_watch_lock:
+            self._awaiting_idle_sessions.clear()
+            self._idle_waits.clear()
+            self._idle_callbacks.clear()
+
+    def nudge(self) -> None:
+        """Wake the sweeper loop early when a new digest item or setting lands."""
+        with self._idle_watch_lock:
+            self._general_nudge = True
+        self._signal_wake()
+
+    def _signal_wake(self) -> None:
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is not loop:
+                loop.call_soon_threadsafe(self._wake_event.set)
+                return
+        self._wake_event.set()
+
+    def nudge_wait(self, session_id: str, spec_id: str) -> None:
+        """Request one targeted probe bypass for ``(session_id, spec_id)``."""
+        key = (session_id, spec_id)
+        if key not in self._nudged_waits and len(self._nudged_waits) >= _MAX_NUDGED_WAITS:
+            self._nudged_waits.pop(next(iter(self._nudged_waits)))
+        self._nudged_waits[key] = None
+        self.nudge()
+
+    @staticmethod
+    def _run_idle_callback(callback: Callable[[str], None], session_id: str) -> None:
+        try:
+            callback(session_id)
+        except Exception:
+            _logger.warning("Idle callback failed for %s", session_id, exc_info=True)
+
+    def watch_session_idle(
+        self,
+        session_id: str,
+        *,
+        on_idle: Callable[[str], None] | None = None,
+        wait_workspace: int | None = None,
+    ) -> None:
+        """Remember ``session_id`` so a real busy-to-idle edge wakes its waiter."""
+        with self._idle_watch_lock:
+            if on_idle is None:
+                if (
+                    session_id not in self._awaiting_idle_sessions
+                    and len(self._awaiting_idle_sessions) >= _MAX_AWAITING_IDLE_SESSIONS
+                ):
+                    self._awaiting_idle_sessions.pop(next(iter(self._awaiting_idle_sessions)))
+                # A digest or parent fallback already watching the same session
+                # still needs a general sweep.
+                if wait_workspace is None or session_id not in self._awaiting_idle_sessions:
+                    self._awaiting_idle_sessions[session_id] = wait_workspace
+                return
+            callbacks = self._idle_callbacks.get(session_id)
+            if callbacks is None:
+                if len(self._idle_callbacks) >= _MAX_AWAITING_IDLE_SESSIONS:
+                    self._idle_callbacks.pop(next(iter(self._idle_callbacks)))
+                self._idle_callbacks[session_id] = [on_idle]
+            elif on_idle not in callbacks:
+                callbacks.append(on_idle)
+
+    def notify_session_idle(self, session_id: str) -> None:
+        """Wake the sweeper and/or registered callbacks when ``session_id`` becomes idle."""
+        with self._idle_watch_lock:
+            watch = self._awaiting_idle_sessions.pop(session_id, _IDLE_SENTINEL)
+            if isinstance(watch, int):
+                self._idle_waits.setdefault(watch, set()).add(session_id)
+            elif watch is None:
+                self._general_nudge = True
+            callbacks = tuple(self._idle_callbacks.pop(session_id, ()))
+        if watch is not _IDLE_SENTINEL:
+            self._signal_wake()
+        for callback in callbacks:
+            loop = self._loop
+            if loop is not None and not loop.is_closed():
+                try:
+                    running = asyncio.get_running_loop()
+                except RuntimeError:
+                    running = None
+                if running is not loop:
+                    with suppress(RuntimeError):
+                        loop.call_soon_threadsafe(self._run_idle_callback, callback, session_id)
+                    continue
+            self._run_idle_callback(callback, session_id)
+
+    def _any_workspace_has_label(self, key: str) -> bool:
+        raw_workspace_ids = (
+            self._store.list_active_workspace_ids()
+            if hasattr(self._store, "list_active_workspace_ids")
+            else [current_workspace_id()]
+        )
+        workspace_ids = [
+            ws_id if type(ws_id) is int else DEFAULT_WORKSPACE_ID for ws_id in raw_workspace_ids
+        ] or [current_workspace_id()]
+        for workspace_id in workspace_ids:
+            with workspace_scope(workspace_id):
+                if self._store.list_label_values(key):
+                    return True
+        return False
+
+    @staticmethod
+    def _shortest_full_sweep_interval_s(settings: ChildIdleSettings) -> int | None:
+        candidates: list[int] = []
+        if settings.enabled:
+            candidates.append(
+                min(
+                    settings.idle_threshold_s,
+                    settings.min_gap_s or settings.idle_threshold_s,
+                    settings.merge_window_s or settings.idle_threshold_s,
+                    settings.repeat_s or settings.idle_threshold_s,
+                )
+            )
+        if settings.freeze_default.enabled:
+            candidates.append(settings.freeze_default.check_interval_s)
+        for row in settings.agents.values():
+            if row.enabled:
+                candidates.append(row.check_interval_s)
+        return min(candidates) if candidates else None
+
+    @classmethod
+    def _full_sweep_became_earlier(
+        cls, before: ChildIdleSettings, after: ChildIdleSettings
+    ) -> bool:
+        after_min = cls._shortest_full_sweep_interval_s(after)
+        if after_min is None:
+            return False
+        before_min = cls._shortest_full_sweep_interval_s(before)
+        return before_min is None or after_min < before_min
+
+    def on_child_idle_settings_changed(
+        self,
+        before: ChildIdleSettings,
+        after: ChildIdleSettings,
+        *,
+        has_wait_specs: bool | None = None,
+        has_pending_digests: bool | None = None,
+    ) -> bool:
+        """Wake the sweeper only when a changed field affects active work or schedules."""
+        should_nudge = False
+        wait_changed = (
+            before.wait_owner_resume_enabled != after.wait_owner_resume_enabled
+            or before.wait_probe_interval_s != after.wait_probe_interval_s
+            or before.wait_ended_grace_s != after.wait_ended_grace_s
+            or before.wait_failed_grace_s != after.wait_failed_grace_s
+        )
+        if wait_changed and after.wait_owner_resume_enabled:
+            active_waits = (
+                self._any_workspace_has_label(WAIT_SPEC_KEY)
+                if has_wait_specs is None
+                else has_wait_specs
+            )
+            if active_waits:
+                should_nudge = True
+        if after.normal_batch_window_s != before.normal_batch_window_s and (
+            after.normal_batch_window_s == 0
+            or after.normal_batch_window_s < before.normal_batch_window_s
+        ):
+            active_digests = (
+                self._any_workspace_has_label(CHECKIN_DIGEST_DUE_KEY)
+                if has_pending_digests is None
+                else has_pending_digests
+            )
+            if active_digests:
+                should_nudge = True
+        if self._full_sweep_became_earlier(before, after):
+            self._recompute_full_delay = True
+            should_nudge = True
+        if should_nudge:
+            self.nudge()
+        return should_nudge
+
+    async def notify_child_idle_settings_changed(
+        self, before: ChildIdleSettings, after: ChildIdleSettings
+    ) -> bool:
+        """Run label lookups off-loop and update sweeper wake state on the event loop."""
+        wait_changed = (
+            before.wait_owner_resume_enabled != after.wait_owner_resume_enabled
+            or before.wait_probe_interval_s != after.wait_probe_interval_s
+            or before.wait_ended_grace_s != after.wait_ended_grace_s
+            or before.wait_failed_grace_s != after.wait_failed_grace_s
+        )
+        digest_shortened = after.normal_batch_window_s != before.normal_batch_window_s and (
+            after.normal_batch_window_s == 0
+            or after.normal_batch_window_s < before.normal_batch_window_s
+        )
+        has_wait_specs = (
+            await asyncio.to_thread(self._any_workspace_has_label, WAIT_SPEC_KEY)
+            if (wait_changed and after.wait_owner_resume_enabled)
+            else False
+        )
+        has_pending_digests = (
+            await asyncio.to_thread(self._any_workspace_has_label, CHECKIN_DIGEST_DUE_KEY)
+            if digest_shortened
+            else False
+        )
+        return self.on_child_idle_settings_changed(
+            before,
+            after,
+            has_wait_specs=has_wait_specs,
+            has_pending_digests=has_pending_digests,
+        )
+
+    async def _wait_or_nudge(self, sleep_s: float) -> None:
+        if self._wake_event.is_set():
+            self._wake_event.clear()
+            return
+        if self._sleep_fn is not None:
+            sleep_fn = self._sleep_fn
+
+            async def _run_sleep() -> None:
+                await sleep_fn(sleep_s)
+
+            sleep_task = asyncio.create_task(_run_sleep())
+            wake_task = asyncio.create_task(self._wake_event.wait())
+            try:
+                done, pending = await asyncio.wait(
+                    {sleep_task, wake_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+            except asyncio.CancelledError:
+                for task in (sleep_task, wake_task):
+                    task.cancel()
+                await asyncio.gather(sleep_task, wake_task, return_exceptions=True)
+                raise
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if wake_task in done:
+                self._wake_event.clear()
+            if sleep_task in done:
+                sleep_task.result()
+            return
+        try:
+            await asyncio.wait_for(self._wake_event.wait(), timeout=sleep_s)
+        except TimeoutError:
+            return
+        finally:
+            self._wake_event.clear()
+
+    def _next_full_sweep_delay_s(self) -> float:
+        prefs = getattr(getattr(self._app, "state", None), "user_preferences_store", None)
+        raw_workspace_ids = (
+            self._store.list_active_workspace_ids()
+            if hasattr(self._store, "list_active_workspace_ids")
+            else [current_workspace_id()]
+        )
+        workspace_ids = [
+            ws_id if type(ws_id) is int else DEFAULT_WORKSPACE_ID for ws_id in raw_workspace_ids
+        ] or [current_workspace_id()]
+        any_needed = False
+        shortest_s: int | None = None
+        min_followup_due: int | None = None
+        for workspace_id in workspace_ids:
+            with workspace_scope(workspace_id):
+                needed, ws_shortest = child_idle_scan_schedule(prefs)
+                if needed:
+                    any_needed = True
+                    if ws_shortest is not None:
+                        shortest_s = (
+                            ws_shortest if shortest_s is None else min(shortest_s, ws_shortest)
+                        )
+                for raw_due in self._store.list_label_values(FOLLOWUP_NEXT_KEY).values():
+                    try:
+                        due = int(raw_due)
+                    except ValueError:
+                        continue
+                    min_followup_due = (
+                        due if min_followup_due is None else min(min_followup_due, due)
+                    )
+        if any_needed:
+            base = float(max(int(self._interval), min(1800, shortest_s or int(self._interval))))
+        else:
+            base = float(max(int(self._interval), 300))
+        if min_followup_due is not None:
+            base = min(base, float(max(1, min_followup_due - self._clock())))
+        return max(1.0, base)
 
     async def _run(self) -> None:
-        while True:
-            try:
-                await self._tick()
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                _logger.exception("Child-idle sweep failed")
-            await asyncio.sleep(self._interval)
+        self._loop = asyncio.get_running_loop()
+        next_full_at = 0.0
+        next_fast_at = 0.0
+        try:
+            while True:
+                sleep_s = float(max(1, int(self._interval)))
+                try:
+                    self._wake_event.clear()
+                    with self._idle_watch_lock:
+                        idle_waits, self._idle_waits = self._idle_waits, {}
+                        general, self._general_nudge = self._general_nudge, False
+                    mono_now = self._mono()
+                    if self._recompute_full_delay and next_full_at > 0.0:
+                        self._recompute_full_delay = False
+                        next_full_at = min(
+                            next_full_at,
+                            mono_now + await asyncio.to_thread(self._next_full_sweep_delay_s),
+                        )
+                    fast_sleep: int | None = None
+                    keep_deadline = False
+                    if mono_now >= next_full_at:
+                        fast_sleep = await self._tick()
+                        next_full_at = self._mono() + await asyncio.to_thread(
+                            self._next_full_sweep_delay_s
+                        )
+                    elif idle_waits and not general and mono_now < next_fast_at:
+                        # Handle just the changed sessions without postponing
+                        # another wait's probe or an existing digest deadline.
+                        keep_deadline = True
+                        async with self._tick_lock:
+                            deadline = self._mono() + self._wait_tick_probe_budget_s
+                            budgets: dict[str | None, list[int]] = {}
+                            for workspace, ids in idle_waits.items():
+                                with workspace_scope(workspace):
+                                    hint = await self._sweep_owner_waits(deadline, budgets, ids)
+                                    fast_sleep = self._min_sleep(fast_sleep, hint)
+                    elif self._wake_wait_owner is not None or self._post_digest is not None:
+                        fast_sleep = await self._fast_tick()
+                    now = self._mono()
+                    if not keep_deadline:
+                        next_fast_at = next_full_at
+                    if fast_sleep is not None:
+                        next_fast_at = min(next_fast_at, now + max(1, fast_sleep))
+                    sleep_s = max(0.0, next_fast_at - now)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    _logger.exception("Child-idle sweep failed")
+                await self._wait_or_nudge(sleep_s)
+        finally:
+            self._loop = None
 
     def _children(self) -> list[Conversation]:
         children: list[Conversation] = []
@@ -971,30 +1388,7 @@ class ChildIdleSweeper:
         eff_host_id: str | None,
     ) -> bool:
         """Whether the archive, turn, host, or position fence moved past a wait."""
-        if (
-            fresh.archived
-            or is_session_closed(fresh.labels, fresh.title)
-            or fresh.cancel_generation != spec.cancel_gen
-            or fresh.archive_revision != spec.archive_rev
-            or eff_host_id != spec.host_id
-        ):
-            return True
-        declared_running_since = spec.declared_running_since
-        if (
-            declared_running_since is not None
-            and fresh.labels.get(RUNNING_SINCE_LABEL_KEY) != declared_running_since
-        ):
-            return True
-        if state is not None and state.settled_pos is not None:
-            # The child moved onto another turn (possibly self-resumed).
-            return fresh.next_position != state.settled_pos
-        return bool(
-            state is None
-            and declared_running_since is None
-            and spec.declared_pos is not None
-            and fresh.live_status not in ("running", "waiting")
-            and fresh.next_position != spec.declared_pos
-        )
+        return not wait_binding_intact(fresh, spec, eff_host_id=eff_host_id, state=state)
 
     def _host_wait_probe_supported(
         self, registry: HostRegistry | None, host_id: str
@@ -1097,14 +1491,17 @@ class ChildIdleSweeper:
             state=state,
         )
 
-    def _effective_interval(self, kind: WaitKind, backoff_exp: int) -> int:
+    def _effective_interval(
+        self, kind: WaitKind, backoff_exp: int, *, base_interval_s: int | None = None
+    ) -> int:
         """Probe delay for one wait; a custom base interval scales the command backoff."""
-        if self._wait_probe_interval_s == WAIT_PROBE_INTERVAL_S:
+        base = base_interval_s if base_interval_s is not None else self._wait_probe_interval_s
+        if base == WAIT_PROBE_INTERVAL_S:
             return effective_probe_interval_s(kind, backoff_exp)
         if kind != "command":
-            return self._wait_probe_interval_s
+            return base
         exponent = min(max(0, backoff_exp), 4)
-        delay = self._wait_probe_interval_s * (2**exponent)
+        delay = base * (2**exponent)
         return min(delay, WAIT_COMMAND_MAX_BACKOFF_S)
 
     def _wait_signal(self, state: WaitState, now: int, settings: ChildIdleSettings) -> str | None:
@@ -1138,7 +1535,13 @@ class ChildIdleSweeper:
         return None
 
     def _reconcile_waits(
-        self, children: list[Conversation], parent_id: str, now: int
+        self,
+        children: list[Conversation],
+        parent_id: str | None,
+        now: int,
+        *,
+        probe_interval_s: int | None = None,
+        force_probe_wait_ids: set[str] | None = None,
     ) -> tuple[list[_WaitChild], list[_WaitChild]]:
         """Fence declared waits, refresh their state, and select due probes."""
         waits: list[_WaitChild] = []
@@ -1287,8 +1690,16 @@ class ChildIdleSweeper:
                 item.state, item.raw = state, old_raw
                 probes.append(item)
                 continue
-            if state.status in ("waiting", "probe_error") and now >= (
-                state.checked_at + self._effective_interval(spec.kind, state.backoff_exp)
+            forced = force_probe_wait_ids is not None and spec.id in force_probe_wait_ids
+            if state.status in ("waiting", "probe_error") and (
+                forced
+                or now
+                >= (
+                    state.checked_at
+                    + self._effective_interval(
+                        spec.kind, state.backoff_exp, base_interval_s=probe_interval_s
+                    )
+                )
             ):
                 probes.append(item)
         return waits, probes
@@ -1296,7 +1707,7 @@ class ChildIdleSweeper:
     async def _probe_waits(
         self,
         probes: list[_WaitChild],
-        parent_id: str,
+        parent_id: str | None,
         owner_id: str | None,
         deadline: float,
         *,
@@ -1305,7 +1716,7 @@ class ChildIdleSweeper:
         """Probe due waits in bounded per-host batches and apply the outcomes."""
         if not probes:
             return
-        remaining = deadline - time.monotonic()
+        remaining = deadline - self._mono()
         if remaining <= 0.1:
             return
         budgets = host_budgets if host_budgets is not None else {}
@@ -1403,7 +1814,7 @@ class ChildIdleSweeper:
             ]
 
     async def _apply_wait_outcome(
-        self, item: _WaitChild, outcome: HostWaitProbeOutcome, parent_id: str
+        self, item: _WaitChild, outcome: HostWaitProbeOutcome, parent_id: str | None
     ) -> None:
         """Revalidate a probed child, then CAS its wait state exactly once."""
         post = await asyncio.to_thread(self._store.get_conversation, item.fresh.id)
@@ -1572,7 +1983,24 @@ class ChildIdleSweeper:
         self,
     ) -> tuple[dict[str, list[Conversation]], dict[str, ChildIdleSettings], set[str]]:
         prefs = getattr(self._app.state, "user_preferences_store", None)
-        children = self._children()
+        scan_needed, _shortest = child_idle_scan_schedule(prefs)
+        if scan_needed:
+            children = self._children()
+        else:
+            indexed_ids: set[str] = set()
+            indexed_ids.update(self._store.list_label_values(CHILD_IDLE_LABEL))
+            indexed_ids.update(self._store.list_label_values(CHILD_RESUME_LABEL))
+            if self._wake_wait_owner is None:
+                indexed_ids.update(self._store.list_label_values(WAIT_SPEC_KEY))
+            children = (
+                [
+                    row
+                    for row in self._store.get_conversations(sorted(indexed_ids)).values()
+                    if row is not None and not row.archived and row.kind == "sub_agent"
+                ]
+                if indexed_ids
+                else []
+            )
         parent_ids = list(
             {
                 child.parent_conversation_id
@@ -1661,7 +2089,7 @@ class ChildIdleSweeper:
                 _logger.exception("Could not inspect follow-ups for %s", parent_id)
         from omnigent.server.session_journal import open_store as open_journal_store
 
-        journal_store = open_journal_store(self._store)
+        journal_store = open_journal_store(self._store) if scan_needed else None
         journal_head_ids: set[str] = set()
         if journal_store is not None:
             head_ids = journal_store.list_journal_head_conversation_ids()
@@ -1711,8 +2139,860 @@ class ChildIdleSweeper:
             oldest = checked if oldest is None else min(oldest, checked)
         return 0 if oldest is None else oldest
 
-    async def _tick(self) -> None:
+    async def _fast_tick(self) -> int | None:
+        """Run indexed owner-wait continuation and digest flushes with zero full scans."""
         async with self._tick_lock:
+            return await self._run_fast_paths()
+
+    def _owner_settings_for(self, conv: Conversation) -> ChildIdleSettings:
+        prefs = getattr(getattr(self._app, "state", None), "user_preferences_store", None)
+        owner = collab_owner_for(conv, self._store, self._permissions)
+        return read_child_idle_settings(prefs, owner)
+
+    def _owner_has_hard_hold(self, conv: Conversation) -> str | None:
+        from omnigent.server.host_load_queue import held_host
+        from omnigent.server.quota_resume import owns_wait
+        from omnigent.stores.conversation_store import SUCCEEDED_BY_LABEL_KEY
+
+        if conv.archived or is_session_closed(conv.labels, conv.title):
+            return "owner_closed"
+        if SUCCEEDED_BY_LABEL_KEY in conv.labels:
+            return "owner_replaced"
+        if conv.cancel_fenced_generation is not None or owns_wait(conv) or held_host(conv):
+            return "owner_held"
+        return None
+
+    def _owner_transient_block(self, conv: Conversation) -> str | None:
+        from omnigent.runtime import pending_inputs
+
+        status = _session_status_from_cache(conv.id, conv.live_status)
+        if conv.live_status in ("running", "waiting") or status in ("running", "waiting"):
+            return "owner_busy"
+        if has_pending_card(conv):
+            return "owner_pending_card"
+        if pending_inputs.has_pending(conv.id):
+            return "owner_queued_input"
+        return None
+
+    async def _emit_wait_parent_fallback(
+        self,
+        conv: Conversation,
+        spec: WaitSpec,
+        state: WaitState,
+        reason: str,
+    ) -> NoticeOutcome:
+        """Emit one bounded exception notice to the direct parent only (no fanout)."""
+        parent_id = conv.parent_conversation_id
+        if not parent_id:
+            return "rejected"
+        parent = await asyncio.to_thread(self._store.get_conversation, parent_id)
+        if await asyncio.to_thread(self._live_parent, parent) is None:
+            return "deferred"
+        claim = await asyncio.to_thread(self._claim_batch, parent_id)
+        if claim is None:
+            return "deferred"
+        try:
+            detail = sanitize_wait_probe_detail(state.status, state.detail)
+            text = f"[System: wait owner fallback ({reason})]\n" + json.dumps(
+                {
+                    "session_id": conv.id,
+                    "title": title_without_closed_marker(conv.title) or conv.id,
+                    "wait_id": spec.id,
+                    "wait_kind": spec.kind,
+                    "wait_status": state.status,
+                    "wait_detail": detail,
+                    "reason": reason,
+                    "summary": spec.summary,
+                },
+                ensure_ascii=False,
+            )
+            return await asyncio.wait_for(
+                self._post_notice(parent_id, text, claim), timeout=_POST_TIMEOUT_S
+            )
+        except Exception:
+            _logger.warning("Wait owner fallback notice uncertain for %s", conv.id, exc_info=True)
+            return "uncertain"
+        finally:
+            await asyncio.to_thread(
+                self._store.compare_and_set_label, parent_id, CHILD_IDLE_BATCH_LABEL, claim, None
+            )
+
+    async def _finalize_and_emit_fallback(
+        self,
+        conv: Conversation,
+        spec: WaitSpec,
+        state: WaitState | None,
+        eff_host_id: str | None,
+        expected_raw: str | None,
+        receipt: WaitOwnerWakeReceipt,
+        reason: str,
+        now: int,
+        *,
+        probe_interval_s: int | None = None,
+    ) -> int | None:
+        """Claim terminal fallback status, emit once, and retain ``retry:`` if deferred."""
+        fb = replace(receipt, st="fallback", at=now, cl=now, why=reason[:64])
+        fb_raw = encode_owner_wake_receipt(fb)
+        moved = await asyncio.to_thread(
+            self._store.mutate_wait_owner_wake_fenced,
+            conv.id,
+            expected_spec_id=spec.id,
+            expected_cancel_gen=spec.cancel_gen,
+            expected_archive_rev=spec.archive_rev,
+            expected_host_id=spec.host_id,
+            check_host_id=True,
+            resolved_host_id=eff_host_id,
+            expected_settled_pos=None,
+            expected_owner_wake_raw=expected_raw,
+            new_owner_wake_raw=fb_raw,
+            allow_terminal_fallback=True,
+        )
+        if moved != "ok" or state is None:
+            return None
+        outcome = await self._emit_wait_parent_fallback(conv, spec, state, reason)
+        if outcome == "deferred":
+            if conv.parent_conversation_id:
+                self.watch_session_idle(conv.parent_conversation_id)
+            retry_fb = replace(fb, why=f"retry:{reason}"[:64])
+            await asyncio.to_thread(
+                self._store.mutate_wait_owner_wake_fenced,
+                conv.id,
+                expected_spec_id=spec.id,
+                expected_cancel_gen=spec.cancel_gen,
+                expected_archive_rev=spec.archive_rev,
+                expected_host_id=spec.host_id,
+                check_host_id=True,
+                resolved_host_id=eff_host_id,
+                expected_settled_pos=None,
+                expected_owner_wake_raw=fb_raw,
+                new_owner_wake_raw=encode_owner_wake_receipt(retry_fb),
+                allow_terminal_fallback=True,
+            )
+            return max(
+                1,
+                probe_interval_s if probe_interval_s is not None else self._wait_probe_interval_s,
+            )
+        return None
+
+    @staticmethod
+    def _min_sleep(current: int | None, candidate: int | None) -> int | None:
+        if candidate is None:
+            return current
+        bounded = max(1, int(candidate))
+        return bounded if current is None else min(current, bounded)
+
+    async def _sweep_owner_waits(
+        self,
+        tick_deadline: float,
+        host_budgets: dict[str | None, list[int]],
+        session_ids: set[str] | None = None,
+    ) -> int | None:
+        if self._wake_wait_owner is None:
+            return None
+        if session_ids is None:
+            session_ids = set(
+                await asyncio.to_thread(self._store.list_label_values, WAIT_SPEC_KEY)
+            )
+        if not session_ids:
+            return None
+        convs = await asyncio.to_thread(self._store.get_conversations, list(session_ids))
+        next_sleep: int | None = None
+        for conv in convs.values():
+            if conv is None:
+                continue
+            try:
+                sleep_hint = await self._process_one_owner_wait(conv, tick_deadline, host_budgets)
+                next_sleep = self._min_sleep(next_sleep, sleep_hint)
+            except Exception:
+                _logger.warning("Owner wait continuation failed for %s", conv.id, exc_info=True)
+        return next_sleep
+
+    async def _process_one_owner_wait(
+        self,
+        conv: Conversation,
+        tick_deadline: float,
+        host_budgets: dict[str | None, list[int]],
+    ) -> int | None:
+        now = self._clock()
+        spec = decode_wait_spec(conv.labels)
+        if spec is None or spec.session_id != conv.id:
+            return None
+        settings = await asyncio.to_thread(self._owner_settings_for, conv)
+        if not settings.wait_owner_resume_enabled:
+            return None
+        meta = decode_wait_meta(conv.labels)
+        receipt = decode_owner_wake_receipt(conv.labels)
+        if receipt is not None and receipt.id != spec.id:
+            receipt = None
+        eff_host_id = self._effective_host_id(conv)
+        state = decode_wait_state(conv.labels)
+        if state is not None and state.id != spec.id:
+            state = None
+        if receipt is not None:
+            if receipt.st == "verified":
+                return None
+            if receipt.st == "fallback":
+                if not receipt.why.startswith("retry:") or state is None:
+                    return None
+                orig_reason = receipt.why.removeprefix("retry:") or "owner_fallback"
+                outcome = await self._emit_wait_parent_fallback(conv, spec, state, orig_reason)
+                if outcome == "deferred":
+                    if conv.parent_conversation_id:
+                        self.watch_session_idle(conv.parent_conversation_id)
+                    return max(1, settings.wait_probe_interval_s)
+                cleared = replace(receipt, at=now, cl=now, why=orig_reason[:64])
+                await asyncio.to_thread(
+                    self._store.mutate_wait_owner_wake_fenced,
+                    conv.id,
+                    expected_spec_id=spec.id,
+                    expected_cancel_gen=spec.cancel_gen,
+                    expected_archive_rev=spec.archive_rev,
+                    expected_host_id=spec.host_id,
+                    check_host_id=True,
+                    resolved_host_id=eff_host_id,
+                    expected_settled_pos=None,
+                    expected_owner_wake_raw=conv.labels.get(WAIT_OWNER_WAKE_KEY),
+                    new_owner_wake_raw=encode_owner_wake_receipt(cleared),
+                    allow_terminal_fallback=True,
+                )
+                return None
+            if receipt.st == "claimed":
+                if now < receipt.cl:
+                    return max(1, receipt.cl - now)
+                uncertain = replace(
+                    receipt,
+                    st="uncertain",
+                    at=now,
+                    cl=now + WAIT_TURN_VERIFY_TIMEOUT_S,
+                    why="owner_claim_expired",
+                )
+                moved = await asyncio.to_thread(
+                    self._store.mutate_wait_owner_wake_fenced,
+                    conv.id,
+                    expected_spec_id=spec.id,
+                    expected_cancel_gen=spec.cancel_gen,
+                    expected_archive_rev=spec.archive_rev,
+                    expected_host_id=spec.host_id,
+                    check_host_id=True,
+                    resolved_host_id=eff_host_id,
+                    expected_settled_pos=None,
+                    expected_owner_wake_raw=conv.labels.get(WAIT_OWNER_WAKE_KEY),
+                    new_owner_wake_raw=encode_owner_wake_receipt(uncertain),
+                    allow_terminal_fallback=True,
+                )
+                if moved == "ok":
+                    return WAIT_TURN_VERIFY_TIMEOUT_S
+                if moved == "stale":
+                    if self._wait_fence_broken(conv, spec, state, eff_host_id):
+                        await asyncio.to_thread(self._clear_wait_labels, conv.id, spec.id)
+                    return None
+                return None
+            if receipt.st in ("dispatched", "uncertain"):
+                hard_hold = self._owner_has_hard_hold(conv)
+                if hard_hold is not None:
+                    return await self._finalize_and_emit_fallback(
+                        conv,
+                        spec,
+                        state,
+                        eff_host_id,
+                        conv.labels.get(WAIT_OWNER_WAKE_KEY),
+                        receipt,
+                        hard_hold,
+                        now,
+                        probe_interval_s=settings.wait_probe_interval_s,
+                    )
+                deadline_at = receipt.at + WAIT_TURN_VERIFY_TIMEOUT_S
+                if now < deadline_at:
+                    return max(1, deadline_at - now)
+                if receipt.src == "test_run" and receipt.a.startswith("trn:"):
+                    expected_mk = f"{TRN_VERIFY_PREFIX}{receipt.a.removeprefix('trn:')}"
+                    raw_mk = conv.labels.get(expected_mk)
+                    dec_mk = decode_trn_verify_receipt(raw_mk) if raw_mk else None
+                    if dec_mk is not None and dec_mk.st == "awaiting_turn_verify":
+                        # TestRunNotices owns the single timeout fallback for a matched wait/run.
+                        return max(1, settings.wait_probe_interval_s)
+                reason = (
+                    "turn_unverified" if receipt.st == "dispatched" else "owner_wake_uncertain"
+                )
+                return await self._finalize_and_emit_fallback(
+                    conv,
+                    spec,
+                    state,
+                    eff_host_id,
+                    conv.labels.get(WAIT_OWNER_WAKE_KEY),
+                    receipt,
+                    reason,
+                    now,
+                    probe_interval_s=settings.wait_probe_interval_s,
+                )
+        if conv.live_status in ("running", "waiting"):
+            # A normal declaration can arrive before its turn settles, even
+            # without a matching job notice. Subscribe before rechecking it.
+            self.watch_session_idle(conv.id, wait_workspace=current_workspace_id())
+            latest = await asyncio.to_thread(self._store.get_conversation, conv.id)
+            if latest is None or latest.live_status in ("running", "waiting"):
+                return max(1, settings.wait_probe_interval_s)
+            conv = latest
+            latest_spec = decode_wait_spec(conv.labels)
+            if latest_spec is None or latest_spec.id != spec.id:
+                return None
+            spec = latest_spec
+        force_probe_wait_ids: set[str] | None = None
+        if (conv.id, spec.id) in self._nudged_waits:
+            self._nudged_waits.pop((conv.id, spec.id), None)
+            force_probe_wait_ids = {spec.id}
+        _wait_items, probes = await asyncio.to_thread(
+            self._reconcile_waits,
+            [conv],
+            conv.parent_conversation_id,
+            now,
+            probe_interval_s=settings.wait_probe_interval_s,
+            force_probe_wait_ids=force_probe_wait_ids,
+        )
+        if probes:
+            owner_id = await asyncio.to_thread(
+                collab_owner_for, conv, self._store, self._permissions
+            )
+            parent_deadline = min(tick_deadline, self._mono() + self._wait_parent_probe_budget_s)
+            await self._probe_waits(
+                probes,
+                conv.parent_conversation_id,
+                owner_id,
+                parent_deadline,
+                host_budgets=host_budgets,
+            )
+            now = self._clock()
+        refreshed = await asyncio.to_thread(self._store.get_conversation, conv.id)
+        if refreshed is None:
+            return None
+        state = decode_wait_state(refreshed.labels)
+        if state is None or state.id != spec.id:
+            return max(1, settings.wait_probe_interval_s)
+        if state.status not in ("ended", "failed", "overdue"):
+            next_probe = state.checked_at + self._effective_interval(
+                spec.kind, state.backoff_exp, base_interval_s=settings.wait_probe_interval_s
+            )
+            return max(1, next_probe - now)
+        grace_s = (
+            settings.wait_ended_grace_s
+            if state.status == "ended"
+            else (
+                settings.wait_failed_grace_s
+                if state.status == "failed"
+                else self._wait_overdue_grace_s
+            )
+        )
+        due_at = state.since + grace_s
+        if now < due_at:
+            return max(1, due_at - now)
+        eff_host_id = self._effective_host_id(refreshed)
+        hard_hold = self._owner_has_hard_hold(refreshed)
+        offline_confirmed = False
+        if (
+            hard_hold is None
+            and not self._owns_parent(refreshed)
+            and self._liveness_lookup is not None
+        ):
+            try:
+                live_info = (await asyncio.to_thread(self._liveness_lookup, [refreshed.id])).get(
+                    refreshed.id
+                )
+                offline_confirmed = live_info is not None and live_info.runner_online is False
+            except Exception:  # noqa: BLE001
+                offline_confirmed = False
+        if hard_hold is not None or offline_confirmed:
+            reason = hard_hold or "owner_offline"
+            fb = WaitOwnerWakeReceipt(
+                id=spec.id,
+                a=new_attempt_id("ow"),
+                st="fallback",
+                at=now,
+                cl=now,
+                rs=refreshed.labels.get(RUNNING_SINCE_LABEL_KEY),
+                sp=refreshed.next_position or 0,
+                src="wait",
+                why=reason,
+            )
+            return await self._finalize_and_emit_fallback(
+                refreshed,
+                spec,
+                state,
+                eff_host_id,
+                refreshed.labels.get(WAIT_OWNER_WAKE_KEY),
+                fb,
+                reason,
+                now,
+                probe_interval_s=settings.wait_probe_interval_s,
+            )
+        if not self._owns_parent(refreshed):
+            return None
+        transient = self._owner_transient_block(refreshed)
+        if transient is None and self._owner_ready is not None:
+            try:
+                if not await self._owner_ready(refreshed):
+                    transient = "owner_not_ready"
+            except Exception:  # noqa: BLE001
+                transient = "owner_not_ready"
+        if transient is not None:
+            if transient in ("owner_busy", "owner_not_ready"):
+                self.watch_session_idle(refreshed.id)
+            fallback_due = due_at + WAIT_UNCLAIMED_FALLBACK_S
+            if now >= fallback_due:
+                fb = WaitOwnerWakeReceipt(
+                    id=spec.id,
+                    a=new_attempt_id("ow"),
+                    st="fallback",
+                    at=now,
+                    cl=now,
+                    rs=refreshed.labels.get(RUNNING_SINCE_LABEL_KEY),
+                    sp=refreshed.next_position or 0,
+                    src="wait",
+                    why=f"{transient}_timeout",
+                )
+                return await self._finalize_and_emit_fallback(
+                    refreshed,
+                    spec,
+                    state,
+                    eff_host_id,
+                    refreshed.labels.get(WAIT_OWNER_WAKE_KEY),
+                    fb,
+                    f"{transient}_timeout",
+                    now,
+                    probe_interval_s=settings.wait_probe_interval_s,
+                )
+            return max(1, min(settings.wait_probe_interval_s, fallback_due - now))
+        attempt_id = new_attempt_id("ow")
+        claimed = WaitOwnerWakeReceipt(
+            id=spec.id,
+            a=attempt_id,
+            st="claimed",
+            at=now,
+            cl=now + WAIT_OWNER_CLAIM_LEASE_S,
+            rs=refreshed.labels.get(RUNNING_SINCE_LABEL_KEY),
+            sp=refreshed.next_position or 0,
+            src="wait",
+            sid=owner_wake_stable_id(attempt_id),
+        )
+        claimed_raw = encode_owner_wake_receipt(claimed)
+        res = await asyncio.to_thread(
+            self._store.mutate_wait_owner_wake_fenced,
+            refreshed.id,
+            expected_spec_id=spec.id,
+            expected_cancel_gen=spec.cancel_gen,
+            expected_archive_rev=spec.archive_rev,
+            expected_host_id=spec.host_id,
+            check_host_id=True,
+            resolved_host_id=eff_host_id,
+            expected_settled_pos=state.settled_pos,
+            expected_owner_wake_raw=None,
+            new_owner_wake_raw=claimed_raw,
+        )
+        if res != "ok":
+            return DIGEST_FAST_TICK_MIN_S
+        assert self._wake_wait_owner is not None
+        # Revalidate immediately before dispatching.
+        pre_send = await asyncio.to_thread(self._store.get_conversation, refreshed.id)
+        pre_reason = (
+            "owner_closed"
+            if pre_send is None
+            else (self._owner_has_hard_hold(pre_send) or self._owner_transient_block(pre_send))
+        )
+        if pre_reason is None and pre_send is not None and not self._owns_parent(pre_send):
+            pre_reason = "owner_offline"
+        if (
+            pre_reason is None
+            and pre_send is not None
+            and (
+                pre_send.next_position != claimed.sp
+                or pre_send.labels.get(RUNNING_SINCE_LABEL_KEY) != claimed.rs
+            )
+        ):
+            pre_reason = "owner_already_advanced"
+        if pre_reason is not None or pre_send is None:
+            if pre_reason in (
+                "owner_busy",
+                "owner_pending_card",
+                "owner_queued_input",
+                "owner_not_ready",
+                "owner_offline",
+            ):
+                if pre_send is not None and pre_reason in ("owner_busy", "owner_not_ready"):
+                    self.watch_session_idle(pre_send.id)
+                # Transient race: release claim so the durable unclaimed 120s timer governs.
+                await asyncio.to_thread(
+                    self._store.mutate_wait_owner_wake_fenced,
+                    refreshed.id,
+                    expected_spec_id=spec.id,
+                    expected_cancel_gen=spec.cancel_gen,
+                    expected_archive_rev=spec.archive_rev,
+                    expected_host_id=spec.host_id,
+                    check_host_id=True,
+                    resolved_host_id=eff_host_id,
+                    expected_settled_pos=None,
+                    expected_owner_wake_raw=claimed_raw,
+                    new_owner_wake_raw=None,
+                    allow_terminal_fallback=True,
+                )
+                fallback_due = due_at + WAIT_UNCLAIMED_FALLBACK_S
+                return max(1, min(settings.wait_probe_interval_s, max(1, fallback_due - now)))
+            if pre_reason == "owner_already_advanced":
+                await asyncio.to_thread(
+                    self._store.mutate_wait_owner_wake_fenced,
+                    refreshed.id,
+                    expected_spec_id=spec.id,
+                    expected_cancel_gen=spec.cancel_gen,
+                    expected_archive_rev=spec.archive_rev,
+                    expected_host_id=spec.host_id,
+                    check_host_id=True,
+                    resolved_host_id=eff_host_id,
+                    expected_settled_pos=None,
+                    expected_owner_wake_raw=claimed_raw,
+                    new_owner_wake_raw=encode_owner_wake_receipt(
+                        replace(claimed, st="fallback", at=now, cl=now, why=pre_reason)
+                    ),
+                    allow_terminal_fallback=True,
+                )
+                return None
+            return await self._finalize_and_emit_fallback(
+                refreshed,
+                spec,
+                state,
+                eff_host_id,
+                claimed_raw,
+                claimed,
+                pre_reason or "owner_closed",
+                now,
+                probe_interval_s=settings.wait_probe_interval_s,
+            )
+        text = build_owner_wait_wake_text(spec, state, meta)
+        try:
+            outcome = await asyncio.wait_for(
+                self._wake_wait_owner(pre_send, text, attempt_id), timeout=_POST_TIMEOUT_S
+            )
+        except Exception:
+            _logger.warning("Owner wait wake outcome uncertain for %s", pre_send.id, exc_info=True)
+            outcome = "uncertain"
+        post_now = self._clock()
+        if outcome == "deferred":
+            self.watch_session_idle(pre_send.id)
+            # Transient runner busy/offline: release claim and keep the durable unclaimed timer.
+            moved = await asyncio.to_thread(
+                self._store.mutate_wait_owner_wake_fenced,
+                pre_send.id,
+                expected_spec_id=spec.id,
+                expected_cancel_gen=spec.cancel_gen,
+                expected_archive_rev=spec.archive_rev,
+                expected_host_id=spec.host_id,
+                check_host_id=True,
+                resolved_host_id=eff_host_id,
+                expected_settled_pos=None,
+                expected_owner_wake_raw=claimed_raw,
+                new_owner_wake_raw=None,
+                allow_terminal_fallback=True,
+            )
+            if moved == "replaced":
+                return None
+            fallback_due = due_at + WAIT_UNCLAIMED_FALLBACK_S
+            return max(1, min(settings.wait_probe_interval_s, max(1, fallback_due - post_now)))
+        if outcome == "rejected":
+            return await self._finalize_and_emit_fallback(
+                pre_send,
+                spec,
+                state,
+                eff_host_id,
+                claimed_raw,
+                claimed,
+                "owner_rejected",
+                post_now,
+                probe_interval_s=settings.wait_probe_interval_s,
+            )
+        next_receipt = (
+            replace(
+                claimed, st="dispatched", at=post_now, cl=post_now + WAIT_TURN_VERIFY_TIMEOUT_S
+            )
+            if outcome == "accepted"
+            else replace(
+                claimed,
+                st="uncertain",
+                at=post_now,
+                cl=post_now + WAIT_TURN_VERIFY_TIMEOUT_S,
+                why="owner_wake_uncertain",
+            )
+        )
+        moved = await asyncio.to_thread(
+            self._store.mutate_wait_owner_wake_fenced,
+            pre_send.id,
+            expected_spec_id=spec.id,
+            expected_cancel_gen=spec.cancel_gen,
+            expected_archive_rev=spec.archive_rev,
+            expected_host_id=spec.host_id,
+            check_host_id=True,
+            resolved_host_id=eff_host_id,
+            expected_settled_pos=None,
+            expected_owner_wake_raw=claimed_raw,
+            new_owner_wake_raw=encode_owner_wake_receipt(next_receipt),
+            allow_terminal_fallback=False,
+        )
+        if moved == "replaced":
+            # Fast receiver already confirmed the exact wake stable_id and cleared the wait.
+            return None
+        return WAIT_TURN_VERIFY_TIMEOUT_S
+
+    async def _sweep_digests(self, workspace_id: int) -> int | None:
+        if self._post_digest is None:
+            return None
+        due_map = await asyncio.to_thread(self._store.list_label_values, CHECKIN_DIGEST_DUE_KEY)
+        if not due_map:
+            return None
+        next_sleep: int | None = None
+        for parent_id, raw_header in due_map.items():
+            try:
+                sleep_hint = await self._flush_one_mother_digest(
+                    workspace_id, parent_id, raw_header
+                )
+                next_sleep = self._min_sleep(next_sleep, sleep_hint)
+            except Exception:
+                _logger.warning("Digest flush failed for parent %s", parent_id, exc_info=True)
+        return next_sleep
+
+    async def _flush_one_mother_digest(
+        self, workspace_id: int, parent_id: str, raw_header: str
+    ) -> int | None:
+        assert self._post_digest is not None
+        now = self._clock()
+        header = decode_digest_header(raw_header)
+        if header is None:
+            return None
+        early_parent = await asyncio.to_thread(self._store.get_conversation, parent_id)
+        if (
+            early_parent is None
+            or await asyncio.to_thread(self._live_parent, early_parent) is None
+        ):
+            return None
+        early_settings = await asyncio.to_thread(self._owner_settings_for, early_parent)
+        batch_disabled = early_settings.normal_batch_window_s == 0
+        if now < header.due and not header.unc and not batch_disabled:
+            return max(1, header.due - now)
+        claim = await asyncio.to_thread(self._claim_batch, parent_id)
+        if claim is None:
+            return DIGEST_FAST_TICK_MIN_S
+        try:
+            parent = await asyncio.to_thread(self._store.get_conversation, parent_id)
+            if await asyncio.to_thread(self._live_parent, parent) is None or parent is None:
+                return None
+            stable_ids = (
+                await asyncio.to_thread(self._list_parent_stable_ids, parent_id)
+                if self._list_parent_stable_ids is not None
+                else []
+            )
+            drained: set[str] | None = None
+            raw_before = _digest_items_from_labels(parent.labels)
+            if self._drained_children_lookup is not None and raw_before:
+                child_ids_all = list({item.c for _, _, item in raw_before})
+                drained = await asyncio.to_thread(
+                    self._drained_children_lookup, parent_id, child_ids_all
+                )
+            unresolved = await asyncio.to_thread(
+                reconcile_uncertain_digest_items,
+                self._store,
+                parent_id,
+                transcript_stable_ids=stable_ids,
+                drained_child_ids=drained,
+            )
+            parent = await asyncio.to_thread(self._store.get_conversation, parent_id)
+            if parent is None:
+                return None
+            header = decode_digest_header(parent.labels.get(CHECKIN_DIGEST_DUE_KEY))
+            if header is None:
+                return None
+            reconcile_sleep: int | None = None
+            if unresolved:
+                reconcile_due = min(item.t for item in unresolved) + WAIT_TURN_VERIFY_TIMEOUT_S
+                if now >= reconcile_due:
+                    by_scope: dict[str, list[Any]] = {}
+                    for item in unresolved:
+                        by_scope.setdefault(item.s, []).append(item)
+                    for scope_key in sorted(by_scope):
+                        scope_rows = by_scope[scope_key]
+                        rec_delivery_id = new_attempt_id("dgr")
+                        rec_text = build_uncertain_reconciliation_text(
+                            scope_rows, delivery_id=rec_delivery_id
+                        )
+                        try:
+                            rec_outcome = await asyncio.wait_for(
+                                self._post_digest(parent_id, rec_text, claim, rec_delivery_id),
+                                timeout=_POST_TIMEOUT_S,
+                            )
+                        except Exception:
+                            _logger.warning(
+                                "Uncertain digest reconciliation failed for %s",
+                                parent_id,
+                                exc_info=True,
+                            )
+                            rec_outcome = "uncertain"
+                        if rec_outcome == "accepted":
+                            seqs = {row.q for row in scope_rows}
+
+                            def _clear_reconciled(
+                                current: dict[str, str],
+                                _scope: str = scope_key,
+                                _seqs: set[int] = seqs,
+                            ) -> LabelGroupChange:
+                                upserts: dict[str, str] = {}
+                                deletes: set[str] = set()
+                                for key, _raw, item in _digest_items_from_labels(current):
+                                    if item.u and item.s == _scope and item.q in _seqs:
+                                        deletes.add(key)
+                                if deletes:
+                                    _recompute_digest_header(current, upserts, deletes)
+                                return LabelGroupChange(upserts, deletes)
+
+                            await asyncio.to_thread(
+                                self._store.mutate_label_group,
+                                parent_id,
+                                CHECKIN_LABEL_PREFIX,
+                                _clear_reconciled,
+                            )
+                        elif rec_outcome == "deferred":
+                            self.watch_session_idle(parent_id)
+                            reconcile_sleep = self._min_sleep(
+                                reconcile_sleep,
+                                max(
+                                    DIGEST_FAST_TICK_MIN_S,
+                                    min(60, early_settings.wait_probe_interval_s),
+                                ),
+                            )
+                        else:
+                            reconcile_sleep = self._min_sleep(
+                                reconcile_sleep, WAIT_TURN_VERIFY_TIMEOUT_S
+                            )
+                    parent = await asyncio.to_thread(self._store.get_conversation, parent_id)
+                    if parent is None:
+                        return reconcile_sleep
+                    header = decode_digest_header(parent.labels.get(CHECKIN_DIGEST_DUE_KEY))
+                    if header is None:
+                        return reconcile_sleep
+                else:
+                    reconcile_sleep = max(1, reconcile_due - now)
+            settings = await asyncio.to_thread(self._owner_settings_for, parent)
+            batch_disabled = settings.normal_batch_window_s == 0
+            if now < header.due and not batch_disabled:
+                return self._min_sleep(reconcile_sleep, max(1, header.due - now))
+            window_s = max(1, settings.normal_batch_window_s or 180)
+            raw_items = _digest_items_from_labels(parent.labels)
+            child_ids = list({item.c for _, _, item in raw_items})
+            child_rows = (
+                await asyncio.to_thread(self._store.get_conversations, child_ids)
+                if child_ids
+                else {}
+            )
+            valid_ids = {
+                cid
+                for cid, crow in child_rows.items()
+                if crow is not None
+                and not crow.archived
+                and not is_session_closed(crow.labels, crow.title)
+            }
+            if self._drained_children_lookup is not None and child_ids:
+                drained_ids = await asyncio.to_thread(
+                    self._drained_children_lookup, parent_id, list(valid_ids)
+                )
+                valid_ids -= drained_ids
+            scopes = list_digest_scopes(parent.labels)
+            if not scopes:
+                return reconcile_sleep
+            any_deferred = False
+            for scope_key in scopes:
+                delivery_id = new_attempt_id("dg")
+                claimed, overflow = await asyncio.to_thread(
+                    claim_digest_batch,
+                    self._store,
+                    parent_id,
+                    auth_scope_key=scope_key,
+                    delivery_id=delivery_id,
+                    valid_child_ids=valid_ids,
+                    parent_cancel_gen=parent.cancel_generation,
+                    offset_s=header.off,
+                )
+                if not claimed and overflow <= 0:
+                    continue
+                items = [entry[2] for entry in claimed]
+                text = build_digest_text(
+                    items,
+                    delivery_id=delivery_id,
+                    overflow_count=overflow,
+                    has_inbox_items=True,
+                )
+                try:
+                    outcome = await asyncio.wait_for(
+                        self._post_digest(parent_id, text, claim, delivery_id),
+                        timeout=_POST_TIMEOUT_S,
+                    )
+                except Exception:
+                    _logger.warning("Digest delivery uncertain for %s", parent_id, exc_info=True)
+                    outcome = "uncertain"
+                if outcome == "deferred":
+                    any_deferred = True
+                    self.watch_session_idle(parent_id)
+                await asyncio.to_thread(
+                    settle_digest_batch,
+                    self._store,
+                    parent_id,
+                    delivery_id,
+                    outcome,
+                    auth_scope_key=scope_key,
+                    overflow_count=overflow,
+                    workspace_id=workspace_id,
+                    window_s=window_s,
+                    now=self._clock(),
+                )
+            refreshed = await asyncio.to_thread(self._store.get_conversation, parent_id)
+            if refreshed is None:
+                return reconcile_sleep
+            next_header = decode_digest_header(refreshed.labels.get(CHECKIN_DIGEST_DUE_KEY))
+            if next_header is None:
+                return reconcile_sleep
+            if any_deferred:
+                return self._min_sleep(
+                    reconcile_sleep,
+                    max(DIGEST_FAST_TICK_MIN_S, min(60, settings.wait_probe_interval_s)),
+                )
+            due_sleep = max(1, next_header.due - self._clock())
+            if batch_disabled and list_digest_scopes(refreshed.labels):
+                return self._min_sleep(reconcile_sleep, 1)
+            return self._min_sleep(reconcile_sleep, due_sleep)
+        finally:
+            await asyncio.to_thread(
+                self._store.compare_and_set_label, parent_id, CHILD_IDLE_BATCH_LABEL, claim, None
+            )
+
+    async def _run_fast_paths(self) -> int | None:
+        raw_workspace_ids = (
+            await asyncio.to_thread(self._store.list_active_workspace_ids)
+            if hasattr(self._store, "list_active_workspace_ids")
+            else [current_workspace_id()]
+        )
+        workspace_ids = [
+            ws_id if type(ws_id) is int else DEFAULT_WORKSPACE_ID for ws_id in raw_workspace_ids
+        ]
+        if not workspace_ids:
+            return None
+        tick_deadline = self._mono() + self._wait_tick_probe_budget_s
+        next_sleep: int | None = None
+        for workspace_id in workspace_ids:
+            host_budgets: dict[str | None, list[int]] = {}
+            with workspace_scope(workspace_id):
+                next_sleep = self._min_sleep(
+                    next_sleep, await self._sweep_owner_waits(tick_deadline, host_budgets)
+                )
+                next_sleep = self._min_sleep(next_sleep, await self._sweep_digests(workspace_id))
+        return next_sleep
+
+    async def _tick(self) -> int | None:
+        async with self._tick_lock:
+            fast_sleep: int | None = None
+            if self._wake_wait_owner is not None or self._post_digest is not None:
+                fast_sleep = await self._run_fast_paths()
             harness_cache: dict[str, str | None] = {}
             raw_workspace_ids = (
                 await asyncio.to_thread(self._store.list_active_workspace_ids)
@@ -1724,8 +3004,8 @@ class ChildIdleSweeper:
                 for ws_id in raw_workspace_ids
             ]
             if not workspace_ids:
-                return
-            tick_deadline = time.monotonic() + self._wait_tick_probe_budget_s
+                return fast_sleep
+            tick_deadline = self._mono() + self._wait_tick_probe_budget_s
             for workspace_id in workspace_ids:
                 # A fresh per-host count per workspace, sharing one tick deadline
                 # so the sweep completes within its bounded interval.
@@ -1757,6 +3037,7 @@ class ChildIdleSweeper:
                             _logger.exception(
                                 "Could not notify parent %s of idle children", parent_id
                             )
+            return fast_sleep
 
     async def _notify(
         self,
@@ -1929,8 +3210,8 @@ class ChildIdleSweeper:
             parent_deadline = min(
                 tick_deadline
                 if tick_deadline is not None
-                else time.monotonic() + self._wait_parent_probe_budget_s,
-                time.monotonic() + self._wait_parent_probe_budget_s,
+                else self._mono() + self._wait_parent_probe_budget_s,
+                self._mono() + self._wait_parent_probe_budget_s,
             )
             try:
                 wait_children, probes = await asyncio.to_thread(
@@ -1951,6 +3232,10 @@ class ChildIdleSweeper:
         for item in wait_children:
             if item.state is None or item.active:
                 continue
+            if self._wake_wait_owner is not None:
+                existing_receipt = decode_owner_wake_receipt(item.fresh.labels)
+                if existing_receipt is not None and existing_receipt.id == item.spec.id:
+                    continue
             if not settings.enabled or has_pending_card(item.fresh):
                 # A child holding its own open card keeps the wait alert parked.
                 continue

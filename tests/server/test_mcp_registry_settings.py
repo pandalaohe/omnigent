@@ -730,6 +730,79 @@ async def test_oauth_discovery_reads_all_pages_with_the_callers_grant(
 
 
 @pytest.mark.asyncio
+async def test_tool_opt_out_accepts_equivalent_oauth_scopes_only(db_uri, monkeypatch):
+    monkeypatch.setenv("OMNIGENT_MCP_OAUTH_STATE_SECRET", os.urandom(32).hex())
+    app, registry = _make_app(db_uri)
+    session = _patch_mcp_transport(monkeypatch, tools=["read", "write"])
+    path = "/v1/mcp-registry/admin/services/docs"
+    oauth = {
+        "authorize_url": "https://auth.example.test/authorize",
+        "token_url": "https://auth.example.test/token",
+        "client_id": "example",
+        "scopes": ["read", "offline_access"],
+    }
+    body = {
+        "title": "Docs",
+        "url": "https://docs.example.test/mcp",
+        "auth": "oauth",
+        "tool_mode": "automatic",
+        "oauth": oauth,
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="https://omni.example.test",
+        headers={"x-test-user": "admin"},
+    ) as client:
+        created = await client.put(path, json=body)
+        assert created.status_code == 200
+        assert registry.store is not None
+        registry.store.upsert(
+            "admin",
+            "mcp:docs",
+            secret={"access_token": os.urandom(32).hex()},
+            metadata={
+                "bound_url": body["url"],
+                "bound_token_url": oauth["token_url"],
+                "bound_client_id": oauth["client_id"],
+                "consent_binding": registry.services["docs"].oauth.consent_binding(body["url"]),
+            },
+        )
+        reordered = {**oauth, "scopes": ["offline_access", "read", "read"]}
+        catalog = await client.post(
+            "/v1/mcp-registry/admin/services/test",
+            json={"id": "docs", "include_policy": True, "oauth": reordered},
+        )
+        assert catalog.status_code == 200
+        edit = {
+            **body,
+            "oauth": reordered,
+            "revision": created.json()["service"]["revision"],
+            "catalog_revision": catalog.json()["catalog_revision"],
+            "exclude_tools": ["write"],
+        }
+        for change in (
+            {"scopes": ["read"]},
+            {"resource": "https://docs.example.test/other"},
+            {"registration_url": "https://auth.example.test/register"},
+        ):
+            rejected = await client.put(path, json={**edit, "oauth": {**reordered, **change}})
+            assert rejected.status_code == 422
+            assert "tools" in rejected.json()["detail"]["field_errors"]
+        saved = await client.put(path, json=edit)
+        assert saved.status_code == 200
+        member = await client.post("/v1/mcp-registry/services/docs/test")
+        assert member.json() == {"tools": ["read"]}
+        revoke = {
+            **body,
+            "revision": saved.json()["service"]["revision"],
+            "oauth": {**oauth, "scopes": ["read"]},
+        }
+        assert (await client.put(path, json=revoke)).status_code == 200
+        assert registry.store.get("admin", "mcp:docs") is None
+        session.call_tool.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_validation_field_errors_and_if_absent_conflict(db_uri: str) -> None:
     app, _ = _make_app(db_uri)
     async with httpx.AsyncClient(

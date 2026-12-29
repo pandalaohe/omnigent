@@ -1,3 +1,5 @@
+import { interfaceText } from "@/lib/interfaceText";
+
 import { settingsEntry } from "./types";
 
 export const MCP_SERVICES_ENTRY = settingsEntry({
@@ -26,11 +28,46 @@ export const MCP_SERVICES_ENTRY = settingsEntry({
     add: "Add service",
     pasteCommand: "Paste install command",
     applyCommand: "Fill fields",
+    toolAuto: interfaceText("mcpToolAuto"),
+    toolFixed: interfaceText("mcpToolFixed"),
+    restoreToolSelection: interfaceText("mcpRestoreSelection"),
+    enableAutomaticTools: interfaceText("mcpUseAutomatic"),
+    keepFixedTools: interfaceText("mcpSwitchBack"),
+    disableAllTools: interfaceText("mcpDisableTools"),
+    confirmToolsForNewUrl: interfaceText("mcpConfirmTools"),
+    toolSearch: interfaceText("mcpToolSearch"),
+    selectToolMatches: interfaceText("mcpSelectMatches"),
+    clearToolMatches: interfaceText("mcpClearMatches"),
+    reloadSavedSettings: interfaceText("mcpReloadSelection"),
+    restoreOAuthScopes: interfaceText("mcpOAuthRestoreScopes"),
+    restoreOAuthConnection: interfaceText("mcpOAuthRestoreBinding"),
   },
   presence: {
     add: { states: ["admin"] },
-    pasteCommand: { overlay: "add", states: ["admin"] },
-    applyCommand: { overlay: "add", states: ["admin"] },
+    pasteCommand: { overlay: "add", states: ["adding service"] },
+    applyCommand: { overlay: "add", states: ["adding service"] },
+    toolAuto: { overlay: "add", states: ["admin"] },
+    toolFixed: { overlay: "add", states: ["admin"] },
+    restoreToolSelection: { overlay: "add", states: ["tools modified"] },
+    enableAutomaticTools: { overlay: "add", states: ["confirming automatic"] },
+    keepFixedTools: { overlay: "add", states: ["confirming automatic"] },
+    disableAllTools: { overlay: "add", states: ["editing automatic"] },
+    confirmToolsForNewUrl: { overlay: "add", states: ["url changed"] },
+    toolSearch: { overlay: "add", states: ["tools listed"] },
+    selectToolMatches: { overlay: "add", states: ["tools listed"] },
+    clearToolMatches: { overlay: "add", states: ["tools listed"] },
+    reloadSavedSettings: { overlay: "add", states: ["save conflict"] },
+    restoreOAuthScopes: { overlay: "add", states: ["oauth scopes changed"] },
+    restoreOAuthConnection: { overlay: "add", states: ["oauth connection changed"] },
+  },
+  revealAction: {
+    enableAutomaticTools: { region: "services", action: "edit" },
+    keepFixedTools: { region: "services", action: "edit" },
+    disableAllTools: { region: "services", action: "edit" },
+    confirmToolsForNewUrl: { region: "services", action: "edit" },
+    reloadSavedSettings: { region: "services", action: "edit" },
+    restoreOAuthScopes: { region: "services", action: "edit" },
+    restoreOAuthConnection: { region: "services", action: "edit" },
   },
   overlays: {
     add: { dialogActions: ["Cancel", "Add service", "Save changes"], captured: true },
@@ -40,6 +77,7 @@ export const MCP_SERVICES_ENTRY = settingsEntry({
     scopes: { rowActions: { select: { dataName: true } } },
     services: {
       rowActions: {
+        tokenDetails: interfaceText("mcpOAuthTokenDetails"),
         connect: "Connect",
         updateToken: "Update token",
         reconnect: "Reconnect",

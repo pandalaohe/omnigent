@@ -12,9 +12,12 @@ or expires on a timer.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import ntpath
+import os
 import posixpath
+import random
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -24,10 +27,11 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from omnigent.db.db_models import uuid_to_bytes
+from omnigent.db.db_models import current_workspace_id, uuid_to_bytes, workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native.native_coding_agents import public_agent_name
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
+from omnigent.server.dispatch_backoff import backoff_with_jitter
 from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.server.project_placement import (
     host_roots,
@@ -59,10 +63,15 @@ from omnigent.server.routes.sessions.routes_peer import (
     validate_peer_message_storage,
 )
 from omnigent.server.schemas import ProjectSessionCreateRequest, SessionGitOptions
-from omnigent.server.session_collab import COLLAB_DISABLED_MESSAGE, require_collab_enabled
+from omnigent.server.session_collab import (
+    COLLAB_DISABLED_MESSAGE,
+    require_collab_enabled,
+    require_session_action_allowed,
+)
 from omnigent.server.session_open_rate import admit_open
 from omnigent.server.user_preferences_store import read_collab_settings
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
+from omnigent.stores.pending_open_store import PendingOpenRecord, PendingOpenStore
 from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.session_lifecycle import is_session_closed, title_without_closed_marker
 
@@ -226,6 +235,32 @@ def _store_id(value: str) -> bool:
     return True
 
 
+_DEFAULT_OWNER_CAP = 64
+_TERMINAL_RETENTION_S = 24 * 3600.0
+_GC_INTERVAL_S = 600.0
+_OPEN_TIMEOUT_S = 90.0
+_OPEN_LEASE_S = 120.0
+
+
+def _configured_owner_cap() -> int:
+    raw = os.environ.get("OMNIGENT_PENDING_OPENS_OWNER_CAP", "")
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return _DEFAULT_OWNER_CAP
+    return max(1, min(1024, parsed))
+
+
+def _host_online(registry: Any, host_id: str, workspace_id: int) -> bool:
+    if registry is None:
+        return False
+    try:
+        conn = registry.get(host_id, workspace_id=workspace_id)
+    except TypeError:
+        conn = registry.get(host_id)
+    return conn is not None
+
+
 @dataclass
 class _PendingOpen:
     """One open waiting for an offline host to connect."""
@@ -241,17 +276,69 @@ class _PendingOpen:
     agent_id: str | None
     body: SessionOpenRequest
     created_at: int
+    workspace_id: int = 0
     expiry_handle: asyncio.TimerHandle | None = field(default=None)
     choice_protocol: bool = False
+    sender_archive_revision: int = 0
+
+
+def _record_from_entry(entry: _PendingOpen, *, ttl_s: int, now: float) -> PendingOpenRecord:
+    return PendingOpenRecord(
+        sid=entry.sid,
+        workspace_id=entry.workspace_id,
+        owner=entry.owner,
+        create_user_id=entry.create_user_id,
+        sender_id=entry.sender_id,
+        host_id=entry.host_id,
+        host_name=entry.host_name,
+        project_id=entry.project_id,
+        root_workspace=entry.root_workspace,
+        agent_id=entry.agent_id,
+        body_json=entry.body.model_dump_json(),
+        choice_protocol=entry.choice_protocol,
+        state="waiting",
+        created_at=float(entry.created_at),
+        expires_at=now + ttl_s,
+        attempts=0,
+        next_retry_at=None,
+        last_reason=None,
+        cancel_requested=False,
+        updated_at=now,
+        sender_archive_revision=entry.sender_archive_revision,
+    )
+
+
+def _entry_from_record(record: PendingOpenRecord) -> _PendingOpen | None:
+    try:
+        body = SessionOpenRequest.model_validate_json(record.body_json)
+        created_at = int(record.created_at)
+    except (ValueError, OverflowError):
+        # Validation errors can include request content. Keep the row for recovery.
+        _logger.warning("Unreadable pending open", extra={"session_id": record.sid})
+        return None
+    return _PendingOpen(
+        sid=record.sid,
+        owner=record.owner,
+        create_user_id=record.create_user_id,
+        sender_id=record.sender_id,
+        host_id=record.host_id,
+        host_name=record.host_name,
+        project_id=record.project_id,
+        root_workspace=record.root_workspace,
+        agent_id=record.agent_id,
+        body=body,
+        created_at=created_at,
+        workspace_id=record.workspace_id,
+        choice_protocol=record.choice_protocol,
+        sender_archive_revision=record.sender_archive_revision,
+    )
 
 
 class PendingOpens:
-    """In-process registry of opens waiting for an offline host.
+    """Durable registry of explicit ``wait_for_host=true`` session opens.
 
-    :param app_state: FastAPI app state, read for the peer sweeper that
-        carries the opener's outcome line.
-    :param open_entry: Callable that re-validates one entry and runs the
-        create + first message; returns the open result or a refusal.
+    Only offline-host waits are persisted and retried. Quota, route, paused,
+    and session-choice refusals terminate immediately with zero replay.
     """
 
     def __init__(
@@ -259,67 +346,398 @@ class PendingOpens:
         app_state: Any,
         *,
         open_entry: Any,
+        store: PendingOpenStore | None = None,
+        owner_cap: int | None = None,
     ) -> None:
         self._app_state = app_state
         self._open_entry = open_entry
+        self._store = store
+        self._owner_cap = _configured_owner_cap() if owner_cap is None else max(1, int(owner_cap))
         self._entries: dict[str, _PendingOpen] = {}
-        # Strong refs to in-flight fire/expire tasks (a bare task can be GC'd).
+        self._timers: dict[str, asyncio.TimerHandle] = {}
+        self._retry_tasks: dict[str, asyncio.Task[None]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+        self._gc_task: asyncio.Task[None] | None = None
 
-    def _schedule(self, coro: Any) -> None:
+    def _schedule(self, coro: Any) -> asyncio.Task[None]:
         """Run one fire/expire coroutine as a tracked background task."""
         task = asyncio.create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        return task
 
-    def register(self, entry: _PendingOpen, ttl_s: int) -> None:
-        """Add one waiting open and arm its expiry timer.
+    def _cancel_timer(self, sid: str) -> None:
+        handle = self._timers.pop(sid, None)
+        if handle is not None:
+            handle.cancel()
+        retry = self._retry_tasks.pop(sid, None)
+        if retry is not None and retry is not asyncio.current_task() and not retry.done():
+            retry.cancel()
 
-        :param entry: The pending open.
-        :param ttl_s: Lifetime in seconds (``undelivered_ttl_s``).
-        """
-        entry.expiry_handle = asyncio.get_running_loop().call_later(ttl_s, self._expire, entry.sid)
+    def _arm_expiry(self, sid: str, expires_at: float) -> None:
+        self._cancel_timer(sid)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        delay = max(0.0, expires_at - time.time())
+        self._timers[sid] = loop.call_later(delay, self._expire, sid)
+
+    def _arm_retry(self, record: PendingOpenRecord, delay_s: float) -> None:
+        self._cancel_timer(record.sid)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _run_retry() -> None:
+            try:
+                if delay_s > 0:
+                    await asyncio.sleep(delay_s)
+                await self._claim_and_open(record.sid, record=record)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _logger.exception("Pending open retry failed", extra={"session_id": record.sid})
+
+        task = self._schedule(_run_retry())
+        self._retry_tasks[record.sid] = task
+
+        def _cleanup(done: asyncio.Task[None]) -> None:
+            if self._retry_tasks.get(record.sid) is done:
+                self._retry_tasks.pop(record.sid, None)
+
+        task.add_done_callback(_cleanup)
+
+    async def register(
+        self, entry: _PendingOpen, ttl_s: int
+    ) -> Literal["inserted", "duplicate", "owner_cap_exceeded"]:
+        """Persist one waiting open (register-then-recheck) and arm its expiry timer."""
+        now = time.time()
+        expires_at = now + ttl_s
+        if self._store is not None:
+            record = _record_from_entry(entry, ttl_s=ttl_s, now=now)
+            result = await asyncio.to_thread(self._store.insert, record, owner_cap=self._owner_cap)
+            if result != "inserted":
+                return result
         self._entries[entry.sid] = entry
+        self._arm_expiry(entry.sid, expires_at)
+        return "inserted"
 
-    def trigger(self, host_id: str) -> None:
-        """Schedule every entry waiting on *host_id* to fire.
+    def get_for_sender(self, workspace_id: int, sender_id: str, sid: str) -> dict[str, Any] | None:
+        if self._store is not None:
+            record = self._store.get_by_sender(workspace_id, sender_id, sid)
+            if record is None:
+                return None
+            return {
+                "sid": record.sid,
+                "state": record.state,
+                "host_id": record.host_id,
+                "expires_at": record.expires_at,
+                "attempts": record.attempts,
+                "next_retry_at": record.next_retry_at,
+                "last_reason": record.last_reason,
+                "cancel_requested": record.cancel_requested,
+            }
+        entry = self._entries.get(sid)
+        if entry is None or entry.sender_id != sender_id or entry.workspace_id != workspace_id:
+            return None
+        return {
+            "sid": entry.sid,
+            "state": "waiting",
+            "host_id": entry.host_id,
+            "expires_at": None,
+            "attempts": 0,
+            "next_retry_at": None,
+            "last_reason": None,
+            "cancel_requested": False,
+        }
 
-        Runs from the tunnel connect callback: it never awaits, it only
-        schedules the fire task.
+    async def cancel_for_sender_sid(
+        self, workspace_id: int, sender_id: str, sid: str
+    ) -> dict[str, Any] | None:
+        """Cancel one pending open belonging to *sender_id* without clobbering ``opening``."""
+        if self._store is None:
+            entry = self._entries.get(sid)
+            if entry is None or entry.sender_id != sender_id or entry.workspace_id != workspace_id:
+                return None
+            self._entries.pop(sid, None)
+            self._cancel_timer(sid)
+            return {"cancelled": True, "state": "cancelled"}
+        record = await asyncio.to_thread(self._store.get_by_sender, workspace_id, sender_id, sid)
+        if record is None:
+            return None
+        updated = await asyncio.to_thread(
+            self._store.cancel_for_sender_sid, workspace_id, record.owner, sender_id, sid
+        )
+        if updated is None:
+            return None
+        cancelled, state = updated
+        if cancelled:
+            self._entries.pop(sid, None)
+            self._cancel_timer(sid)
+        return {"cancelled": cancelled, "state": state}
 
-        :param host_id: Host that just came online.
-        """
+    async def cancel_for_sender(
+        self, workspace_id: int, sender_id: str, archive_revision: int
+    ) -> int:
+        """Cancel earlier opens without touching work created after a later restore."""
+        count = 0
+        if self._store is not None:
+            count = await asyncio.to_thread(
+                self._store.cancel_for_sender, workspace_id, sender_id, archive_revision
+            )
+        for sid, entry in list(self._entries.items()):
+            if (
+                entry.workspace_id == workspace_id
+                and entry.sender_id == sender_id
+                and entry.sender_archive_revision < archive_revision
+            ):
+                self._entries.pop(sid, None)
+                self._cancel_timer(sid)
+                if self._store is None:
+                    count += 1
+        return count
+
+    def trigger(self, workspace_id: int, host_id: str) -> None:
+        """Schedule waiting opens for ``(workspace_id, host_id)`` to fire."""
+        if self._store is not None:
+
+            async def _load_and_fire() -> None:
+                records = await asyncio.to_thread(
+                    self._store.list_active_for_host, workspace_id, host_id
+                )
+                for record in records:
+                    self._schedule(self._claim_and_open(record.sid, record=record))
+
+            self._schedule(_load_and_fire())
+            return
         for entry in list(self._entries.values()):
-            if entry.host_id == host_id:
+            if entry.workspace_id == workspace_id and entry.host_id == host_id:
                 self._schedule(self._claim_and_open(entry.sid))
 
+    async def start(self, app: Any) -> None:
+        """Restore durable pending opens across all workspaces and start periodic GC."""
+        _ = app
+        if self._store is not None:
+            now = time.time()
+            await asyncio.to_thread(self._store.prune_terminal, now - _TERMINAL_RETENTION_S)
+            active = await asyncio.to_thread(self._store.list_all_active)
+            registry = getattr(self._app_state, "host_registry", None)
+            for record in active:
+                entry = _entry_from_record(record)
+                if entry is None:
+                    # Preserve the request until expiry without retrying an unreadable body.
+                    due = now if record.cancel_requested else record.expires_at
+                    self._arm_retry(record, max(0.0, due - now))
+                    continue
+                self._entries[record.sid] = entry
+                if (
+                    record.state == "opening"
+                    or record.expires_at <= now
+                    or _host_online(registry, record.host_id, record.workspace_id)
+                ):
+                    due = max(
+                        now,
+                        min(record.next_retry_at or now, record.expires_at),
+                        record.claim_until if record.state == "opening" else 0.0,
+                    )
+                    self._arm_retry(record, due - now + random.uniform(0.0, 5.0))
+                else:
+                    self._arm_expiry(record.sid, record.expires_at)
+        if self._gc_task is None or self._gc_task.done():
+            self._gc_task = asyncio.create_task(self._gc_loop(), name="pending-opens-gc")
+
+    async def _gc_loop(self) -> None:
+        while True:
+            await asyncio.sleep(_GC_INTERVAL_S)
+            if self._store is not None:
+                try:
+                    await asyncio.to_thread(
+                        self._store.prune_terminal, time.time() - _TERMINAL_RETENTION_S
+                    )
+                except Exception:
+                    _logger.exception("PendingOpens GC failed")
+
+    async def shutdown(self) -> None:
+        """Cancel all timers, GC loop, and await in-flight tasks."""
+        if self._gc_task is not None:
+            self._gc_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._gc_task
+            self._gc_task = None
+        for handle in self._timers.values():
+            handle.cancel()
+        self._timers.clear()
+        tasks = list({*self._tasks, *self._retry_tasks.values()})
+        self._retry_tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     def _claim(self, sid: str) -> _PendingOpen | None:
-        """Pop one entry, cancelling its timer; ``None`` when already claimed."""
+        """Pop one in-memory entry, cancelling its timer; ``None`` when already claimed."""
         entry = self._entries.pop(sid, None)
         if entry is None:
             return None
-        if entry.expiry_handle is not None:
-            entry.expiry_handle.cancel()
-            entry.expiry_handle = None
+        self._cancel_timer(sid)
         return entry
 
-    async def _claim_and_open(self, sid: str) -> None:
-        """Fire path: claim the entry, open it, notify the opener."""
-        entry = self._claim(sid)
-        if entry is None:
-            return
+    async def _claim_and_open(self, sid: str, *, record: PendingOpenRecord | None = None) -> None:
+        """Fire path: dialect-safe CAS claim, open once, never retry quota/route refusals."""
+        claimed_record: PendingOpenRecord | None = None
+        entry: _PendingOpen | None = None
+        if self._store is not None:
+            cached = record or self._entries.get(sid)
+            target = (
+                await asyncio.to_thread(self._store.get, cached.workspace_id, cached.owner, sid)
+                if cached is not None
+                else None
+            )
+            if target is None:
+                return
+            now = time.time()
+            if target.state not in {"waiting", "opening"}:
+                self._entries.pop(sid, None)
+                self._cancel_timer(sid)
+                return
+            if target.state == "opening" and target.claim_until > now:
+                self._arm_retry(target, target.claim_until - now)
+                return
+            if target.expires_at <= now or target.cancel_requested:
+                stale_state = "cancelled" if target.cancel_requested else "expired"
+                terminal = await asyncio.to_thread(
+                    self._store.transition,
+                    target.workspace_id,
+                    target.owner,
+                    sid,
+                    expected=target.state,
+                    expected_claim_id=target.claim_id,
+                    updates={"state": stale_state, "last_reason": stale_state},
+                )
+                if terminal is not None:
+                    self._entries.pop(sid, None)
+                    self._cancel_timer(sid)
+                    if terminal.state == "expired":
+                        await self._expire_entry(terminal)
+                return
+            entry = _entry_from_record(target)
+            if entry is None:
+                self._arm_retry(target, target.expires_at - now)
+                return
+            if target.next_retry_at is not None and target.next_retry_at > now:
+                self._arm_retry(target, min(target.next_retry_at, target.expires_at) - now)
+                return
+            claimed_record = await asyncio.to_thread(
+                self._store.transition,
+                target.workspace_id,
+                target.owner,
+                sid,
+                expected=target.state,
+                expected_claim_id=target.claim_id,
+                claim_at=now,
+                updates={
+                    "state": "opening",
+                    "next_retry_at": None,
+                    "claim_id": uuid.uuid4().hex,
+                    "claim_until": now + _OPEN_LEASE_S,
+                },
+                require_uncancelled=True,
+            )
+            if claimed_record is None:
+                return
+            self._entries.pop(sid, None)
+            self._cancel_timer(sid)
+        else:
+            entry = self._claim(sid)
+            if entry is None:
+                return
+        opening = asyncio.timeout(_OPEN_TIMEOUT_S)
         try:
-            result = await self._open_entry(entry)
+            async with opening:
+                with workspace_scope(entry.workspace_id):
+                    result = await self._open_entry(entry)
+        except (TimeoutError, ConnectionError) as exc:
+            _logger.warning(
+                "Pending session open hit transient transport error",
+                extra={"session_id": sid, "error": str(exc)},
+            )
+            result = {
+                "state": "failed",
+                "reason": "delivery_unconfirmed" if opening.expired() else "host_offline",
+            }
         except Exception:
             _logger.exception("Pending session open failed", extra={"session_id": sid})
             result = {"state": "failed", "reason": "create_failed"}
         state = result.get("state")
+        reason = str(result.get("reason") or result.get("error") or state or "failed")
+        if self._store is not None and claimed_record is not None:
+            fresh = await asyncio.to_thread(
+                self._store.get, claimed_record.workspace_id, claimed_record.owner, sid
+            )
+            if fresh is None or fresh.claim_id != claimed_record.claim_id:
+                return
+            cancel_requested = fresh.cancel_requested
+            now = time.time()
+            # Only offline-host disconnects retry while unexpired and not cancelled.
+            # Quota, route, paused, and choice refusals terminate immediately.
+            if (
+                state != "opened"
+                and reason == "host_offline"
+                and not cancel_requested
+                and now < claimed_record.expires_at
+            ):
+                attempts = claimed_record.attempts + 1
+                delay = backoff_with_jitter(attempts, base_s=5.0, cap_s=300.0)
+                next_retry_at = min(claimed_record.expires_at, now + delay)
+                requeued = await asyncio.to_thread(
+                    self._store.transition,
+                    claimed_record.workspace_id,
+                    claimed_record.owner,
+                    sid,
+                    expected="opening",
+                    expected_claim_id=claimed_record.claim_id,
+                    require_uncancelled=True,
+                    updates={
+                        "state": "waiting",
+                        "attempts": attempts,
+                        "next_retry_at": next_retry_at,
+                        "last_reason": reason,
+                    },
+                )
+                if requeued is not None:
+                    self._entries[sid] = entry
+                    self._arm_retry(requeued, max(0.0, next_retry_at - now))
+                    return
+                cancel_requested = True
+            terminal_state: Literal["opened", "cancelled", "failed"]
+            if state == "opened":
+                terminal_state = "opened"
+            elif cancel_requested or state == "cancelled":
+                terminal_state = "cancelled"
+            else:
+                terminal_state = "failed"
+            terminal = await asyncio.to_thread(
+                self._store.transition,
+                claimed_record.workspace_id,
+                claimed_record.owner,
+                sid,
+                expected="opening",
+                expected_claim_id=claimed_record.claim_id,
+                updates={
+                    "state": terminal_state,
+                    "last_reason": reason if state != "opened" else None,
+                },
+            )
+            if terminal is None:
+                return
         if state == "opened":
             line = f"[System: session {sid} opened on host {entry.host_name}]"
         else:
-            reason = result.get("reason") or state or "failed"
             line = f"[System: session {sid} could not open on host {entry.host_name}: {reason}]"
-        await self._notify(entry.sender_id, line)
+        with workspace_scope(entry.workspace_id):
+            await self._notify(entry.sender_id, line)
         _logger.info(
             "Pending session open resolved",
             extra={"session_id": sid, "state": state, "host_id": entry.host_id},
@@ -327,18 +745,42 @@ class PendingOpens:
 
     def _expire(self, sid: str) -> None:
         """Timer callback: claim the entry and schedule its expiry notice."""
+        if self._store is not None:
+            target = self._entries.get(sid)
+            if target is None:
+                return
+            store = self._store
+
+            async def _expire_durable() -> None:
+                updated = await asyncio.to_thread(
+                    store.transition,
+                    target.workspace_id,
+                    target.owner,
+                    sid,
+                    expected="waiting",
+                    updates={"state": "expired", "last_reason": "expired"},
+                )
+                if updated is None:
+                    return
+                self._entries.pop(sid, None)
+                self._cancel_timer(sid)
+                await self._expire_entry(target)
+
+            self._schedule(_expire_durable())
+            return
         entry = self._claim(sid)
         if entry is None:
             return
         self._schedule(self._expire_entry(entry))
 
-    async def _expire_entry(self, entry: _PendingOpen) -> None:
+    async def _expire_entry(self, entry: _PendingOpen | PendingOpenRecord) -> None:
         """Expiry path: notify the opener that the host stayed offline."""
         line = (
             f"[System: session {entry.sid} on host {entry.host_name} expired: "
             "the host stayed offline]"
         )
-        await self._notify(entry.sender_id, line)
+        with workspace_scope(entry.workspace_id):
+            await self._notify(entry.sender_id, line)
         _logger.info(
             "Pending session open expired",
             extra={"session_id": entry.sid, "host_id": entry.host_id},
@@ -377,6 +819,7 @@ def register_open_routes(
     artifact_store: Any,
     background_title_coordinator: Any,
     app_state: Any,
+    peer_message_store: Any = None,
 ) -> None:
     """Register ``POST /sessions/{sender_id}/open`` on the sessions router.
 
@@ -619,25 +1062,42 @@ def register_open_routes(
             if body.speed is not None:
                 create_fields["labels"] = {"omnigent.speed_tier": body.speed}
             create_body = ProjectSessionCreateRequest(**create_fields)
-            created, conv, _resolved = await _create_session_from_existing_agent(
-                conversation_store,
-                agent_store,
-                runner_router,
-                create_body,
-                request,
-                agent_cache=agent_cache,
-                user_id=create_user_id,
-                permission_store=permission_store,
-                liveness_lookup=None,
-                file_store=file_store,
-                artifact_store=artifact_store,
-                background_title_coordinator=background_title_coordinator,
-                project_store=project_store,
-                conversation_id=sid,
-                calling_path_label="sys_session_open",
-                created_by_session_id=sender.id,
-            )
-            selected = created.session_choice
+            existing_conv = await asyncio.to_thread(conversation_store.get_conversation, sid)
+            if existing_conv is not None:
+                conv = existing_conv
+                created = SimpleNamespace(
+                    session_choice=None,
+                    choice_source=None,
+                    startup=None,
+                    startup_hold=None,
+                    host_load=None,
+                    paused=None,
+                    permission_tier=None,
+                    permission_tier_source=None,
+                    reasoning_effort=None,
+                    reasoning_effort_source=None,
+                )
+                selected = None
+            else:
+                created, conv, _resolved = await _create_session_from_existing_agent(
+                    conversation_store,
+                    agent_store,
+                    runner_router,
+                    create_body,
+                    request,
+                    agent_cache=agent_cache,
+                    user_id=create_user_id,
+                    permission_store=permission_store,
+                    liveness_lookup=None,
+                    file_store=file_store,
+                    artifact_store=artifact_store,
+                    background_title_coordinator=background_title_coordinator,
+                    project_store=project_store,
+                    conversation_id=sid,
+                    calling_path_label="sys_session_open",
+                    created_by_session_id=sender.id,
+                )
+                selected = created.session_choice
             if conv.agent_id is not None:
                 actual = await asyncio.to_thread(agent_store.get, conv.agent_id)
                 if actual is not None:
@@ -708,27 +1168,49 @@ def register_open_routes(
         _announce_session_added(owner, sid)
         first_message: dict[str, Any] | None = None
         if body.message:
-            try:
-                delivery = await peer.send(
-                    sender=sender,
-                    receiver_id=sid,
-                    text=body.message,
-                    correlation_id=sid,
-                    require_init_success=True,
-                    request=request,
-                    acting_user_id=owner,
-                )
+            resolved_peer_store = (
+                peer_message_store
+                if peer_message_store is not None
+                else getattr(app_state, "peer_message_store", None)
+            )
+            existing_peer = (
+                await asyncio.to_thread(resolved_peer_store.find_sent, sender.id, sid, sid, 0)
+                if resolved_peer_store is not None
+                else None
+            )
+            if existing_peer is not None:
+                # State-aware receipt reconciliation: never duplicate or blind-replay.
                 first_message = {
-                    "disposition": delivery.get("disposition"),
-                    "reason": delivery.get("reason"),
+                    "disposition": existing_peer.state,
+                    "reason": existing_peer.reason,
                 }
-            except Exception as exc:
-                _logger.warning(
-                    "Session-open first message failed",
-                    exc_info=True,
-                    extra={"session_id": sid},
-                )
-                first_message = {"disposition": "failed", "reason": str(exc)}
+            else:
+                try:
+                    delivery = await peer.send(
+                        sender=sender,
+                        receiver_id=sid,
+                        text=body.message,
+                        correlation_id=sid,
+                        peer_id=sid,
+                        require_init_success=True,
+                        request=request,
+                        acting_user_id=owner,
+                    )
+                    first_message = {
+                        "disposition": (
+                            delivery.get("state")
+                            if delivery.get("disposition") == "existing"
+                            else delivery.get("disposition")
+                        ),
+                        "reason": delivery.get("reason"),
+                    }
+                except Exception as exc:
+                    _logger.warning(
+                        "Session-open first message failed",
+                        exc_info=True,
+                        extra={"session_id": sid},
+                    )
+                    first_message = {"disposition": "failed", "reason": str(exc)}
         result: dict[str, Any] = {
             "state": "opened",
             "session_id": sid,
@@ -812,9 +1294,35 @@ def register_open_routes(
         sender = await asyncio.to_thread(conversation_store.get_conversation, entry.sender_id)
         if sender is None:
             return _problem("failed", "sender_gone", "The opening session no longer exists.")
+        if sender.archived or sender.archive_revision != entry.sender_archive_revision:
+            return _problem("cancelled", "sender_archived", "The opening session was archived.")
+        if sender.cancel_fenced_generation is not None or is_session_closed(
+            sender.labels, sender.title
+        ):
+            return _problem(
+                "failed", "sender_inactive", "The opening session is no longer active."
+            )
+        if (
+            permission_store is not None
+            and await asyncio.to_thread(
+                effective_owner_id, sender, conversation_store, permission_store
+            )
+            != entry.owner
+        ):
+            return _problem("failed", "sender_owner_changed", "The opening session owner changed.")
+        try:
+            await asyncio.to_thread(
+                require_session_action_allowed,
+                sender,
+                conversation_store,
+                permission_store,
+                getattr(app_state, "user_preferences_store", None),
+            )
+        except OmnigentError as exc:
+            return _problem("failed", str(exc.code), exc.message)
         if not await _collab_enabled(entry.owner):
             return _problem("failed", "collab_disabled", COLLAB_DISABLED_MESSAGE)
-        if host_registry is None or host_registry.get(entry.host_id) is None:
+        if not _host_online(host_registry, entry.host_id, entry.workspace_id):
             return _problem(
                 "failed",
                 "host_offline",
@@ -918,9 +1426,53 @@ def register_open_routes(
     if isinstance(existing_pending, PendingOpens):
         entry_registry = existing_pending
     else:
-        entry_registry = PendingOpens(app_state, open_entry=open_pending)
+        storage_location = getattr(conversation_store, "storage_location", None)
+        pending_store = (
+            PendingOpenStore(storage_location) if isinstance(storage_location, str) else None
+        )
+        entry_registry = PendingOpens(app_state, open_entry=open_pending, store=pending_store)
         if app_state is not None:
             app_state.pending_session_opens = entry_registry
+
+    async def _authorize_sender_or_owner(request: Request, sender_id: str) -> tuple[Any, int]:
+        if not _store_id(sender_id):
+            raise HTTPException(status_code=404, detail="Not found")
+        sender = await asyncio.to_thread(conversation_store.get_conversation, sender_id)
+        if sender is None:
+            raise HTTPException(status_code=404, detail="Not found")
+        if _runner_authorized_for_sender(request, sender, runner_tunnel_tokens):
+            return sender, current_workspace_id()
+        request_user_id = _get_user_id(request, auth_provider)
+        owner = (
+            await asyncio.to_thread(
+                effective_owner_id, sender, conversation_store, permission_store
+            )
+            if permission_store
+            else request_user_id or RESERVED_USER_LOCAL
+        )
+        if request_user_id is not None and owner == request_user_id:
+            return sender, current_workspace_id()
+        raise HTTPException(status_code=403, detail="Not authorized for session")
+
+    @router.get("/sessions/{sender_id}/open/{sid}", include_in_schema=False)
+    async def get_pending_open(request: Request, sender_id: str, sid: str) -> dict[str, Any]:
+        if not _store_id(sid):
+            raise HTTPException(status_code=404, detail="Not found")
+        _sender, ws = await _authorize_sender_or_owner(request, sender_id)
+        record = await asyncio.to_thread(entry_registry.get_for_sender, ws, sender_id, sid)
+        if record is None:
+            raise HTTPException(status_code=404, detail="Pending open not found")
+        return record
+
+    @router.post("/sessions/{sender_id}/open/{sid}/cancel", include_in_schema=False)
+    async def cancel_pending_open(request: Request, sender_id: str, sid: str) -> dict[str, Any]:
+        if not _store_id(sid):
+            raise HTTPException(status_code=404, detail="Not found")
+        _sender, ws = await _authorize_sender_or_owner(request, sender_id)
+        result = await entry_registry.cancel_for_sender_sid(ws, sender_id, sid)
+        if result is None:
+            raise HTTPException(status_code=404, detail="Pending open not found")
+        return result
 
     @router.post("/sessions/{sender_id}/open", include_in_schema=False, response_model=None)
     async def open_session(
@@ -1150,13 +1702,16 @@ def register_open_routes(
                     f"Host {host.name!r} is offline. Retry with wait_for_host=true "
                     "to open the session when it connects.",
                 )
+            if sender.archived:
+                return _problem("refused", "sender_inactive", "The opening session was archived.")
             sid = uuid.uuid4().hex
+            ws = current_workspace_id()
             settings = await asyncio.to_thread(
                 read_collab_settings,
                 getattr(app_state, "user_preferences_store", None),
                 owner,
             )
-            entry_registry.register(
+            insert_outcome = await entry_registry.register(
                 _PendingOpen(
                     sid=sid,
                     owner=owner,
@@ -1169,10 +1724,41 @@ def register_open_routes(
                     agent_id=agent.id if agent is not None else None,
                     body=body,
                     created_at=int(time.time()),
+                    workspace_id=ws,
                     choice_protocol=request.headers.get("x-omnigent-session-choice") == "1",
+                    sender_archive_revision=sender.archive_revision,
                 ),
                 settings.undelivered_ttl_s,
             )
+            if insert_outcome == "duplicate":
+                return _problem("failed", "pending_open_conflict", "Could not reserve this open.")
+            if insert_outcome == "owner_cap_exceeded":
+                return _problem(
+                    "refused",
+                    "pending_open_cap",
+                    "Too many pending offline-host opens for this account. "
+                    "Cancel an old wait or retry after hosts reconnect.",
+                )
+            # The archive's discovery can finish before this insert. Recheck the
+            # sender revision after committing, as well as when a host claims it.
+            current_sender = await asyncio.to_thread(
+                conversation_store.get_conversation, sender_id
+            )
+            if (
+                current_sender is None
+                or current_sender.archived
+                or current_sender.archive_revision != sender.archive_revision
+            ):
+                cancelled = await entry_registry.cancel_for_sender_sid(ws, sender_id, sid)
+                if cancelled is not None and cancelled["state"] == "cancelled":
+                    return _problem(
+                        "refused",
+                        "sender_inactive",
+                        "The opening session was archived or removed.",
+                    )
+            # Close the lost-wake window if the host connected mid-insert.
+            if _host_online(host_registry, host_id, ws):
+                entry_registry.trigger(ws, host_id)
             return {
                 "state": "waiting_for_host",
                 "session_id": sid,

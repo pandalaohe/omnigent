@@ -1,7 +1,8 @@
 """Persistent storage for admin-managed MCP services in the ``preferences`` table.
 
-Each service is stored as one JSON row under ``WORKSPACE_SETTINGS_USER`` with key
-``mcp_services.v1.<service_id>``. Secret material (API keys, OAuth client secrets)
+Each service has a backward-compatible v1 row under WORKSPACE_SETTINGS_USER.
+Policies v1 cannot represent also have an authoritative v2 row in the same
+transaction. Secret material (API keys, OAuth client secrets)
 NEVER enters this store — it lives encrypted in ``connections`` and is committed
 in the same write transaction as the service definition so definitions and
 credentials cannot diverge.
@@ -18,7 +19,7 @@ from typing import Any, Literal, cast
 
 import zstandard
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import LargeBinary, delete, select, type_coerce
+from sqlalchemy import LargeBinary, delete, or_, select, type_coerce
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -48,6 +49,8 @@ from omnigent.stores.proactive_agent_settings_store import WORKSPACE_SETTINGS_US
 _logger = logging.getLogger(__name__)
 
 _KEY_PREFIX = "mcp_services.v1."
+_POLICY_PREFIX = "mcp_services.v2."
+_ANY_REVISION = object()
 _LOCK_KEY = "mcp_services.__lock__"
 
 # Keep every serialized service row comfortably under the 16,383-byte DB value cap.
@@ -115,6 +118,9 @@ class StoredMcpService(BaseModel):
     oauth: StoredOAuthConfig | None = None
     allowed_users: list[str] | None = None
     tools: list[str] = Field(default_factory=list)
+    tool_mode: Literal["fixed", "automatic"] = "fixed"
+    excluded_tools: list[str] = Field(default_factory=list, repr=False)
+    policy_generation: str = ""
     default: bool = False
     allow_http: bool = False
     apps_enabled: bool = False
@@ -123,6 +129,35 @@ class StoredMcpService(BaseModel):
 
 def _service_key(service_id: str) -> str:
     return f"{_KEY_PREFIX}{service_id}"
+
+
+def _service_rows():
+    return or_(
+        SqlPreference.key.startswith(_KEY_PREFIX, autoescape=True),
+        SqlPreference.key.startswith(_POLICY_PREFIX, autoescape=True),
+    )
+
+
+def _serialized_rows(record: StoredMcpService) -> tuple[str, str | None]:
+    """A v1 reader must see a valid override even for an empty non-OAuth service."""
+    automatic = record.tool_mode == "automatic"
+    disabled = automatic or (not record.tools and record.auth != "oauth")
+    legacy = record.model_dump(exclude={"tool_mode", "excluded_tools", "policy_generation"})
+    if disabled:
+        # The previous reader requires a nonempty array. No account is permitted,
+        # and an empty string cannot match a callable MCP name.
+        legacy.update(tools=[""], allowed_users=[], default=False)
+    projection = json.dumps(legacy, separators=(",", ":"), ensure_ascii=False)
+    full = (
+        record.model_dump_json()
+        if (disabled or record.excluded_tools or record.policy_generation)
+        else None
+    )
+    if any(len(value.encode()) > MAX_STORED_SERVICE_BYTES for value in (projection, full or "")):
+        raise ValueError(
+            f"MCP service definition exceeds the {MAX_STORED_SERVICE_BYTES}-byte limit"
+        )
+    return projection, full
 
 
 def mcp_service_revision(record: StoredMcpService | None) -> str | None:
@@ -156,6 +191,42 @@ def _decode_row(raw: bytes | str | memoryview | None) -> StoredMcpService | None
     except (ValueError, TypeError, zstandard.ZstdError):
         _logger.warning("mcp_service_store: skipping unreadable stored service row")
         return None
+
+
+def _authoritative(service_id: str, rows: dict[str, bytes]) -> StoredMcpService | None:
+    policy_key = _POLICY_PREFIX + service_id
+    key = policy_key if policy_key in rows else _service_key(service_id)
+    if key not in rows:
+        return None
+    record = _decode_row(rows[key])
+    if record is None or record.id != service_id:
+        # Dropping an unreadable override could expose a same-name file service.
+        raise ValueError("Unreadable MCP service override")
+    if key == policy_key:
+        # Older servers can replace or delete just v1. Neither the remaining
+        # policy nor the new projection is safe to activate in isolation.
+        projection, _ = _serialized_rows(record)
+        try:
+            legacy = decode(
+                rows.get(_service_key(service_id)), max_decoded_bytes=_MAX_DECODED_BYTES
+            )
+        except (ValueError, TypeError, zstandard.ZstdError):
+            legacy = None
+        if legacy != projection:
+            raise ServiceConflictError("MCP service policy and legacy definition disagree.")
+    return record
+
+
+def _current(session: Session, service_id: str) -> StoredMcpService | None:
+    stmt = select(SqlPreference.key, type_coerce(SqlPreference.value, LargeBinary)).where(
+        SqlPreference.workspace_id == current_workspace_id(),
+        SqlPreference.user_id == WORKSPACE_SETTINGS_USER,
+        SqlPreference.key.in_((_service_key(service_id), _POLICY_PREFIX + service_id)),
+    )
+    try:
+        return _authoritative(service_id, dict(session.execute(stmt).tuples().all()))
+    except ServiceConflictError as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
 
 
 def _revoke_user_grants(session: Session, workspace_id: int, providers: Collection[str]) -> None:
@@ -192,15 +263,27 @@ class McpServiceStore:
             .where(
                 SqlPreference.workspace_id == current_workspace_id(),
                 SqlPreference.user_id == WORKSPACE_SETTINGS_USER,
-                SqlPreference.key.startswith(_KEY_PREFIX, autoescape=True),
+                _service_rows(),
             )
             .order_by(SqlPreference.key)
         )
         with self._session("list_mcp_services") as session:
             rows = session.execute(stmt).tuples().all()
         services: list[StoredMcpService] = []
-        for _key, raw in rows:
-            parsed = _decode_row(raw)
+        by_key = dict(rows)
+        for service_id in sorted({key.rsplit(".", 1)[1] for key in by_key}):
+            try:
+                parsed = _authoritative(service_id, by_key)
+            except (ValueError, ServiceConflictError):
+                # Keep this ID reserved and deny all accounts without disabling
+                # unrelated services. Invalid rows cannot be edited via get().
+                parsed = StoredMcpService(
+                    id=service_id,
+                    title="Unreadable service",
+                    url="https://disabled.invalid",
+                    allowed_users=[],
+                    tools=[],
+                )
             if parsed is not None:
                 services.append(parsed)
         return services
@@ -213,7 +296,7 @@ class McpServiceStore:
             .where(
                 SqlPreference.workspace_id == ws_id,
                 SqlPreference.user_id == WORKSPACE_SETTINGS_USER,
-                SqlPreference.key.startswith(_KEY_PREFIX, autoescape=True),
+                _service_rows(),
             )
             .order_by(SqlPreference.key)
         )
@@ -263,25 +346,15 @@ class McpServiceStore:
         def write(session: Session) -> None:
             self._check_actor(session, actor=actor, require_admin=require_admin)
             self._lock_workspace_mcp(session, workspace_id)
-            raw = session.scalar(
-                select(type_coerce(SqlPreference.value, LargeBinary)).where(
-                    SqlPreference.workspace_id == workspace_id,
-                    SqlPreference.user_id == WORKSPACE_SETTINGS_USER,
-                    SqlPreference.key == target_key,
-                )
-            )
-            existing = _decode_row(raw)
+            existing = _current(session, service_id)
             if existing is None:
                 updated_holder[0] = None
                 return
             updated = existing.model_copy(update={"default": bool(is_default)})
-            serialized = updated.model_dump_json()
-            if len(serialized.encode("utf-8")) > MAX_STORED_SERVICE_BYTES:
-                raise ValueError(
-                    f"MCP service {service_id!r} exceeds the "
-                    f"{MAX_STORED_SERVICE_BYTES}-byte limit."
-                )
+            serialized, full = _serialized_rows(updated)
             self._write_row(session, target_key, serialized)
+            if full is not None:
+                self._write_row(session, _POLICY_PREFIX + service_id, full)
             updated_holder[0] = updated
 
         run_write_transaction(
@@ -293,18 +366,53 @@ class McpServiceStore:
 
     def get(self, service_id: str) -> StoredMcpService | None:
         """Return one stored service by *service_id*, or ``None``."""
-        stmt = select(type_coerce(SqlPreference.value, LargeBinary)).where(
-            SqlPreference.workspace_id == current_workspace_id(),
-            SqlPreference.user_id == WORKSPACE_SETTINGS_USER,
-            SqlPreference.key == _service_key(service_id),
-        )
         with self._session("get_mcp_service") as session:
-            raw = session.scalar(stmt)
-        return _decode_row(raw)
+            return _current(session, service_id)
 
     def credential_revision(self, provider: str) -> str | None:
         with self._session("mcp_credential_revision") as session:
             return _credential_revision(session, provider, locked=False)
+
+    def execution_binding(
+        self, service_id: str, user_id: str, provider: str | None
+    ) -> tuple[str | None, str | None] | None:
+        """Read one service and the effective grant in the same SQL statement."""
+        workspace = current_workspace_id()
+        keys = (_service_key(service_id), _POLICY_PREFIX + service_id)
+        values = [
+            select(type_coerce(SqlPreference.value, LargeBinary))
+            .where(
+                SqlPreference.workspace_id == workspace,
+                SqlPreference.user_id == WORKSPACE_SETTINGS_USER,
+                SqlPreference.key == key,
+            )
+            .scalar_subquery()
+            for key in keys
+        ]
+        statement = select(*values)
+        if provider is not None:
+            statement = statement.add_columns(
+                SqlConnection.secret_enc,
+                SqlConnection.metadata_json,
+                SqlConnection.created_at,
+                SqlConnection.updated_at,
+            ).where(
+                SqlConnection.workspace_id == workspace,
+                SqlConnection.user_id == user_id,
+                SqlConnection.provider == provider,
+                SqlConnection.account_id == "",
+            )
+        with self._session("mcp_execution_binding") as session:
+            row = session.execute(statement).one_or_none()
+        if row is None:
+            return None
+        rows = {key: raw for key, raw in zip(keys, row[:2], strict=True) if raw is not None}
+        try:
+            revision = mcp_service_revision(_authoritative(service_id, rows))
+        except ServiceConflictError:
+            return None
+        grant = hashlib.sha256(json.dumps(row[2:]).encode()).hexdigest() if provider else None
+        return revision, grant
 
     def upsert(
         self,
@@ -341,13 +449,10 @@ class McpServiceStore:
         require_explicit_clear_for: Collection[str] = (),
         revoke_user_providers: Collection[str] = (),
         blind_completion: BlindCredentialCompletion | None = None,
+        expected_revision: str | object | None = _ANY_REVISION,
     ) -> StoredMcpService:
         """Atomically persist *record* and encrypted credentials in one transaction."""
-        serialized = json.dumps(record.model_dump(mode="json"), separators=(",", ":"))
-        if len(serialized.encode("utf-8")) > MAX_STORED_SERVICE_BYTES:
-            raise ValueError(
-                f"MCP service definition exceeds the {MAX_STORED_SERVICE_BYTES}-byte limit"
-            )
+        serialized, full = _serialized_rows(record)
 
         workspace_id = current_workspace_id()
         dialect_name = self._engine.dialect.name
@@ -373,6 +478,11 @@ class McpServiceStore:
             self._check_actor(session, actor=actor, require_admin=require_admin)
             self._lock_workspace_mcp(session, workspace_id)
 
+            if expected_revision is not _ANY_REVISION and (
+                mcp_service_revision(_current(session, record.id)) != expected_revision
+            ):
+                raise ServiceConflictError("MCP settings changed. Reload before saving.")
+
             if blind_completion is not None:
                 if actor is None or actor != blind_completion.actor or record.auth != "api_key":
                     raise BlindRequestConflict
@@ -384,17 +494,11 @@ class McpServiceStore:
                     blind_completion.submission,
                     blind_completion.selection_handle,
                 )
-                current = session.scalar(
-                    select(type_coerce(SqlPreference.value, LargeBinary)).where(
-                        SqlPreference.workspace_id == workspace_id,
-                        SqlPreference.user_id == WORKSPACE_SETTINGS_USER,
-                        SqlPreference.key == target_key,
-                    )
-                )
+                current = _current(session, record.id)
                 if (
                     target.service_id != record.id
                     or target.destination != record.url
-                    or target.revision != mcp_service_revision(_decode_row(current))
+                    or target.revision != mcp_service_revision(current)
                     or len(credential_ops) != 1
                     or target.credential_revision
                     != _credential_revision(
@@ -428,13 +532,13 @@ class McpServiceStore:
                         select(SqlPreference.key).where(
                             SqlPreference.workspace_id == workspace_id,
                             SqlPreference.user_id == WORKSPACE_SETTINGS_USER,
-                            SqlPreference.key.startswith(_KEY_PREFIX, autoescape=True),
+                            _service_rows(),
                         )
                     )
                     .scalars()
                     .all()
                 )
-                existing_ids = {k.removeprefix(_KEY_PREFIX) for k in existing_keys}
+                existing_ids = {k.rsplit(".", 1)[1] for k in existing_keys}
                 if if_absent and (record.id in existing_ids or record.id in file_ids):
                     raise ServiceConflictError(f"A service with ID {record.id!r} already exists.")
                 if max_services is not None:
@@ -460,6 +564,17 @@ class McpServiceStore:
                     ) from exc
             else:
                 self._write_row(session, target_key, serialized)
+
+            if full is not None:
+                self._write_row(session, _POLICY_PREFIX + record.id, full)
+            elif not if_absent:
+                session.execute(
+                    delete(SqlPreference).where(
+                        SqlPreference.workspace_id == workspace_id,
+                        SqlPreference.user_id == WORKSPACE_SETTINGS_USER,
+                        SqlPreference.key == _POLICY_PREFIX + record.id,
+                    )
+                )
 
             now = now_epoch()
             for provider, action, secret_enc, meta_json in prepared_ops:
@@ -529,7 +644,9 @@ class McpServiceStore:
                     delete(SqlPreference).where(
                         SqlPreference.workspace_id == workspace_id,
                         SqlPreference.user_id == WORKSPACE_SETTINGS_USER,
-                        SqlPreference.key == _service_key(service_id),
+                        SqlPreference.key.in_(
+                            (_service_key(service_id), _POLICY_PREFIX + service_id)
+                        ),
                     )
                 ),
             )
