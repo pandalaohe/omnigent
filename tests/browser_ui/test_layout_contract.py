@@ -3758,6 +3758,31 @@ def test_settings_layout(
         shot_dir = Path(output_path)
         shot_dir.mkdir(parents=True, exist_ok=True)
         browser_contract.json(
+            "/v1/me/parent-approval-preference",
+            {
+                "version": 2,
+                "enabled": False,
+                "has_explicit_levels": True,
+                "levels": dict.fromkeys(("C1", "C2", "C3", "C4", "C5"), "hidden"),
+                "has_explicit_high_risk_categories": False,
+                "high_risk_categories": [],
+                "available_high_risk_categories": [
+                    "destructive_ops",
+                    "external_actions",
+                    "secrets_credentials",
+                    "governance_controls",
+                ],
+                "offer_guidance": None,
+                "decline_guidance": None,
+                "default_offer_guidance": "Default offer guidance.",
+                "default_decline_guidance": "Default decline guidance.",
+                "guidance_max_chars": 2000,
+                "revision": "initial",
+                "eligible_classes": [],
+                "constraint": "restricted",
+            },
+        )
+        browser_contract.json(
             "/v1/me/preferences/approval_timeout",
             {"version": 1, "settings": {}},
             method="PATCH",
@@ -3769,6 +3794,7 @@ def test_settings_layout(
         main.get_by_test_id("approval-policy-mode-advanced").click()
         matrix = main.get_by_test_id("approval-advanced-matrix")
         expect(matrix).to_be_visible(timeout=5_000)
+        expect(main.get_by_test_id("parent-level-C1-approve")).to_be_enabled()
         matrix.scroll_into_view_if_needed()
         assert_layout(main, f"settings-approvals-advanced-{width}", shot_dir)
         page.screenshot(path=str(shot_dir / f"settings-approvals-advanced-{width}.png"))
