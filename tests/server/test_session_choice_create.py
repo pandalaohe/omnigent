@@ -3929,8 +3929,9 @@ async def test_release_receipt_write_failure_rolls_back_marker_and_racing_retry(
     revision = env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"]
 
     def reject_receipt_write(connection, cursor, statement, parameters, context, executemany):
+        # MySQL updates the existing receipt instead of using INSERT ON CONFLICT.
         if (
-            statement.lstrip().upper().startswith("INSERT")
+            statement.lstrip().upper().startswith(("INSERT", "UPDATE"))
             and SqlConversationLabel.__tablename__ in statement
             and CHOICE_LABEL in str(parameters)
         ):

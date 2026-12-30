@@ -2281,10 +2281,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                             )
                         for locked_ancestor_id in reversed(seen_ancestors_order):
                             self._lock_conversation(ap_sess, locked_ancestor_id)
+                            # Under MySQL REPEATABLE READ a plain refresh still sees
+                            # the ancestry walk's snapshot, even after taking the lock.
                             ancestor = ap_sess.get(
                                 SqlConversation,
                                 (current_workspace_id(), locked_ancestor_id),
                                 populate_existing=True,
+                                with_for_update=self._supports_for_update,
                             )
                             if ancestor is None:
                                 raise ConversationNotFoundError(

@@ -228,6 +228,38 @@ def test_concurrent_child_create_either_appears_in_targets_or_is_fenced(
             assert status == "fenced"
 
 
+def test_child_rechecks_cancel_after_ancestor_snapshot(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancel committed after the ancestry walk must fence the waiting insert."""
+    store = conversation_store
+    if store._conv_engine.dialect.name != "mysql":
+        pytest.skip("MySQL repeatable-read snapshot")
+    root = store.create_conversation(title="root")
+    mid = store.create_conversation(title="mid", parent_conversation_id=root.id)
+    walked, resume = threading.Event(), threading.Event()
+    lock = store._lock_conversation
+
+    def wait_before_root_lock(session, conversation_id):
+        if conversation_id == root.id:
+            walked.set()
+            assert resume.wait(10)
+        lock(session, conversation_id)
+
+    monkeypatch.setattr(store, "_lock_conversation", wait_before_root_lock)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        child = pool.submit(
+            store.create_conversation, title="child", parent_conversation_id=mid.id
+        )
+        try:
+            assert walked.wait(10)
+            store.install_subtree_cancel(root.id)
+        finally:
+            resume.set()
+        with pytest.raises(ConversationSubtreeCancelError):
+            child.result()
+
+
 def test_claim_renew_release_and_stale_takeover(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

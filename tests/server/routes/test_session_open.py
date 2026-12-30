@@ -434,18 +434,30 @@ async def test_sender_without_owner_refused(open_env: dict[str, Any]) -> None:
     [("missing", "project_not_found"), ("Other", "project_ambiguous")],
 )
 async def test_project_resolution_refusals(
-    open_env: dict[str, Any], project: str, reason: str
+    open_env: dict[str, Any], project: str, reason: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An unknown or ambiguous project is ``needs_input`` with candidates."""
     env = open_env
     if reason == "project_ambiguous":
-        env["projects"].create(uuid.uuid4().hex, "Other", ALICE, {})
-        env["projects"].create(uuid.uuid4().hex, "other", ALICE, {})
+        from dataclasses import replace
+
+        # Case-insensitive databases cannot persist this pair. Supply both
+        # names at the listing boundary to exercise the resolver on every DB.
+        first = env["projects"].create(uuid.uuid4().hex, "Other", ALICE, {})
+        second = replace(first, id=uuid.uuid4().hex, name="other")
+        list_projects = env["projects"].list
+
+        def ambiguous_projects(**kwargs):
+            return [*list_projects(**kwargs), second]
+
+        monkeypatch.setattr(env["projects"], "list", ambiguous_projects)
     async with await _client(env) as client:
         data = await _post(client, env["sender"].id, env["sender_token"], project=project)
     assert data["state"] == "needs_input"
     assert data["reason"] == reason
     assert data["candidates"]
+    if reason == "project_ambiguous":
+        assert {candidate["name"] for candidate in data["candidates"]} == {"Other", "other"}
 
 
 @pytest.mark.asyncio
