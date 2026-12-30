@@ -1082,7 +1082,12 @@ def _upsert_session_task(
     last_at: float,
 ) -> None:
     ws = current_workspace_id()
-    row = session.get(SqlTaskBoardSessionTask, (ws, owner, session_id, source_id, uid))
+    # An archive can have a MySQL snapshot older than the span it just locked.
+    row = session.get(
+        SqlTaskBoardSessionTask,
+        (ws, owner, session_id, source_id, uid),
+        with_for_update=True if session.get_bind().dialect.name == "mysql" else None,
+    )
     if row is None:
         session.add(
             SqlTaskBoardSessionTask(
@@ -2637,15 +2642,16 @@ class TaskBoardStore:
             candidate_uids: set[str] = set()
             for offset in range(0, len(sorted_sids), 500):
                 chunk = sorted_sids[offset : offset + 500]
-                candidate_uids.update(
-                    session.scalars(
-                        select(SqlTaskBoardSessionTask.uid).where(
-                            *self._scope(SqlTaskBoardSessionTask, owner),
-                            SqlTaskBoardSessionTask.session_id.in_(chunk),
-                            SqlTaskBoardSessionTask.source_id == NATIVE_SOURCE,
-                        )
-                    )
+                lookup = select(SqlTaskBoardSessionTask.uid).where(
+                    *self._scope(SqlTaskBoardSessionTask, owner),
+                    SqlTaskBoardSessionTask.session_id.in_(chunk),
+                    SqlTaskBoardSessionTask.source_id == NATIVE_SOURCE,
                 )
+                if session.get_bind().dialect.name == "mysql":
+                    # Ancestor discovery may have opened a REPEATABLE READ snapshot
+                    # before a concurrent writer released the session fence.
+                    lookup = lookup.with_for_update()
+                candidate_uids.update(session.scalars(lookup))
             if not candidate_uids:
                 return 0
             sorted_uids = sorted(candidate_uids)
