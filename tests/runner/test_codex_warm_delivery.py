@@ -148,8 +148,9 @@ async def test_expired_catalog_does_not_block_warm_input(
 
 
 @pytest.mark.asyncio
-async def test_speed_tier_does_not_wait_for_second_terminal_probe(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("backend_exits", [False, True])
+async def test_speed_tier_reuses_probe_only_with_live_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend_exits: bool
 ) -> None:
     sid = uuid.uuid4().hex
     monkeypatch.setattr(bridge, "_BRIDGE_ROOT", tmp_path / "bridge")
@@ -162,7 +163,8 @@ async def test_speed_tier_does_not_wait_for_second_terminal_probe(
         codex_home=str(directory / "codex-home"),
         active_turn_id=None,
     )
-    bridge.write_bridge_state(directory, state)
+    if not backend_exits:
+        bridge.write_bridge_state(directory, state)
     rpc = AsyncMock()
     rpc.request.return_value = {"result": {}}
     monkeypatch.setattr(app_server, "client_for_transport", Mock(return_value=rpc))
@@ -180,10 +182,18 @@ async def test_speed_tier_does_not_wait_for_second_terminal_probe(
     )
     release = asyncio.Event()
     alive = asyncio.Event()
+    backend = Mock()
+    backend.proc.returncode = None
+    monkeypatch.setitem(orchestration._AUTO_CODEX_APP_SERVERS, sid, backend)
 
     async def probe() -> bool:
         if alive.is_set():
-            await release.wait()
+            if backend.proc.returncode is None:
+                await release.wait()
+            else:
+                # Recovery encounters a replacement backend on the same pane.
+                backend.proc.returncode = None
+                bridge.write_bridge_state(directory, state)
         alive.set()
         return True
 
@@ -195,6 +205,13 @@ async def test_speed_tier_does_not_wait_for_second_terminal_probe(
         sid, "codex", "main", pane, resource_role=CODEX_NATIVE_TERMINAL_ROLE
     )
     monkeypatch.setattr(pane, "is_alive", probe)
+    if backend_exits:
+        # Lose the backend after the turn probe, before bridge publication.
+        def lose_backend() -> None:
+            if alive.is_set():
+                backend.proc.returncode = 1
+
+        monkeypatch.setattr(pane, "note_client_interaction", lose_backend)
     monkeypatch.setattr(resources, "terminal_registry", registry)
     monkeypatch.setattr(
         resources, "terminal_resource_role", live.terminal_resource_role, raising=False

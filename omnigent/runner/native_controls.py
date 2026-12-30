@@ -541,7 +541,12 @@ def build_native_controls(
         conv_id: str, checked_terminal: TerminalInstance | None = None
     ) -> CodexNativeBridgeState | None:
         """Bound cold terminal creation separately from its thread-discovery wait."""
-        from omnigent.entities.session_resources import terminal_resource_id
+        from omnigent.entities.session_resources import (
+            terminal_resource_id,
+            terminal_resource_view,
+        )
+        from omnigent.runner.native import _is_runner_owned_codex_terminal
+        from omnigent.terminals.registry import TerminalListEntry
 
         terminal_registry = resource_registry.terminal_registry
         if terminal_registry is not None:
@@ -557,11 +562,24 @@ def build_native_controls(
                     == CODEX_NATIVE_TERMINAL_ROLE
                 ):
                     terminal.note_client_interaction()
-            # Reuse only the pane probed by this very turn. A replacement or
-            # a standalone picker change must still run terminal recovery.
-            if terminal is None or terminal is not checked_terminal or not terminal.running:
+                # The pane can outlive its backend while we wait for settings.
+                # Recheck ownership and launch health without probing tmux again.
+                reusable = (
+                    terminal is not None
+                    and terminal is checked_terminal
+                    and terminal.running
+                    and _is_runner_owned_codex_terminal(
+                        resource_registry,
+                        terminal_resource_view(
+                            conv_id, TerminalListEntry("codex", "main", terminal)
+                        ),
+                    )
+                )
+            if not reusable:
                 await asyncio.wait_for(
-                    _ensure_native_terminal_for_turn(conv_id, "codex-native"),
+                    _ensure_native_terminal_for_turn(
+                        conv_id, "codex-native", lifecycle_locked=checked_terminal is not None
+                    ),
                     timeout=_CODEX_SETTINGS_LAUNCH_TIMEOUT_S,
                 )
             if terminal_registry.get(conv_id, "codex", "main") is None:
