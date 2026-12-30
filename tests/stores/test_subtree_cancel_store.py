@@ -231,10 +231,8 @@ def test_concurrent_child_create_either_appears_in_targets_or_is_fenced(
 def test_child_rechecks_cancel_after_ancestor_snapshot(
     conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A cancel committed after the ancestry walk must fence the waiting insert."""
+    """After the ancestry walk, cancellation must include or fence the child."""
     store = conversation_store
-    if store._conv_engine.dialect.name != "mysql":
-        pytest.skip("MySQL repeatable-read snapshot")
     root = store.create_conversation(title="root")
     mid = store.create_conversation(title="mid", parent_conversation_id=root.id)
     walked, resume = threading.Event(), threading.Event()
@@ -253,6 +251,36 @@ def test_child_rechecks_cancel_after_ancestor_snapshot(
         )
         try:
             assert walked.wait(10)
+            if store._conv_engine.dialect.name == "sqlite":
+                import sqlite3
+
+                from sqlalchemy import event
+
+                # The child has already flushed its metadata. Prove that the
+                # cancel transaction meets the writer lock before releasing it.
+                def observe_begin(_conn, cursor, statement, *_args):
+                    if statement != "BEGIN IMMEDIATE" or resume.is_set():
+                        return
+                    timeout = cursor.execute("PRAGMA busy_timeout").fetchone()[0]
+                    try:
+                        cursor.execute("PRAGMA busy_timeout=0")
+                        with pytest.raises(sqlite3.OperationalError) as busy:
+                            cursor.execute(statement)
+                        assert busy.value.sqlite_errorcode == sqlite3.SQLITE_BUSY
+                    finally:
+                        cursor.execute(f"PRAGMA busy_timeout={int(timeout)}")
+                        resume.set()
+
+                event.listen(store._conv_engine, "before_cursor_execute", observe_begin)
+                try:
+                    op = store.install_subtree_cancel(root.id).op
+                    assert resume.is_set()
+                finally:
+                    event.remove(store._conv_engine, "before_cursor_execute", observe_begin)
+                assert child.result().id in {target.target_id for target in op.targets}
+                return
+            # Row-locking backends can commit the fence before the child
+            # locks the root, even though the child has read the ancestry.
             store.install_subtree_cancel(root.id)
         finally:
             resume.set()

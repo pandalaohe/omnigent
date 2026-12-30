@@ -15,7 +15,7 @@ vi.mock("@/hooks/useSandboxModelOptions", async (importOriginal) => ({
     error: null,
   })),
 }));
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 vi.mock("@/pages/settings/sessionChoice/NewChatChoiceNotice", () => ({
   NewChatChoiceNotice: () => null,
@@ -77,6 +77,7 @@ import type { ReactNode } from "react";
 
 import type * as IdentityModule from "@/lib/identity";
 import { authenticatedFetch } from "@/lib/identity";
+import * as serverOrigin from "@/lib/serverOrigin";
 import type * as SandboxProfilesModule from "@/lib/sandboxProfilesApi";
 import { fetchSandboxProfiles } from "@/lib/sandboxProfilesApi";
 import type { Host } from "@/hooks/useHosts";
@@ -752,9 +753,16 @@ describe("NewChatLandingScreen project prefill", () => {
     expect(body.git).toBeNull();
   });
 
+  function renderWithNamedHost() {
+    // A loopback server with one host uses a platform-dependent local label.
+    const origin = vi.spyOn(serverOrigin, "isCurrentServerLocal").mockReturnValue(false);
+    onTestFinished(() => origin.mockRestore());
+    renderLanding();
+  }
+
   it("leaves the directory empty when the project has no config", async () => {
     setProjectConfig({});
-    renderLanding();
+    renderWithNamedHost();
 
     await waitFor(() =>
       expect(screen.getByTestId("new-chat-landing-host-chip")).toHaveAttribute(
@@ -768,7 +776,7 @@ describe("NewChatLandingScreen project prefill", () => {
 
   it("seeds the config host but leaves its missing root empty", async () => {
     setProjectConfig({ host_id: "host_1" });
-    renderLanding();
+    renderWithNamedHost();
 
     await waitFor(() =>
       expect(screen.getByTestId("new-chat-landing-host-chip")).toHaveAttribute(

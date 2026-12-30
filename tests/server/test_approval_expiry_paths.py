@@ -396,8 +396,15 @@ async def test_detached_async_expiry_delivers_denial_and_hints_on_rerequest(
     assert first.status_code == 200
     assert first.json()["hookSpecificOutput"]["decision"]["behavior"] == "deny"
 
+    # Delivery starts before the asynchronous card deletion. Observe both
+    # effects within the same deadline before reissuing the request.
     deadline = time.monotonic() + budget(8.0)
-    while not delivered and time.monotonic() < deadline:
+    store = SqlAlchemyConversationStore(db_uri)
+    while time.monotonic() < deadline:
+        if delivered and not any(
+            c.session_id == session_id for c in await asyncio.to_thread(store.list_detached_cards)
+        ):
+            break
         await asyncio.sleep(0.02)
 
     assert delivered
@@ -407,7 +414,6 @@ async def test_detached_async_expiry_delivers_denial_and_hints_on_rerequest(
     items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
     assert any(item.get("code") == "approval_timed_out" for item in items)
 
-    store = SqlAlchemyConversationStore(db_uri)
     assert [c for c in store.list_detached_cards() if c.session_id == session_id] == []
 
     # Re-issue after expiry notes the lapsed/expired prior ref.

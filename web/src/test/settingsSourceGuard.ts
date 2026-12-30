@@ -274,8 +274,9 @@ export function guardSettingsSource(input: SettingsGuardInput): GuardViolation[]
   if (input.entryFunctions) return new SettingsSourceGuard(input).run();
   // Whole tree: an entry that is only rendered inside owners is checked through them, so a
   // survey walk finds those entries first and the real walk leaves them out.
-  const ownerOnlyEntries = new SettingsSourceGuard(input).ownerOnlyEntries();
-  return new SettingsSourceGuard(input, ownerOnlyEntries).run();
+  const survey = new SettingsSourceGuard(input);
+  const ownerOnlyEntries = survey.ownerOnlyEntries();
+  return new SettingsSourceGuard(input, ownerOnlyEntries, survey).run();
 }
 
 /** `file:position` for a function, the key a walk records it under. */
@@ -310,7 +311,8 @@ class SettingsSourceGuard {
   private readonly trustedContentMaps = new Set<ts.CallExpression>();
   /** The markdown elements of valid content sites: the only places a content map may render. */
   private readonly trustedMarkdown = new Set<ts.Node>();
-  private readonly constReadsCache = new Map<ts.SourceFile, Map<ts.Declaration, ts.Identifier[]>>();
+  private readonly constReadsCache: Map<ts.SourceFile, Map<ts.Declaration, ts.Identifier[]>>;
+  private readonly resolutions: Map<ts.Node, { declaration: ts.Declaration; name: string } | null>;
   private importersCache: Map<ts.SourceFile, Set<ts.SourceFile>> | undefined;
   /** The one source element that renders each `entry:region`. */
   private readonly regionSites = new Map<string, ts.Node>();
@@ -322,10 +324,19 @@ class SettingsSourceGuard {
   /** Whole-tree entries left out, as walked through their owners instead. */
   private readonly skippedEntries: ReadonlySet<string>;
 
-  constructor(input: SettingsGuardInput, skippedEntries: ReadonlySet<string> = new Set()) {
+  constructor(
+    input: SettingsGuardInput,
+    skippedEntries: ReadonlySet<string> = new Set(),
+    survey?: SettingsSourceGuard,
+  ) {
     this.input = input;
     this.skippedEntries = skippedEntries;
     this.checker = input.program.getTypeChecker();
+    // Both walks see the same immutable TypeScript program. Share only its
+    // symbol and import indexes; reachability, owners and violations stay local.
+    this.constReadsCache = survey?.constReadsCache ?? new Map();
+    this.importersCache = survey?.importersCache;
+    this.resolutions = survey?.resolutions ?? new Map();
   }
 
   /**
@@ -2047,6 +2058,14 @@ class SettingsSourceGuard {
 
   /** The symbol an expression names, through import aliases and re-exports. */
   private resolve(expression: ts.Node): { declaration: ts.Declaration; name: string } | undefined {
+    const cached = this.resolutions.get(expression);
+    if (cached !== undefined) return cached ?? undefined;
+    const resolved = this.lookupSymbol(expression);
+    this.resolutions.set(expression, resolved ?? null);
+    return resolved;
+  }
+
+  private lookupSymbol(expression: ts.Node) {
     let symbol = this.checker.getSymbolAtLocation(
       ts.isPropertyAccessExpression(expression) ? expression.name : expression,
     );
@@ -2246,8 +2265,8 @@ class SettingsSourceGuard {
       if (
         ts.isIdentifier(node) &&
         node !== (declaration as ts.NamedDeclaration).name &&
-        this.resolveIdentifier(node)?.declaration === declaration &&
-        isWriteTarget(node)
+        isWriteTarget(node) &&
+        this.resolveIdentifier(node)?.declaration === declaration
       ) {
         assigned = true;
         return;
