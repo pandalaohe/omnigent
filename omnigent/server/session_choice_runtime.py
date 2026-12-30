@@ -4104,7 +4104,10 @@ class CreateChoice:
                 self.drain_lock,
                 replacing=self.replacing_drain_lock,
             )
-            if self.committed_drain and self.replacing_drain_lock is None:
+            previous = self.replacing_drain_lock
+            if self.committed_drain and (
+                previous is None or previous.saved_link != self.drain_lock.saved_link
+            ):
                 link = self.choice.link
                 assert link is not None
                 self.choice = replace(

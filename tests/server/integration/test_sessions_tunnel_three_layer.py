@@ -1909,16 +1909,22 @@ async def test_runner_disconnect_rechecks_tunnel_after_session_lookup(
     store.replace_runner_id(session_id, runner_id)
     communicator = await _connect_runner_tunnel(ap_app, runner_id)
     await _send_hello_and_wait(communicator, ap_app, runner_id, harnesses=[_TEST_HARNESS_NAME])
+    # Registration precedes recovery. Let that first lookup finish before
+    # intercepting the disconnect lookup on the same store.
+    recovery = [
+        task for task in asyncio.all_tasks() if task.get_name() == f"tunnel-recovery:{runner_id}"
+    ]
+    await asyncio.wait_for(asyncio.gather(*recovery), timeout=budget(5.0))
     sessions_module._session_status_cache[session_id] = "running"
 
     lookup_started = threading.Event()
     release_lookup = threading.Event()
     real_lookup = store.list_conversations_by_runner_id
 
-    def delayed_lookup(lookup_runner_id: str):  # type: ignore[no-untyped-def]
-        rows = real_lookup(lookup_runner_id)
+    def delayed_lookup(lookup_runner_id: str, **kwargs: Any):  # type: ignore[no-untyped-def]
+        rows = real_lookup(lookup_runner_id, **kwargs)
         # Hold only the disconnect read; the real reconnect hook may read too.
-        if lookup_runner_id == runner_id and not lookup_started.is_set():
+        if lookup_runner_id == runner_id and "limit" not in kwargs and not lookup_started.is_set():
             lookup_started.set()
             if not release_lookup.wait(timeout=budget(10.0)):
                 raise TimeoutError("offline lookup was never released")
@@ -2597,7 +2603,11 @@ async def test_parent_reconnect_restores_interrupted_child_on_old_runner(
     monkeypatch.setattr(
         store,
         "list_conversations_by_runner_id",
-        lambda runner: sorted(list_bound(runner), key=lambda row: row.id == parent_id),
+        lambda runner, **kwargs: (
+            list_bound(runner, **kwargs)
+            if "limit" in kwargs
+            else sorted(list_bound(runner, **kwargs), key=lambda row: row.id == parent_id)
+        ),
     )
     initializer = ap_app.state.runner_session_initializer
     initialize = initializer.initialize

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import math
 import re
@@ -9624,6 +9625,14 @@ async def _launch_runner_on_host_locked(
         return _HostLaunchAttempt(runner_id=new_runner_id, acknowledged=True)
 
 
+# A create may still be finalizing its saved input when ASGI cancels the
+# request. Each future covers the gap until the launch task is registered.
+# custom-lint: disable-next=workspace-scoped-cache -- unique futures, drained across workspaces
+_managed_launch_handoffs: dict[
+    asyncio.Future[None], tuple[contextvars.Context, ManagedStartupInputs | None, str]
+] = {}
+
+
 def _start_managed_launch_task(
     session_id: str,
     launch: Coroutine[Any, Any, None],
@@ -9802,6 +9811,15 @@ def _start_managed_launch_task(
     return launch_task
 
 
+async def _fail_managed_handoff(startup: ManagedStartupInputs, session_id: str) -> None:
+    """Fail only unbound creates in the originating workspace."""
+    conv = await asyncio.to_thread(startup.conversations.get_conversation, session_id)
+    if conv is not None and conv.host_id is None:
+        await startup.record_launch_failure(
+            session_id, "the server shut down before the sandbox finished launching"
+        )
+
+
 async def cancel_managed_launch_tasks(drain_s: float = 0.0) -> None:
     """
     Let in-flight managed launches bind their host, then cancel them.
@@ -9820,11 +9838,29 @@ async def cancel_managed_launch_tasks(drain_s: float = 0.0) -> None:
     :returns: None once every task has settled (cancellations and any
         in-flight failures are absorbed via ``return_exceptions``).
     """
-    tasks = list(_managed_launch_tasks)
-    if not tasks:
-        return
     loop = asyncio.get_running_loop()
     deadline = loop.time() + drain_s
+    failures = []
+    if _managed_launch_handoffs:
+        # Include setup in the same bind grace. Fail saved inputs here even
+        # if a blocked writer never gets another turn before the loop closes.
+        _, late = await asyncio.wait(
+            set(_managed_launch_handoffs), timeout=max(0.0, deadline - loop.time())
+        )
+        for handoff in late:
+            context, startup, session_id = _managed_launch_handoffs[handoff]
+            if handoff.cancel() and startup is not None:
+                failures.append(
+                    asyncio.create_task(
+                        asyncio.wait_for(
+                            _fail_managed_handoff(startup, session_id),
+                            timeout=_MANAGED_LAUNCH_FAILURE_RECORD_TIMEOUT_S,
+                        ),
+                        context=context,
+                    )
+                )
+    if not _managed_launch_tasks and not failures:
+        return
     if _unbound_managed_launch_tasks and drain_s > 0:
         _logger.info(
             "Waiting up to %gs for %d managed launch(es) to bind their host before shutdown",
@@ -9842,7 +9878,7 @@ async def cancel_managed_launch_tasks(drain_s: float = 0.0) -> None:
     tasks = list(_managed_launch_tasks)
     for task in tasks:
         task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
+    await asyncio.gather(*tasks, *failures, return_exceptions=True)
 
 
 async def _provision_managed_sandbox(
@@ -18271,6 +18307,7 @@ __all__ = [
     "_load_agent_spec_for_session",
     "_load_model_options",
     "_load_model_options_from_host",
+    "_managed_launch_handoffs",
     "_mcp_error_response",
     "_mcp_input_required_response",
     "_mcp_ok_response",

@@ -24,6 +24,7 @@ from omnigent.runtime import get_artifact_store
 from omnigent.server.bundles import bundle_location
 from omnigent.server.child_session_recovery import RECOVERY_STORE_CONCURRENCY
 from omnigent.server.routes import runner_tunnel, sessions
+from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 from tests.server.helpers import build_agent_bundle
 from tests.server.integration.test_runner_tunnel_route import (
@@ -948,12 +949,16 @@ async def test_hosted_child_recovers_independently_while_parent_is_stalled(
             await release_parent.wait()
         return httpx.Response(201)
 
-    async def hosted_recovers() -> None:
-        while sessions._session_status_cache.get(hosted.id) != "idle":
-            await asyncio.sleep(0)
-
     async with _recover(app, monkeypatch, respond) as (relays, finished):
-        await asyncio.wait_for(asyncio.gather(parent_entered.wait(), hosted_recovers()), budget(5))
+        # Recovery uses off-thread store reads. Keep the same shared deadline
+        # without keeping the event loop runnable while those reads finish.
+        await poll_until_async(
+            lambda: (
+                parent_entered.is_set() and sessions._session_status_cache.get(hosted.id) == "idle"
+            ),
+            timeout_s=budget(5),
+            interval_s=0.01,
+        )
         assert set(requested) == {parent.id, hosted.id}
         assert len(requested) == len(set(requested))
         assert {parent.id, hostless.id, same_host.id, hosted.id} <= set(relays)

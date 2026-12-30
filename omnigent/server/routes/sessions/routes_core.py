@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import dataclasses
 import json
 import math
@@ -286,6 +287,7 @@ from omnigent.server.routes._sessions.helpers import (
     _live_settings_change,
     _LiveSettingsChange,
     _log_runner_allocation,
+    _managed_launch_handoffs,
     _member_hosts_from_library_agent,
     _member_snapshot_labels,
     _model_options_from_wire,
@@ -3398,6 +3400,7 @@ def register_core_routes(
         requested_host_id: str | None = None,
         held_runner_id: str | None = None,
         before_start: Callable[[], Awaitable[None]] | None = None,
+        handoff: asyncio.Future[None] | None = None,
     ) -> None:
         """
         Provision a managed sandbox host for a session that has no host.
@@ -3442,6 +3445,8 @@ def register_core_routes(
             handling (startup label and tracker entry) and before it starts,
             e.g. a move detaching the old host. If it raises, the launch never
             starts and the error propagates; the caller withdraws it.
+        :param handoff: Create's registration with shutdown until its launch
+            task takes over. Cancelled if the server stopped waiting.
         :raises OmnigentError: If managed hosts aren't configured or the
             provider isn't offered.
         """
@@ -3513,9 +3518,25 @@ def register_core_routes(
         if getattr(request.app.state, "startup_inputs", None) is not None:
             from omnigent.server.startup_inputs import STARTUP_LABEL
 
-            await _settled_write(
-                session_id, conversation_store.set_labels, session_id, {STARTUP_LABEL: "pending"}
-            )
+            if handoff is None:
+                await _settled_write(
+                    session_id,
+                    conversation_store.set_labels,
+                    session_id,
+                    {STARTUP_LABEL: "pending"},
+                )
+            else:
+                # First input already seeded pending. A detached write must
+                # never overwrite a shutdown failure, even if we never resume.
+                await _settled_write(
+                    session_id,
+                    conversation_store.insert_label_if_absent,
+                    session_id,
+                    STARTUP_LABEL,
+                    "pending",
+                )
+        if handoff is not None and handoff.cancelled():
+            return
         managed_launches.begin(session_id)
         # Seed the launch-progress indicator before the background task
         # starts, so the first GET snapshot (the Web UI navigates to the
@@ -4642,6 +4663,7 @@ def register_core_routes(
         # create stops with its request; a cancelled top-level create runs to its end.
         seeded = SeededChoice()
         seed_cancelled = False
+        handoff: asyncio.Future[None] | None = None
         try:
             async with (
                 _admit_child_create(
@@ -4806,6 +4828,17 @@ def register_core_routes(
                 await _accept_initial_input(
                     request, resp.id, body.initial_input, user_id, source=source
                 )
+                if (
+                    hold is None
+                    and resolved_body.host_type == "managed"
+                    and resp.runner_id is None
+                ):
+                    handoff = asyncio.get_running_loop().create_future()
+                    _managed_launch_handoffs[handoff] = (
+                        contextvars.copy_context(),
+                        getattr(request.app.state, "startup_inputs", None),
+                        resp.id,
+                    )
                 if conv is not None and PROJECT_IDENTITY_PENDING_LABEL_KEY in conv.labels:
                     await to_thread_joined(
                         request.app.state.factory.finish_identity_session_start, resp.id
@@ -4829,19 +4862,20 @@ def register_core_routes(
             # synchronously.
             launch_host_id = resp.host_id
             try:
-                if (
-                    hold is None
-                    and resolved_body.host_type == "managed"
-                    and resp.runner_id is None
-                ):
-                    await _schedule_managed_launch(
-                        request,
-                        session_id=resp.id,
-                        agent_id=conv.agent_id if conv is not None else None,
-                        user_id=user_id,
-                        sandbox_provider=resolved_body.sandbox_provider,
-                        workspaces=resolved_body.managed_repo_workspaces(),
-                        requested_host_id=resolved_body.requested_host_id,
+                if handoff is not None:
+                    # The owned session and its first input have committed. Request
+                    # cancellation must not interrupt the writes before task creation.
+                    await await_joined(
+                        _schedule_managed_launch(
+                            request,
+                            session_id=resp.id,
+                            agent_id=conv.agent_id if conv is not None else None,
+                            user_id=user_id,
+                            sandbox_provider=resolved_body.sandbox_provider,
+                            workspaces=resolved_body.managed_repo_workspaces(),
+                            requested_host_id=resolved_body.requested_host_id,
+                            handoff=handoff,
+                        )
                     )
             finally:
                 # Push the new session to this user's other open tabs (see the
@@ -4866,6 +4900,12 @@ def register_core_routes(
                 liveness_lookup=liveness_lookup,
                 request=request,
             )
+
+        finally:
+            if handoff is not None:
+                _managed_launch_handoffs.pop(handoff)
+                if not handoff.done():
+                    handoff.set_result(None)
 
         # Host launch: if a host is targeted (caller-supplied or
         # managed) and no runner is bound yet, authorize (caller must

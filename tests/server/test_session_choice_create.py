@@ -10982,6 +10982,7 @@ async def test_r2_f1_persisted_failure_and_cancel_cleanup_consistency(
     from fastapi import HTTPException
     from starlette.requests import Request
 
+    from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER
     from omnigent.server.routes._host_worktree import CreatedWorktree
     from omnigent.server.routes._sessions import orchestration as orch
     from omnigent.server.routes._sessions.orchestration import _create_session_from_existing_agent
@@ -11013,6 +11014,12 @@ async def test_r2_f1_persisted_failure_and_cancel_cleanup_consistency(
         owner, env.settings, env.prefs.session_choice(owner)["revision"]
     )
     permissions = SqlAlchemyPermissionStore(env.store.storage_location)
+    # External DB fixtures clear the local admin seeded by migrations. Both
+    # entry points need the caller and its session-scoped agent before we
+    # inject failures in the new child's grants or admission.
+    permissions.ensure_user(owner)
+    permissions.grant(owner, env.parent.id, LEVEL_OWNER)
+    permissions.grant(owner, codex_agent["_session_id"], LEVEL_EDIT)
     env.app.state.permission_store = permissions
     aq = env.app.state.agent_quota_service
     t0 = time.time() - 30.0
@@ -11416,10 +11423,6 @@ async def test_r2_f1_persisted_failure_and_cancel_cleanup_consistency(
 
     import contextlib
 
-    from omnigent.server.auth import LEVEL_OWNER
-
-    permissions.ensure_user(owner)
-    permissions.grant(owner, env.parent.id, LEVEL_OWNER)
     monkeypatch.setattr(
         "omnigent.server.routes.sessions.routes_core._require_user",
         lambda *_a, **_kw: owner,
@@ -11486,7 +11489,9 @@ async def test_r2_f1_persisted_failure_and_cancel_cleanup_consistency(
         try:
             if before_commit:
                 entered.set()
-                assert allow_finish.wait(5.0)
+                # HTTP cancellation must reach the worker before we let it
+                # commit. One event-loop turn need not cross every middleware.
+                assert kwargs["cancel_event"].wait(5.0)
                 return orig_admit(*args, **kwargs)
             result = orig_admit(*args, **kwargs)
             entered.set()
@@ -11605,17 +11610,21 @@ async def test_excluded_drain_is_unchanged_if_child_fails_before_first_input(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("race", ["settings_save", "write_failure", "cancel"])
+@pytest.mark.parametrize("race", ["settings_save", "write_failure", "cancel", "shutdown", "late"])
 async def test_excluded_drain_swap_keeps_the_old_lock_until_atomic_replacement(
     drain_choice_env, monkeypatch, race
 ):
+    import threading
+
     from omnigent.server import session_choice_runtime as runtime
     from omnigent.server.managed_hosts import (
         ManagedLaunchTracker,
         ManagedSandboxConfig,
         ManagedSandboxDeployment,
     )
+    from omnigent.server.routes._sessions import helpers
     from omnigent.server.routes.sessions import routes_core
+    from omnigent.server.startup_inputs import STARTUP_LABEL
 
     env = drain_choice_env
     owner = RESERVED_USER_LOCAL
@@ -11656,7 +11665,12 @@ async def test_excluded_drain_swap_keeps_the_old_lock_until_atomic_replacement(
         )
     )
     env.app.state.managed_launches = ManagedLaunchTracker()
-    launch = AsyncMock(return_value=None)
+
+    async def provision(**_kwargs):
+        if race == "shutdown":
+            await asyncio.Event().wait()
+
+    launch = AsyncMock(side_effect=provision)
     monkeypatch.setattr(routes_core, "_run_managed_launch", launch)
     first_input = {
         "type": "message",
@@ -11670,6 +11684,19 @@ async def test_excluded_drain_swap_keeps_the_old_lock_until_atomic_replacement(
             host_type="managed",
         )
     )
+    writing, release = threading.Event(), threading.Event()
+    written = threading.Event()
+    insert_label = env.store.insert_label_if_absent
+
+    def pause_label(session_id, key, value):
+        if key != STARTUP_LABEL:
+            return insert_label(session_id, key, value)
+        writing.set()
+        assert release.wait(10)
+        result = insert_label(session_id, key, value)
+        written.set()
+        return result
+
     try:
         await asyncio.wait_for(entered.wait(), timeout=10)
         between = env.prefs.session_choice_snapshot(owner)
@@ -11686,13 +11713,46 @@ async def test_excluded_drain_swap_keeps_the_old_lock_until_atomic_replacement(
         else:
             task.cancel()
             await asyncio.sleep(0)
+            if race in {"shutdown", "late"}:
+                monkeypatch.setattr(env.store, "insert_label_if_absent", pause_label)
+                resume.set()
+                assert await asyncio.to_thread(writing.wait, 5)
+                if race == "late":
+                    await helpers.cancel_managed_launch_tasks()
+                    [saved] = env.store.list_pending_inputs(new_id)
+                    assert saved.status == "failed"
+                    # The worker can outlive even the joined scheduling task.
+                    [prep] = [
+                        t
+                        for t in asyncio.all_tasks()
+                        if getattr(t.get_coro(), "__name__", "") == "_schedule_managed_launch"
+                    ]
+                    prep.cancel()
+                    await asyncio.gather(prep, return_exceptions=True)
+                    assert prep.cancelled()
+                    release.set()
+                    assert await asyncio.to_thread(written.wait, 5)
+                else:
+                    shutdown = asyncio.create_task(helpers.cancel_managed_launch_tasks(drain_s=2))
+                    await asyncio.sleep(0)
+                    assert not shutdown.done()
+                    release.set()
+                    await asyncio.wait_for(shutdown, 10)
     finally:
+        release.set()
         resume.set()
         [result] = await asyncio.gather(task, return_exceptions=True)
-    if race == "cancel":
+    if race in {"cancel", "shutdown", "late"}:
         assert isinstance(result, asyncio.CancelledError)
-        launch.assert_called_once()
-        assert launch.call_args.kwargs["session_id"] == new_id
+        if race == "late":
+            launch.assert_not_called()
+        else:
+            launch.assert_awaited_once()
+            assert launch.await_args.kwargs["session_id"] == new_id
+        if race != "cancel":
+            assert env.store.get_conversation(new_id).labels[STARTUP_LABEL] == "failed"
+            [saved] = env.store.list_pending_inputs(new_id)
+            assert saved.status == "failed"
     else:
         assert isinstance(result, httpx.Response) and result.status_code == 201, result
         assert result.json()["session_choice"]["pool"] == "pool-2"
@@ -11701,7 +11761,7 @@ async def test_excluded_drain_swap_keeps_the_old_lock_until_atomic_replacement(
     assert writes == ["pool-2"]
     assert (owner, "pool-1") in state.cooldowns
     locks = env.prefs.session_choice_snapshot(owner).locks
-    if race == "cancel":
+    if race in {"cancel", "shutdown", "late"}:
         assert locks[old.key].pool == "pool-2"
     else:
         assert locks[old.key].pool == "pool-1"
