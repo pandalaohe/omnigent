@@ -3540,16 +3540,18 @@ async def test_real_resource_sampler_internal_error_triggers_15s_retry(
     sampler = ResourceSampler(data_dir=tmp_path, daemon_pid=os.getpid(), telemetry=host._telemetry)
     orig_metrics = sampler._machine_metrics
     failed_once = False
+    failed_at: float | None = None
     ok_times: list[float] = []
     clock = SimpleNamespace(value=1000.0, busy=0.0, idle=0.0)
     done_evt = asyncio.Event()
     loop = asyncio.get_running_loop()
 
     def flaky_metrics(*, interval_s: int = 60) -> Any:
-        nonlocal failed_once
+        nonlocal failed_once, failed_at
         # Fail once on the first periodic 120 s idle snapshot (after startup + warmup).
         if not failed_once and clock.value >= 1100.0:
             failed_once = True
+            failed_at = clock.value
             raise RuntimeError("transient metrics failure")
         res = orig_metrics(interval_s=interval_s)
         ok_times.append(clock.value)
@@ -3589,6 +3591,13 @@ async def test_real_resource_sampler_internal_error_triggers_15s_retry(
             if host._resource_wake.is_set():
                 return await coro
             coro.close()
+            # Let any snapshot already queued in the executor finish before the
+            # virtual clock advances, so it observes its scheduled instant.
+            for pending in asyncio.all_tasks():
+                if pending.get_name() == "host-resource-snapshot" and not pending.done():
+                    await pending
+            if host._resource_wake.is_set():
+                return True
             if timeout is not None and timeout > 0:
                 clock.value += timeout
                 clock.busy += timeout * 1.0
@@ -3608,8 +3617,10 @@ async def test_real_resource_sampler_internal_error_triggers_15s_retry(
         _cleanup_host(host)
 
     assert failed_once
+    assert failed_at is not None
     # Retry runs ~15 s after the failed 120 s periodic snapshot (never 240 s).
     assert 135.0 <= ok_times[-1] - ok_times[-2] <= 160.0
+    assert ok_times[-1] - failed_at == pytest.approx(15.0, abs=1.0)
 
 
 @pytest.mark.parametrize("sample_first", [True, False])

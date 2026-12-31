@@ -1113,6 +1113,7 @@ class TestMemberAdmission(unittest.TestCase):
         from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
         from omnigent.runner.native import orchestration as native
         from omnigent.terminals.registry import TerminalExitedDuringLaunch
+        from omnigent.usage import ag_receipts
         from omnigent.usage.ag_receipts import Launch
 
         async def check_spawn_failure():
@@ -1304,7 +1305,7 @@ class TestMemberAdmission(unittest.TestCase):
             fallback_attempt.finish.assert_called_once_with(75)
             second_spec = registry.launch_required_terminal.call_args_list[1].kwargs["spec"]
             self.assertEqual(second_spec.env[ag_router.ACCOUNT_ENV], ACCOUNTS[1])
-            self.assertEqual(second_spec.env["COLLAB_AG_LAUNCH_ID"], "2" * 32)
+            self.assertEqual(second_spec.env[ag_receipts.LAUNCH_ENV], "2" * 32)
 
             # Primary early exit finishes primary and never runs fallback.
             primary_attempt.reset_mock()
@@ -1715,6 +1716,7 @@ class TestMemberAdmission(unittest.TestCase):
 
     def test_argv_and_process_environment(self):
         from omnigent.inner.acp_executor import AcpAgentConfig, AcpExecutor
+        from omnigent.usage import ag_receipts
 
         class SpawnObserved(Exception):
             pass
@@ -1725,7 +1727,7 @@ class TestMemberAdmission(unittest.TestCase):
             self.assertIn(f"--model={MODEL}", argv)
             self.assertLess(argv.index(f"--model={MODEL}"), argv.index("acp"))
             self.assertEqual(kwargs["env"][ag_router.ACCOUNT_ENV], ACCOUNTS[1])
-            launch = kwargs["env"]["COLLAB_AG_LAUNCH_ID"]
+            launch = kwargs["env"][ag_receipts.LAUNCH_ENV]
             self.assertRegex(launch, r"^[0-9a-f]{32}$")
             launches.add(launch)
             raise SpawnObserved

@@ -95,8 +95,9 @@ def test_reported_model_highlights_only_an_exact_catalog_match(
     _open_models(page)
     current = page.locator('[data-model-id="claude-opus-4-8[1m]"]')
     expect(current).to_have_count(1)
-    expect(current).to_contain_text("(current)")
+    expect(current).to_contain_text("Unavailable (claude-opus-4-8[1m])")
     expect(current).to_have_attribute("aria-checked", "true")
+    expect(current).to_have_attribute("aria-disabled", "true")
     expect(page.locator('[data-model-id="opus"]')).to_have_attribute("aria-checked", "false")
 
 
@@ -220,11 +221,11 @@ def test_long_catalog_groups_by_creator_and_searches_by_keyboard(
     assert chat.session_patches == [{"model_override": "omnigent/databricks-kimi-k2-7-code"}]
 
 
-def test_picker_open_refreshes_catalog_once_and_selection_does_not_refetch(
+def test_explicit_picker_refresh_probes_catalog_once_and_selection_does_not_refetch(
     page: Page,
     chat_session_contract: ChatSessionContract,
 ) -> None:
-    """Opening probes the catalog once; selection needs no further catalog or session GET."""
+    """Opening is passive; an explicit refresh probes once and selection refetches nothing."""
     chat = chat_session_contract
     chat.set_catalog(
         harness="opencode-native",
@@ -241,7 +242,7 @@ def test_picker_open_refreshes_catalog_once_and_selection_does_not_refetch(
 
     observed_gets: list[str] = []
     session_path = f"/v1/sessions/{chat.session_id}"
-    catalog_url = f"{chat.base_url}{session_path}/model-options?refresh=auto"
+    force_catalog_url = f"{chat.base_url}{session_path}/model-options?refresh=force"
 
     def record_request(request: Request) -> None:
         path = urlparse(request.url).path
@@ -249,14 +250,18 @@ def test_picker_open_refreshes_catalog_once_and_selection_does_not_refetch(
             observed_gets.append(request.url)
 
     page.on("request", record_request)
+    _open_models(page)
+    refresh_button = page.get_by_test_id("composer-model-refresh")
+    expect(refresh_button).to_be_enabled()
+    assert observed_gets == []
     with page.expect_response(
         lambda response: (
             response.request.method == "GET"
-            and response.url == catalog_url
+            and response.url == force_catalog_url
             and response.status == 200
         )
     ):
-        _open_models(page)
+        refresh_button.click()
     with page.expect_response(
         lambda response: (
             response.request.method == "PATCH"
@@ -270,7 +275,7 @@ def test_picker_open_refreshes_catalog_once_and_selection_does_not_refetch(
 
     assert patch_info.value.request.post_data_json == {"model_override": "alternate"}
     assert chat.session_patches == [{"model_override": "alternate"}]
-    assert observed_gets == [catalog_url]
+    assert observed_gets == [force_catalog_url]
 
 
 def _serve_launching_sandbox(chat: ChatSessionContract, *, harness: str, wrapper: str) -> None:
@@ -403,6 +408,25 @@ def test_bound_host_catalog_replaces_the_launch_preview(
     """Once the launch binds its host, the host's catalog replaces the preview."""
     chat = chat_session_contract
     _serve_launching_sandbox(chat, harness="claude-native", wrapper="claude-code-native-ui")
+    host_models = [
+        model_option("opus", display_name="Opus (host)"),
+        model_option("haiku", display_name="Haiku (host)"),
+    ]
+    chat.contract.json(
+        "/v1/calling-defaults/catalogs",
+        {
+            "rows": [
+                {
+                    "host_id": chat.host_id,
+                    "harness": "claude-native",
+                    "fetched_at": int(time.time()),
+                    "stale": False,
+                    "error": None,
+                    "models": host_models,
+                }
+            ]
+        },
+    )
     page.goto(chat.url)
     chat.wait_for_stream()
     _open_models(page)
@@ -410,10 +434,7 @@ def test_bound_host_catalog_replaces_the_launch_preview(
     expect(rows.nth(0)).to_have_attribute("data-model-id", "gateway/opus")
 
     # The host lists its catalog while the session's own catalog is still empty.
-    chat.models = [
-        model_option("opus", display_name="Opus (host)"),
-        model_option("haiku", display_name="Haiku (host)"),
-    ]
+    chat.models = host_models
     chat.update_session(host_id=chat.host_id, model_options=[])
     chat.emit(
         {

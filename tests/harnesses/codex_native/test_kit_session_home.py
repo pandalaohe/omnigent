@@ -88,7 +88,7 @@ def _binding(
         isolated_official=False,
         policy_revision="pol_1",
         readiness_generation="rdy_1",
-        host="TMB",
+        host="LAB",
         publication_revision="pub_1",
         thread_id=thread_id,
         last_completed_turn_id=last_completed_turn_id,
@@ -105,7 +105,7 @@ def _resolve_envelope(
     result: dict[str, object] = {
         "policy_revision": "pol_1",
         "readiness_generation": "rdy_1",
-        "launch_scope": {"host": "TMB", "zone": "omnigent", "harness": "codex-native"},
+        "launch_scope": {"host": "LAB", "zone": "omnigent", "harness": "codex-native"},
         "resolved": {
             "provider": "north",
             "kind": "backend",
@@ -385,7 +385,7 @@ async def test_resolve_kit_session_launch_fail_closed(tmp_path: Path) -> None:
         saved_binding=_binding(),
     )
     assert isinstance(plan, KitLaunchPlan)
-    assert plan.host == "TMB"
+    assert plan.host == "LAB"
     assert plan.model == "cxrouter/shared"
     assert plan.session_home_protocols == (1,)
 
@@ -417,7 +417,7 @@ async def test_refresh_compaction_after_turn_updates_catalog_and_binding(tmp_pat
             {
                 "schema": "collab.cx-completion/1",
                 "version": 1,
-                "host": "TMB",
+                "host": "LAB",
                 "policy_revision": "pol_1",
                 "publication_revision": "pub_1",
                 "sequence": 4,
@@ -603,25 +603,27 @@ def test_kit_session_home_config_from_env() -> None:
     cfg = kit_session_home_config_from_env(
         {
             "OMNIGENT_KIT_SESSION_HOME_PROTOCOL": "1",
-            "OMNIGENT_KIT_COMMAND_JSON": json.dumps(["/opt/kit/python", "-m", "collab"]),
-            "OMNIGENT_KIT_ENV_JSON": json.dumps({"COLLAB_STATE_DIR": "/opt/kit/state"}),
+            "OMNIGENT_KIT_COMMAND_JSON": json.dumps(
+                ["/opt/kit/python", "-m", "example_kit", "roundtrip"]
+            ),
+            "OMNIGENT_KIT_ENV_JSON": json.dumps({"XDG_STATE_HOME": "/opt/kit/state"}),
             "OMNIGENT_KIT_ROUTE_HOME": "/opt/kit/cxrouter",
             "OMNIGENT_KIT_RELAY_MODELS_URL": "http://127.0.0.1:4321/codex/omnigent",
-            "OMNIGENT_KIT_HOST": "TEST",
+            "OMNIGENT_KIT_HOST": "LAB",
             "OMNIGENT_KIT_PUBLICATION_REVISION": "pub_9",
             "OMNIGENT_KIT_REGISTERED_POOLS_JSON": json.dumps({"south": "pool-south"}),
             "OMNIGENT_KIT_CODEX_BIN": "/opt/kit/codex",
         }
     )
     assert cfg is not None
-    assert cfg.kit_command == ("/opt/kit/python", "-m", "collab")
-    assert cfg.env == {"COLLAB_STATE_DIR": "/opt/kit/state"}
+    assert cfg.kit_command == ("/opt/kit/python", "-m", "example_kit", "roundtrip")
+    assert cfg.env == {"XDG_STATE_HOME": "/opt/kit/state"}
     assert cfg.route_home == Path("/opt/kit/cxrouter")
     assert cfg.completion_observations_path == Path(
         "/opt/kit/cxrouter/completion-observations.json"
     )
     assert cfg.registered_pools == {"south": "pool-south"}
-    assert cfg.expected_host == "TEST"
+    assert cfg.expected_host == "LAB"
     assert cfg.expected_publication_revision == "pub_9"
     assert cfg.codex_bin == "/opt/kit/codex"
 
@@ -655,7 +657,7 @@ def test_completion_scope_registered_pools() -> None:
     snap: dict[str, object] = {
         "schema": "collab.cx-completion/1",
         "version": 1,
-        "host": "TEST",
+        "host": "LAB",
         "policy_revision": "pol_1",
         "publication_revision": "pub_1",
         "sequence": 2,
@@ -663,7 +665,7 @@ def test_completion_scope_registered_pools() -> None:
         "rows": [row],
     }
     matching = CompletionScope(
-        host="TEST",
+        host="LAB",
         policy_revision="pol_1",
         publication_revision="pub_1",
         sequence=1,
@@ -674,7 +676,7 @@ def test_completion_scope_registered_pools() -> None:
     )
     assert matching.completed_provider(snap, now=50, status="completed") == "south"
     mismatched = CompletionScope(
-        host="TEST",
+        host="LAB",
         policy_revision="pol_1",
         publication_revision="pub_1",
         sequence=1,
@@ -774,11 +776,11 @@ async def test_launch_expected_binding_ref_policy(
         return _FakeProc(tuple(args), ready_ref_holder[0])
 
     monkeypatch.setattr("asyncio.create_subprocess_exec", fake_spawn)
-    cfg = KitSessionHomeConfig(kit_command=("collab",))
+    cfg = KitSessionHomeConfig(kit_command=("example_kit",))
 
     # 1. Fresh non-isolated backend omits --expected-launch-binding-ref but validates ready event.
     backend_plan = KitLaunchPlan(
-        host="TEST",
+        host="LAB",
         policy_revision="pol_1",
         readiness_generation="rdy_1",
         launch_binding_ref=_LAUNCH_REF,
@@ -910,7 +912,7 @@ async def test_refresh_compaction_rejects_missing_provider_wrong_turn_and_post_r
             {
                 "schema": "collab.cx-completion/1",
                 "version": 1,
-                "host": "TMB",
+                "host": "LAB",
                 "policy_revision": "pol_1",
                 "publication_revision": "pub_1",
                 "sequence": 4,

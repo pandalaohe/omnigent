@@ -61,7 +61,7 @@ def _make_session(tmp_path: Path) -> tuple[Path, Path]:
             isolated_official=False,
             policy_revision="pol_1",
             readiness_generation="rdy_1",
-            host="TMB",
+            host="LAB",
             thread_id="thread-1",
         ),
     )
@@ -540,7 +540,7 @@ def test_confirmed_alias_survives_interrupted_settlement(tmp_path, monkeypatch, 
             route_home=tmp_path,
             port=15731,
             zone="omnigent",
-            host="TMB",
+            host="LAB",
             policy_revision="pol_1",
             readiness_generation="rdy_1",
             snapshot_id="snap_1",
@@ -634,7 +634,7 @@ async def test_disk_backed_pick_handoff_and_non_picker_guard(
                     "session_home_protocols": [1],
                     "policy_revision": "pol_1",
                     "readiness_generation": "rdy_1",
-                    "launch_scope": {"host": "TMB"},
+                    "launch_scope": {"host": "LAB"},
                     "resolved": {
                         "provider": "south",
                         "kind": "backend",
@@ -808,7 +808,7 @@ async def test_disk_backed_pick_handoff_and_non_picker_guard(
                 route_home=tmp_path,
                 port=15731,
                 zone="omnigent",
-                host="TMB",
+                host="LAB",
                 harness="codex-native",
             )
 
@@ -868,7 +868,7 @@ async def test_forwarder_post_turn_hook_refreshes_compaction_when_opted_in(
             {
                 "schema": "collab.cx-completion/1",
                 "version": 1,
-                "host": "TMB",
+                "host": "LAB",
                 "policy_revision": "pol_1",
                 "publication_revision": "pub_1",
                 "sequence": 1,
@@ -893,7 +893,7 @@ async def test_forwarder_post_turn_hook_refreshes_compaction_when_opted_in(
     )
     monkeypatch.setenv("OMNIGENT_KIT_SESSION_HOME_PROTOCOL", "1")
     monkeypatch.setenv("OMNIGENT_KIT_COMPLETION_OBSERVATIONS", str(obs_path))
-    monkeypatch.setenv("OMNIGENT_KIT_HOST", "TMB")
+    monkeypatch.setenv("OMNIGENT_KIT_HOST", "LAB")
     monkeypatch.setenv("OMNIGENT_KIT_PUBLICATION_REVISION", "pub_1")
     refresh_mock = AsyncMock(
         return_value={
@@ -1863,7 +1863,7 @@ async def test_empty_kit_route_picker_allows_only_virgin_same_home_thread(
                     "session_home_protocols": [1],
                     "policy_revision": "pol_1",
                     "readiness_generation": "rdy_1",
-                    "launch_scope": {"host": "TMB"},
+                    "launch_scope": {"host": "LAB"},
                     "transition": {"required": bool(resolve_state["transition_required"])},
                     "resolved": {
                         "provider": resolve_state["provider"],
@@ -2117,7 +2117,7 @@ async def test_pending_server_request_blocks_switch_and_reconcile_until_cleared(
                     "session_home_protocols": [1],
                     "policy_revision": "pol_1",
                     "readiness_generation": "rdy_1",
-                    "launch_scope": {"host": "TMB"},
+                    "launch_scope": {"host": "LAB"},
                     "resolved": {
                         "provider": "south",
                         "kind": "backend",
@@ -2266,7 +2266,7 @@ async def test_virgin_route_rejection_rolls_back_prewritten_binding(
         source_home=str(codex_home),
         port=15731,
         zone="omnigent",
-        host="TMB",
+        host="LAB",
         harness="codex-native",
         policy_revision="pol_1",
         readiness_generation="rdy_1",
@@ -2285,7 +2285,7 @@ async def test_virgin_route_rejection_rolls_back_prewritten_binding(
         source_home=str(codex_home),
         port=15731,
         zone="omnigent",
-        host="TMB",
+        host="LAB",
         harness="codex-native",
         policy_revision="pol_1",
         readiness_generation="rdy_1",
@@ -2305,7 +2305,7 @@ async def test_virgin_route_rejection_rolls_back_prewritten_binding(
                     "session_home_protocols": [1],
                     "policy_revision": "pol_1",
                     "readiness_generation": "rdy_1",
-                    "launch_scope": {"host": "TMB"},
+                    "launch_scope": {"host": "LAB"},
                     "resolved": {
                         "provider": "south",
                         "kind": "backend",
@@ -2344,7 +2344,7 @@ async def test_virgin_route_rejection_rolls_back_prewritten_binding(
             route_home=tmp_path,
             port=15731,
             zone="omnigent",
-            host="TMB",
+            host="LAB",
             harness="codex-native",
             readiness_generation="rdy_1",
             binding_ref="bind_south",
