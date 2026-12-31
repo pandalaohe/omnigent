@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -1223,6 +1224,9 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
         rollout_path: Path | None = None,
         codex_home: Path | None = None,
         codex_path: str | None = None,
+        compaction_overrides: Mapping[str, int] | None = None,
+        expected_last_turn_id: str | None = None,
+        strict_identity: bool = False,
     ) -> None:
         """
         No-op thread preload.
@@ -1231,6 +1235,9 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
         :param loaded_thread_id: Thread id passed to ``thread/resume``.
         :returns: None.
         """
+        assert compaction_overrides is None
+        assert expected_last_turn_id is None
+        assert strict_identity is False
         del transport, loaded_thread_id, terminal_launch_args
 
     runs: list[_ForwarderRun] = []
@@ -1605,6 +1612,9 @@ async def test_auto_create_codex_terminal_refused_resume_closes_app_server(
         rollout_path: Path | None = None,
         codex_home: Path | None = None,
         codex_path: str | None = None,
+        compaction_overrides: Mapping[str, int] | None = None,
+        expected_last_turn_id: str | None = None,
+        strict_identity: bool = False,
     ) -> None:
         """
         Refuse the resume the way a stale writer-lock holder does.
@@ -1613,6 +1623,9 @@ async def test_auto_create_codex_terminal_refused_resume_closes_app_server(
         :param loaded_thread_id: Thread id passed to ``thread/resume``.
         :raises RuntimeError: Always, mirroring the app-server error.
         """
+        assert compaction_overrides is None
+        assert expected_last_turn_id is None
+        assert strict_identity is False
         del transport, terminal_launch_args
         raise RuntimeError(f"thread {loaded_thread_id} already has an active writer")
 
@@ -2101,6 +2114,9 @@ async def test_auto_create_codex_terminal_unreadable_thread_starts_fresh(
         rollout_path: Path | None = None,
         codex_home: Path | None = None,
         codex_path: str | None = None,
+        compaction_overrides: Mapping[str, int] | None = None,
+        expected_last_turn_id: str | None = None,
+        strict_identity: bool = False,
     ) -> None:
         """
         Refuse the resume with the parametrized error payload.
@@ -2109,6 +2125,9 @@ async def test_auto_create_codex_terminal_unreadable_thread_starts_fresh(
         :param loaded_thread_id: Thread id passed to ``thread/resume`` (ignored).
         :raises CodexAppServerResponseError: Always, mirroring the app-server.
         """
+        assert compaction_overrides is None
+        assert expected_last_turn_id is None
+        assert strict_identity is False
         del transport, loaded_thread_id, terminal_launch_args
         raise codex_app_mod.CodexAppServerResponseError(resume_error_payload)
 

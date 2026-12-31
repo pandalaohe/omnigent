@@ -20,6 +20,15 @@ POOLS = ("gemini", "claude-gpt")
 MEMBER = re.compile(r"gw-[0-9a-f]{28}")
 ACCOUNT_ENV = "COLLAB_AG_ACCOUNT"
 BINDING_ENV = "HARNESS_ACP_AG_BINDING"
+SESSION_CONTINUATION_POLICIES = ("always", "quota", "new_session")
+
+
+class AgSessionChangeRefused(RuntimeError):
+    """The host requires a new session instead of a warm existing-session change."""
+
+
+class AgSessionPolicyUnavailable(RuntimeError):
+    """The host's AG session continuation policy could not be verified."""
 
 
 def member_id(account: str, pool: str) -> str:
@@ -106,6 +115,43 @@ def ordered_accounts(report: Mapping[str, Any], pool: str) -> list[str]:
     return [selected, *(a for a in accounts if a != selected)]
 
 
+def host_session_continuation() -> str | None:
+    """Return the host router's effective AG continuation policy, if Kit reports one.
+
+    Legacy hosts report an effective mapping without ``session_continuation``;
+    ``None`` preserves their existing behavior. A missing or malformed effective
+    mapping is unavailable, which fails closed rather than silently bypassing the
+    host's decision. An explicit but unrecognized policy also fails closed.
+    """
+    result = _router("host", "show")
+    if not isinstance(result, Mapping):
+        raise AgSessionPolicyUnavailable("AG host did not return a host configuration")
+    if "effective" not in result:
+        raise AgSessionPolicyUnavailable("AG host did not report an effective configuration")
+    effective = result.get("effective")
+    if not isinstance(effective, Mapping):
+        raise AgSessionPolicyUnavailable("AG host returned a malformed effective configuration")
+    if "session_continuation" not in effective:
+        return None
+    policy = effective.get("session_continuation")
+    if policy not in SESSION_CONTINUATION_POLICIES:
+        raise AgSessionPolicyUnavailable(
+            "AG host returned an unsupported session continuation policy"
+        )
+    return policy
+
+
+def require_ag_session_change_allowed() -> None:
+    """Refuse a warm existing-session change when the host requires a new session."""
+    if host_session_continuation() != "new_session":
+        return
+    raise AgSessionChangeRefused(
+        "Antigravity host policy requires a new session (session_continuation=new_session) "
+        "to change models in an existing session. Start a new session; no model change "
+        "was applied."
+    )
+
+
 def host_members() -> tuple[float, dict[str, list[str]]]:
     if not shutil.which("collab"):
         return 0, {}
@@ -132,6 +178,20 @@ def session_binding(labels: Mapping[str, str] | None) -> str | None:
     checks = record.get("legacyChecks") or {}
     binding = checks.get("agMember") if isinstance(checks, dict) else None
     return json.dumps(binding) if binding is not None else None
+
+
+def binding_model(binding: str | None) -> str | None:
+    """Return the admitted model recorded in a session binding, if parseable."""
+    if not binding:
+        return None
+    try:
+        record = json.loads(binding)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    model = record.get("model")
+    return model if isinstance(model, str) and model.strip() else None
 
 
 def launch_account(binding: str, model: str | None, executable: str) -> str:

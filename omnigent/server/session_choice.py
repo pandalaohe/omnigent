@@ -4611,6 +4611,11 @@ def _host_discovered_provider(
     discovered = host_routes.get(route_product or "") if host_routes else None
     if discovered is None:
         return None
+    if route_product == "codex":
+        from omnigent.usage.routes import codex_model_endpoint
+
+        if endpoint := codex_model_endpoint(discovered, model, harness):
+            return endpoint
     endpoint = discovered.providers.get(prefix if separator else discovered.default_provider)
     if endpoint is None and route_product == "claude":
         endpoint = discovered.providers.get(discovered.default_provider)

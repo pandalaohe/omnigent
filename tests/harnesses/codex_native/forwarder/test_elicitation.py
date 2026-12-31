@@ -292,3 +292,158 @@ async def test_elicitation_post_returns_none_when_budget_exhausted(
     # 1 = the deadline check stopped the loop before a second attempt
     # (backoff 1.0s > 0.5s budget); more means the budget is ignored.
     assert len(client.posts) == 1
+
+
+@pytest.mark.asyncio
+async def test_elicitation_tracker_mirrors_pending_requests_to_bridge_state(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tracker records active server-request ids on bridge state and clears on resolve/close."""
+    from omnigent.harnesses.codex_native.bridge import (
+        CodexNativeBridgeState,
+        read_bridge_state,
+        write_bridge_state,
+    )
+    from omnigent.harnesses.codex_native.elicitation import codex_elicitation_id
+
+    bridge_dir = tmp_path / "bridge"
+    write_bridge_state(
+        bridge_dir,
+        CodexNativeBridgeState("conv_x", "ws://127.0.0.1:9", "thread_1", str(tmp_path / "home")),
+    )
+    gate = asyncio.Event()
+
+    async def _hold_request(*_args, **_kwargs) -> None:
+        await gate.wait()
+
+    monkeypatch.setattr(fwd, "_handle_codex_elicitation_request", _hold_request)
+    monkeypatch.setattr(
+        fwd,
+        "_post_external_elicitation_resolved",
+        lambda *_a, **_kw: asyncio.sleep(0, result=True),
+    )
+    tracker = fwd._CodexElicitationTaskTracker(bridge_dir=bridge_dir)
+    event = {
+        "id": 12,
+        "method": "item/commandExecution/requestApproval",
+        "params": {"threadId": "thread_1", "turnId": "turn_1"},
+    }
+    expected_id = codex_elicitation_id("conv_x", event["method"], 12)
+    tracker.start(object(), object(), session_id="conv_x", event=event)  # type: ignore[arg-type]
+    assert read_bridge_state(bridge_dir).pending_server_request_ids == (expected_id,)
+
+    await tracker.resolve_by_server_notification(
+        object(),  # type: ignore[arg-type]
+        session_id="conv_x",
+        params={"threadId": "thread_1", "requestId": 12},
+    )
+    assert read_bridge_state(bridge_dir).pending_server_request_ids == ()
+
+    # Re-add and verify close() clears bridge state even without notification.
+    event2 = {**event, "id": 13}
+    expected_id2 = codex_elicitation_id("conv_x", event2["method"], 13)
+    tracker.start(object(), object(), session_id="conv_x", event=event2)  # type: ignore[arg-type]
+    assert expected_id2 in read_bridge_state(bridge_dir).pending_server_request_ids
+    await tracker.close()
+    assert read_bridge_state(bridge_dir).pending_server_request_ids == ()
+    gate.set()
+
+
+@pytest.mark.asyncio
+async def test_elicitation_tracker_timeout_answered_and_relaunch_semantics(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Timeout preserves guard until resolved; answered and relaunch clear it."""
+    from omnigent.harnesses.codex_native.bridge import (
+        CodexNativeBridgeState,
+        read_bridge_state,
+        write_bridge_state,
+    )
+    from omnigent.harnesses.codex_native.elicitation import codex_elicitation_id
+
+    bridge_dir = tmp_path / "bridge"
+    home_dir = str(tmp_path / "home")
+    write_bridge_state(
+        bridge_dir,
+        CodexNativeBridgeState("conv_x", "ws://127.0.0.1:9", "thread_1", home_dir),
+    )
+    monkeypatch.setattr(
+        fwd,
+        "_post_external_elicitation_resolved",
+        lambda *_a, **_kw: asyncio.sleep(0, result=True),
+    )
+    tracker = fwd._CodexElicitationTaskTracker(
+        bridge_dir=bridge_dir, session_id="conv_x", thread_id="thread_1"
+    )
+
+    # 1. Hook timeout (returns False without responding) keeps bridge guard alive until resolved.
+    async def _timeout_request(*_args, **_kwargs) -> bool:
+        return False
+
+    monkeypatch.setattr(fwd, "_handle_codex_elicitation_request", _timeout_request)
+    ev_timeout = {
+        "id": 21,
+        "method": "item/commandExecution/requestApproval",
+        "params": {"threadId": "thread_1", "turnId": "turn_7"},
+    }
+    id_timeout = codex_elicitation_id("conv_x", ev_timeout["method"], 21)
+    tracker.start(object(), object(), session_id="conv_x", event=ev_timeout)  # type: ignore[arg-type]
+    await tracker.drain()
+    await asyncio.sleep(0)
+    assert read_bridge_state(bridge_dir).pending_server_request_ids == (id_timeout,)
+    await tracker.resolve_by_terminal_turn_event(
+        object(),  # type: ignore[arg-type]
+        session_id="conv_x",
+        params={"threadId": "thread_1", "turn": {"id": "turn_7"}},
+    )
+    assert read_bridge_state(bridge_dir).pending_server_request_ids == ()
+
+    # 2. Answered hook (returns True) clears bridge guard when task finishes.
+    async def _answered_request(*_args, **_kwargs) -> bool:
+        return True
+
+    monkeypatch.setattr(fwd, "_handle_codex_elicitation_request", _answered_request)
+    ev_ok = {
+        "id": 22,
+        "method": "item/commandExecution/requestApproval",
+        "params": {"threadId": "thread_1", "turnId": "turn_8"},
+    }
+    tracker.start(object(), object(), session_id="conv_x", event=ev_ok)  # type: ignore[arg-type]
+    await tracker.drain()
+    await asyncio.sleep(0)
+    assert read_bridge_state(bridge_dir).pending_server_request_ids == ()
+
+    # 3. Stale pending request does not survive bridge relaunch (new socket_path) or new tracker.
+    monkeypatch.setattr(fwd, "_handle_codex_elicitation_request", _timeout_request)
+    ev_stale = {
+        "id": 23,
+        "method": "item/commandExecution/requestApproval",
+        "params": {"threadId": "thread_1", "turnId": "turn_9"},
+    }
+    id_stale = codex_elicitation_id("conv_x", ev_stale["method"], 23)
+    tracker.start(object(), object(), session_id="conv_x", event=ev_stale)  # type: ignore[arg-type]
+    await tracker.drain()
+    await asyncio.sleep(0)
+    assert read_bridge_state(bridge_dir).pending_server_request_ids == (id_stale,)
+    # Same socket preserves pending request id; new socket clears it.
+    write_bridge_state(
+        bridge_dir,
+        CodexNativeBridgeState("conv_x", "ws://127.0.0.1:9", "thread_1", home_dir),
+    )
+    assert read_bridge_state(bridge_dir).pending_server_request_ids == (id_stale,)
+    write_bridge_state(
+        bridge_dir,
+        CodexNativeBridgeState("conv_x", "ws://127.0.0.1:10", "thread_1", home_dir),
+    )
+    assert read_bridge_state(bridge_dir).pending_server_request_ids == ()
+    # Even on same socket, constructing a fresh tracker clears orphaned IDs left by a dead tracker.
+    tracker.start(object(), object(), session_id="conv_x", event=ev_stale)  # type: ignore[arg-type]
+    await tracker.drain()
+    await asyncio.sleep(0)
+    assert read_bridge_state(bridge_dir).pending_server_request_ids == (id_stale,)
+    fwd._CodexElicitationTaskTracker(
+        bridge_dir=bridge_dir, session_id="conv_x", thread_id="thread_1"
+    )
+    assert read_bridge_state(bridge_dir).pending_server_request_ids == ()

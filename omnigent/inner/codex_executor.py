@@ -35,7 +35,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
@@ -5208,6 +5208,7 @@ class _CodexAppServerSession:
         reasoning_effort: str | None = None,
         approval_mode: str | None = None,
         service_tier: str | None = None,
+        bound_model_config: dict[str, int | str] | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
         await self.start()
         assert self._proc is not None
@@ -5248,7 +5249,7 @@ class _CodexAppServerSession:
                 params["modelProvider"] = self._thread_model_provider
             if system_prompt:
                 params["developerInstructions"] = system_prompt
-            config: CodexParams = {}
+            config: CodexParams = dict(bound_model_config or {})
             if tools:
                 params["dynamicTools"] = _dynamic_tool_specs(tools)
             if tools or self._disable_native_tools:
@@ -7261,14 +7262,136 @@ class CodexExecutor(Executor):
             _codex_binary_identity(runtime_path),
         )
         # A subscription may pin OpenAI without changing the selected model.
-        # Native aliases on custom CLI-config providers defer to their CLI model.
+        # Native aliases on custom CLI-config providers defer to their CLI model,
+        # except explicit qualified picks targeting an active local router.
         model = cfg.model or self._model_override
-        if self._model_provider_override not in (None, "openai"):
+        source_home = _codex_home_config_source_from_env()
+        routed_pick_active = False
+        bound_route_effort: str | None = None
+        bound_model_config: dict[str, int | str] | None = None
+        if (
+            model is not None
+            and "/" in model
+            and not self._brokered_gateway
+            and not self._signer_backed
+            and not is_databricks_model_id(model)
+        ):
+            from omnigent.harnesses.codex_native.app_server import NativeCodexLaunch
+            from omnigent.harnesses.codex_native.local_route_guard import (
+                AUTOMATIC_MODEL_NAMESPACE,
+                CodexRoutedModelUnavailableError,
+                RoutedNamespaceBinding,
+                assess_codex_routed_model_pick,
+                clear_routed_namespace_binding,
+                read_routed_namespace_binding,
+                resolve_local_router_context,
+                write_routed_namespace_binding,
+            )
+
+            probe_launch = NativeCodexLaunch(list(self._codex_config_overrides), None, None)
+            sdk_binding_dir = (
+                codex_home_staging_root()
+                / "sdk-routed-bindings"
+                / hashlib.sha256(session_key.encode("utf-8")).hexdigest()[:32]
+            )
+            routed_pick_active = (
+                await asyncio.to_thread(
+                    resolve_local_router_context,
+                    probe_launch,
+                    source_home=source_home,
+                )
+                is not None
+            )
+            previous_binding = (
+                None
+                if routed_pick_active
+                else await asyncio.to_thread(read_routed_namespace_binding, sdk_binding_dir)
+            )
+            if routed_pick_active or (
+                previous_binding is not None
+                and previous_binding.binding_ref
+                and previous_binding.namespace == model.partition("/")[0]
+            ):
+                try:
+                    reasoning_effort_check = validate_effort(
+                        cfg.extra.get("reasoning_effort"), "codex", CODEX_NATIVE_EFFORTS
+                    )
+                except ValueError as exc:
+                    yield ExecutorError(message=describe_exception(exc), retryable=False)
+                    return
+                assessment = await asyncio.to_thread(
+                    assess_codex_routed_model_pick,
+                    model,
+                    launch=probe_launch,
+                    source_home=source_home,
+                    bridge_dir=sdk_binding_dir,
+                    harness="codex",
+                    effort=reasoning_effort_check,
+                    thread_id=state.app_session.thread_id if state.app_session else None,
+                )
+                if assessment.blocks_launch:
+                    yield ExecutorError(
+                        message=str(CodexRoutedModelUnavailableError(assessment)),
+                        retryable=assessment.reason == "binding_unverified",
+                    )
+                    return
+                if assessment.binding_ref is not None and assessment.harness == "codex":
+                    bound_route_effort = assessment.resolved_effort
+                    bound_model_config = assessment.bound_model_config
+                if (
+                    assessment.resolved_target is not None
+                    and assessment.target_kind is not None
+                    and assessment.route_home is not None
+                    and assessment.port is not None
+                    and assessment.zone is not None
+                    and assessment.namespace is not None
+                    and assessment.pick is not None
+                ):
+                    wrote = await asyncio.to_thread(
+                        write_routed_namespace_binding,
+                        sdk_binding_dir,
+                        RoutedNamespaceBinding(
+                            pick=assessment.pick,
+                            namespace=assessment.namespace,
+                            kind=assessment.target_kind,
+                            target=assessment.resolved_target,
+                            route_home=str(assessment.route_home.absolute()),
+                            source_home=str(source_home.resolve()),
+                            port=assessment.port,
+                            zone=assessment.zone,
+                            host=assessment.host,
+                            harness=assessment.harness or "codex",
+                            policy_revision=assessment.policy_revision,
+                            readiness_generation=assessment.readiness_generation,
+                            binding_ref=assessment.binding_ref,
+                            snapshot_id=assessment.snapshot_id,
+                            thread_id=(state.app_session.thread_id if state.app_session else None),
+                        ),
+                    )
+                    if not wrote and (assessment.binding_ref or assessment.target_kind == "alias"):
+                        failed = replace(
+                            assessment,
+                            status="unavailable",
+                            reason="binding_write_failed",
+                            launched_model=None,
+                        )
+                        yield ExecutorError(
+                            message=str(CodexRoutedModelUnavailableError(failed)), retryable=True
+                        )
+                        return
+                elif assessment.reason == "auto_route":
+                    await asyncio.to_thread(clear_routed_namespace_binding, sdk_binding_dir)
+                if routed_pick_active and assessment.reason == "auto_route":
+                    if cfg.model != model or cfg.extra.get("model_override_source") != "explicit":
+                        model = None
+                else:
+                    routed_pick_active = model.partition("/")[0] != AUTOMATIC_MODEL_NAMESPACE
+        if not routed_pick_active and self._model_provider_override not in (None, "openai"):
             if not (
                 model is not None
                 and is_databricks_model_id(model)
                 and codex_config_uses_databricks_gateway(
-                    _codex_home_config_source_from_env() / "config.toml",
+                    source_home / "config.toml",
                     self._model_provider_override,
                 )
             ):
@@ -7306,7 +7429,7 @@ class CodexExecutor(Executor):
             self._brokered_version_identity = validated_identity
         state = self._session_states.setdefault(session_key, state)
         try:
-            reasoning_effort = validate_effort(
+            reasoning_effort = bound_route_effort or validate_effort(
                 cfg.extra.get("reasoning_effort"), "codex", CODEX_NATIVE_EFFORTS
             )
         except ValueError as exc:
@@ -7332,6 +7455,7 @@ class CodexExecutor(Executor):
                 reasoning_effort=reasoning_effort,
                 approval_mode=cfg.approval_mode,
                 service_tier=cfg.service_tier,
+                bound_model_config=bound_model_config,
             ):
                 yield event
         except (

@@ -8,7 +8,7 @@ import os
 import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlsplit
@@ -32,6 +32,19 @@ class HarnessRoutes:
     hints: dict[EndpointId, LoopbackHint] = field(default_factory=dict)
     ag_observed_at: float = 0
     ag_members: dict[str, list[str]] = field(default_factory=dict)
+    model_endpoints: dict[str, EndpointId] = field(default_factory=dict)
+
+
+def codex_model_endpoint(
+    report: HarnessRoutes, model: str | None, harness: str | None
+) -> str | None:
+    """An exact native model may corroborate only the reported local default."""
+    if harness != "codex-native" or not model or "/" not in model:
+        return None
+    endpoint = getattr(report, "model_endpoints", {}).get(model)
+    if not endpoint or endpoint != report.providers.get(report.default_provider):
+        return None
+    return endpoint if endpoint in report.hints else None
 
 
 _ROUTES_ADAPTER = TypeAdapter(dict[str, HarnessRoutes])
@@ -182,6 +195,30 @@ def read_harness_routes(product: str, config_home: Path) -> HarnessRoutes:
     return HarnessRoutes()
 
 
+def _read_host_codex_routes(config_home: Path) -> HarnessRoutes:
+    routes = read_harness_routes("codex", config_home)
+    endpoint = routes.providers.get(routes.default_provider)
+    if endpoint is None or endpoint not in routes.hints:
+        return routes
+
+    from omnigent.harnesses.codex_native.app_server import NativeCodexLaunch
+    from omnigent.harnesses.codex_native.bridge import read_codex_home_config_model
+    from omnigent.harnesses.codex_native.kit_cx_catalog import verify_kit_cx_endpoint
+    from omnigent.harnesses.codex_native.local_route_guard import resolve_local_router_context
+
+    model = read_codex_home_config_model(config_home)
+    if model is None or "/" not in model:
+        return routes
+    context = resolve_local_router_context(
+        NativeCodexLaunch([], None, None), source_home=config_home
+    )
+    if context is None or context[2] != "omnigent":
+        return routes
+    if verify_kit_cx_endpoint(context[0], model=model, endpoint=endpoint):
+        return replace(routes, model_endpoints={model: endpoint})
+    return routes
+
+
 def read_host_routes(configured: Mapping[str, object]) -> dict[str, HarnessRoutes]:
     from omnigent.runtime.instruction_layers import quota_product_for_harness
 
@@ -197,12 +234,13 @@ def read_host_routes(configured: Mapping[str, object]) -> dict[str, HarnessRoute
         for harness, availability in configured.items()
         if availability is True or isinstance(availability, str)
     }
-    if "codex" in products:
-        from omnigent.inner.codex_executor import _codex_home_config_source_from_env
-
-        directories["codex"] = _codex_home_config_source_from_env()
-    return {
+    routes = {
         product: read_harness_routes(product, Path(directory))
         for product, directory in directories.items()
         if product in products
     }
+    if "codex" in products:
+        from omnigent.inner.codex_executor import _codex_home_config_source_from_env
+
+        routes["codex"] = _read_host_codex_routes(_codex_home_config_source_from_env())
+    return routes

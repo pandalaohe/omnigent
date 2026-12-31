@@ -9,9 +9,12 @@ import contextlib
 import json
 import logging
 import os
+import secrets
+import tempfile
+import threading
 import uuid
-from collections.abc import AsyncIterator, Mapping
-from dataclasses import replace
+from collections.abc import AsyncIterator, Callable, Mapping
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -42,6 +45,7 @@ from omnigent.harnesses.codex_native.bridge import (
     CODEX_NATIVE_STARTUP_PUBLICATION_GRACE_SECONDS,
     CODEX_STARTUP_PENDING_CODE,
     CodexNativeBridgeState,
+    CodexSettingsMirrorError,
     CodexStartupFailure,
     cancel_pending_mcp_startup,
     clear_active_turn_id_if_matches,
@@ -65,6 +69,35 @@ from omnigent.harnesses.codex_native.keep_warm import (
     drive_keep_warm_ping,
     keep_warm_receipt,
     keep_warm_result_receipt,
+)
+from omnigent.harnesses.codex_native.kit_session_home import (
+    KitSessionBinding,
+    KitSessionHomeConfig,
+    KitSessionHomeRefused,
+    LivePickerOwner,
+    PendingModelPickRecord,
+    claim_pending_model_pick,
+    clear_pending_model_pick,
+    finish_confirmed_pick,
+    invoke_kit_cli,
+    kit_session_home_config_from_env,
+    live_picker_owner,
+    pending_pick_matches_instance,
+    pending_pick_matches_session_home,
+    query_kit_thread_route,
+    read_kit_session_binding,
+    read_pending_model_pick,
+    refresh_compaction_after_turn,
+    resolve_kit_session_launch,
+    transition_pending_model_pick,
+    verify_kit_bridge_instance,
+)
+from omnigent.harnesses.codex_native.local_route_guard import read_routed_namespace_binding
+from omnigent.harnesses.codex_native.session_switch import (
+    PickerIntent,
+    ProviderSwitch,
+    SwitchRefused,
+    matches_saved_alias,
 )
 from omnigent.harnesses.codex_native.shell_input import (
     native_shell_command_is_authorized,
@@ -208,6 +241,14 @@ class _CodexNativeSettingsUpdateFailed(RuntimeError):
         super().__init__(str(error))
 
 
+class _StaleDeliveryRetryBlocked(RuntimeError):
+    """A retried input matches a previous instance's unresolved delivery record."""
+
+    def __init__(self, record: PendingModelPickRecord) -> None:
+        self.record = record
+        super().__init__("Previous delivery is unresolved.")
+
+
 async def _wait_for_bridge_state(
     bridge_dir: Path,
     *,
@@ -331,6 +372,587 @@ def _require_codex_binding(bridge_dir: Path, expected: CodexNativeBridgeState) -
             ),
             preserve_session=True,
         )
+
+
+_UNCERTAIN_SETTINGS_RECORD = ".codex-settings-uncertain.json"
+_ROUTED_NAMESPACE_RECORD = ".omnigent-routed-namespace.json"
+
+
+def _serialize_routed_binding(binding: Any) -> dict[str, Any]:
+    doc: dict[str, Any] = {
+        "pick": binding.pick,
+        "namespace": binding.namespace,
+        "kind": binding.kind,
+        "target": binding.target,
+        "route_home": binding.route_home,
+        "source_home": binding.source_home,
+        "port": binding.port,
+        "zone": binding.zone,
+    }
+    for key in (
+        "host",
+        "harness",
+        "policy_revision",
+        "readiness_generation",
+        "binding_ref",
+        "snapshot_id",
+        "thread_id",
+        "requested_effort",
+        "resolved_effort",
+        "native_launch_id",
+    ):
+        value = getattr(binding, key)
+        if isinstance(value, str) and value:
+            doc[key] = value
+    return doc
+
+
+def _deserialize_routed_binding(data: object) -> Any:
+    if not isinstance(data, Mapping):
+        return None
+    from omnigent.harnesses.codex_native.local_route_guard import RoutedNamespaceBinding
+
+    kind = data.get("kind")
+    port = data.get("port")
+    if (
+        not isinstance(data.get("pick"), str)
+        or not isinstance(data.get("namespace"), str)
+        or kind not in {"route", "alias"}
+        or not isinstance(data.get("target"), str)
+        or not isinstance(data.get("route_home"), str)
+        or not isinstance(data.get("source_home"), str)
+        or type(port) is not int
+        or not isinstance(data.get("zone"), str)
+    ):
+        return None
+
+    def _opt_str(key: str) -> str | None:
+        val = data.get(key)
+        return val if isinstance(val, str) and val else None
+
+    return RoutedNamespaceBinding(
+        pick=data["pick"],
+        namespace=data["namespace"],
+        kind=kind,
+        target=data["target"],
+        route_home=data["route_home"],
+        source_home=data["source_home"],
+        port=port,
+        zone=data["zone"],
+        host=_opt_str("host"),
+        harness=_opt_str("harness"),
+        policy_revision=_opt_str("policy_revision"),
+        readiness_generation=_opt_str("readiness_generation"),
+        binding_ref=_opt_str("binding_ref"),
+        snapshot_id=_opt_str("snapshot_id"),
+        thread_id=_opt_str("thread_id"),
+        requested_effort=_opt_str("requested_effort"),
+        resolved_effort=_opt_str("resolved_effort"),
+        native_launch_id=_opt_str("native_launch_id"),
+    )
+
+
+def _binding_scope_tuple(state: CodexNativeBridgeState) -> dict[str, str | None]:
+    return {field: getattr(state, field) for field in _CODEX_BINDING_FIELDS}
+
+
+def _atomic_write_private_json(path: Path, doc: Mapping[str, Any]) -> None:
+    payload = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    tmp_name: str | None = None
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+        )
+        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(payload)
+            handle.flush()
+        os.replace(tmp_name, path)
+        tmp_name = None
+    finally:
+        if tmp_name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+
+
+@dataclass(frozen=True)
+class _UncertainSettingsRecordRead:
+    status: Literal["absent", "present", "unreadable"]
+    record: dict[str, Any] | None = None
+
+
+@dataclass
+class _PendingBridgePrewrite:
+    intent_id: str
+    worker_done: threading.Event
+    superseded: threading.Event
+    future: asyncio.Future[bool]
+
+
+_BRIDGE_PREWRITES_LOCK = threading.Lock()
+_BRIDGE_PREWRITES: dict[Path, list[_PendingBridgePrewrite]] = {}
+
+
+def _mark_bridge_prewrites_superseded(
+    bridge_key: Path, *, except_intent_id: str | None = None
+) -> None:
+    with _BRIDGE_PREWRITES_LOCK:
+        entries = list(_BRIDGE_PREWRITES.get(bridge_key, ()))
+    for entry in entries:
+        if except_intent_id is None or entry.intent_id != except_intent_id:
+            entry.superseded.set()
+
+
+async def _drain_bridge_prewrites(bridge_dir: Path) -> None:
+    bridge_key = bridge_dir.resolve()
+    current_loop = asyncio.get_running_loop()
+    while True:
+        with _BRIDGE_PREWRITES_LOCK:
+            pending = [
+                entry
+                for entry in _BRIDGE_PREWRITES.get(bridge_key, ())
+                if not entry.worker_done.is_set()
+            ]
+        if not pending:
+            return
+        for entry in pending:
+            if entry.worker_done.is_set():
+                continue
+            if entry.future.get_loop() is current_loop and not entry.future.done():
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(entry.future)
+            elif not entry.worker_done.is_set():
+                await asyncio.to_thread(entry.worker_done.wait)
+
+
+def _read_uncertain_settings_update_state(bridge_dir: Path) -> _UncertainSettingsRecordRead:
+    path = bridge_dir / _UNCERTAIN_SETTINGS_RECORD
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return _UncertainSettingsRecordRead(status="absent")
+    except OSError:
+        return _UncertainSettingsRecordRead(status="unreadable")
+    try:
+        decoded = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError):
+        return _UncertainSettingsRecordRead(status="unreadable")
+    if not isinstance(decoded, dict):
+        return _UncertainSettingsRecordRead(status="unreadable")
+    if not isinstance(decoded.get("session"), Mapping):
+        return _UncertainSettingsRecordRead(status="unreadable")
+    intent_id = decoded.get("intent_id")
+    if not isinstance(intent_id, str) or not intent_id:
+        return _UncertainSettingsRecordRead(status="unreadable")
+    return _UncertainSettingsRecordRead(status="present", record=decoded)
+
+
+def _write_routed_binding_if_current(
+    bridge_dir: Path,
+    state: CodexNativeBridgeState,
+    binding: Any,
+    *,
+    expected_binding: Any,
+    expected_intent_id: str | None = None,
+    superseded: threading.Event | None = None,
+) -> bool:
+    """Persist *binding* only while *state*, *expected_binding*, and intent remain current."""
+    from omnigent.harnesses.codex_native import local_route_guard
+    from omnigent.native.native_bridge_common import bridge_dir_preparation_lock
+
+    def _intent_current() -> bool:
+        if superseded is not None and superseded.is_set():
+            return False
+        if expected_intent_id is None:
+            return True
+        intent_state = _read_uncertain_settings_update_state(bridge_dir)
+        return (
+            intent_state.status == "present"
+            and intent_state.record is not None
+            and intent_state.record.get("intent_id") == expected_intent_id
+            and intent_state.record.get("session") == _binding_scope_tuple(state)
+        )
+
+    if not _intent_current():
+        return False
+    current_state = read_bridge_state(bridge_dir)
+    if current_state is None or not _codex_binding_matches(current_state, state):
+        return False
+    if expected_binding is not None:
+        return bool(
+            local_route_guard.write_routed_namespace_binding(
+                bridge_dir, binding, expected_binding=expected_binding
+            )
+        )
+    try:
+        with bridge_dir_preparation_lock(bridge_dir):
+            if not _intent_current():
+                return False
+            recheck_state = read_bridge_state(bridge_dir)
+            if recheck_state is None or not _codex_binding_matches(recheck_state, state):
+                return False
+            if local_route_guard.read_routed_namespace_binding(bridge_dir) is not None:
+                return False
+            _atomic_write_private_json(
+                bridge_dir / _ROUTED_NAMESPACE_RECORD, _serialize_routed_binding(binding)
+            )
+        return True
+    except OSError:
+        _logger.warning("could not conditionally persist routed namespace binding", exc_info=True)
+        return False
+
+
+def _clear_routed_binding_if_current(
+    bridge_dir: Path,
+    state: CodexNativeBridgeState,
+    *,
+    expected_binding: Any,
+) -> bool:
+    """Remove saved namespace binding only while *state* and *expected_binding* match."""
+    from omnigent.harnesses.codex_native import local_route_guard
+    from omnigent.native.native_bridge_common import bridge_dir_preparation_lock
+
+    path = bridge_dir / _ROUTED_NAMESPACE_RECORD
+    try:
+        if not bridge_dir.is_dir():
+            return False
+        with bridge_dir_preparation_lock(bridge_dir):
+            current_state = read_bridge_state(bridge_dir)
+            if current_state is None or not _codex_binding_matches(current_state, state):
+                return False
+            saved = local_route_guard.read_routed_namespace_binding(bridge_dir)
+            if saved is None or (expected_binding is not None and saved != expected_binding):
+                return False
+            path.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        _logger.debug("could not conditionally clear routed namespace binding", exc_info=True)
+        return False
+
+
+def _rollback_routed_binding_if_current(
+    bridge_dir: Path,
+    state: CodexNativeBridgeState,
+    *,
+    prior_binding: Any,
+    pending_binding: Any,
+) -> bool:
+    """Restore *prior_binding* only after confirmed rejection and if *pending_binding* matches."""
+    if prior_binding is not None:
+        return _write_routed_binding_if_current(
+            bridge_dir, state, prior_binding, expected_binding=pending_binding
+        )
+    return _clear_routed_binding_if_current(bridge_dir, state, expected_binding=pending_binding)
+
+
+def _record_uncertain_settings_update(
+    bridge_dir: Path,
+    state: CodexNativeBridgeState,
+    *,
+    requested_model: str | None,
+    requested_effort: str | None,
+    prior_binding: Any,
+    pending_binding: Any,
+    automatic_reset: bool = False,
+) -> str | None:
+    """Persist a scoped pending settings intent before mutation; return its intent id."""
+    from omnigent.native.native_bridge_common import bridge_dir_preparation_lock
+
+    intent_id = secrets.token_hex(16)
+    doc: dict[str, Any] = {
+        "intent_id": intent_id,
+        "automatic_reset": automatic_reset,
+        "session": _binding_scope_tuple(state),
+        "requested_model": requested_model,
+        "requested_effort": requested_effort,
+        "prior_binding": _serialize_routed_binding(prior_binding)
+        if prior_binding is not None
+        else None,
+        "pending_binding": _serialize_routed_binding(pending_binding)
+        if pending_binding is not None
+        else None,
+    }
+    try:
+        with bridge_dir_preparation_lock(bridge_dir):
+            current_state = read_bridge_state(bridge_dir)
+            if current_state is None or not _codex_binding_matches(current_state, state):
+                return None
+            _atomic_write_private_json(bridge_dir / _UNCERTAIN_SETTINGS_RECORD, doc)
+        _mark_bridge_prewrites_superseded(bridge_dir.resolve(), except_intent_id=intent_id)
+        return intent_id
+    except OSError:
+        _logger.warning("could not persist uncertain codex settings marker", exc_info=True)
+        return None
+
+
+def _read_uncertain_settings_update(bridge_dir: Path) -> dict[str, Any] | None:
+    state = _read_uncertain_settings_update_state(bridge_dir)
+    return state.record if state.status == "present" else None
+
+
+def _clear_uncertain_settings_update_if_matching(
+    bridge_dir: Path,
+    state: CodexNativeBridgeState,
+    *,
+    expected_intent_id: str | None = None,
+    stale_session: Mapping[str, Any] | None = None,
+) -> bool:
+    """Clear pending intent only when the on-disk record still matches the settled scope."""
+    from omnigent.native.native_bridge_common import bridge_dir_preparation_lock
+
+    path = bridge_dir / _UNCERTAIN_SETTINGS_RECORD
+    try:
+        with bridge_dir_preparation_lock(bridge_dir):
+            current_state = read_bridge_state(bridge_dir)
+            if current_state is None or not _codex_binding_matches(current_state, state):
+                return False
+            try:
+                decoded = json.loads(path.read_bytes().decode("utf-8"))
+            except FileNotFoundError:
+                return True
+            except (OSError, UnicodeError, ValueError):
+                return False
+            if not isinstance(decoded, dict):
+                return False
+            if expected_intent_id is not None:
+                if decoded.get("intent_id") != expected_intent_id or decoded.get(
+                    "session"
+                ) != _binding_scope_tuple(state):
+                    return False
+            elif stale_session is not None:
+                if decoded.get("session") != dict(stale_session) or decoded.get(
+                    "session"
+                ) == _binding_scope_tuple(state):
+                    return False
+            else:
+                return False
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
+            return True
+    except OSError:
+        _logger.debug("could not conditionally clear uncertain settings marker", exc_info=True)
+        return False
+
+
+def _extract_thread_read_model(response: Mapping[str, Any]) -> str | None:
+    result = _json_object(response.get("result"))
+    if result is None:
+        return None
+    model = result.get("model")
+    if isinstance(model, str) and model.strip():
+        return model.strip()
+    thread = _json_object(result.get("thread"))
+    if thread is not None:
+        nested = thread.get("model")
+        if isinstance(nested, str) and nested.strip():
+            return nested.strip()
+    return None
+
+
+def _extract_thread_read_effort(response: Mapping[str, Any]) -> str | None:
+    result = _json_object(response.get("result"))
+    if result is None:
+        return None
+    for key in ("reasoningEffort", "effort"):
+        val = result.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    thread = _json_object(result.get("thread"))
+    if thread is not None:
+        for key in ("reasoningEffort", "effort"):
+            val = thread.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+async def _reconcile_uncertain_settings_update(
+    client: CodexAppServerClient,
+    bridge_dir: Path,
+    state: CodexNativeBridgeState,
+) -> None:
+    """Reconcile a prior uncertain ``thread/settings/update`` before dispatching input."""
+    await _drain_bridge_prewrites(bridge_dir)
+    intent_state = await asyncio.to_thread(_read_uncertain_settings_update_state, bridge_dir)
+    if intent_state.status == "absent":
+        return
+    if intent_state.status == "unreadable" or intent_state.record is None:
+        raise _CodexNativeSettingsUpdateFailed(
+            RuntimeError(
+                "Pending Codex settings intent is unreadable or corrupt; cannot safely dispatch"
+            )
+        )
+    record = intent_state.record
+    record_session = record.get("session")
+    if record_session != _binding_scope_tuple(state):
+        if isinstance(record_session, Mapping):
+            await asyncio.to_thread(
+                _clear_uncertain_settings_update_if_matching,
+                bridge_dir,
+                state,
+                stale_session=record_session,
+            )
+        return
+    intent_id = record.get("intent_id") if isinstance(record.get("intent_id"), str) else None
+    requested_model = (
+        record["requested_model"] if isinstance(record.get("requested_model"), str) else None
+    )
+    requested_effort = (
+        record["requested_effort"] if isinstance(record.get("requested_effort"), str) else None
+    )
+    prior_binding = _deserialize_routed_binding(record.get("prior_binding"))
+    pending_binding = _deserialize_routed_binding(record.get("pending_binding"))
+    try:
+        async with asyncio.timeout(_DELIVERY_RPC_TIMEOUT_SECONDS):
+            response = await client.request(
+                "thread/read", {"threadId": state.thread_id, "includeTurns": False}
+            )
+    except (TimeoutError, CodexAppServerResponseError, OSError, WebSocketException) as exc:
+        raise _CodexNativeSettingsUpdateFailed(
+            RuntimeError(
+                "Could not reconcile prior uncertain Codex model settings before dispatch"
+            )
+        ) from exc
+    live_model = _extract_thread_read_model(response)
+    if record.get("automatic_reset") is True:
+        # The server keeps Default on an unconfirmed reset. Never send the
+        # next input to the old pin just because the old thread still reports it.
+        result = _json_object(response.get("result"))
+        thread = _json_object(result.get("thread")) if result is not None else None
+        if (
+            thread is None
+            or thread.get("id") != state.thread_id
+            or live_model != requested_model
+            or thread.get("model", requested_model) != requested_model
+        ):
+            raise _CodexNativeSettingsUpdateFailed(
+                RuntimeError("The automatic Codex model is not yet confirmed on this thread")
+            )
+    if live_model is None:
+        raise _CodexNativeSettingsUpdateFailed(
+            RuntimeError(
+                "Could not reconcile prior uncertain Codex model settings before dispatch"
+            )
+        )
+    _require_codex_binding(bridge_dir, state)
+    target_model = pending_binding.pick if pending_binding is not None else requested_model
+    prior_model = (
+        prior_binding.pick
+        if prior_binding is not None
+        else await asyncio.to_thread(read_codex_config_model, bridge_dir)
+    )
+    if (
+        target_model is not None
+        and prior_model is not None
+        and target_model == prior_model
+        and live_model == target_model
+        and requested_effort is not None
+        and prior_binding is not None
+        and prior_binding.resolved_effort is not None
+        and requested_effort != prior_binding.resolved_effort
+    ):
+        live_effort = _extract_thread_read_effort(response)
+        if live_effort == requested_effort:
+            is_applied = True
+        elif live_effort == prior_binding.resolved_effort:
+            is_applied = False
+        else:
+            raise _CodexNativeSettingsUpdateFailed(
+                RuntimeError(
+                    "Could not reconcile prior uncertain Codex model settings before dispatch"
+                )
+            )
+    elif target_model is not None and live_model == target_model:
+        is_applied = True
+    elif prior_model is not None and live_model == prior_model:
+        is_applied = False
+    else:
+        raise _CodexNativeSettingsUpdateFailed(
+            RuntimeError(
+                "Could not reconcile prior uncertain Codex model settings before dispatch"
+            )
+        )
+    if is_applied:
+        if pending_binding is not None:
+            current_binding = await asyncio.to_thread(read_routed_namespace_binding, bridge_dir)
+            if current_binding != pending_binding:
+                wrote = await asyncio.to_thread(
+                    _write_routed_binding_if_current,
+                    bridge_dir,
+                    state,
+                    pending_binding,
+                    expected_binding=prior_binding,
+                )
+                settled = wrote or (
+                    await asyncio.to_thread(read_routed_namespace_binding, bridge_dir)
+                    == pending_binding
+                )
+                if not settled:
+                    raise _CodexNativeSettingsUpdateFailed(
+                        RuntimeError(
+                            "Could not settle reconciled Codex routed binding before dispatch"
+                        )
+                    )
+        elif "/" not in live_model or live_model.startswith("cxrouter/"):
+            current_binding = await asyncio.to_thread(read_routed_namespace_binding, bridge_dir)
+            if current_binding is not None:
+                cleared = await asyncio.to_thread(
+                    _clear_routed_binding_if_current,
+                    bridge_dir,
+                    state,
+                    expected_binding=prior_binding,
+                )
+                if not cleared and (
+                    await asyncio.to_thread(read_routed_namespace_binding, bridge_dir) is not None
+                ):
+                    raise _CodexNativeSettingsUpdateFailed(
+                        RuntimeError(
+                            "Could not clear stale Codex routed binding during reconciliation"
+                        )
+                    )
+        switched: dict[str, str] = {"model": live_model}
+        if requested_effort:
+            switched["effort"] = requested_effort
+        await asyncio.to_thread(mirror_applied_codex_settings, bridge_dir, switched)
+        await asyncio.to_thread(
+            _clear_uncertain_settings_update_if_matching,
+            bridge_dir,
+            state,
+            expected_intent_id=intent_id,
+        )
+        return
+    if pending_binding is not None:
+        current_binding = await asyncio.to_thread(read_routed_namespace_binding, bridge_dir)
+        if current_binding == pending_binding:
+            rolled = await asyncio.to_thread(
+                _rollback_routed_binding_if_current,
+                bridge_dir,
+                state,
+                prior_binding=prior_binding,
+                pending_binding=pending_binding,
+            )
+            settled = rolled or (
+                await asyncio.to_thread(read_routed_namespace_binding, bridge_dir) == prior_binding
+            )
+            if not settled:
+                raise _CodexNativeSettingsUpdateFailed(
+                    RuntimeError(
+                        "Could not roll back prior Codex routed binding during reconciliation"
+                    )
+                )
+        elif current_binding != prior_binding:
+            raise _CodexNativeSettingsUpdateFailed(
+                RuntimeError("Codex routed binding drifted before reconciliation could settle")
+            )
+    await asyncio.to_thread(
+        _clear_uncertain_settings_update_if_matching,
+        bridge_dir,
+        state,
+        expected_intent_id=intent_id,
+    )
 
 
 async def _connect_to_app_server(state: CodexNativeBridgeState) -> CodexAppServerClient | None:
@@ -777,15 +1399,22 @@ async def _start_codex_turn(
     state: CodexNativeBridgeState,
     input_items: list[dict[str, object]],
     settings_overrides: Mapping[str, object],
+    switch: ProviderSwitch | None = None,
+    on_switch_state: Callable[[ProviderSwitch], None] | None = None,
 ) -> _CodexInjectionResult:
     """Apply optional settings and start one Codex turn on an idle thread."""
+    await _reconcile_uncertain_settings_update(client, bridge_dir, state)
     settings_overrides = dict(settings_overrides)
+    if switch is not None:
+        # The live model changes only after the one-shot exchange. In particular
+        # do not publish the picker value to config.toml on a start ACK.
+        settings_overrides.pop("model", None)
     # Settings applied while their config write failed are recorded beside the config.
     unmirrored = await asyncio.to_thread(read_unmirrored_codex_settings, bridge_dir)
     if isinstance(tier := unmirrored.get("service_tier"), str):
         settings_overrides.setdefault("serviceTier", tier)
     model = (
-        settings_overrides.get("model")
+        (switch.intent.model if switch is not None else settings_overrides.get("model"))
         or unmirrored.get("model")
         or await asyncio.to_thread(read_codex_config_model, bridge_dir)
     )
@@ -794,21 +1423,302 @@ async def _start_codex_turn(
         or unmirrored.get("effort")
         or await asyncio.to_thread(read_codex_config_effort, bridge_dir)
     )
-    if isinstance(model, str) and isinstance(effort, str):
+    prior_binding = await asyncio.to_thread(read_routed_namespace_binding, bridge_dir)
+    pinned_model: str | None = None
+    if prior_binding is not None and prior_binding.binding_ref:
+        _require_codex_binding(bridge_dir, state)
+        if prior_binding.harness != "codex-native" or prior_binding.thread_id not in (
+            None,
+            state.thread_id,
+        ):
+            raise _CodexNativeSettingsUpdateFailed(
+                ValueError("The saved Codex route belongs to another thread")
+            )
+        # A turn with no new pick keeps the route, even if the private config drifted.
+        if switch is None and "model" not in settings_overrides:
+            model = prior_binding.pick
+    pre_assessment: Any = None
+    source_home: Path | None = None
+    binding_prewritten = False
+    pending_binding: Any = None
+    pending_binding_required = False
+    pending_assessment: Any = None
+    reuse_effort = bool(
+        switch is None
+        and prior_binding is not None
+        and prior_binding.binding_ref
+        and prior_binding.harness == "codex-native"
+        and prior_binding.pick == model
+        and prior_binding.thread_id in (None, state.thread_id)
+        and prior_binding.resolved_effort is not None
+        and (
+            "effort" not in settings_overrides
+            or settings_overrides["effort"]
+            == effort_for_model_switch(prior_binding.requested_effort, prior_binding.pick)
+        )
+    )
+    if reuse_effort and prior_binding is not None:
+        # Preserve the launch-time effort clamp, but recheck availability every turn.
+        effort = prior_binding.resolved_effort
+        if "model" in settings_overrides or "effort" in settings_overrides:
+            settings_overrides["effort"] = prior_binding.resolved_effort
+    change_settings = "model" in settings_overrides or "effort" in settings_overrides
+    if (
+        switch is None
+        and (change_settings or (prior_binding is not None and prior_binding.binding_ref))
+        and isinstance(model, str)
+        and "/" in model
+    ):
+        from omnigent.harnesses.codex_native.app_server import NativeCodexLaunch
+        from omnigent.harnesses.codex_native.local_route_guard import (
+            CodexRoutedModelAssessment,
+            CodexRoutedModelUnavailableError,
+            RoutedNamespaceBinding,
+            assess_codex_routed_model_pick,
+        )
+        from omnigent.inner.codex_executor import _codex_home_config_source_from_env
+
+        namespace = model.partition("/")[0]
+        binding_required = (
+            prior_binding is not None
+            and prior_binding.namespace == namespace
+            and prior_binding.binding_ref is not None
+        )
+        try:
+            source_home = _codex_home_config_source_from_env()
+            session_home = Path(state.codex_home)
+            pre_assessment = await asyncio.to_thread(
+                assess_codex_routed_model_pick,
+                model,
+                launch=NativeCodexLaunch([], None, None),
+                source_home=source_home,
+                codex_home=session_home if (session_home / "config.toml").is_file() else None,
+                bridge_dir=bridge_dir,
+                harness="codex-native",
+                effort=effort if isinstance(effort, str) else None,
+                thread_id=state.thread_id,
+                allow_alias_reselect=False,
+            )
+        except Exception as exc:
+            _logger.warning(
+                "Could not validate routed model selection for session=%s",
+                state.session_id,
+                exc_info=True,
+                extra={"session_id": state.session_id},
+            )
+            raise _CodexNativeSettingsUpdateFailed(exc) from exc
+        if (
+            binding_required
+            and prior_binding is not None
+            and not pre_assessment.blocks_launch
+            and (
+                pre_assessment.binding_ref != prior_binding.binding_ref
+                or pre_assessment.resolved_target != prior_binding.target
+                or pre_assessment.pick != model
+            )
+        ):
+            pre_assessment = CodexRoutedModelAssessment(
+                status="unavailable",
+                reason="binding_unverified",
+                pick=model,
+                namespace=namespace,
+            )
+        if pre_assessment is not None and pre_assessment.blocks_launch:
+            raise _CodexNativeSettingsUpdateFailed(
+                CodexRoutedModelUnavailableError(pre_assessment)
+            )
+        if pre_assessment is not None and pre_assessment.harness is not None:
+            resolved_effort = pre_assessment.resolved_effort
+            if isinstance(effort, str) and resolved_effort != effort:
+                raise _CodexNativeSettingsUpdateFailed(
+                    ValueError("The router did not confirm the requested Codex effort")
+                )
+            if "effort" in settings_overrides and resolved_effort is None:
+                raise _CodexNativeSettingsUpdateFailed(
+                    ValueError("The routed Codex model did not provide a default effort")
+                )
+            if resolved_effort is not None and change_settings:
+                settings_overrides["effort"] = resolved_effort
+        elif isinstance(model, str) and isinstance(effort, str):
+            resolved_effort = await resolve_codex_effort_for_model(
+                client, effort, model, transport=state.socket_path
+            )
+            if resolved_effort != effort:
+                settings_overrides["effort"] = resolved_effort
+        if pre_assessment is not None and pre_assessment.binding_ref:
+            pinned_model = pre_assessment.pick
+        if (
+            change_settings
+            and not reuse_effort
+            and pre_assessment is not None
+            and source_home is not None
+            and pre_assessment.resolved_target is not None
+            and pre_assessment.target_kind is not None
+            and pre_assessment.route_home is not None
+            and pre_assessment.port is not None
+            and pre_assessment.zone is not None
+            and pre_assessment.namespace is not None
+            and pre_assessment.pick is not None
+        ):
+            pending_binding = RoutedNamespaceBinding(
+                pick=pre_assessment.pick,
+                namespace=pre_assessment.namespace,
+                kind=pre_assessment.target_kind,
+                target=pre_assessment.resolved_target,
+                route_home=str(pre_assessment.route_home.absolute()),
+                source_home=str(source_home.resolve()),
+                port=pre_assessment.port,
+                zone=pre_assessment.zone,
+                host=pre_assessment.host,
+                harness=pre_assessment.harness or "codex-native",
+                policy_revision=pre_assessment.policy_revision,
+                readiness_generation=pre_assessment.readiness_generation,
+                binding_ref=pre_assessment.binding_ref,
+                snapshot_id=pre_assessment.snapshot_id,
+                thread_id=state.thread_id,
+                requested_effort=effort if isinstance(effort, str) else None,
+                resolved_effort=pre_assessment.resolved_effort,
+                native_launch_id=(
+                    prior_binding.native_launch_id if prior_binding is not None else None
+                ),
+            )
+            pending_binding_required = bool(
+                pre_assessment.binding_ref or pre_assessment.target_kind == "alias"
+            )
+            pending_assessment = pre_assessment
+    elif switch is None and isinstance(model, str) and isinstance(effort, str):
         resolved_effort = await resolve_codex_effort_for_model(
             client, effort, model, transport=state.socket_path
         )
         if resolved_effort != effort:
             settings_overrides["effort"] = resolved_effort
-    elif isinstance(effort, str):
+    elif switch is None and isinstance(effort, str):
         log_once(
             _logger,
             logging.INFO,
             "Codex effort %s has no known model; skipping capability validation",
             effort,
         )
-    if settings_overrides:
+    if settings_overrides and switch is None:
         _require_codex_binding(bridge_dir, state)
+        requested_model_val = (
+            settings_overrides["model"]
+            if isinstance(settings_overrides.get("model"), str)
+            else None
+        )
+        requested_effort_val = (
+            settings_overrides["effort"]
+            if isinstance(settings_overrides.get("effort"), str)
+            else None
+        )
+        # Persist scoped pending intent synchronously before any await or binding mutation.
+        intent_id: str | None = None
+        if pending_binding is not None or prior_binding is not None or requested_model_val:
+            intent_id = _record_uncertain_settings_update(
+                bridge_dir,
+                state,
+                requested_model=requested_model_val,
+                requested_effort=requested_effort_val,
+                prior_binding=prior_binding,
+                pending_binding=pending_binding,
+            )
+            if intent_id is None:
+                _require_codex_binding(bridge_dir, state)
+                raise _CodexNativeSettingsUpdateFailed(
+                    RuntimeError("Could not persist pending Codex settings intent")
+                )
+        if pending_binding is not None:
+            from omnigent.harnesses.codex_native.local_route_guard import (
+                CodexRoutedModelUnavailableError,
+            )
+
+            bridge_key = bridge_dir.resolve()
+            loop = asyncio.get_running_loop()
+            done_future: asyncio.Future[bool] = loop.create_future()
+            done_future.add_done_callback(lambda fut: None if fut.cancelled() else fut.exception())
+            assert intent_id is not None
+            entry = _PendingBridgePrewrite(
+                intent_id=intent_id,
+                worker_done=threading.Event(),
+                superseded=threading.Event(),
+                future=done_future,
+            )
+            with _BRIDGE_PREWRITES_LOCK:
+                _BRIDGE_PREWRITES.setdefault(bridge_key, []).append(entry)
+
+            def _resolve_done(ok: bool, err: BaseException | None) -> None:
+                if done_future.done():
+                    return
+                if err is not None:
+                    done_future.set_exception(err)
+                else:
+                    done_future.set_result(ok)
+
+            def _run_guarded_prewrite() -> bool:
+                result = False
+                error: BaseException | None = None
+                try:
+                    result = _write_routed_binding_if_current(
+                        bridge_dir,
+                        state,
+                        pending_binding,
+                        expected_binding=prior_binding,
+                        expected_intent_id=entry.intent_id,
+                        superseded=entry.superseded,
+                    )
+                except Exception as exc:  # noqa: BLE001 - relay worker error to shielded waiter
+                    error = exc
+                finally:
+                    entry.worker_done.set()
+                    with _BRIDGE_PREWRITES_LOCK:
+                        entries = _BRIDGE_PREWRITES.get(bridge_key)
+                        if entries is not None and entry in entries:
+                            entries.remove(entry)
+                            if not entries:
+                                _BRIDGE_PREWRITES.pop(bridge_key, None)
+                    with contextlib.suppress(RuntimeError):
+                        loop.call_soon_threadsafe(_resolve_done, result, error)
+                return result
+
+            exec_fut = loop.run_in_executor(None, _run_guarded_prewrite)
+            exec_fut.add_done_callback(lambda fut: None if fut.cancelled() else fut.exception())
+            try:
+                wrote = await asyncio.shield(done_future)
+            except asyncio.CancelledError:
+                entry.superseded.set()
+                raise
+            if not wrote:
+                if pending_binding_required:
+                    if intent_id is not None:
+                        await asyncio.to_thread(
+                            _clear_uncertain_settings_update_if_matching,
+                            bridge_dir,
+                            state,
+                            expected_intent_id=intent_id,
+                        )
+                    failed_assessment = replace(
+                        pending_assessment,
+                        status="unavailable",
+                        reason="binding_write_failed",
+                        launched_model=None,
+                    )
+                    raise _CodexNativeSettingsUpdateFailed(
+                        CodexRoutedModelUnavailableError(failed_assessment)
+                    )
+                intent_id = _record_uncertain_settings_update(
+                    bridge_dir,
+                    state,
+                    requested_model=requested_model_val,
+                    requested_effort=requested_effort_val,
+                    prior_binding=prior_binding,
+                    pending_binding=None,
+                )
+                if intent_id is None:
+                    _require_codex_binding(bridge_dir, state)
+                    raise _CodexNativeSettingsUpdateFailed(
+                        RuntimeError("Could not refresh pending Codex settings intent")
+                    )
+            binding_prewritten = bool(wrote)
         try:
             async with asyncio.timeout(_DELIVERY_RPC_TIMEOUT_SECONDS):
                 await client.request(
@@ -818,7 +1728,31 @@ async def _start_codex_turn(
                         **settings_overrides,
                     },
                 )
-        except (CodexAppServerResponseError, OSError, WebSocketException) as exc:
+        except CodexAppServerResponseError as exc:
+            # Confirmed rejection: roll back conditionally and clear intent only once settled.
+            settled = True
+            if binding_prewritten:
+                rolled_back = await asyncio.to_thread(
+                    _rollback_routed_binding_if_current,
+                    bridge_dir,
+                    state,
+                    prior_binding=prior_binding,
+                    pending_binding=pending_binding,
+                )
+                settled = rolled_back or (
+                    await asyncio.to_thread(read_routed_namespace_binding, bridge_dir)
+                    == prior_binding
+                )
+            if settled and intent_id is not None:
+                await asyncio.to_thread(
+                    _clear_uncertain_settings_update_if_matching,
+                    bridge_dir,
+                    state,
+                    expected_intent_id=intent_id,
+                )
+            raise _CodexNativeSettingsUpdateFailed(exc) from exc
+        except (TimeoutError, OSError, WebSocketException) as exc:
+            # Outcome is uncertain; keep the pre-persisted pending intent for reconciliation.
             raise _CodexNativeSettingsUpdateFailed(exc) from exc
         _require_codex_binding(bridge_dir, state)
         # The forwarder and a fresh forwarder state (thread resume / reconnect)
@@ -834,6 +1768,31 @@ async def _start_codex_turn(
         failed = await asyncio.to_thread(mirror_applied_codex_settings, bridge_dir, switched)
         for key, value in failed.items():
             _logger.warning("Failed to mirror codex %s switch into config.toml: %s", key, value)
+        applied_model = settings_overrides.get("model")
+        if isinstance(applied_model, str) and (
+            not applied_model.strip()
+            or "/" not in applied_model
+            or (
+                pre_assessment is not None
+                and (
+                    pre_assessment.status == "not_applicable"
+                    or pre_assessment.reason == "auto_route"
+                )
+            )
+        ):
+            await asyncio.to_thread(
+                _clear_routed_binding_if_current,
+                bridge_dir,
+                state,
+                expected_binding=prior_binding,
+            )
+        if intent_id is not None:
+            await asyncio.to_thread(
+                _clear_uncertain_settings_update_if_matching,
+                bridge_dir,
+                state,
+                expected_intent_id=intent_id,
+            )
     from omnigent.usage_export.runtime import check_live_route
 
     await asyncio.to_thread(
@@ -846,11 +1805,146 @@ async def _start_codex_turn(
     acknowledged = asyncio.Event()
     _TURN_STARTS_IN_FLIGHT[bridge_dir] = acknowledged
     try:
-        return await _request_codex_turn_start(client, bridge_dir, state, input_items)
+        if switch is not None:
+            return await _start_picked_turn(
+                client,
+                bridge_dir,
+                state,
+                input_items,
+                switch,
+                settings_overrides,
+                on_switch_state=on_switch_state,
+            )
+        if pinned_model:
+            _require_codex_binding(bridge_dir, state)
+            expected_binding = pending_binding if binding_prewritten else prior_binding
+            if read_routed_namespace_binding(bridge_dir) != expected_binding:
+                raise _CodexNativeSettingsUpdateFailed(
+                    ValueError("Codex route changed before delivery")
+                )
+        return await _request_codex_turn_start(
+            client, bridge_dir, state, input_items, pinned_model=pinned_model
+        )
     finally:
         acknowledged.set()
         if _TURN_STARTS_IN_FLIGHT.get(bridge_dir) is acknowledged:
             del _TURN_STARTS_IN_FLIGHT[bridge_dir]
+
+
+def _require_idle_switch(
+    bridge_dir: Path,
+    state: CodexNativeBridgeState,
+    client: CodexAppServerClient,
+    switch: ProviderSwitch,
+) -> None:
+    current = read_bridge_state(bridge_dir)
+    if (
+        current is None
+        or not _codex_binding_matches(current, state)
+        or current.active_turn_revision != state.active_turn_revision
+        or current.active_turn_id
+        or current.pending_shell_command_id
+        or current.active_shell_turn_id
+        or bool(current.pending_server_request_ids)
+    ):
+        raise SwitchRefused("The original Codex thread is no longer idle.")
+    switch.require_current(current, client)
+
+
+async def _start_picked_turn(
+    client: CodexAppServerClient,
+    bridge_dir: Path,
+    state: CodexNativeBridgeState,
+    input_items: list[dict[str, object]],
+    switch: ProviderSwitch,
+    settings: Mapping[str, object],
+    *,
+    on_switch_state: Callable[[ProviderSwitch], None] | None = None,
+) -> _CodexInjectionResult:
+    """Exchange the picker action once. Never replay it on a reconnect."""
+
+    def check_idle() -> None:
+        _require_idle_switch(bridge_dir, state, client, switch)
+
+    check_idle()
+    async with asyncio.timeout(_DELIVERY_RPC_TIMEOUT_SECONDS):
+        pending = await asyncio.to_thread(read_unmirrored_codex_settings, bridge_dir)
+        previous = pending.get("model") or await asyncio.to_thread(
+            read_codex_config_model, bridge_dir
+        )
+        if previous != switch.intent.previous_model:
+            raise SwitchRefused("The original model changed. Select the model again.")
+        check_idle()
+        requested_effort = None if switch.reset_effort else switch.effort or settings.get("effort")
+        if switch.reset_effort or (isinstance(requested_effort, str) and requested_effort):
+            switch.previous_effort = (
+                pending.get("effort")
+                or await asyncio.to_thread(read_codex_config_effort, bridge_dir)
+                or await resolve_codex_effort_for_model(
+                    client, None, previous, transport=state.socket_path
+                )
+            )
+            switch.effort = await resolve_codex_effort_for_model(
+                client,
+                requested_effort if isinstance(requested_effort, str) else None,
+                switch.intent.model,
+                transport=state.socket_path,
+            )
+            settings = {**settings, "effort": switch.effort}
+            check_idle()
+        metadata = await switch.consume(state, client, current_input_attributes())
+        check_idle()
+        switch.pending = "settings"
+        if on_switch_state is not None:
+            on_switch_state(switch)
+        try:
+            reply = await client.request(
+                "thread/settings/update",
+                {
+                    **settings,
+                    "threadId": state.thread_id,
+                    "model": switch.wire_model or switch.intent.model,
+                },
+            )
+            if "result" not in reply:
+                raise SwitchRefused("The selected model setting could not be confirmed.")
+        except CodexAppServerResponseError as exc:
+            switch.pending = None
+            if on_switch_state is not None:
+                on_switch_state(switch)
+            raise SwitchRefused("Codex refused the selected model.") from exc
+    tier = settings.get("serviceTier")
+    if isinstance(tier, str) and tier:
+        check_idle()
+        await asyncio.to_thread(
+            mirror_applied_codex_settings, bridge_dir, {"service_tier": tier}, expected_state=state
+        )
+    check_idle()
+    switch.pending = "delivery"
+    if on_switch_state is not None:
+        on_switch_state(switch)
+    try:
+        acceptance, owned = await _request_codex_turn_start(
+            client, bridge_dir, state, input_items, metadata=metadata
+        )
+    except CodexAppServerResponseError as exc:
+        switch.pending = "rollback"
+        if on_switch_state is not None:
+            on_switch_state(switch)
+        check_idle()
+        async with asyncio.timeout(_DELIVERY_RPC_TIMEOUT_SECONDS):
+            await switch.restore(state, client)
+        if on_switch_state is not None:
+            on_switch_state(switch)
+        raise SwitchRefused("Codex refused the input and restored the previous model.") from exc
+    except Exception as exc:
+        raise InjectionDeliveryAmbiguous("The selected turn needs reconciliation.") from exc
+    if acceptance is None:
+        raise InjectionDeliveryAmbiguous("The selected turn needs reconciliation.")
+    switch.turn_id = acceptance.response_id.removeprefix("codex_")
+    if on_switch_state is not None:
+        on_switch_state(switch)
+    return acceptance, owned
 
 
 async def _request_codex_turn_start(
@@ -858,6 +1952,9 @@ async def _request_codex_turn_start(
     bridge_dir: Path,
     state: CodexNativeBridgeState,
     input_items: list[dict[str, object]],
+    *,
+    pinned_model: str | None = None,
+    metadata: dict[str, str] | None = None,
 ) -> tuple[NativeTurnAcceptance | None, CodexNativeBridgeState | None]:
     """
     Send ``turn/start`` and record the turn id Codex acknowledges.
@@ -868,11 +1965,16 @@ async def _request_codex_turn_start(
     :param input_items: Codex input items, e.g. ``[{"type": "text", "text": "hi"}]``.
     :returns: The accepted turn and its matching bridge binding, when each is known.
     """
-    response = await _native_delivery_request(
+    # A router choice is consumed even on refusal. Do not let the ordinary
+    # draining-server recovery send the same marker a second time.
+    request = _native_delivery_request if metadata is None else _native_delivery_request_once
+    response = await request(
         client,
         "turn/start",
         {
+            **({"responsesapiClientMetadataPatch": metadata} if metadata is not None else {}),
             "threadId": state.thread_id,
+            **({"model": pinned_model} if pinned_model else {}),
             "input": input_items,
             "environments": [
                 {
@@ -1320,9 +2422,19 @@ class CodexNativeExecutor(Executor):
         reads :data:`CODEX_NATIVE_BRIDGE_DIR_ENV_VAR`.
     """
 
-    def __init__(self, bridge_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        bridge_dir: Path | None = None,
+        *,
+        kit_session_home: KitSessionHomeConfig | None = None,
+    ) -> None:
         self._bridge_dir = bridge_dir or _bridge_dir_from_env()
         self._request_session_id = _request_session_id_from_env()
+        self._kit_session_home = (
+            kit_session_home
+            if kit_session_home is not None
+            else kit_session_home_config_from_env()
+        )
         self._owned_turn_state: CodexNativeBridgeState | None = None
         self._owned_socket_identity: tuple[int, int] | None = None
         self._abandoned_turn_state: CodexNativeBridgeState | None = None
@@ -1337,6 +2449,332 @@ class CodexNativeExecutor(Executor):
         # See designs/NATIVE_INJECTION_SERIALIZATION.md. Relies on the
         # adapter caching one executor per conversation.
         self._inject_lock = asyncio.Lock()
+        # Populated only by a trusted picker owner with a verified launch.
+        # No environment, config or model-name fallback enables this path.
+        self._provider_switch: ProviderSwitch | None = None
+        self._active_pick_record: PendingModelPickRecord | None = None
+
+    def _persist_switch_state(self, switch: ProviderSwitch) -> None:
+        record = self._active_pick_record
+        if record is None:
+            return
+        if switch.pending is None:
+            if switch.consumed:
+                clear_pending_model_pick(
+                    self._bridge_dir,
+                    pick_id=record.pick_id,
+                    expected_input_id=switch.intent.input_id,
+                    expected_attempt_id=switch.intent.attempt_id,
+                )
+                self._active_pick_record = None
+                if self._provider_switch is switch:
+                    self._provider_switch = None
+            return
+        expected_states_by_target: dict[str, tuple[str, ...]] = {
+            "settings": ("staged", "settings"),
+            "delivery": ("settings", "delivery"),
+            "rollback": ("settings", "delivery", "rollback"),
+        }
+        updated = replace(
+            record,
+            state=switch.pending,
+            model=switch.intent.model,
+            wire_model=switch.wire_model,
+            effort=switch.effort,
+            previous_effort=switch.previous_effort,
+            input_id=switch.intent.input_id,
+            attempt_id=switch.intent.attempt_id,
+            turn_id=switch.turn_id,
+            previous_seen=switch.previous_seen,
+        )
+        ok = transition_pending_model_pick(
+            self._bridge_dir,
+            updated,
+            expected_states=expected_states_by_target[switch.pending],
+            expected_input_id=switch.intent.input_id,
+            expected_attempt_id=switch.intent.attempt_id,
+        )
+        if not ok:
+            raise SwitchRefused("The pending model switch changed concurrently.")
+        self._active_pick_record = updated
+
+    def _hydrate_pending_pick(
+        self,
+        state: CodexNativeBridgeState | None,
+        *,
+        attrs: Mapping[str, object],
+        settings_overrides: Mapping[str, object],
+        is_full_user_turn: bool,
+        for_reconcile: bool = False,
+    ) -> tuple[ProviderSwitch | None, KitSessionBinding | None]:
+        binding = read_kit_session_binding(self._bridge_dir)
+        record = read_pending_model_pick(self._bridge_dir)
+        cached = self._active_pick_record
+        if self._provider_switch is not None:
+            if cached is None or (record is not None and record.pick_id == cached.pick_id):
+                return self._provider_switch, binding
+            # The forwarder may already have settled this delivery, even
+            # while the runner keeps its executor for the following input.
+            self._provider_switch = None
+            self._active_pick_record = None
+            if cached.state == "delivery" and cached.input_id == attrs.get("input_stable_id"):
+                raise _StaleDeliveryRetryBlocked(cached)
+        if record is None or state is None:
+            return None, binding
+        owner = binding or live_picker_owner(self._bridge_dir, state)
+        if owner is None:
+            raise SwitchRefused("Cannot verify the original Codex session.")
+        matches_binding = pending_pick_matches_instance(record, owner, state)
+        same_home = pending_pick_matches_session_home(record, owner, state)
+        if not matches_binding:
+            if record.state == "staged":
+                if not record.input_id:
+                    if not same_home:
+                        raise SwitchRefused(
+                            "The original Codex instance changed. Select the model again."
+                        )
+                    # A verified relaunch in the same private home preserves
+                    # unclaimed intent. A live-only owner cannot cross homes.
+                else:
+                    clear_pending_model_pick(
+                        self._bridge_dir,
+                        pick_id=record.pick_id,
+                        expected_state="staged",
+                        expected_input_id=record.input_id,
+                        expected_attempt_id=record.attempt_id,
+                    )
+                    return None, binding
+            elif (
+                for_reconcile
+                and same_home
+                and record.state in {"settings", "delivery", "rollback"}
+                and record.input_id
+                and record.attempt_id
+            ):
+                assert binding is not None
+                matches_binding = True
+            elif for_reconcile:
+                return None, binding
+            elif (
+                same_home
+                and record.state == "delivery"
+                and attrs.get("input_stable_id") == record.input_id
+            ):
+                raise _StaleDeliveryRetryBlocked(record)
+            else:
+                raise SwitchRefused("The previous model switch belongs to a different instance.")
+        kit_cfg = self._kit_session_home or KitSessionHomeConfig()
+
+        async def _invoke(*args: str) -> dict[str, object]:
+            return await invoke_kit_cli(kit_cfg, *args)
+
+        def _verify(st: CodexNativeBridgeState, cl: CodexAppServerClient) -> bool:
+            return verify_kit_bridge_instance(self._bridge_dir, owner, st, cl)
+
+        async def _target_history(model: str) -> str | None:
+            # Ask Kit for the target instance identity only. An ordinary
+            # thread-bound resolve would reject the deliberate provider change.
+            try:
+                target = await resolve_kit_session_launch(
+                    kit_cfg, model=model, bridge_dir=self._bridge_dir
+                )
+            except KitSessionHomeRefused as exc:
+                raise SwitchRefused("The target provider could not be verified.") from exc
+            if (
+                not target.explicit
+                or target.model != model
+                or target.provider != model.partition("/")[0]
+            ):
+                raise SwitchRefused("The target provider changed before delivery.")
+            if target.kind == "backend":
+                return None
+            if (
+                target.kind != "official"
+                or not target.isolated_official
+                or binding is None
+                or not binding.isolated_official
+                or not binding.host
+                or target.host != binding.host
+                or target.launch_binding_ref != binding.launch_binding_ref
+                or target.readiness_generation != binding.readiness_generation
+                or target.policy_revision != binding.policy_revision
+                or not binding.last_completed_turn_id
+            ):
+                raise SwitchRefused(
+                    "The selected login cannot resume this thread. The original session was kept."
+                )
+            return binding.last_completed_turn_id
+
+        if record.state == "staged":
+            if for_reconcile or not is_full_user_turn:
+                return None, binding
+            if state.pending_server_request_ids:
+                raise SwitchRefused("A pending Codex request must finish before switching models.")
+            if settings_overrides.get("model") not in (None, record.model, record.previous_model):
+                raise SwitchRefused("The current request conflicts with the pending selection.")
+            input_id = attrs.get("input_stable_id")
+            attempt_id = attrs.get("delivery_attempt_id")
+            if not isinstance(input_id, str) or not input_id:
+                raise SwitchRefused("Missing input identity for the selected model.")
+            if not isinstance(attempt_id, str) or not attempt_id:
+                raise SwitchRefused("Missing delivery identity for the selected model.")
+            if record.input_id is not None and record.input_id != input_id:
+                raise SwitchRefused("Another input already owns the pending selection.")
+            claimed = claim_pending_model_pick(
+                self._bridge_dir,
+                pick_id=record.pick_id,
+                input_id=input_id,
+                attempt_id=attempt_id,
+            )
+            if claimed is None:
+                raise SwitchRefused(
+                    "The staged model selection changed concurrently. This input was not sent."
+                )
+            switch = ProviderSwitch(
+                intent=PickerIntent(
+                    session_id=claimed.session_id,
+                    thread_id=claimed.thread_id,
+                    input_id=input_id,
+                    attempt_id=attempt_id,
+                    source_provider=claimed.source_provider,
+                    previous_model=claimed.previous_model,
+                    model=claimed.model,
+                ),
+                invoke=_invoke,
+                verify_instance=_verify,
+                metadata=claimed.metadata,
+                effort=claimed.effort,
+                reset_effort=claimed.reset_effort,
+                target_history=_target_history,
+                verify_history=isinstance(owner, LivePickerOwner) or not matches_binding,
+                expected_last_turn=(
+                    binding.last_completed_turn_id
+                    if binding is not None and not matches_binding
+                    else None
+                ),
+            )
+            self._active_pick_record = claimed
+            self._provider_switch = switch
+            return switch, binding
+
+        if not record.input_id or not record.attempt_id:
+            if for_reconcile:
+                return None, binding
+            raise SwitchRefused("The previous model switch is incomplete.")
+        switch = ProviderSwitch(
+            intent=PickerIntent(
+                session_id=record.session_id,
+                thread_id=record.thread_id,
+                input_id=record.input_id,
+                attempt_id=record.attempt_id,
+                source_provider=record.source_provider,
+                previous_model=record.previous_model,
+                model=record.model,
+            ),
+            invoke=_invoke,
+            verify_instance=_verify,
+            metadata=record.metadata,
+            wire_model=record.wire_model,
+            effort=record.effort,
+            previous_effort=record.previous_effort,
+            previous_seen=record.previous_seen,
+            verify_history=isinstance(owner, LivePickerOwner),
+        )
+        switch.consumed = True
+        switch.pending = record.state
+        switch.turn_id = record.turn_id
+        self._active_pick_record = record
+        self._provider_switch = switch
+        return switch, binding
+
+    async def stage_model_pick(self, switch: ProviderSwitch) -> None:
+        """Bind one explicit selection to its initial input, separate from defaults."""
+        async with self._inject_lock:
+            old = self._provider_switch
+            if old is not None and (
+                old.unresolved or old.intent.input_id == switch.intent.input_id
+            ):
+                raise SwitchRefused("The preceding model selection needs reconciliation.")
+            self._active_pick_record = None
+            self._provider_switch = switch
+
+    async def reconcile_model_pick(self) -> None:
+        """Settle a terminal picker turn without sending any input."""
+        async with self._inject_lock:
+            state = read_bridge_state(self._bridge_dir)
+            if (
+                state is None
+                or state.active_turn_id
+                or not _session_is_active(state.session_id, self._request_session_id)
+            ):
+                return
+            switch, _ = self._hydrate_pending_pick(
+                state,
+                attrs={},
+                settings_overrides={},
+                is_full_user_turn=False,
+                for_reconcile=True,
+            )
+            if switch is None or not switch.unresolved:
+                return
+            client = await _connect_to_app_server(state)
+            if client is None:
+                return
+            try:
+                await self._settle_model_pick(switch, state, client)
+            finally:
+                await client.close()
+
+    async def _settle_model_pick(
+        self, switch: ProviderSwitch, state: CodexNativeBridgeState, client: CodexAppServerClient
+    ) -> None:
+        def check_idle() -> None:
+            _require_idle_switch(self._bridge_dir, state, client, switch)
+
+        async with asyncio.timeout(_DELIVERY_RPC_TIMEOUT_SECONDS):
+            confirmed = await switch.reconcile(state, client, check_idle)
+        if confirmed is not None:
+            check_idle()
+            try:
+                if self._active_pick_record is not None:
+                    await asyncio.to_thread(
+                        finish_confirmed_pick,
+                        self._bridge_dir,
+                        state,
+                        self._active_pick_record,
+                        switch.turn_id,
+                    )
+                    self._active_pick_record = None
+                    self._provider_switch = None
+                else:
+                    await asyncio.to_thread(
+                        mirror_applied_codex_settings,
+                        self._bridge_dir,
+                        {
+                            "model": confirmed,
+                            **({"effort": switch.effort} if switch.effort else {}),
+                        },
+                        expected_state=state,
+                    )
+            except CodexSettingsMirrorError as exc:
+                self._persist_switch_state(switch)
+                raise SwitchRefused(str(exc)) from exc
+            switch.pending = None
+            self._persist_switch_state(switch)
+            if (
+                self._kit_session_home is not None
+                and self._kit_session_home.completion_observations_path is not None
+            ):
+                with contextlib.suppress(Exception):
+                    await refresh_compaction_after_turn(
+                        self._bridge_dir,
+                        client=client,
+                        config=self._kit_session_home,
+                        status="completed",
+                        model=confirmed,
+                    )
+        else:
+            self._persist_switch_state(switch)
 
     def supports_streaming(self) -> bool:
         """:returns: ``False`` because output is emitted by the native forwarder."""
@@ -1370,6 +2808,16 @@ class CodexNativeExecutor(Executor):
         # is atomic with respect to the initiating-message injection.
         async with self._inject_lock:
             state = read_bridge_state(self._bridge_dir)
+            switch = self._provider_switch
+            if switch is not None and (
+                switch.unresolved
+                or switch.intent.input_id == current_input_attributes().get("input_stable_id")
+            ):
+                return False
+            pending_disk = read_pending_model_pick(self._bridge_dir)
+            if pending_disk is not None:
+                # A queued full input must reach the idle picker path, never steer.
+                return False
             if state is None or not _session_is_active(state.session_id, self._request_session_id):
                 _logger.info("Codex native injection skipped: bridge state missing or inactive")
                 return False
@@ -1655,7 +3103,14 @@ class CodexNativeExecutor(Executor):
         native_acceptance: NativeTurnAcceptance | None = None
         startup_wait_announced = False
         waited_for_codex = False
+        deferred: tuple[ProviderSwitch, CodexNativeBridgeState] | None = None
+        waiting_pick: str | None = None
         while True:
+            if deferred is not None or waiting_pick is not None:
+                # Let Stop and the forwarder run. Recheck ownership and idleness
+                # under the injection lock before exchanging the selection.
+                yield ExecutorWait()
+                await asyncio.sleep(_BRIDGE_STATE_SLOW_POLL_SECONDS)
             if state is None:
                 waited_for_codex = True
                 (
@@ -1700,7 +3155,92 @@ class CodexNativeExecutor(Executor):
             async with self._inject_lock:
                 state_read = read_bridge_state_result(self._bridge_dir)
                 state = state_read.state
-                if state is None:
+                attrs = current_input_attributes()
+                is_full_user_turn = (
+                    messages[-1].get("role") == "user"
+                    and shell_command is None
+                    and goal_objective is None
+                    and side_question is None
+                    and (config is None or (config.extra or {}).get("delivery_mode") != "steer")
+                )
+                kit_binding: KitSessionBinding | None = None
+                switch_hydration_error: SwitchRefused | None = None
+                stale_delivery_retry: PendingModelPickRecord | None = None
+                try:
+                    if is_full_user_turn and (waiting_pick or (state and state.active_turn_id)):
+                        queued = read_pending_model_pick(self._bridge_dir)
+                        if waiting_pick and (
+                            queued is None
+                            or queued.pick_id != waiting_pick
+                            or queued.state != "staged"
+                        ):
+                            raise SwitchRefused("The queued selection changed before delivery.")
+                        if (
+                            state is not None
+                            and state.active_turn_id
+                            and queued is not None
+                            and queued.state == "staged"
+                            and queued.input_id is None
+                        ):
+                            # Do not bind an input to a busy process. At idle,
+                            # hydrate from the currently verified incarnation.
+                            waiting_pick = queued.pick_id
+                            continue
+                    switch, kit_binding = self._hydrate_pending_pick(
+                        state,
+                        attrs=attrs,
+                        settings_overrides=settings_overrides,
+                        is_full_user_turn=is_full_user_turn,
+                    )
+                except _StaleDeliveryRetryBlocked as exc:
+                    switch = None
+                    kit_binding = read_kit_session_binding(self._bridge_dir)
+                    stale_delivery_retry = exc.record
+                except SwitchRefused as exc:
+                    switch = None
+                    kit_binding = read_kit_session_binding(self._bridge_dir)
+                    switch_hydration_error = exc
+                same_input = switch is not None and switch.intent.input_id == attrs.get(
+                    "input_stable_id"
+                )
+                full_pick = (
+                    switch is not None
+                    and state is not None
+                    and not switch.consumed
+                    and switch.intent.matches(state, attrs)
+                    and settings_overrides.get("model")
+                    in (None, switch.intent.model, switch.intent.previous_model)
+                    and is_full_user_turn
+                    and (config is not None or self._active_pick_record is not None)
+                )
+                if stale_delivery_retry is not None:
+                    if stale_delivery_retry.turn_id is not None:
+                        refusal_code = "codex_input_already_received"
+                        error_msg = (
+                            "Codex already received this input. It was not submitted again."
+                        )
+                    else:
+                        startup_failure = _CODEX_DELIVERY_UNCONFIRMED_FAILURE
+                        error_msg = startup_failure.message
+                        delivery_unconfirmed = True
+                    undelivered = False
+                    preserve_session = True
+                    break
+                elif switch_hydration_error is not None:
+                    refusal_code = "codex_model_switch_refused"
+                    error_msg = str(switch_hydration_error)
+                    undelivered = True
+                    preserve_session = True
+                    break
+                elif deferred is not None and (
+                    switch is not deferred[0]
+                    or state is None
+                    or not _codex_binding_matches(state, deferred[1])
+                ):
+                    error_msg = "The Codex session changed while waiting to switch models."
+                    undelivered = preserve_session = True
+                    break
+                elif state is None:
                     startup_error = read_bridge_startup_error(self._bridge_dir)
                     if startup_error is None and not startup_timeout_observed:
                         # The runner may publish the configured-command marker
@@ -1767,6 +3307,16 @@ class CodexNativeExecutor(Executor):
                 elif not _session_is_active(state.session_id, self._request_session_id):
                     error_msg = "Codex native session is no longer active"
                     undelivered = True
+                elif (
+                    state.active_turn_id
+                    and switch is not None
+                    and full_pick
+                    and not state.pending_shell_command_id
+                    and not state.active_shell_turn_id
+                    and not state.pending_server_request_ids
+                ):
+                    deferred = (switch, state)
+                    continue
                 elif (client := await _connect_to_app_server(state)) is None:
                     # Nothing reached the app-server, so the sender's copy is the only record.
                     startup_failure = CODEX_APP_SERVER_STOPPED
@@ -1775,7 +3325,58 @@ class CodexNativeExecutor(Executor):
                 else:
                     try:
                         _require_codex_binding(self._bridge_dir, state)
-                        if shell_command is not None:
+                        if switch is not None and switch.unresolved:
+                            try:
+                                await self._settle_model_pick(switch, state, client)
+                                if switch.unresolved:
+                                    raise SwitchRefused(
+                                        "The previous model change is unconfirmed."
+                                    )
+                            except Exception as exc:
+                                raise SwitchRefused(
+                                    "The previous switch is unresolved. This input was not sent."
+                                ) from exc
+                            if same_input:
+                                raise SwitchRefused(
+                                    "The original model-switch input was not submitted again."
+                                )
+                            if self._provider_switch is None:
+                                switch = None
+                                same_input = False
+                                full_pick = False
+                        if switch is not None and same_input:
+                            if not full_pick:
+                                raise SwitchRefused(
+                                    "A model change requires its original idle user turn."
+                                )
+                            switch.require_current(state, client)
+                            if state.pending_shell_command_id or state.active_shell_turn_id:
+                                state = await _wait_for_shell_completion(
+                                    client, self._bridge_dir, state
+                                )
+                                if state.active_turn_id:
+                                    deferred = (switch, state)
+                                    continue
+                                switch.require_current(state, client)
+                            try:
+                                native_acceptance, started_state = await _start_codex_turn(
+                                    client,
+                                    bridge_dir=self._bridge_dir,
+                                    state=state,
+                                    input_items=input_items,
+                                    settings_overrides=settings_overrides,
+                                    switch=switch,
+                                    on_switch_state=self._persist_switch_state,
+                                )
+                            except (InjectionDeliveryAmbiguous, SwitchRefused):
+                                raise
+                            except Exception as exc:
+                                raise SwitchRefused(
+                                    "Model settings are unconfirmed. This input was not sent."
+                                ) from exc
+                            if started_state is not None:
+                                self._record_owned_turn(started_state)
+                        elif shell_command is not None:
                             await _run_codex_shell_command(
                                 client,
                                 bridge_dir=self._bridge_dir,
@@ -1790,6 +3391,88 @@ class CodexNativeExecutor(Executor):
                             # question over and leave the main thread untouched.
                             side_chat.request_side_chat(self._bridge_dir, side_question)
                         else:
+                            if kit_binding is not None:
+                                requested_model = settings_overrides.get("model")
+                                if isinstance(requested_model, str):
+                                    req_provider, sep, _ = requested_model.partition("/")
+                                    if sep and req_provider != "cxrouter":
+                                        kit_cfg = self._kit_session_home or KitSessionHomeConfig()
+                                        try:
+                                            live_route = await query_kit_thread_route(
+                                                kit_cfg, state.thread_id, require_row=False
+                                            )
+                                        except KitSessionHomeRefused as exc:
+                                            raise SwitchRefused(
+                                                "Cannot verify the current provider binding. "
+                                                "This input was not sent."
+                                            ) from exc
+                                        if live_route is not None:
+                                            expected_provider = live_route
+                                        else:
+                                            if (
+                                                kit_binding.last_completed_turn_id is not None
+                                                or kit_binding.last_completion_sequence != 0
+                                            ):
+                                                raise SwitchRefused(
+                                                    "Cannot verify the current provider binding. "
+                                                    "This input was not sent."
+                                                )
+                                            thread_reply = await client.request(
+                                                "thread/read",
+                                                {
+                                                    "threadId": state.thread_id,
+                                                    "includeTurns": True,
+                                                },
+                                            )
+                                            thread_result = thread_reply.get("result")
+                                            thread_obj = (
+                                                thread_result.get("thread")
+                                                if isinstance(thread_result, dict)
+                                                else None
+                                            )
+                                            thread_turns = (
+                                                thread_obj.get("turns")
+                                                if isinstance(thread_obj, dict)
+                                                else None
+                                            )
+                                            if not isinstance(thread_turns, list) or thread_turns:
+                                                raise SwitchRefused(
+                                                    "Cannot verify the current provider binding. "
+                                                    "This input was not sent."
+                                                )
+                                            unmirrored = await asyncio.to_thread(
+                                                read_unmirrored_codex_settings, self._bridge_dir
+                                            )
+                                            current_model = unmirrored.get(
+                                                "model"
+                                            ) or await asyncio.to_thread(
+                                                read_codex_config_model, self._bridge_dir
+                                            )
+                                            current_provider = (
+                                                current_model.partition("/")[0]
+                                                if isinstance(current_model, str)
+                                                and "/" in current_model
+                                                else None
+                                            )
+                                            expected_provider = (
+                                                current_provider
+                                                if current_provider is not None
+                                                and current_provider != "cxrouter"
+                                                else kit_binding.provider
+                                            )
+                                        if (
+                                            req_provider != expected_provider
+                                            and not matches_saved_alias(
+                                                self._bridge_dir,
+                                                state.thread_id,
+                                                requested_model,
+                                                expected_provider,
+                                            )
+                                        ):
+                                            raise SwitchRefused(
+                                                "Cross-provider model changes require an "
+                                                "explicit picker selection."
+                                            )
                             if goal_objective is not None:
                                 await _set_codex_goal(
                                     client, thread_id=state.thread_id, objective=goal_objective
@@ -1828,6 +3511,26 @@ class CodexNativeExecutor(Executor):
                                 )
                             if started_state is not None:
                                 self._record_owned_turn(started_state)
+                    except SwitchRefused as exc:
+                        if (
+                            switch is not None
+                            and same_input
+                            and switch.pending is None
+                            and self._active_pick_record is not None
+                        ):
+                            clear_pending_model_pick(
+                                self._bridge_dir,
+                                pick_id=self._active_pick_record.pick_id,
+                                expected_input_id=switch.intent.input_id,
+                                expected_attempt_id=switch.intent.attempt_id,
+                            )
+                            self._active_pick_record = None
+                            if self._provider_switch is switch:
+                                self._provider_switch = None
+                        refusal_code = "codex_model_switch_refused"
+                        error_msg = str(exc)
+                        undelivered = True
+                        preserve_session = True
                     except _CodexStrictSteerRefused as exc:
                         refusal_code = exc.reason
                         error_msg = exc.detail
@@ -1836,13 +3539,28 @@ class CodexNativeExecutor(Executor):
                     except Exception as exc:
                         settings_update_failed = isinstance(exc, _CodexNativeSettingsUpdateFailed)
                         if isinstance(exc, _CodexNativeSettingsUpdateFailed):
+                            from omnigent.harnesses.codex_native.local_route_guard import (
+                                CodexRoutedModelUnavailableError,
+                            )
+
                             exc = exc.error
-                            startup_failure = _CODEX_SETTINGS_UPDATE_FAILED
-                            if isinstance(exc, CodexAppServerResponseError) and exc.message:
-                                startup_failure = replace(
-                                    startup_failure,
-                                    message=f"{startup_failure.message}\n\n{exc.message}",
+                            if isinstance(exc, CodexRoutedModelUnavailableError):
+                                startup_failure = CodexStartupFailure(
+                                    message=str(exc),
+                                    code="codex_routed_model_unavailable",
+                                    title="Codex routed model unavailable",
+                                    remediation=(
+                                        "Select an available routed model in the model picker "
+                                        "or reset to automatic routing, then retry this message."
+                                    ),
                                 )
+                            else:
+                                startup_failure = _CODEX_SETTINGS_UPDATE_FAILED
+                                if isinstance(exc, CodexAppServerResponseError) and exc.message:
+                                    startup_failure = replace(
+                                        startup_failure,
+                                        message=f"{startup_failure.message}\n\n{exc.message}",
+                                    )
                             undelivered = True
                             preserve_session = True
                         if isinstance(exc, InjectionDeliveryAmbiguous):
@@ -1924,6 +3642,21 @@ class CodexNativeExecutor(Executor):
                         await client.close()
             break
         if error_msg is not None:
+            # Never invite replay of an already accepted or uncertain original,
+            # even when a retry failed before a new connection could be made.
+            if switch is not None and same_input:
+                if switch.turn_id is not None:
+                    yield ExecutorError(
+                        message="Codex already received this input. It was not submitted again.",
+                        code="codex_input_already_received",
+                        preserve_session=True,
+                    )
+                    return
+                if switch.pending == "delivery":
+                    startup_failure = _CODEX_DELIVERY_UNCONFIRMED_FAILURE
+                    error_msg = startup_failure.message
+                    undelivered = False
+                    delivery_unconfirmed = True
             self._abandoned_turn_state = self._current_owned_turn()
             yield ExecutorError(
                 message=error_msg,

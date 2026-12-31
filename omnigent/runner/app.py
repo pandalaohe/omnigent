@@ -18159,7 +18159,9 @@ def create_runner_app(
                     )
                 if harness == "codex-native":
                     if model is None or not model.strip():
-                        return Response(status_code=204)
+                        return await _handle_codex_native_settings_update(
+                            conversation_id, {"model": None}
+                        )
                     settings: _JsonObject = {"model": model.strip()}
                     if "effort" in body:
                         effort = body["effort"]
@@ -18172,6 +18174,8 @@ def create_runner_app(
                         legacy_server=body.get("rollback_on_refusal") is not True,
                         allow_cold_start=body.get("cold_start_settings") is True,
                     )
+                    if response.status_code == 202:
+                        return response
                     if "effort" in settings and 200 <= response.status_code < 300:
                         return JSONResponse(
                             {"codex_settings_applied": True, "model_applied": True},

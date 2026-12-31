@@ -2766,6 +2766,14 @@ class PiSessionSettingsReadback(BaseModel):
     effort: str | None = None
 
 
+class CodexSessionSettingsReadback(BaseModel):
+    """Codex-native controls deferred until the next user turn."""
+
+    state: Literal["applied", "unchanged", "deferred", "observed"]
+    model: str | None = None
+    effort: str | None = None
+
+
 class SessionResponse(BaseModel):
     """
     API representation of a session.
@@ -3146,6 +3154,7 @@ class SessionResponse(BaseModel):
     reasoning_effort_source: EffortSource | None = None
     acp_settings: AcpSessionSettingsReadback | None = None
     pi_settings: PiSessionSettingsReadback | None = None
+    codex_settings: CodexSessionSettingsReadback | None = None
     items: list[ConversationItem] = Field(default_factory=list)
     permission_level: int | None = None
     sub_agent_name: str | None = None

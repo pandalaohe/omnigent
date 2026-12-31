@@ -1631,3 +1631,135 @@ async def test_session_create_and_live_patch_apply_model_map_and_keep_raw_flag(
         assert "model:broken-acp" not in acp_controls_after_fail.get("failures", {}).get(
             "acp:ag-acp", {}
         )
+
+
+async def test_codex_native_deferred_model_change_keeps_effective_override_and_returns_readback(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deferred codex-native picker replies keep DB/quota on effective model until confirmed."""
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes import sessions as sessions_facade
+    from omnigent.server.routes._sessions.helpers import _RunnerForwardResult
+
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    sid = session["id"]
+    store = get_conversation_store()
+    store.set_labels(sid, {"omnigent.wrapper": "codex-native-ui"})
+    store.set_runner_id(sid, "runner_codex_deferred")
+    seed = await client.patch(
+        f"/v1/sessions/{sid}",
+        json={"model_override": "north/m1", "reasoning_effort": "medium", "silent": True},
+    )
+    assert seed.status_code == 200, seed.text
+
+    async def _deferred_forward(
+        session_id: str,
+        runner_router: Any,
+        event: dict[str, Any],
+        timeout_s: float = 5.0,
+    ) -> _RunnerForwardResult:
+        del session_id, runner_router, timeout_s
+        return _RunnerForwardResult(
+            status_code=202,
+            body=json.dumps(
+                {
+                    "deferred": True,
+                    "state": "deferred",
+                    "model": event.get("model"),
+                    "previous_model": "north/m1",
+                    "effort": event.get("effort"),
+                }
+            ),
+        )
+
+    monkeypatch.setattr(sessions_facade, "_forward_session_change_to_runner", _deferred_forward)
+
+    resp = await client.patch(f"/v1/sessions/{sid}", json={"model_override": "south/m1"})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["model_override"] == "north/m1"
+    assert body["codex_settings"] == {"state": "deferred", "model": "south/m1", "effort": None}
+    saved = store.get_conversation(sid)
+    assert saved is not None and saved.model_override == "north/m1"
+
+    combined = await client.patch(
+        f"/v1/sessions/{sid}",
+        json={"model_override": "south/m2", "reasoning_effort": "high"},
+    )
+    assert combined.status_code == 200, combined.text
+    combined_body = combined.json()
+    assert combined_body["model_override"] == "north/m1"
+    assert combined_body["reasoning_effort"] == "medium"
+    assert combined_body["codex_settings"] == {
+        "state": "deferred",
+        "model": "south/m2",
+        "effort": "high",
+    }
+    saved_after = store.get_conversation(sid)
+    assert saved_after is not None
+    assert saved_after.model_override == "north/m1"
+    assert saved_after.reasoning_effort == "medium"
+
+
+@pytest.mark.parametrize(
+    ("runner_status", "runner_error", "expected_status"),
+    [
+        (400, "invalid_input", 400),
+        (409, "codex_native_model_switch_pending", 409),
+        (503, "codex_native_settings_update_failed", 503),
+    ],
+)
+async def test_codex_native_model_only_refusal_rolls_back_override(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    runner_status: int,
+    runner_error: str,
+    expected_status: int,
+) -> None:
+    """Model-only codex-native refusals roll back DB model_override and return runner error."""
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes import sessions as sessions_facade
+    from omnigent.server.routes._sessions.helpers import _RunnerForwardResult
+
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    sid = session["id"]
+    store = get_conversation_store()
+    store.set_labels(sid, {"omnigent.wrapper": "codex-native-ui"})
+    store.set_runner_id(sid, "runner_codex_refused")
+    seed = await client.patch(
+        f"/v1/sessions/{sid}",
+        json={"model_override": "north/m1", "reasoning_effort": "medium", "silent": True},
+    )
+    assert seed.status_code == 200, seed.text
+
+    async def _refuse_forward(
+        session_id: str,
+        runner_router: Any,
+        event: dict[str, Any],
+        timeout_s: float = 5.0,
+    ) -> _RunnerForwardResult:
+        del session_id, runner_router, event, timeout_s
+        return _RunnerForwardResult(
+            status_code=runner_status,
+            body=json.dumps({"error": runner_error, "detail": "switch refused"}),
+        )
+
+    monkeypatch.setattr(sessions_facade, "_forward_session_change_to_runner", _refuse_forward)
+
+    resp = await client.patch(f"/v1/sessions/{sid}", json={"model_override": "south/m1"})
+    assert resp.status_code == expected_status, resp.text
+    saved = store.get_conversation(sid)
+    assert saved is not None and saved.model_override == "north/m1"
+
+    combined = await client.patch(
+        f"/v1/sessions/{sid}",
+        json={"model_override": "south/m2", "reasoning_effort": "high"},
+    )
+    assert combined.status_code == expected_status, combined.text
+    saved_combined = store.get_conversation(sid)
+    assert saved_combined is not None
+    assert saved_combined.model_override == "north/m1"
+    assert saved_combined.reasoning_effort == "medium"

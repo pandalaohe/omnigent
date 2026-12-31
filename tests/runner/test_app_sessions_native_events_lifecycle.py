@@ -6649,6 +6649,418 @@ async def test_antigravity_control_dispatch_sends_one_command(
     assert calls == [expected]
 
 
+def _routed_antigravity_labels() -> dict[str, str]:
+    binding = {"id": "gw-" + "a" * 28, "model": "claude-opus-5-5", "pool": "gemini"}
+    return {
+        "omnigent.session_choice": json.dumps(
+            {"outcome": "pick", "legacyChecks": {"agMember": binding}}
+        )
+    }
+
+
+@pytest.mark.asyncio
+async def test_antigravity_routed_model_change_requires_new_session_before_slash(
+    monkeypatch, tmp_path, isolate_antigravity_controls_launch
+):
+    """A host new_session refusal stops before any slash, RPC, or remembered state."""
+    import threading
+
+    from omnigent.harnesses.antigravity_native import bridge as agy
+    from omnigent.runner import app as runner_app
+    from omnigent.runner.native import orchestration
+    from omnigent.runner.native_controls import build_native_controls
+    from omnigent.usage import ag_router
+
+    monkeypatch.setattr(agy, "_BRIDGE_ROOT", tmp_path)
+
+    async def snapshot(*args, **kwargs):
+        return {
+            "labels": _routed_antigravity_labels(),
+            "terminal_launch_args": [],
+            "model_override": "gemini-4-hydrogen",
+            "reasoning_effort": "high",
+        }
+
+    monkeypatch.setattr(orchestration, "_session_payload_for_host_spawn_check", snapshot)
+    calls = []
+
+    def command(_, text, **kwargs):
+        calls.append(text)
+        return "Model set to ok"
+
+    monkeypatch.setattr(agy, "run_agy_slash_command", command)
+    loop_thread = threading.get_ident()
+    invocations: list[tuple[tuple[str, ...], int]] = []
+
+    def collab(*args):
+        invocations.append((args, threading.get_ident()))
+        return {"effective": {"session_continuation": "new_session"}}
+
+    monkeypatch.setattr(ag_router, "_collab", collab)
+    remembered: list[dict[str, str]] = []
+
+    def capture_controls(**kwargs):
+        remembered.append(kwargs["_session_reasoning_effort"])
+        return build_native_controls(**kwargs)
+
+    monkeypatch.setattr(runner_app, "build_native_controls", capture_controls)
+    app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    async with _runner_client(app, permission_harness="antigravity-native") as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": "conv_agy_policy", "agent_id": "agent_agy"}
+        )
+        assert created.status_code == 201, created.text
+        response = await client.post(
+            "/v1/sessions/conv_agy_policy/events",
+            json={"type": "model_change", "model": "claude-opus-5-5", "effort": "low"},
+        )
+    assert response.status_code == 409, response.text
+    assert response.json()["error"] == "antigravity_native_new_session_required"
+    assert "new session" in response.json()["detail"]
+    assert calls == []
+    assert remembered and "conv_agy_policy" not in remembered[0]
+    assert len(invocations) == 1
+    assert invocations[0][0] == ("router", "ag", "host", "show", "--json")
+    assert invocations[0][1] != loop_thread
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy", ["always", "quota", None])
+async def test_antigravity_routed_model_change_allows_host_continuation(
+    monkeypatch, tmp_path, isolate_antigravity_controls_launch, policy
+):
+    from omnigent.harnesses.antigravity_native import bridge as agy
+    from omnigent.runner import app as runner_app
+    from omnigent.runner.native import orchestration
+    from omnigent.runner.native_controls import build_native_controls
+    from omnigent.usage import ag_router
+
+    monkeypatch.setattr(agy, "_BRIDGE_ROOT", tmp_path)
+
+    async def snapshot(*args, **kwargs):
+        return {
+            "labels": _routed_antigravity_labels(),
+            "terminal_launch_args": [],
+            "model_override": "gemini-4-hydrogen",
+            "reasoning_effort": "high",
+        }
+
+    monkeypatch.setattr(orchestration, "_session_payload_for_host_spawn_check", snapshot)
+    calls = []
+
+    def command(_, text, **kwargs):
+        calls.append(text)
+        return "Model set to ok"
+
+    monkeypatch.setattr(agy, "run_agy_slash_command", command)
+    invocations = []
+
+    def collab(*args):
+        invocations.append(args)
+        if policy is None:
+            return {"effective": {}}
+        return {"effective": {"session_continuation": policy}}
+
+    monkeypatch.setattr(ag_router, "_collab", collab)
+    remembered: list[dict[str, str]] = []
+
+    def capture_controls(**kwargs):
+        remembered.append(kwargs["_session_reasoning_effort"])
+        return build_native_controls(**kwargs)
+
+    monkeypatch.setattr(runner_app, "build_native_controls", capture_controls)
+    app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    async with _runner_client(app, permission_harness="antigravity-native") as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": "conv_agy_allowed", "agent_id": "agent_agy"}
+        )
+        assert created.status_code == 201, created.text
+        response = await client.post(
+            "/v1/sessions/conv_agy_allowed/events",
+            json={"type": "model_change", "model": "claude-opus-5-5", "effort": "medium"},
+        )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"model": "claude-opus-5-5-medium"}
+    assert calls == ["/model claude-opus-5-5-medium"]
+    assert invocations == [("router", "ag", "host", "show", "--json")]
+    assert remembered and remembered[0]["conv_agy_allowed"] == "medium"
+
+
+@pytest.mark.asyncio
+async def test_antigravity_routed_same_model_and_effort_only_skip_host_query(
+    monkeypatch, tmp_path, isolate_antigravity_controls_launch
+):
+    from omnigent.harnesses.antigravity_native import bridge as agy
+    from omnigent.runner.native import orchestration
+    from omnigent.usage import ag_router
+
+    monkeypatch.setattr(agy, "_BRIDGE_ROOT", tmp_path)
+
+    async def snapshot(*args, **kwargs):
+        return {
+            "labels": _routed_antigravity_labels(),
+            "terminal_launch_args": [],
+            "model_override": "gemini-4-hydrogen",
+            "reasoning_effort": "high",
+        }
+
+    monkeypatch.setattr(orchestration, "_session_payload_for_host_spawn_check", snapshot)
+    calls = []
+
+    def command(_, text, **kwargs):
+        calls.append(text)
+        return "Model set to ok"
+
+    monkeypatch.setattr(agy, "run_agy_slash_command", command)
+    collab = Mock()
+    monkeypatch.setattr(ag_router, "_collab", collab)
+    app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    async with _runner_client(app, permission_harness="antigravity-native") as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": "conv_agy_same", "agent_id": "agent_agy"}
+        )
+        assert created.status_code == 201, created.text
+        same_model = await client.post(
+            "/v1/sessions/conv_agy_same/events",
+            json={"type": "model_change", "model": "gemini-4-hydrogen", "effort": "low"},
+        )
+        effort_only = await client.post(
+            "/v1/sessions/conv_agy_same/events",
+            json={"type": "effort_change", "effort": "high"},
+        )
+    assert same_model.status_code == 200, same_model.text
+    assert effort_only.status_code == 200, effort_only.text
+    assert calls == ["/model gemini-4-hydrogen-low", "/effort high"]
+    collab.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_antigravity_routed_stale_llm_model_does_not_skip_host_policy(
+    monkeypatch, tmp_path, isolate_antigravity_controls_launch
+):
+    """A stale llm_model matching the target cannot override the current override."""
+    from omnigent.harnesses.antigravity_native import bridge as agy
+    from omnigent.runner import app as runner_app
+    from omnigent.runner.native import orchestration
+    from omnigent.runner.native_controls import build_native_controls
+    from omnigent.usage import ag_router
+
+    monkeypatch.setattr(agy, "_BRIDGE_ROOT", tmp_path)
+
+    async def snapshot(*args, **kwargs):
+        return {
+            "labels": _routed_antigravity_labels(),
+            "terminal_launch_args": [],
+            "model_override": "gemini-4-hydrogen",
+            "llm_model": "claude-opus-5-5",
+            "reasoning_effort": "high",
+        }
+
+    monkeypatch.setattr(orchestration, "_session_payload_for_host_spawn_check", snapshot)
+    calls = []
+
+    def command(_, text, **kwargs):
+        calls.append(text)
+        return "Model set to ok"
+
+    monkeypatch.setattr(agy, "run_agy_slash_command", command)
+    invocations = []
+
+    def collab(*args):
+        invocations.append(args)
+        return {"effective": {"session_continuation": "new_session"}}
+
+    monkeypatch.setattr(ag_router, "_collab", collab)
+    remembered: list[dict[str, str]] = []
+
+    def capture_controls(**kwargs):
+        remembered.append(kwargs["_session_reasoning_effort"])
+        return build_native_controls(**kwargs)
+
+    monkeypatch.setattr(runner_app, "build_native_controls", capture_controls)
+    app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    async with _runner_client(app, permission_harness="antigravity-native") as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": "conv_agy_stale", "agent_id": "agent_agy"}
+        )
+        assert created.status_code == 201, created.text
+        response = await client.post(
+            "/v1/sessions/conv_agy_stale/events",
+            json={"type": "model_change", "model": "claude-opus-5-5", "effort": "low"},
+        )
+    assert response.status_code == 409, response.text
+    assert response.json()["error"] == "antigravity_native_new_session_required"
+    assert calls == []
+    assert remembered and "conv_agy_stale" not in remembered[0]
+    assert invocations == [("router", "ag", "host", "show", "--json")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [{}, {"effective": None}, {"effective": []}])
+async def test_antigravity_routed_unavailable_host_policy_stops_before_slash(
+    monkeypatch, tmp_path, isolate_antigravity_controls_launch, response
+):
+    """A failed host report is unavailable and never applied or remembered."""
+    from omnigent.harnesses.antigravity_native import bridge as agy
+    from omnigent.runner import app as runner_app
+    from omnigent.runner.native import orchestration
+    from omnigent.runner.native_controls import build_native_controls
+    from omnigent.usage import ag_router
+
+    monkeypatch.setattr(agy, "_BRIDGE_ROOT", tmp_path)
+
+    async def snapshot(*args, **kwargs):
+        return {
+            "labels": _routed_antigravity_labels(),
+            "terminal_launch_args": [],
+            "model_override": "gemini-4-hydrogen",
+            "reasoning_effort": "high",
+        }
+
+    monkeypatch.setattr(orchestration, "_session_payload_for_host_spawn_check", snapshot)
+    calls = []
+
+    def command(_, text, **kwargs):
+        calls.append(text)
+        return "Model set to ok"
+
+    monkeypatch.setattr(agy, "run_agy_slash_command", command)
+    invocations = []
+
+    def collab(*args):
+        invocations.append(args)
+        return response
+
+    monkeypatch.setattr(ag_router, "_collab", collab)
+    remembered: list[dict[str, str]] = []
+
+    def capture_controls(**kwargs):
+        remembered.append(kwargs["_session_reasoning_effort"])
+        return build_native_controls(**kwargs)
+
+    monkeypatch.setattr(runner_app, "build_native_controls", capture_controls)
+    app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    async with _runner_client(app, permission_harness="antigravity-native") as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": "conv_agy_unavailable", "agent_id": "agent_agy"}
+        )
+        assert created.status_code == 201, created.text
+        response = await client.post(
+            "/v1/sessions/conv_agy_unavailable/events",
+            json={"type": "model_change", "model": "claude-opus-5-5", "effort": "low"},
+        )
+    assert response.status_code == 503, response.text
+    assert response.json()["error"] == "antigravity_native_session_policy_unverified"
+    assert calls == []
+    assert remembered and "conv_agy_unavailable" not in remembered[0]
+    assert invocations == [("router", "ag", "host", "show", "--json")]
+
+
+@pytest.mark.asyncio
+async def test_antigravity_routed_llm_model_fallback_skips_host_query(
+    monkeypatch, tmp_path, isolate_antigravity_controls_launch
+):
+    from omnigent.harnesses.antigravity_native import bridge as agy
+    from omnigent.runner.native import orchestration
+    from omnigent.usage import ag_router
+
+    monkeypatch.setattr(agy, "_BRIDGE_ROOT", tmp_path)
+
+    async def snapshot(*args, **kwargs):
+        return {
+            "labels": _routed_antigravity_labels(),
+            "terminal_launch_args": [],
+            "llm_model": "gemini-4-hydrogen",
+            "reasoning_effort": "high",
+        }
+
+    monkeypatch.setattr(orchestration, "_session_payload_for_host_spawn_check", snapshot)
+    calls = []
+
+    def command(_, text, **kwargs):
+        calls.append(text)
+        return "Model set to ok"
+
+    monkeypatch.setattr(agy, "run_agy_slash_command", command)
+    collab = Mock()
+    monkeypatch.setattr(ag_router, "_collab", collab)
+    app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    async with _runner_client(app, permission_harness="antigravity-native") as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": "conv_agy_fallback", "agent_id": "agent_agy"}
+        )
+        assert created.status_code == 201, created.text
+        response = await client.post(
+            "/v1/sessions/conv_agy_fallback/events",
+            json={"type": "model_change", "model": "gemini-4-hydrogen", "effort": "low"},
+        )
+    assert response.status_code == 200, response.text
+    assert calls == ["/model gemini-4-hydrogen-low"]
+    collab.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty_fields", [{}, {"model_override": "", "llm_model": "  "}])
+@pytest.mark.parametrize(
+    ("target_model", "expected_status", "expected_calls"),
+    [
+        ("claude-opus-5-5", 200, ["/model claude-opus-5-5-low"]),
+        ("gemini-4-hydrogen", 409, []),
+    ],
+)
+async def test_antigravity_routed_binding_model_fallback_applies_host_policy(
+    monkeypatch,
+    tmp_path,
+    isolate_antigravity_controls_launch,
+    empty_fields,
+    target_model,
+    expected_status,
+    expected_calls,
+):
+    """Initial selection uses the admitted binding model; switches still consult the host."""
+    from omnigent.harnesses.antigravity_native import bridge as agy
+    from omnigent.runner.native import orchestration
+    from omnigent.usage import ag_router
+
+    monkeypatch.setattr(agy, "_BRIDGE_ROOT", tmp_path)
+
+    async def snapshot(*args, **kwargs):
+        return {
+            "labels": _routed_antigravity_labels(),
+            "terminal_launch_args": [],
+            "reasoning_effort": "high",
+            **empty_fields,
+        }
+
+    monkeypatch.setattr(orchestration, "_session_payload_for_host_spawn_check", snapshot)
+    calls = []
+
+    def command(_, text, **kwargs):
+        calls.append(text)
+        return "Model set to ok"
+
+    monkeypatch.setattr(agy, "run_agy_slash_command", command)
+    collab = Mock(return_value={"effective": {"session_continuation": "new_session"}})
+    monkeypatch.setattr(ag_router, "_collab", collab)
+    app, _ = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    async with _runner_client(app, permission_harness="antigravity-native") as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": "conv_agy_binding", "agent_id": "agent_agy"}
+        )
+        assert created.status_code == 201, created.text
+        response = await client.post(
+            "/v1/sessions/conv_agy_binding/events",
+            json={"type": "model_change", "model": target_model, "effort": "low"},
+        )
+    assert response.status_code == expected_status, response.text
+    assert calls == expected_calls
+    if expected_status == 409:
+        assert response.json()["error"] == "antigravity_native_new_session_required"
+        collab.assert_called_once_with("router", "ag", "host", "show", "--json")
+    else:
+        collab.assert_not_called()
+
+
 @pytest.mark.parametrize(
     (
         "snapshot_payload",

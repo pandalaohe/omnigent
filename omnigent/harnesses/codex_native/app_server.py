@@ -58,6 +58,11 @@ from omnigent.util.codex_home_lock import (
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
+    from omnigent.harnesses.codex_native.kit_session_home import (
+        KitManagedAppServerLaunch,
+        KitSessionBinding,
+        KitSessionHomeConfig,
+    )
     from omnigent.onboarding.provider_config import ProviderEntry
     from omnigent.spec.types import AgentSpec, RetryPolicy
 
@@ -1166,6 +1171,10 @@ def _inject_mcp_server_config(
     _write_private_config(config_path, rendered)
 
 
+class CodexThreadRouteError(RuntimeError):
+    """The Codex thread did not match its verified launch route."""
+
+
 class CodexAppServerResponseError(RuntimeError):
     """Structured JSON-RPC error returned by the Codex app-server."""
 
@@ -1506,6 +1515,7 @@ class CodexAppServerClient:
             None
         )
         self._subscribed_thread_ids: set[str] = set()
+        self.initialize_result: _JsonObject | None = None
 
     async def connect(self) -> None:
         """
@@ -1542,7 +1552,7 @@ class CodexAppServerClient:
             name="codex-native-app-server-reader",
         )
         websocket, reader = self._ws, self._reader_task
-        await self.request(
+        init_response = await self.request(
             "initialize",
             {
                 "clientInfo": {
@@ -1554,6 +1564,8 @@ class CodexAppServerClient:
                 },
             },
         )
+        init_result = init_response.get("result")
+        self.initialize_result = init_result if isinstance(init_result, dict) else None
         await self.notify("initialized")
         if (
             self._connection_generation == generation
@@ -2391,13 +2403,22 @@ def _probe_codex_home(config_overrides: Sequence[str]) -> Path:
     # The source home joins the key so switching accounts (a different
     # ``CODEX_HOME``) never reuses another source's bridged ``auth.json``
     # symlink or account-specific cached state under identical overrides.
+    from omnigent.harnesses.codex_native.local_route_guard import (
+        verified_local_policy_catalog_revision,
+    )
+
     source_home = _codex_home_config_source_from_env()
     route_identity = _codex_current_route_identity()
     zone_identity = _codex_zone_route_identity()
+    local_policy_revision = verified_local_policy_catalog_revision(
+        NativeCodexLaunch(list(config_overrides), None, None),
+        source_home=source_home,
+    )
     key_parts = (
         str(source_home.resolve()),
         *config_overrides,
         *(part for part in (route_identity, zone_identity) if part is not None),
+        *((f"local-policy:{local_policy_revision}",) if local_policy_revision is not None else ()),
     )
     key = hashlib.sha256("\n".join(key_parts).encode("utf-8")).hexdigest()[:12]
     home = Path.home() / ".omnigent" / "cache" / "codex-model-probe" / key
@@ -2770,7 +2791,12 @@ async def _read_codex_probe_default(client: CodexAppServerClient) -> str | None:
     return model if isinstance(model, str) and model else None
 
 
-def codex_catalog_fingerprint(launch: NativeCodexLaunch, *, codex_path: str | None = None) -> str:
+def codex_catalog_fingerprint(
+    launch: NativeCodexLaunch,
+    *,
+    codex_path: str | None = None,
+    harness: str = "codex-native",
+) -> str:
     """The launch fingerprint keying codex's shared model catalog.
 
     One formula for every consumer (host boot probe, runner launch, live
@@ -2787,66 +2813,216 @@ def codex_catalog_fingerprint(launch: NativeCodexLaunch, *, codex_path: str | No
     :param launch: The resolved launch (``resolve_native_codex_launch``).
     :param codex_path: Optional Codex executable override, matching the
         one the caller's probe would launch.
+    :param harness: Canonical harness id (``"codex-native"`` or ``"codex"``).
     :returns: A stable fingerprint string.
     """
-    return _codex_catalog_fingerprint(launch, codex_path=codex_path, version="isolated-picker-v7")
+    return _codex_catalog_fingerprint(
+        launch, codex_path=codex_path, version="isolated-picker-v7", harness=harness
+    )
+
+
+def _should_offload_catalog_fingerprint(launch: NativeCodexLaunch) -> bool:
+    """Offload local-policy fingerprint reads when a local router dir is present."""
+    from omnigent.harnesses.codex_native.local_route_guard import resolve_local_route_home
+
+    return launch.profile is None and resolve_local_route_home()[0] is not None
 
 
 def _codex_catalog_fingerprint(
-    launch: NativeCodexLaunch, *, codex_path: str | None, version: str
+    launch: NativeCodexLaunch,
+    *,
+    codex_path: str | None,
+    version: str,
+    harness: str = "codex-native",
+    kit_scope: tuple[Path, int, str] | None = None,
 ) -> str:
+    from omnigent.harnesses.codex_native.local_route_guard import (
+        verified_local_policy_catalog_revision,
+    )
     from omnigent.models.model_catalog_store import binary_identity, fingerprint_of
 
+    source_home = _codex_home_config_source_from_env()
     profile_host = _read_databrickscfg_host(launch.profile) if launch.profile is not None else None
+    local_policy_revision = (
+        verified_local_policy_catalog_revision(launch, source_home=source_home)
+        if launch.profile is None
+        else None
+    )
     return fingerprint_of(
-        "codex-native",
+        harness,
         version,
-        _codex_config_identity(_codex_home_config_source_from_env()),
+        _codex_config_identity(source_home),
         (launch.profile, (profile_host or "").rstrip("/")) if launch.profile is not None else None,
         launch.model,
         tuple(launch.config_overrides),
         binary_identity(codex_path or _find_codex_cli()),
         *_codex_app_server_command_identity(),
+        *((("local-policy", local_policy_revision),) if local_policy_revision is not None else ()),
+        *((("kit-cx", kit_scope),) if kit_scope is not None else ()),
     )
 
 
+def _kit_catalog_scope(
+    launch: NativeCodexLaunch,
+    *,
+    codex_path: str | None,
+    harness: str,
+) -> tuple[Path, str] | None:
+    """Locate the Kit cache for this launch without invoking a CLI."""
+    from omnigent.harnesses.codex_native.local_route_guard import resolve_local_router_context
+
+    ctx = resolve_local_router_context(launch, source_home=_codex_home_config_source_from_env())
+    if ctx is None:
+        return None
+    fp = _codex_catalog_fingerprint(
+        launch,
+        codex_path=codex_path,
+        version="isolated-picker-v7",
+        harness=harness,
+        kit_scope=ctx,
+    )
+    return ctx[0], fp
+
+
 def stored_codex_launch_catalog(
-    launch: NativeCodexLaunch, *, codex_path: str | None = None, fresh_only: bool = False
+    launch: NativeCodexLaunch,
+    *,
+    codex_path: str | None = None,
+    fresh_only: bool = False,
+    harness: str = "codex-native",
 ) -> list[_JsonObject] | None:
     """Read the stored launch catalog, retaining verified routed rows from v6."""
     from omnigent.models import model_catalog_store
 
-    fingerprint, rows = _stored_codex_catalog(launch, codex_path=codex_path)
-    if fresh_only and model_catalog_store.catalog_is_stale("codex-native", fingerprint):
+    fingerprint, rows = _stored_codex_catalog(launch, codex_path=codex_path, harness=harness)
+    if fresh_only and model_catalog_store.catalog_is_stale(harness, fingerprint):
         return None
     return rows
 
 
-def _stored_codex_catalog(
-    launch: NativeCodexLaunch, *, codex_path: str | None
-) -> tuple[str, list[_JsonObject] | None]:
+def _stored_codex_catalog_with_meta(
+    launch: NativeCodexLaunch,
+    *,
+    codex_path: str | None,
+    harness: str = "codex-native",
+) -> tuple[str, str, list[_JsonObject] | None]:
+    """Read current catalog, computing v6 legacy fingerprint only on a miss."""
     from omnigent.models import model_catalog_store
 
-    fingerprint = codex_catalog_fingerprint(launch, codex_path=codex_path)
-    rows = model_catalog_store.read_catalog("codex-native", fingerprint)
+    kit_scope = _kit_catalog_scope(launch, codex_path=codex_path, harness=harness)
+    if kit_scope is not None:
+        _, kit_fp = kit_scope
+        kit_rows = model_catalog_store.read_catalog(harness, kit_fp)
+        if kit_rows is not None:
+            return kit_fp, kit_fp, kit_rows
+    fingerprint = codex_catalog_fingerprint(launch, codex_path=codex_path, harness=harness)
+    rows = model_catalog_store.read_catalog(harness, fingerprint)
     if rows is not None:
-        return fingerprint, rows
+        return fingerprint, fingerprint, rows
+    if harness != "codex-native":
+        return fingerprint, fingerprint, None
     # An id the packaged list cannot contain proves the old rows safe
     # without starting a CLI during a cache read.
     legacy = _codex_catalog_fingerprint(
-        launch, codex_path=codex_path, version="isolated-picker-v6"
+        launch, codex_path=codex_path, version="isolated-picker-v6", harness=harness
     )
-    rows = model_catalog_store.read_catalog("codex-native", legacy)
-    if rows and any("/" in slug for slug in _catalog_model_slugs(rows)):
-        return legacy, rows
-    return fingerprint, None
+    legacy_rows = model_catalog_store.read_catalog(harness, legacy)
+    if legacy_rows and any("/" in slug for slug in _catalog_model_slugs(legacy_rows)):
+        return fingerprint, legacy, legacy_rows
+    return fingerprint, fingerprint, None
+
+
+def _stored_codex_catalog(
+    launch: NativeCodexLaunch,
+    *,
+    codex_path: str | None,
+    harness: str = "codex-native",
+) -> tuple[str, list[_JsonObject] | None]:
+    _fingerprint, read_fp, rows = _stored_codex_catalog_with_meta(
+        launch, codex_path=codex_path, harness=harness
+    )
+    return read_fp, rows
+
+
+def fresh_codex_launch_catalog_with_meta(
+    *,
+    codex_path: str | None = None,
+    launch: NativeCodexLaunch,
+    harness: str = "codex-native",
+) -> tuple[list[_JsonObject] | None, _JsonObject | None]:
+    """Return a fresh persisted catalog and optional provenance metadata without probing."""
+    from omnigent.models import model_catalog_store
+
+    scope = _kit_catalog_scope(launch, codex_path=codex_path, harness=harness)
+    if scope is not None:
+        _, kit_fp = scope
+        rows, meta = model_catalog_store.read_catalog_with_meta(harness, kit_fp)
+        if rows is not None:
+            return (
+                (None, None)
+                if model_catalog_store.catalog_is_stale(harness, kit_fp)
+                else (rows, meta)
+            )
+    _, read_fp, _rows = _stored_codex_catalog_with_meta(
+        launch, codex_path=codex_path, harness=harness
+    )
+    if model_catalog_store.catalog_is_stale(harness, read_fp):
+        return None, None
+    return model_catalog_store.read_catalog_with_meta(harness, read_fp)
 
 
 def fresh_codex_launch_catalog(
-    *, codex_path: str | None = None, launch: NativeCodexLaunch
+    *,
+    codex_path: str | None = None,
+    launch: NativeCodexLaunch,
+    harness: str = "codex-native",
 ) -> list[_JsonObject] | None:
     """Return a fresh persisted catalog for one launch shape, without probing."""
-    return stored_codex_launch_catalog(launch, codex_path=codex_path, fresh_only=True)
+    rows, _meta = fresh_codex_launch_catalog_with_meta(
+        codex_path=codex_path, launch=launch, harness=harness
+    )
+    return rows
+
+
+def _catalog_fingerprint_and_stored(
+    launch: NativeCodexLaunch,
+    *,
+    codex_path: str | None,
+    harness: str = "codex-native",
+) -> tuple[str, list[_JsonObject] | None]:
+    """Compute the current fingerprint once and read current or legacy stored rows."""
+    fingerprint, _read_fp, rows = _stored_codex_catalog_with_meta(
+        launch, codex_path=codex_path, harness=harness
+    )
+    return fingerprint, rows
+
+
+def _catalog_fingerprint_stored_and_stale(
+    launch: NativeCodexLaunch,
+    *,
+    codex_path: str | None,
+    harness: str = "codex-native",
+) -> tuple[str, list[_JsonObject] | None, bool]:
+    """Compute fingerprint, stored rows, and staleness in a single pass."""
+    from omnigent.models import model_catalog_store
+
+    fingerprint, read_fp, rows = _stored_codex_catalog_with_meta(
+        launch, codex_path=codex_path, harness=harness
+    )
+    stale = rows is not None and model_catalog_store.catalog_is_stale(harness, read_fp)
+    return fingerprint, rows, stale
+
+
+@dataclass
+class _CatalogReads:
+    """Ordinary probes that finished while auto readers were off the event loop."""
+
+    readers: int = 0
+    generation: int = 0
+    completed: dict[str, tuple[int, list[_JsonObject] | None]] = field(default_factory=dict)
+
+
+_pending_catalog_reads: dict[tuple[asyncio.AbstractEventLoop, str], _CatalogReads] = {}
 
 
 async def _codex_launch_catalog(
@@ -2855,6 +3031,8 @@ async def _codex_launch_catalog(
     launch: NativeCodexLaunch | None,
     reprobe: bool,
     preview: bool = False,
+    harness: str = "codex-native",
+    _precomputed: tuple[str, list[_JsonObject] | None] | None = None,
 ) -> list[_JsonObject] | None:
     """Read or refresh one launch shape without resolving a different probe shape."""
     from omnigent.models import model_catalog_store
@@ -2865,9 +3043,18 @@ async def _codex_launch_catalog(
     except Exception:
         _logger.warning("codex catalog: launch shape resolution failed", exc_info=True)
         return None
-    fingerprint = codex_catalog_fingerprint(launch, codex_path=codex_path)
+    if _precomputed is not None:
+        fingerprint, stored = _precomputed
+    elif _should_offload_catalog_fingerprint(launch):
+        fingerprint, stored = await asyncio.to_thread(
+            _catalog_fingerprint_and_stored, launch, codex_path=codex_path, harness=harness
+        )
+    else:
+        fingerprint, stored = _catalog_fingerprint_and_stored(
+            launch, codex_path=codex_path, harness=harness
+        )
 
-    async def _probe(*, allow_empty: bool) -> list[_JsonObject] | None:
+    async def _probe() -> list[_JsonObject] | None:
         try:
             rows = await asyncio.wait_for(
                 probe_codex_model_options(codex_path=codex_path, launch=launch),
@@ -2887,7 +3074,20 @@ async def _codex_launch_catalog(
             # persistently failing probe doesn't flood the logs.
             log_once(_logger, logging.WARNING, "codex catalog probe failed", exc_info=True)
             return None
-        if rows or allow_empty:
+        if rows is not None:
+            current_fingerprint = (
+                await asyncio.to_thread(
+                    codex_catalog_fingerprint, launch, codex_path=codex_path, harness=harness
+                )
+                if _should_offload_catalog_fingerprint(launch)
+                else codex_catalog_fingerprint(launch, codex_path=codex_path, harness=harness)
+            )
+            if current_fingerprint != fingerprint:
+                _logger.debug(
+                    "Codex catalog probe discarded: launch fingerprint changed during probe"
+                )
+                return None
+        if rows or not stored:
             return rows
         # The probe answered empty while the store already holds a useful
         # answer. A hidden-only custom catalog is a real (empty, cacheable)
@@ -2901,10 +3101,18 @@ async def _codex_launch_catalog(
     # [], advancing the timestamp so stale reads stop re-probing. Only a
     # refresh of a previously useful NONEMPTY answer treats empty as a
     # failed re-probe, leaving the stored rows serving.
-    stored = stored_codex_launch_catalog(launch, codex_path=codex_path)
-    allow_empty = not stored
     read = model_catalog_store.reprobe_catalog if reprobe else model_catalog_store.ensure_catalog
-    pending = read("codex-native", fingerprint, lambda: _probe(allow_empty=allow_empty))
+
+    async def resolve() -> list[_JsonObject] | None:
+        rows = await _probe()
+        pending_reads = _pending_catalog_reads.get((asyncio.get_running_loop(), harness))
+        if pending_reads is not None:
+            # Disk persistence is best effort. Share the actual answer, including [].
+            pending_reads.generation += 1
+            pending_reads.completed[fingerprint] = (pending_reads.generation, rows)
+        return rows
+
+    pending = read(harness, fingerprint, resolve)
     wait_s = _PICKER_CATALOG_WAIT_SECONDS
     if stored is not None or not reprobe:
         # A plain lookup also serves routing on the latency-sensitive create path.
@@ -2913,8 +3121,210 @@ async def _codex_launch_catalog(
         rows = await asyncio.wait_for(pending, timeout=wait_s) if preview else await pending
     except TimeoutError:
         # Store probes are shielded and keep refreshing the exact launch shape.
-        return stored_codex_launch_catalog(launch, codex_path=codex_path)
+        return (
+            await asyncio.to_thread(
+                stored_codex_launch_catalog, launch, codex_path=codex_path, harness=harness
+            )
+            if _should_offload_catalog_fingerprint(launch)
+            else stored_codex_launch_catalog(launch, codex_path=codex_path, harness=harness)
+        )
     return stored if rows is None and not reprobe else rows
+
+
+def _kit_catalog_needs_relay_fallback_refresh(doc: object) -> bool:
+    """Return True when a ready primary route came from ``relay_models_fallback``."""
+    if not isinstance(doc, Mapping):
+        return False
+    routes = doc.get("routes")
+    if not isinstance(routes, Mapping):
+        return False
+    for entry in routes.values():
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("role") != "primary" or entry.get("ready") is not True:
+            continue
+        catalog = entry.get("catalog")
+        if isinstance(catalog, Mapping) and catalog.get("source") == "relay_models_fallback":
+            return True
+    return False
+
+
+async def codex_launch_catalog_with_meta(
+    *,
+    codex_path: str | None = None,
+    launch: NativeCodexLaunch | None = None,
+    refresh: str | None = None,
+    preview: bool = False,
+    harness: str = "codex-native",
+    _precomputed: tuple[str, list[_JsonObject] | None] | None = None,
+) -> tuple[list[_JsonObject] | None, _JsonObject | None]:
+    """Return catalog rows and optional provenance metadata for one launch shape."""
+    if refresh not in {None, "auto", "force", "cached"}:
+        raise ValueError("refresh must be auto, force, or cached")
+    from omnigent.harnesses.codex_native.kit_cx_catalog import (
+        fetch_kit_cx_catalog,
+        kit_cx_capabilities,
+    )
+    from omnigent.models import model_catalog_store
+
+    shape = launch
+    if shape is None:
+        try:
+            shape = await asyncio.to_thread(resolve_native_codex_launch, model=None)
+        except Exception:
+            _logger.warning("codex catalog: launch shape resolution failed", exc_info=True)
+            return None, None
+    if refresh == "cached":
+        return await asyncio.to_thread(
+            fresh_codex_launch_catalog_with_meta,
+            codex_path=codex_path,
+            launch=shape,
+            harness=harness,
+        )
+    offload = _should_offload_catalog_fingerprint(shape)
+    scope = (
+        await asyncio.to_thread(_kit_catalog_scope, shape, codex_path=codex_path, harness=harness)
+        if offload
+        else None
+    )
+    if scope is not None:
+        route_home, fingerprint = scope
+
+        def cached_kit() -> tuple[list[_JsonObject] | None, _JsonObject | None]:
+            if _kit_catalog_scope(shape, codex_path=codex_path, harness=harness) != scope:
+                return None, None
+            return model_catalog_store.read_catalog_with_meta(harness, fingerprint)
+
+        def probe_kit() -> tuple[bool, list[_JsonObject] | None, _JsonObject | None]:
+            caps = kit_cx_capabilities()
+            if not caps.catalog:
+                return False, None, None
+            result = fetch_kit_cx_catalog(
+                route_home,
+                harness=harness,
+                refresh=refresh,
+                pinned_model=shape.model,
+                command=caps.command,
+            )
+            if (
+                result is not None
+                and refresh in {None, "auto"}
+                and _kit_catalog_needs_relay_fallback_refresh(getattr(result, "raw", None))
+            ):
+                refreshed = fetch_kit_cx_catalog(
+                    route_home,
+                    harness=harness,
+                    refresh="force",
+                    pinned_model=shape.model,
+                    command=caps.command,
+                )
+                if refreshed is not None:
+                    result = refreshed
+            if (
+                result is None
+                or _kit_catalog_scope(shape, codex_path=codex_path, harness=harness) != scope
+            ):
+                return True, None, None
+            return True, result.rows, result.catalog_meta
+
+        async def probe() -> tuple[bool, list[_JsonObject] | None, _JsonObject | None, bool]:
+            handled, rows, meta = await asyncio.to_thread(probe_kit)
+            if rows is not None:
+                model_catalog_store.write_catalog(harness, fingerprint, rows, catalog_meta=meta)
+            return handled, rows, meta, refresh == "force"
+
+        async def join_probe() -> tuple[bool, list[_JsonObject] | None, _JsonObject | None]:
+            while True:
+                task = model_catalog_store.catalog_probe_task(harness, fingerprint, probe)
+                handled, rows, meta, forced = await asyncio.shield(task)
+                if refresh != "force" or forced or not handled:
+                    return handled, rows, meta
+
+        try:
+            budget = (
+                _PICKER_CATALOG_WAIT_SECONDS if preview else _MODEL_CATALOG_PROBE_TIMEOUT_SECONDS
+            )
+            async with asyncio.timeout(budget):
+                handled, rows, meta = await join_probe()
+        except TimeoutError:
+            if not preview:
+                return None, None
+            handled, rows, meta = True, None, None
+        if rows is not None:
+            return rows, meta
+        cached_rows, cached_meta = await asyncio.to_thread(cached_kit)
+        if preview and cached_rows is not None:
+            return cached_rows, {**cached_meta, "consistent": False} if cached_meta else None
+        if handled or cached_rows is not None:
+            return None, None
+
+    precomputed = _precomputed
+    auto_preview = preview and refresh == "auto"
+    if refresh == "auto":
+
+        def read_catalog_age() -> tuple[str, list[_JsonObject] | None, float | None]:
+            fp, read_fp, stored = _stored_codex_catalog_with_meta(
+                shape, codex_path=codex_path, harness=harness
+            )
+            return fp, stored, model_catalog_store.catalog_age_s(harness, read_fp)
+
+        if offload:
+            key = (asyncio.get_running_loop(), harness)
+            pending_reads = _pending_catalog_reads.setdefault(key, _CatalogReads())
+            pending_reads.readers += 1
+            started = pending_reads.generation
+            try:
+                fp, stored, age = await asyncio.to_thread(read_catalog_age)
+                # Revalidate after the offloaded read has returned to the loop.
+                current = await asyncio.to_thread(
+                    codex_catalog_fingerprint, shape, codex_path=codex_path, harness=harness
+                )
+            finally:
+                pending_reads.readers -= 1
+                if not pending_reads.readers:
+                    del _pending_catalog_reads[key]
+            if current != fp:
+                # Never apply a previous provider's refresh decision to the new one.
+                if not preview:
+                    return None, None
+                return await asyncio.to_thread(
+                    fresh_codex_launch_catalog_with_meta,
+                    launch=shape,
+                    codex_path=codex_path,
+                    harness=harness,
+                )
+            # Only share a probe that overlapped this read. A new call can retry.
+            completed = pending_reads.completed.get(fp)
+            if completed is not None and completed[0] > started:
+                if completed[1] is not None:
+                    return completed[1], None
+                if not preview:
+                    # The age applies only to the snapshot we just validated.
+                    return (stored if age is not None and age <= 300 else None), None
+                # Previews can also fall back to matching stale rows, including routed v6.
+                return await asyncio.to_thread(
+                    stored_codex_launch_catalog, shape, codex_path=codex_path, harness=harness
+                ), None
+        else:
+            # Keep the age decision and probe join in one loop turn.
+            fp, stored, age = read_catalog_age()
+        precomputed = (fp, stored)
+        refresh = "force" if age is None or age > 300 else None
+    rows = await _codex_launch_catalog(
+        codex_path=codex_path,
+        launch=shape,
+        reprobe=refresh == "force",
+        preview=preview,
+        harness=harness,
+        _precomputed=precomputed,
+    )
+    if rows is None and auto_preview:
+        # Recompute the launch fingerprint after the failed probe: the provider
+        # may have changed while waiting, even when the previous cache was valid.
+        rows = await asyncio.to_thread(
+            stored_codex_launch_catalog, shape, codex_path=codex_path, harness=harness
+        )
+    return rows, None
 
 
 async def codex_launch_catalog(
@@ -2923,6 +3333,8 @@ async def codex_launch_catalog(
     launch: NativeCodexLaunch | None = None,
     refresh: str | None = None,
     preview: bool = False,
+    harness: str = "codex-native",
+    _precomputed: tuple[str, list[_JsonObject] | None] | None = None,
 ) -> list[_JsonObject] | None:
     """
     The shared codex catalog for a launch shape: store, then probe.
@@ -2941,26 +3353,23 @@ async def codex_launch_catalog(
     """
     if refresh not in {None, "auto", "force"}:
         raise ValueError("refresh must be auto or force")
-    auto_preview = refresh == "auto" and preview
-    if refresh == "auto":
-        from omnigent.models.model_catalog_store import catalog_age_s
-
-        shape = launch or await asyncio.to_thread(resolve_native_codex_launch, model=None)
-        fingerprint, _ = _stored_codex_catalog(shape, codex_path=codex_path)
-        age = catalog_age_s("codex-native", fingerprint)
-        launch = shape
-        refresh = "force" if age is None or age > 300 else None
-    rows = await _codex_launch_catalog(
-        codex_path=codex_path, launch=launch, reprobe=refresh == "force", preview=preview
+    rows, _meta = await codex_launch_catalog_with_meta(
+        codex_path=codex_path,
+        launch=launch,
+        refresh=refresh,
+        preview=preview,
+        harness=harness,
+        _precomputed=_precomputed,
     )
-    if rows is None and auto_preview and launch is not None:
-        # A failed advisory refresh must not hide this launch's last good rows.
-        return stored_codex_launch_catalog(launch, codex_path=codex_path)
     return rows
 
 
 async def codex_reprobed_launch_catalog(
-    *, codex_path: str | None = None, launch: NativeCodexLaunch | None = None
+    *,
+    codex_path: str | None = None,
+    launch: NativeCodexLaunch | None = None,
+    harness: str = "codex-native",
+    _precomputed: tuple[str, list[_JsonObject] | None] | None = None,
 ) -> list[_JsonObject] | None:
     """
     Await a fresh catalog for one launch shape, joining an in-flight probe.
@@ -2973,7 +3382,15 @@ async def codex_reprobed_launch_catalog(
         omitted, resolve the host's default shape.
     :returns: Fresh probe rows, or ``None`` when the probe failed.
     """
-    return await _codex_launch_catalog(codex_path=codex_path, launch=launch, reprobe=True)
+    rows, _meta = await codex_launch_catalog_with_meta(
+        codex_path=codex_path,
+        launch=launch,
+        refresh="force",
+        preview=False,
+        harness=harness,
+        _precomputed=_precomputed,
+    )
+    return rows
 
 
 async def codex_launch_catalog_is_stale(
@@ -2989,15 +3406,21 @@ async def codex_launch_catalog_is_stale(
     :returns: ``True`` when the store holds only a stale entry; ``False``
         when it is fresh, absent, or the launch shape cannot resolve.
     """
-    from omnigent.models import model_catalog_store
-
     try:
         if launch is None:
             launch = await asyncio.to_thread(resolve_native_codex_launch, model=None)
     except Exception:  # noqa: BLE001 — a broken provider config means no catalog
         return False
-    fingerprint, rows = _stored_codex_catalog(launch, codex_path=codex_path)
-    return rows is not None and model_catalog_store.catalog_is_stale("codex-native", fingerprint)
+
+    def _read_is_stale() -> bool:
+        _fp, _rows, stale = _catalog_fingerprint_stored_and_stale(launch, codex_path=codex_path)
+        return stale
+
+    return (
+        await asyncio.to_thread(_read_is_stale)
+        if _should_offload_catalog_fingerprint(launch)
+        else _read_is_stale()
+    )
 
 
 @dataclass(frozen=True)
@@ -3011,15 +3434,24 @@ class CodexLaunchModels:
     :param cached_fallback: Whether the rows are ucode's cached workspace
         listing, read because live discovery failed. That copy can predate a
         newly served model, so a pick it lacks is unknown rather than missing.
+    :param fingerprint: Precomputed catalog fingerprint used to join any
+        background refresh started by this read without yielding first.
     """
 
     rows: list[_JsonObject]
     stale: bool
     cached_fallback: bool = False
+    fingerprint: str | None = field(default=None, compare=False)
 
 
 async def codex_launch_models(
-    *, codex_path: str | None = None, launch: NativeCodexLaunch, reload: bool = False
+    *,
+    codex_path: str | None = None,
+    launch: NativeCodexLaunch,
+    reload: bool = False,
+    fingerprint: str | None = None,
+    stored_rows: list[_JsonObject] | None = None,
+    precomputed: tuple[str, list[_JsonObject] | None, bool] | None = None,
 ) -> CodexLaunchModels | None:
     """
     Resolve the models one launch shape can run.
@@ -3032,6 +3464,9 @@ async def codex_launch_models(
     :param codex_path: Optional Codex executable override.
     :param launch: An already-resolved ``model=None`` launch shape.
     :param reload: Await a fresh Codex catalog instead of reading the store.
+    :param fingerprint: Optional precomputed fingerprint from a prior read.
+    :param stored_rows: Optional stored rows accompanying *fingerprint*.
+    :param precomputed: Optional ``(fingerprint, stored_rows, stale)`` tuple.
     :returns: The shape's models, or ``None`` when the list is unknown
         (it failed or came back empty).
     """
@@ -3043,12 +3478,52 @@ async def codex_launch_models(
         rows[0]["isDefault"] = True
         return CodexLaunchModels(rows=rows, stale=False, cached_fallback=listing.cached)
     if reload:
-        fresh = await codex_reprobed_launch_catalog(codex_path=codex_path, launch=launch)
-        return CodexLaunchModels(rows=fresh, stale=False) if fresh else None
-    # Read staleness before the fetch can start a background probe.
-    stale = await codex_launch_catalog_is_stale(codex_path=codex_path, launch=launch)
-    stored = await codex_launch_catalog(codex_path=codex_path, launch=launch)
-    return CodexLaunchModels(rows=stored, stale=stale) if stored else None
+        fresh = await codex_reprobed_launch_catalog(
+            codex_path=codex_path,
+            launch=launch,
+            _precomputed=(fingerprint, stored_rows) if fingerprint is not None else None,
+        )
+        return (
+            CodexLaunchModels(rows=fresh, stale=False, fingerprint=fingerprint) if fresh else None
+        )
+    if precomputed is not None:
+        fp, stored, stale = precomputed
+    elif _should_offload_catalog_fingerprint(launch):
+        fp, stored, stale = await asyncio.to_thread(
+            _catalog_fingerprint_stored_and_stale, launch, codex_path=codex_path
+        )
+    else:
+        fp, stored, stale = _catalog_fingerprint_stored_and_stale(launch, codex_path=codex_path)
+    loaded_rows = await codex_launch_catalog(
+        codex_path=codex_path,
+        launch=launch,
+        _precomputed=(fp, stored),
+    )
+    if loaded_rows and stale:
+        from omnigent.models import model_catalog_store
+
+        def _fresh_kit_fp() -> str | None:
+            scope = _kit_catalog_scope(launch, codex_path=codex_path, harness="codex-native")
+            if scope is None:
+                return None
+            _, kit_fp = scope
+            if model_catalog_store.read_catalog(
+                "codex-native", kit_fp
+            ) is not None and not model_catalog_store.catalog_is_stale("codex-native", kit_fp):
+                return kit_fp
+            return None
+
+        fresh_kit_fp = (
+            await asyncio.to_thread(_fresh_kit_fp)
+            if _should_offload_catalog_fingerprint(launch)
+            else _fresh_kit_fp()
+        )
+        if fresh_kit_fp is not None:
+            fp = fresh_kit_fp
+            stale = False
+    return (
+        CodexLaunchModels(rows=loaded_rows, stale=stale, fingerprint=fp) if loaded_rows else None
+    )
 
 
 def _backfill_lease_is_running(db_path: Path) -> bool:
@@ -3366,6 +3841,8 @@ class CodexNativeAppServer:
     workspace_profile: CodexWorkspaceProfile | None = None
     app_server_command: tuple[str, ...] = ()
     active_harnesses: Collection[str] | None = None
+    kit_session_home: KitSessionHomeConfig | None = None
+    resume_thread_id: str | None = None
     stderr_capture_error_type: str | None = field(default=None, init=False)
     # First TLS certificate failure the launcher printed; mirrored into the
     # bridge so the forwarder can fail a stuck turn with the cause.
@@ -3383,6 +3860,11 @@ class CodexNativeAppServer:
     _lifecycle_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     _start_generation: int = field(default=0, init=False, repr=False)
     _skip_launch_registry: bool = field(default=False, init=False, repr=False)
+    _kit_launch: KitManagedAppServerLaunch | None = field(default=None, init=False, repr=False)
+    _resume_bindings: tuple[KitSessionBinding, KitSessionBinding] | None = field(
+        default=None, init=False, repr=False
+    )
+    _prepared_kit_config_sha256: str | None = field(default=None, init=False, repr=False)
 
     def _mcp_launch_context(self) -> tuple[Sequence[str], Path]:
         """Resolve only supported strict-mode commands before inspecting CLI config."""
@@ -3445,6 +3927,75 @@ class CodexNativeAppServer:
                 f"{CODEX_PRIMARY_SESSION_ID_CONFIG_KEY}={json.dumps(self.session_id)}"
             )
         executable, *launch_args = self.app_server_command or (self.codex_path,)
+        if self.kit_session_home is not None:
+            from omnigent.harnesses.codex_native.kit_session_home import (
+                KitManagedAppServerLaunch,
+                build_binding_from_ready,
+                read_kit_session_binding,
+                resolve_kit_session_launch,
+                sanitize_private_session_config,
+                session_home_preparation_lease,
+                write_kit_session_binding,
+            )
+
+            self.agent_pid = None
+            self.process_owner_lock = None
+            self.process_start_stamp = None
+            self.process_group_id = None
+            saved_binding = read_kit_session_binding(self.bridge_dir)
+            plan = await resolve_kit_session_launch(
+                self.kit_session_home,
+                model=self.pinned_model,
+                bridge_dir=self.bridge_dir,
+                thread_id=self.resume_thread_id,
+                saved_binding=saved_binding,
+            )
+            config_sha256 = self._prepared_kit_config_sha256
+            self._prepared_kit_config_sha256 = None
+            if config_sha256 is None:
+                with session_home_preparation_lease(self.bridge_dir):
+                    config_sha256 = await asyncio.to_thread(
+                        sanitize_private_session_config, self.codex_home
+                    )
+            kit_launch = KitManagedAppServerLaunch(
+                config=self.kit_session_home,
+                bridge_dir=self.bridge_dir,
+                plan=plan,
+                config_sha256=config_sha256,
+                listen_url=resolved_listen,
+                codex_path=executable,
+                config_overrides=config_overrides,
+                extra_args=launch_args,
+                thread_id=self.resume_thread_id,
+                saved_binding=saved_binding,
+            )
+            ready = await kit_launch.start()
+            self._kit_launch = kit_launch
+            self.proc = kit_launch.proc
+            self.resident_incarnation_id = uuid.uuid4().hex
+            self._resident_spawned = True
+            self.exit_confirmed = False
+            self.process_exit_confirmed = False
+            if self.session_id:
+                binding = build_binding_from_ready(
+                    session_id=self.session_id,
+                    bridge_dir=self.bridge_dir,
+                    plan=plan,
+                    ready_event=ready,
+                    thread_id=self.resume_thread_id,
+                    previous=saved_binding,
+                    publication_revision=self.kit_session_home.expected_publication_revision,
+                )
+                if self.resume_thread_id is not None and saved_binding is not None:
+                    self._resume_bindings = (saved_binding, binding)
+                else:
+                    await asyncio.to_thread(write_kit_session_binding, self.bridge_dir, binding)
+            self.recent_stderr = []
+            self.stderr_task = asyncio.create_task(
+                self._stderr_loop(),
+                name="codex-native-app-server-stderr",
+            )
+            return
         argv = _build_native_codex_app_server_argv(
             codex_argv0=Path(executable).name,
             session_tag=self.process_registry_tag,
@@ -3584,84 +4135,114 @@ class CodexNativeAppServer:
                     timeout=_MODEL_MIGRATION_CATALOG_TIMEOUT_SECONDS,
                 )
             model_migration_target = _codex_model_upgrade_target(catalog, self.pinned_model)
-        await asyncio.to_thread(
-            _populate_codex_home_config,
-            self.codex_home,
-            config_source,
-            inject_hooks=self.router_hooks_registered,
-            extend_model_catalog=codex_extended_catalog_requested(self.env),
-            catalog_config_overrides=self.config_overrides,
-            catalog_profile=self.config_profile,
-            catalog_codex_version=codex_version,
-            supported_efforts=CODEX_NATIVE_EFFORTS | {CODEX_PERSISTENT_EFFORT},
-            minimal_config=minimal_config,
-        )
-        compose_profile_instructions = _materialize_codex_profile_for_start(
-            self.codex_home,
-            config_source,
-            self.config_profile,
-            codex_version=codex_version,
-            agent_instructions=self.developer_instructions,
-        )
-        if self.trust_project:
-            _trust_codex_project(self.codex_home, self.cwd)
-        _add_codex_writable_roots(self.codex_home, self.writable_roots)
-        _inject_mcp_server_config(
-            self.codex_home,
-            self.bridge_dir,
-            self.python_executable,
-            mcp_servers=mcp_servers,
-            routed_spawns=routed_spawns,
-        )
-        if self.pinned_model:
-            _pin_codex_config_model(self.codex_home, self.pinned_model)
-            if model_migration_target is not None:
-                _acknowledge_codex_model_migration(
-                    self.codex_home,
-                    self.pinned_model,
-                    model_migration_target,
-                )
-        if self.service_tier is not None:
-            _pin_codex_config_service_tier(self.codex_home, self.service_tier)
-        effective_model = self.pinned_model or read_codex_home_config_model(self.codex_home)
-        requested_effort = self.pinned_effort or read_codex_home_config_effort(self.codex_home)
-        if (
-            requested_effort == CODEX_PERSISTENT_EFFORT
-            and effective_model is not None
-            and not codex_model_supports_effort(effective_model, catalog, CODEX_PERSISTENT_EFFORT)
-            and self.codex_path is not None
-        ):
-            catalog = await asyncio.to_thread(
-                read_codex_model_catalog,
-                self.codex_path,
-                config_source,
-                timeout=_MODEL_MIGRATION_CATALOG_TIMEOUT_SECONDS,
+        is_kit_home = self.kit_session_home is not None
+        sanitize_kit_config = None
+        if is_kit_home:
+            from omnigent.harnesses.codex_native.kit_session_home import (
+                sanitize_private_session_config,
+                session_home_preparation_lease,
             )
-        effective_effort = clamp_codex_effort_for_model(requested_effort, effective_model, catalog)
-        if effective_effort == CODEX_PERSISTENT_EFFORT and (
-            not effective_model
-            or not codex_model_supports_effort(effective_model, catalog, CODEX_PERSISTENT_EFFORT)
-        ):
-            effective_effort = None
-            if read_codex_home_config_effort(self.codex_home) == CODEX_PERSISTENT_EFFORT:
-                _pin_codex_config_effort(self.codex_home, "high", effective_model)
-        elif effective_effort and (self.pinned_effort or effective_effort != requested_effort):
-            _pin_codex_config_effort(self.codex_home, effective_effort, effective_model)
-        _sync_codex_developer_instructions(
-            self.codex_home,
-            self.developer_instructions,
-            use_current_base=compose_profile_instructions,
-        )
-        self.config_overrides = await prepare_codex_provider_config(
-            self.codex_home,
-            self.config_overrides,
-            source_home=config_source,
-            codex_path=self.codex_path,
-            cwd=self.cwd,
-            env=self.env,
-            client_surface=self.env.get(CLIENT_SURFACE_ENV_VAR),
-            app_server_command=self.app_server_command,
-        )
+
+            sanitize_kit_config = sanitize_private_session_config
+            prep_ctx: contextlib.AbstractContextManager[object] = session_home_preparation_lease(
+                self.bridge_dir
+            )
+        else:
+            prep_ctx = contextlib.nullcontext()
+        with prep_ctx:
+            await asyncio.to_thread(
+                _populate_codex_home_config,
+                self.codex_home,
+                config_source,
+                inject_hooks=self.router_hooks_registered,
+                extend_model_catalog=codex_extended_catalog_requested(self.env),
+                catalog_config_overrides=self.config_overrides,
+                catalog_profile=self.config_profile,
+                catalog_codex_version=codex_version,
+                supported_efforts=CODEX_NATIVE_EFFORTS | {CODEX_PERSISTENT_EFFORT},
+                minimal_config=minimal_config,
+                include_credentials=not is_kit_home,
+            )
+            if is_kit_home:
+                compose_profile_instructions = False
+            else:
+                compose_profile_instructions = _materialize_codex_profile_for_start(
+                    self.codex_home,
+                    config_source,
+                    self.config_profile,
+                    codex_version=codex_version,
+                    agent_instructions=self.developer_instructions,
+                )
+            if self.trust_project:
+                _trust_codex_project(self.codex_home, self.cwd)
+            _add_codex_writable_roots(self.codex_home, self.writable_roots)
+            _inject_mcp_server_config(
+                self.codex_home,
+                self.bridge_dir,
+                self.python_executable,
+                mcp_servers=mcp_servers,
+                routed_spawns=routed_spawns,
+            )
+            if self.pinned_model:
+                _pin_codex_config_model(self.codex_home, self.pinned_model)
+                if model_migration_target is not None:
+                    _acknowledge_codex_model_migration(
+                        self.codex_home,
+                        self.pinned_model,
+                        model_migration_target,
+                    )
+            if self.service_tier is not None:
+                _pin_codex_config_service_tier(self.codex_home, self.service_tier)
+            effective_model = self.pinned_model or read_codex_home_config_model(self.codex_home)
+            requested_effort = self.pinned_effort or read_codex_home_config_effort(self.codex_home)
+            if (
+                requested_effort == CODEX_PERSISTENT_EFFORT
+                and effective_model is not None
+                and not codex_model_supports_effort(
+                    effective_model, catalog, CODEX_PERSISTENT_EFFORT
+                )
+                and self.codex_path is not None
+            ):
+                catalog = await asyncio.to_thread(
+                    read_codex_model_catalog,
+                    self.codex_path,
+                    config_source,
+                    timeout=_MODEL_MIGRATION_CATALOG_TIMEOUT_SECONDS,
+                )
+            effective_effort = clamp_codex_effort_for_model(
+                requested_effort, effective_model, catalog
+            )
+            if effective_effort == CODEX_PERSISTENT_EFFORT and (
+                not effective_model
+                or not codex_model_supports_effort(
+                    effective_model, catalog, CODEX_PERSISTENT_EFFORT
+                )
+            ):
+                effective_effort = None
+                if read_codex_home_config_effort(self.codex_home) == CODEX_PERSISTENT_EFFORT:
+                    _pin_codex_config_effort(self.codex_home, "high", effective_model)
+            elif effective_effort and (self.pinned_effort or effective_effort != requested_effort):
+                _pin_codex_config_effort(self.codex_home, effective_effort, effective_model)
+            _sync_codex_developer_instructions(
+                self.codex_home,
+                self.developer_instructions,
+                use_current_base=compose_profile_instructions,
+            )
+            if sanitize_kit_config is not None:
+                self._prepared_kit_config_sha256 = await asyncio.to_thread(
+                    sanitize_kit_config, self.codex_home
+                )
+            else:
+                self.config_overrides = await prepare_codex_provider_config(
+                    self.codex_home,
+                    self.config_overrides,
+                    source_home=config_source,
+                    codex_path=self.codex_path,
+                    cwd=self.cwd,
+                    env=self.env,
+                    client_surface=self.env.get(CLIENT_SURFACE_ENV_VAR),
+                    app_server_command=self.app_server_command,
+                )
         prepared = (
             config_source,
             codex_version,
@@ -3899,6 +4480,20 @@ class CodexNativeAppServer:
                     raise RuntimeError(str(second)) from second
             # The spawned CLI can be a wrapper that exits while the native
             # server lives on; the innermost process is the stable identity.
+            if self.kit_session_home is not None:
+                from omnigent.harnesses.codex_native.kit_session_home import KitSessionHomeRefused
+
+                init_result = startup_client.initialize_result
+                reported_home = (
+                    init_result.get("codexHome") if isinstance(init_result, dict) else None
+                )
+                if (
+                    not isinstance(reported_home, str)
+                    or not reported_home
+                    or os.path.realpath(reported_home) != os.path.realpath(str(self.codex_home))
+                ):
+                    await startup_client.close()
+                    raise KitSessionHomeRefused("session_home_mismatch")
             proc = self.proc
             assert proc is not None
             self.agent_pid = await asyncio.to_thread(
@@ -4227,26 +4822,31 @@ class CodexNativeAppServer:
         windows_reaped = False
         used_kill_tree = False
         process = self.proc
+        kit_launch = self._kit_launch
+        self._kit_launch = None
         try:
-            if self.proc is not None and self.proc.returncode is None:
-                if os.name == "posix":
-                    await _reap_process_group_survivors(
-                        self.process_group_id, self.process_registry_tag
-                    )
-                else:
-                    _terminate_process_tree(self.proc)
-                try:
-                    await asyncio.wait_for(self.proc.wait(), timeout=5.0)
-                except TimeoutError:
-                    if os.name != "posix":
-                        used_kill_tree = True
-                        _kill_process_tree(self.proc)
-                        await self.proc.wait()
-            # The npm wrapper can exit while the tree it started survives, so
-            # the recorded group decides when the registry entry is gone.
-            group_empty = await _reap_process_group_survivors(
-                self.process_group_id, self.process_registry_tag
-            )
+            if kit_launch is not None:
+                group_empty = await kit_launch.close()
+            else:
+                if self.proc is not None and self.proc.returncode is None:
+                    if os.name == "posix":
+                        await _reap_process_group_survivors(
+                            self.process_group_id, self.process_registry_tag
+                        )
+                    else:
+                        _terminate_process_tree(self.proc)
+                    try:
+                        await asyncio.wait_for(self.proc.wait(), timeout=5.0)
+                    except TimeoutError:
+                        if os.name != "posix":
+                            used_kill_tree = True
+                            _kill_process_tree(self.proc)
+                            await self.proc.wait()
+                # The npm wrapper can exit while the tree it started survives, so
+                # the recorded group decides when the registry entry is gone.
+                group_empty = await _reap_process_group_survivors(
+                    self.process_group_id, self.process_registry_tag
+                )
             if (
                 os.name != "posix"
                 and IS_WINDOWS
@@ -4339,6 +4939,17 @@ class CodexNativeAppServer:
 
     async def _populate_context_catalog(self, source_home: Path) -> None:
         """Best-effort host model metadata for truthful compact progress."""
+        kit_mode = self.kit_session_home is not None
+        if kit_mode:
+            from omnigent.harnesses.codex_native.kit_session_home import (
+                restore_verified_kit_context_catalog,
+            )
+
+            restored = await asyncio.to_thread(
+                restore_verified_kit_context_catalog, self.bridge_dir
+            )
+            if restored or (self.bridge_dir / "context_catalog.json").exists():
+                return
         try:
             catalog = await asyncio.to_thread(
                 read_codex_model_catalog,
@@ -4348,7 +4959,12 @@ class CodexNativeAppServer:
                 bundled=True,
             )
             if catalog is not None:
-                await asyncio.to_thread(write_codex_context_catalog, self.bridge_dir, catalog)
+                await asyncio.to_thread(
+                    _write_context_catalog_if_unprotected,
+                    self.bridge_dir,
+                    catalog,
+                    kit_mode=kit_mode,
+                )
         except Exception:
             _logger.warning("Could not cache Codex compact metadata", exc_info=True)
 
@@ -5412,6 +6028,31 @@ def _databricks_listed_codex_models(host: str, profile: str) -> DatabricksCodexM
     return DatabricksCodexModelListing()
 
 
+def _write_context_catalog_if_unprotected(
+    bridge_dir: Path,
+    catalog: dict[str, object],
+    *,
+    kit_mode: bool,
+) -> None:
+    if not kit_mode:
+        write_codex_context_catalog(bridge_dir, catalog)
+        return
+    from omnigent.harnesses.codex_native.bridge import _bridge_state_lock
+    from omnigent.harnesses.codex_native.kit_session_home import read_kit_session_binding
+
+    with _bridge_state_lock(bridge_dir):
+        binding = read_kit_session_binding(bridge_dir)
+        if binding is not None and binding.effective_compaction is not None:
+            if binding.compaction_models:
+                write_codex_context_catalog(
+                    bridge_dir, {"models": [dict(entry) for entry in binding.compaction_models]}
+                )
+            return
+        if (bridge_dir / "context_catalog.json").exists():
+            return
+        write_codex_context_catalog(bridge_dir, catalog)
+
+
 def build_codex_native_server(
     *,
     socket_path: Path,
@@ -5437,6 +6078,8 @@ def build_codex_native_server(
     terminal_launch_args: Sequence[str] = (),
     permission_launch_args: Sequence[str] = (),
     active_harnesses: Collection[str] | None = None,
+    kit_session_home: KitSessionHomeConfig | None = None,
+    resume_thread_id: str | None = None,
 ) -> CodexNativeAppServer:
     """
     Build a configured native Codex app-server process wrapper.
@@ -5553,9 +6196,12 @@ def build_codex_native_server(
         override.split("=", 1)[0] == "model" for override in config_overrides
     ):
         config_overrides.append(f"model={json.dumps(pinned_model)}")
-    forward_host_provider_env_key(
-        env, config_overrides, _bridged_codex_config(codex_config_profile(terminal_launch_args))
-    )
+    if kit_session_home is None:
+        forward_host_provider_env_key(
+            env,
+            config_overrides,
+            _bridged_codex_config(codex_config_profile(terminal_launch_args)),
+        )
     return CodexNativeAppServer(
         active_harnesses=active_harnesses,
         codex_path=resolved_codex,
@@ -5584,6 +6230,8 @@ def build_codex_native_server(
         reconcile_process_registry=reconcile_process_registry,
         writable_roots=tuple(codex_workspace_roots(terminal_launch_args, cwd)[1]),
         app_server_command=_configured_app_server_command(),
+        kit_session_home=kit_session_home,
+        resume_thread_id=resume_thread_id,
     )
 
 
@@ -6682,9 +7330,14 @@ async def preload_codex_thread_for_resume(
     agent_pid: int | None = None,
     session_id: str | None = None,
     model_provider: str | None = None,
+    bound_model_config: dict[str, int | str] | None = None,
+    bound_model: str | None = None,
     rollout_path: Path | None = None,
     codex_home: Path | None = None,
     codex_path: str | None = None,
+    compaction_overrides: Mapping[str, int] | None = None,
+    expected_last_turn_id: str | None = None,
+    strict_identity: bool = False,
 ) -> CodexAppServerClient | None:
     """
     Load an existing Codex thread into a freshly started app-server.
@@ -6709,6 +7362,8 @@ async def preload_codex_thread_for_resume(
     :param session_id: Primary Omnigent session id exposed to shell tools.
     :param model_provider: Launch-selected provider to apply over persisted thread settings.
         None preserves Codex's default resume behavior.
+    :param bound_model_config: Freshly validated model config for the bound route.
+    :param bound_model: Explicit routed pick to require on this resumed thread.
     :param rollout_path: Thread rollout to restamp when Codex refuses the resume
         because its effective provider differs, e.g. under a managed config, or
         because the thread's recorded provider is no longer configured.
@@ -6725,7 +7380,20 @@ async def preload_codex_thread_for_resume(
     retained = False
     try:
         await client.connect()
+        if strict_identity and codex_home is not None:
+            from omnigent.harnesses.codex_native.kit_session_home import KitSessionHomeRefused
+
+            init = client.initialize_result
+            home = init.get("codexHome") if isinstance(init, dict) else None
+            if (
+                not isinstance(home, str)
+                or not home
+                or os.path.realpath(home) != os.path.realpath(codex_home)
+            ):
+                raise KitSessionHomeRefused("session_home_mismatch")
         params = _codex_resume_permission_params(terminal_launch_args, permission_profile)
+        if bound_model_config:
+            params.setdefault("config", {}).update(bound_model_config)
         if agent_pid is not None:
             config = cast(CodexParams, params.setdefault("config", {}))
             config[CODEX_AGENT_PID_CONFIG_KEY] = str(agent_pid)
@@ -6772,10 +7440,50 @@ async def preload_codex_thread_for_resume(
                 )
             )
             params["cwd"] = str(effective_cwd)
-        resume_params: CodexParams = {"threadId": thread_id, "excludeTurns": True, **params}
+        if compaction_overrides:
+            compaction_cfg = {
+                key: value
+                for key, value in compaction_overrides.items()
+                if key in {"model_context_window", "model_auto_compact_token_limit"}
+                and type(value) is int
+                and value > 0
+            }
+            if compaction_cfg:
+                config = cast(CodexParams, params.setdefault("config", {}))
+                config.update(compaction_cfg)
+        resume_params: CodexParams = (
+            {"threadId": thread_id, **params}
+            if expected_last_turn_id is not None
+            else {"threadId": thread_id, "excludeTurns": True, **params}
+        )
+        if bound_model is not None:
+            resume_params["model"] = bound_model
         try:
-            await client.request("thread/resume", resume_params)
+            resume_response = await client.request("thread/resume", resume_params)
+            if bound_model is not None:
+                result = resume_response.get("result")
+                thread = result.get("thread") if isinstance(result, dict) else None
+                # Codex reports its wire provider separately from the qualified
+                # model. A matching thread id alone does not establish either.
+                if (
+                    resume_response.get("error") is not None
+                    or not isinstance(result, dict)
+                    or not isinstance(thread, dict)
+                    or thread.get("id") != thread_id
+                    or not model_provider
+                    or result.get("modelProvider") != model_provider
+                    or thread.get("modelProvider", model_provider) != model_provider
+                    or result.get("model") != bound_model
+                    or thread.get("model") not in (None, bound_model)
+                    or any(
+                        key in result or key in thread
+                        for key in ("resumed", "historyCount", "forkedFrom")
+                    )
+                ):
+                    raise CodexThreadRouteError("Codex resumed a different thread or model route")
         except CodexAppServerResponseError as exc:
+            if strict_identity:
+                raise
             current_provider = codex_resume_current_model_provider(exc)
             unconfigured_provider = codex_resume_unconfigured_model_provider(exc)
             if unconfigured_provider is None and current_provider is None:
@@ -6805,7 +7513,7 @@ async def preload_codex_thread_for_resume(
                     raise _codex_unconfigured_provider_error(unconfigured_provider) from exc
                 raise
 
-            async def _restamp_and_resume(provider: str) -> None:
+            async def _restamp_and_resume(provider: str) -> CodexMessage:
                 _logger.warning(
                     "Codex resumes thread %s only under its effective provider %r "
                     "(requested %r); restamping %s",
@@ -6826,10 +7534,12 @@ async def preload_codex_thread_for_resume(
                     with contextlib.suppress(Exception, asyncio.CancelledError):
                         await await_cleanup_task(restamp)
                     raise
-                await client.request("thread/resume", {**resume_params, "modelProvider": provider})
+                return await client.request(
+                    "thread/resume", {**resume_params, "modelProvider": provider}
+                )
 
             try:
-                await _restamp_and_resume(current_provider)
+                resume_response = await _restamp_and_resume(current_provider)
             except CodexAppServerResponseError as retry_exc:
                 if unconfigured_provider is None:
                     raise
@@ -6838,7 +7548,39 @@ async def preload_codex_thread_for_resume(
                     raise
                 # Managed config can override the computed provider too. Follow
                 # Codex's named provider once more; a further refusal surfaces.
-                await _restamp_and_resume(retry_provider)
+                resume_response = await _restamp_and_resume(retry_provider)
+        if strict_identity or expected_last_turn_id is not None:
+            from omnigent.harnesses.codex_native.kit_session_home import KitSessionHomeRefused
+
+            result = resume_response.get("result")
+            thread = result.get("thread") if isinstance(result, dict) else None
+            turns = thread.get("turns") if isinstance(thread, dict) else None
+            last_completed = (
+                next(
+                    (
+                        turn.get("id")
+                        for turn in reversed(turns)
+                        if isinstance(turn, dict) and turn.get("status") == "completed"
+                    ),
+                    None,
+                )
+                if isinstance(turns, list)
+                else None
+            )
+            if (
+                not isinstance(thread, dict)
+                or thread.get("id") != thread_id
+                or (strict_identity and thread.get("modelProvider") != "openai")
+                or (expected_last_turn_id is not None and last_completed != expected_last_turn_id)
+                or (
+                    strict_identity
+                    and isinstance(turns, list)
+                    and turns
+                    and isinstance(turns[-1], dict)
+                    and turns[-1].get("status") == "inProgress"
+                )
+            ):
+                raise KitSessionHomeRefused("resume_thread_mismatch")
         if retain_client:
             retained = True
             return client
@@ -6872,6 +7614,7 @@ async def apply_codex_thread_effort(
     *,
     model: str | None = None,
     bridge_dir: Path | None = None,
+    effort_is_bound: bool = False,
 ) -> None:
     """
     Set a loaded thread's reasoning effort via ``thread/settings/update``.
@@ -6890,6 +7633,7 @@ async def apply_codex_thread_effort(
         a level that model accepts.
     :param bridge_dir: Session bridge directory for reading the current model
         and mirroring the applied effort back to the terminal config.
+    :param effort_is_bound: The verified route already resolved this effort.
     :raises Exception: If the app-server rejects the update.
     """
     client = client_for_transport(transport, client_name="omnigent-codex-native-effort")
@@ -6900,8 +7644,15 @@ async def apply_codex_thread_effort(
             model = pending.get("model") or await asyncio.to_thread(
                 read_codex_config_model, bridge_dir
             )
-        applied_effort = await resolve_codex_effort_for_model(
-            client, effort, model, transport=transport
+        applied_effort = (
+            effort
+            if effort_is_bound
+            else await resolve_codex_effort_for_model(
+                client,
+                effort,
+                model,
+                transport=transport,
+            )
         )
         await asyncio.wait_for(
             client.request(
@@ -6934,6 +7685,7 @@ async def apply_codex_thread_collaboration_mode(
     *,
     model: str,
     effort: str | None = None,
+    effort_is_bound: bool = False,
 ) -> None:
     """
     Set a loaded thread's collaboration mode via ``thread/settings/update``.
@@ -6946,16 +7698,19 @@ async def apply_codex_thread_collaboration_mode(
     :param model: Model the thread runs; Codex requires it in the mode settings.
     :param effort: Session-persisted effort, or ``None``; resolved to a level
         ``model`` accepts, as :func:`apply_codex_thread_effort` does.
+    :param effort_is_bound: The verified route already resolved this effort.
     :raises Exception: If the app-server rejects the update.
     """
     client = client_for_transport(transport, client_name="omnigent-codex-native-plan-mode")
     try:
         await asyncio.wait_for(client.connect(), timeout=_EFFORT_CONNECT_TIMEOUT_SECONDS)
-        applied_effort = (
-            await resolve_codex_effort_for_model(client, effort, model, transport=transport)
-            if effort is not None
-            else effort_for_model_switch(None, model)
-        )
+        applied_effort = effort
+        if not effort_is_bound:
+            applied_effort = (
+                await resolve_codex_effort_for_model(client, effort, model, transport=transport)
+                if effort is not None
+                else effort_for_model_switch(None, model)
+            )
         await asyncio.wait_for(
             client.request(
                 "thread/settings/update",

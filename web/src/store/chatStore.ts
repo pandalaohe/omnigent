@@ -5603,13 +5603,15 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             )
           : await updateSession(conversationId, { reasoningEffort: effort });
         pick.confirm(updated.reasoningEffort ?? null);
-        if (updated.acpSettings || updated.piSettings) {
+        if (updated.acpSettings || updated.piSettings || updated.codexSettings) {
           cacheSessionSnapshot(updated, permissionBeforeFetch, modelDisplayBeforeFetch);
           if (
             updated.acpSettings?.state === "deferred" ||
-            updated.piSettings?.state === "deferred"
+            updated.piSettings?.state === "deferred" ||
+            updated.codexSettings?.state === "deferred"
           ) {
-            showToast(`Effort saved for the next ${updated.piSettings ? "Pi" : "ACP"} turn.`);
+            const label = updated.codexSettings ? "Codex" : updated.piSettings ? "Pi" : "ACP";
+            showToast(`Effort saved for the next ${label} turn.`);
           }
         }
       } catch (err) {
@@ -5683,14 +5685,20 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // The override belongs to the session that was PATCHed, so apply it there
       // even if the user has since switched away.
       const deferred =
-        session.acpSettings?.state === "deferred" || session.piSettings?.state === "deferred";
+        session.acpSettings?.state === "deferred" ||
+        session.piSettings?.state === "deferred" ||
+        session.codexSettings?.state === "deferred";
       setterFor(conversationId)((s) => ({
         sessionModelOverride: canonical,
-        ...(session.piSettings ? { sessionReasoningEffort: session.reasoningEffort ?? null } : {}),
+        ...(session.piSettings || session.codexSettings
+          ? { sessionReasoningEffort: session.reasoningEffort ?? null }
+          : {}),
         ...(deferred && s.pendingModelChange === model ? { pendingModelChange: null } : {}),
       }));
-      if (deferred)
-        showToast(`Model selection saved for the next ${session.piSettings ? "Pi" : "ACP"} turn.`);
+      if (deferred) {
+        const label = session.codexSettings ? "Codex" : session.piSettings ? "Pi" : "ACP";
+        showToast(`Model selection saved for the next ${label} turn.`);
+      }
       recordStreamRequestedModel(conversationId, session.requested ?? null);
       if (
         streamModelDisplayRevisions(conversationId).launched === modelDisplayBeforeFetch.launched &&

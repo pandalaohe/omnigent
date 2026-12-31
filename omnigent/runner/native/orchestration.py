@@ -46,6 +46,7 @@ if TYPE_CHECKING:
         CodexNativeAppServer,
     )
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
+    from omnigent.harnesses.codex_native.local_route_guard import RoutedNamespaceBinding
     from omnigent.harnesses.opencode_native.app_server import OpenCodeNativeServer
     from omnigent.harnesses.opencode_native.client import OpenCodeClient
     from omnigent.harnesses.opencode_native.forwarder import OpenCodeNativeForwarder
@@ -6403,11 +6404,11 @@ async def _auto_create_codex_terminal(
     from omnigent.harnesses.codex_native.app_server import (
         CodexAppServerClient,
         CodexAppServerResponseError,
+        _catalog_fingerprint_stored_and_stale,
         apply_codex_thread_effort,
         build_codex_native_server,
         codex_remote_resume_omits_permission_args,
         codex_session_meta_model_provider,
-        fresh_codex_launch_catalog,
         is_missing_rollout_error,
         is_unreadable_thread_error,
         native_codex_launch_pins_model_provider,
@@ -6488,6 +6489,24 @@ async def _auto_create_codex_terminal(
             agent_spec=agent_spec,
         )
         return launched.view
+    from omnigent.harnesses.codex_native.kit_session_home import (
+        KitSessionHomeRefused,
+        has_kit_session_binding_marker,
+        kit_session_home_config_from_env,
+        publish_verified_resume,
+        read_kit_session_binding,
+        verified_resume_model,
+    )
+
+    kit_session_home = kit_session_home_config_from_env()
+    if original_external_session_id is not None and kit_session_home is not None:
+        # The server can already carry the new request when its PATCH wakes a
+        # cold runner. Ordinary resume must still use the confirmed model.
+        resume_model = await asyncio.to_thread(
+            verified_resume_model, bridge_dir, session_id, original_external_session_id
+        )
+        if resume_model:
+            launch_config = dataclasses.replace(launch_config, model_override=resume_model)
     # Route across all offerings: a configured provider (omnigent setup),
     # a Databricks ucode profile from provider config, or Codex's own
     # login — parity with the in-process codex harness and the CLI path.
@@ -6520,6 +6539,7 @@ async def _auto_create_codex_terminal(
     _codex_cli_path = _find_codex_cli()
     _catalog_launch = None
     _fresh_codex_catalog: list[_JsonObject] | None = None
+    _initial_catalog_meta: tuple[str, list[_JsonObject] | None, bool] | None = None
     try:
         _catalog_launch = await asyncio.to_thread(
             resolve_native_codex_launch,
@@ -6527,10 +6547,12 @@ async def _auto_create_codex_terminal(
             spec=_launch_spec,
             terminal_launch_args=_codex_terminal_args,
         )
-        _fresh_codex_catalog = fresh_codex_launch_catalog(
+        _initial_catalog_meta = await asyncio.to_thread(
+            _catalog_fingerprint_stored_and_stale,
+            _catalog_launch,
             codex_path=_codex_cli_path,
-            launch=_catalog_launch,
         )
+        _fresh_codex_catalog = None if _initial_catalog_meta[2] else _initial_catalog_meta[1]
     except Exception:
         _logger.debug(
             "fresh codex launch catalog unavailable for session=%s",
@@ -6541,12 +6563,31 @@ async def _auto_create_codex_terminal(
     pick_to_reset: str | None = None
     model_reset_notice: str | None = None
     unlisted_pick: str | None = None
+    from omnigent.harnesses.codex_native.local_route_guard import (
+        CodexRoutedModelAssessment,
+        CodexRoutedModelUnavailableError,
+        RoutedNamespaceBinding,
+        assess_codex_routed_model_pick,
+        clear_routed_namespace_binding,
+        write_routed_namespace_binding,
+    )
+    from omnigent.inner.codex_executor import _codex_home_config_source_from_env
+
+    routed_assessment: CodexRoutedModelAssessment | None = None
+    written_routed_binding: RoutedNamespaceBinding | None = None
+    _launch_models: Any = None
+    _existing_codex_home = codex_home_for_bridge_dir(bridge_dir)
+    _codex_source_home = _codex_home_config_source_from_env()
     # Validate an explicit pick against the launch's model list. A Default launch on
     # codex's own login pins the account default, so a ``model =`` line copied from the
     # shared config never governs it. Profile shapes resolve their default when built.
-    if codex_binding is None and (
-        launch_config.model_override
-        or (_codex_launch.model is None and _codex_launch.profile is None)
+    if (
+        codex_binding is None
+        and not (kit_session_home is not None and original_external_session_id is not None)
+        and (
+            launch_config.model_override
+            or (_codex_launch.model is None and _codex_launch.profile is None)
+        )
     ):
         from omnigent.harnesses.codex_native.app_server import codex_launch_models
         from omnigent.models.codex_model_vocabulary import (
@@ -6555,6 +6596,32 @@ async def _auto_create_codex_terminal(
         )
         from omnigent.models.model_catalog_store import default_row
 
+        if launch_config.model_override and _codex_launch.profile is None:
+            if _catalog_launch is None:
+                _catalog_launch = await asyncio.to_thread(
+                    resolve_native_codex_launch,
+                    model=None,
+                    spec=_launch_spec,
+                    terminal_launch_args=_codex_terminal_args,
+                )
+            routed_assessment = await asyncio.to_thread(
+                assess_codex_routed_model_pick,
+                launch_config.model_override,
+                launch=_catalog_launch,
+                source_home=_codex_source_home,
+                terminal_launch_args=_codex_terminal_args,
+                codex_home=(
+                    _existing_codex_home
+                    if (_existing_codex_home / "config.toml").is_file()
+                    else None
+                ),
+                bridge_dir=bridge_dir,
+                harness="codex-native",
+                effort=launch_config.reasoning_effort,
+                thread_id=launch_config.external_session_id,
+            )
+            if routed_assessment.blocks_launch:
+                raise CodexRoutedModelUnavailableError(routed_assessment)
         _launch_models = None
         try:
             if _catalog_launch is None:
@@ -6566,7 +6633,9 @@ async def _auto_create_codex_terminal(
                 )
             # The list and any reload must use this session's provider.
             _launch_models = await codex_launch_models(
-                codex_path=_codex_cli_path, launch=_catalog_launch
+                codex_path=_codex_cli_path,
+                launch=_catalog_launch,
+                precomputed=_initial_catalog_meta,
             )
         except Exception:
             _logger.warning(
@@ -6578,71 +6647,103 @@ async def _auto_create_codex_terminal(
         if launch_config.model_override and _launch_models is not None:
             pick = launch_config.model_override
             reachable = codex_reachable_model_slug(pick, _launch_models.rows)
-            if reachable is None and _launch_models.stale and _catalog_launch is not None:
-                _launch_models = await codex_launch_models(
-                    codex_path=_codex_cli_path, launch=_catalog_launch, reload=True
+            if routed_assessment is not None and routed_assessment.status != "not_applicable":
+                routed_assessment = dataclasses.replace(
+                    routed_assessment,
+                    status="posted" if reachable is not None else routed_assessment.status,
+                    posted=reachable is not None,
                 )
-                if _launch_models is not None:
-                    reachable = codex_reachable_model_slug(pick, _launch_models.rows)
-            if _launch_models is None or (reachable is None and _launch_models.cached_fallback):
-                # Only a live list can retire the pick; Codex or the gateway reports a real miss.
-                _logger.warning(
-                    "codex-native: no live model list confirms the pick %r for session %s; "
-                    "launching on the pick",
-                    pick,
-                    session_id,
-                    extra={"session_id": session_id},
-                )
-            elif (
-                reachable is None
-                and _codex_launch.profile is None
-                and await asyncio.to_thread(codex_native_allows_unlisted_model)
-            ):
-                # An opted-in host lets the provider decide whether it serves the pick.
-                offered = ", ".join(
-                    str(row.get("id") or row.get("model") or "") for row in _launch_models.rows
-                )
-                _logger.warning(
-                    "codex-native: model pick %r for session %s is not in the launch's "
-                    "model list (it offers: %s); launching it as requested",
-                    pick,
-                    session_id,
-                    offered,
-                    extra={"session_id": session_id},
-                )
-                unlisted_pick = pick
-            elif reachable is None:
-                # Re-resolve so provider overrides cannot retain the old model.
-                listed = _launch_models.rows
-                fallback_model = unpinned_model
-                if (
-                    fallback_model is not None
-                    and codex_reachable_model_slug(fallback_model, listed) is None
+                if reachable is None:
+                    _logger.warning(
+                        "codex-native: routed model pick %r for session %s preserved "
+                        "(status=%s reason=%s posted=False launched=%r policy_revision=%s)",
+                        pick,
+                        session_id,
+                        routed_assessment.status,
+                        routed_assessment.reason,
+                        pick,
+                        routed_assessment.policy_revision,
+                        extra={"session_id": session_id},
+                    )
+            else:
+                if reachable is None and _launch_models.stale and _catalog_launch is not None:
+                    _launch_models = await codex_launch_models(
+                        codex_path=_codex_cli_path,
+                        launch=_catalog_launch,
+                        reload=True,
+                        fingerprint=_launch_models.fingerprint,
+                        stored_rows=_launch_models.rows,
+                    )
+                    if _launch_models is not None:
+                        reachable = codex_reachable_model_slug(pick, _launch_models.rows)
+                if _launch_models is None or (
+                    reachable is None and _launch_models.cached_fallback
                 ):
-                    # `omnigent codex --model` pins the same id in the spec, so
-                    # falling back to it would relaunch the unlisted model.
-                    fallback_model = None
-                listed_default = default_row(listed)
-                if fallback_model is None and _codex_launch.profile is not None and listed_default:
-                    # Pin the workspace default so the notice names the model that runs.
-                    fallback_model = str(listed_default["id"])
-                _codex_launch = await asyncio.to_thread(
-                    resolve_native_codex_launch,
-                    model=fallback_model,
-                    spec=_launch_spec,
-                    terminal_launch_args=_codex_terminal_args,
-                )
-                pick_to_reset = pick
-                offered = ", ".join(str(row.get("id") or row.get("model") or "") for row in listed)
-                _logger.warning(
-                    "codex-native: model pick %r for session %s is not in the launch's "
-                    "model list (it offers: %s); launching on the default and resetting "
-                    "the pick after terminal launch",
-                    pick,
-                    session_id,
-                    offered,
-                    extra={"session_id": session_id},
-                )
+                    # Only a live list can retire the pick; Codex or the gateway
+                    # reports a real miss.
+                    _logger.warning(
+                        "codex-native: no live model list confirms the pick %r for session %s; "
+                        "launching on the pick",
+                        pick,
+                        session_id,
+                        extra={"session_id": session_id},
+                    )
+                elif (
+                    reachable is None
+                    and _codex_launch.profile is None
+                    and await asyncio.to_thread(codex_native_allows_unlisted_model)
+                ):
+                    # An opted-in host lets the provider decide whether it serves the pick.
+                    offered = ", ".join(
+                        str(row.get("id") or row.get("model") or "") for row in _launch_models.rows
+                    )
+                    _logger.warning(
+                        "codex-native: model pick %r for session %s is not in the launch's "
+                        "model list (it offers: %s); launching it as requested",
+                        pick,
+                        session_id,
+                        offered,
+                        extra={"session_id": session_id},
+                    )
+                    unlisted_pick = pick
+                elif reachable is None:
+                    # Re-resolve so provider overrides cannot retain the old model.
+                    listed = _launch_models.rows
+                    fallback_model = unpinned_model
+                    if (
+                        fallback_model is not None
+                        and codex_reachable_model_slug(fallback_model, listed) is None
+                    ):
+                        # `omnigent codex --model` pins the same id in the spec, so
+                        # falling back to it would relaunch the unlisted model.
+                        fallback_model = None
+                    listed_default = default_row(listed)
+                    if (
+                        fallback_model is None
+                        and _codex_launch.profile is not None
+                        and listed_default
+                    ):
+                        # Pin the workspace default so the notice names the model that runs.
+                        fallback_model = str(listed_default["id"])
+                    _codex_launch = await asyncio.to_thread(
+                        resolve_native_codex_launch,
+                        model=fallback_model,
+                        spec=_launch_spec,
+                        terminal_launch_args=_codex_terminal_args,
+                    )
+                    pick_to_reset = pick
+                    offered = ", ".join(
+                        str(row.get("id") or row.get("model") or "") for row in listed
+                    )
+                    _logger.warning(
+                        "codex-native: model pick %r for session %s is not in the launch's "
+                        "model list (it offers: %s); launching on the default and resetting "
+                        "the pick after terminal launch",
+                        pick,
+                        session_id,
+                        offered,
+                        extra={"session_id": session_id},
+                    )
         _codex_catalog: list[_JsonObject] | None = None
         _codex_catalog_was_stale = False
         if _launch_models is not None and _codex_launch.profile is None:
@@ -6683,6 +6784,12 @@ async def _auto_create_codex_terminal(
         await _cancel_auto_forwarder_task(backend_key)
     requested_bridge_id = launch_config.bridge_id or session_id
     bridge_id = _codex_launch_bridge_id(session_id, requested_bridge_id)
+    if (
+        original_external_session_id is not None
+        and kit_session_home is not None
+        and bridge_id != requested_bridge_id
+    ):
+        raise KitSessionHomeRefused("session_home_mismatch")
     if bridge_id != requested_bridge_id and server_client is not None:
         # The executor and the next successor must resolve this launch's private bridge.
         response = await server_client.patch(
@@ -6696,6 +6803,22 @@ async def _auto_create_codex_terminal(
     bridge_dir = prepare_bridge_dir(bridge_id)
     socket_path = socket_path_for_bridge_dir(bridge_dir)
     codex_home = codex_home_for_bridge_dir(bridge_dir)
+    saved_kit_binding = await asyncio.to_thread(read_kit_session_binding, bridge_dir)
+    has_kit_marker = await asyncio.to_thread(has_kit_session_binding_marker, bridge_dir)
+    if (
+        launch_config.external_session_id is not None
+        and kit_session_home is not None
+        and saved_kit_binding is None
+    ):
+        # Do not clear the last native receipt or prepare a different home
+        # when a cold launch cannot prove ownership of the old thread.
+        raise KitSessionHomeRefused("session_binding_missing")
+    if (
+        launch_config.external_session_id is not None
+        and (saved_kit_binding is not None or has_kit_marker)
+        and kit_session_home is None
+    ):
+        raise KitSessionHomeRefused("session_home_protocol_disabled")
     clear_bridge_state(
         bridge_dir,
         session_id=session_id,
@@ -6895,7 +7018,13 @@ async def _auto_create_codex_terminal(
                     exc_info=True,
                 )
 
-    if launch_config.external_session_id is not None and original_external_session_id is not None:
+    if (
+        launch_config.external_session_id is not None
+        and original_external_session_id is not None
+        and kit_session_home is None
+        and saved_kit_binding is None
+        and not has_kit_marker
+    ):
         from omnigent.harnesses.codex_native.main import _ensure_local_codex_resume_rollout
 
         if server_client is None:
@@ -7040,6 +7169,10 @@ async def _auto_create_codex_terminal(
         # app-servers. A targeted same-session reap remains synchronous only
         # for the resume path where an old writer can block correctness.
         reconcile_process_registry=False,
+        kit_session_home=kit_session_home,
+        resume_thread_id=(
+            launch_config.external_session_id if kit_session_home is not None else None
+        ),
     )
     # Generate routing hooks.json (and bypass codex's hook-trust prompt): the
     # app-server reads the endpoint out of its own process env at start, and
@@ -7076,6 +7209,7 @@ async def _auto_create_codex_terminal(
         server_client=server_client,
         turn_routing=launch_config.turn_routing,
     )
+    bound_model_config: dict[str, int | str] = {}
     try:
         if callable(getattr(app_server, "prepare_home_config", None)):
             await app_server.prepare_home_config()
@@ -7121,7 +7255,153 @@ async def _auto_create_codex_terminal(
             await ensure_comment_relay(
                 session_id, explicit_bridge_dir=bridge_dir, await_notify=False
             )
+        if (
+            codex_binding is None
+            and launch_config.model_override
+            and _codex_launch.profile is None
+        ):
+            if _catalog_launch is None:
+                _catalog_launch = await asyncio.to_thread(
+                    resolve_native_codex_launch,
+                    model=None,
+                    spec=_launch_spec,
+                    terminal_launch_args=_codex_terminal_args,
+                )
+            final_assessment = await asyncio.to_thread(
+                assess_codex_routed_model_pick,
+                launch_config.model_override,
+                launch=_catalog_launch,
+                source_home=_codex_source_home,
+                terminal_launch_args=_codex_terminal_args,
+                codex_home=codex_home if (codex_home / "config.toml").is_file() else None,
+                bridge_dir=bridge_dir,
+                posted_rows=_launch_models.rows if _launch_models is not None else None,
+                harness="codex-native",
+                effort=launch_config.reasoning_effort,
+                thread_id=launch_config.external_session_id,
+                expected_host=routed_assessment.host if routed_assessment is not None else None,
+                expected_harness=(
+                    routed_assessment.harness if routed_assessment is not None else None
+                ),
+                expected_policy_revision=(
+                    routed_assessment.policy_revision
+                    if routed_assessment is not None
+                    and routed_assessment.status != "not_applicable"
+                    else None
+                ),
+                expected_readiness_generation=(
+                    routed_assessment.readiness_generation
+                    if routed_assessment is not None
+                    and routed_assessment.status != "not_applicable"
+                    else None
+                ),
+                expected_binding_ref=(
+                    routed_assessment.binding_ref
+                    if routed_assessment is not None
+                    and routed_assessment.status != "not_applicable"
+                    else None
+                ),
+                expected_provider=(
+                    routed_assessment.resolved_target
+                    if routed_assessment is not None
+                    and routed_assessment.status != "not_applicable"
+                    else None
+                ),
+            )
+            if final_assessment.blocks_launch:
+                raise CodexRoutedModelUnavailableError(final_assessment)
+            if pick_to_reset is not None:
+                if final_assessment.status != "not_applicable":
+                    raise CodexRoutedModelUnavailableError(
+                        dataclasses.replace(
+                            final_assessment,
+                            status="invalid_routing",
+                            reason="routing_changed_during_prepare",
+                            launched_model=None,
+                        )
+                    )
+                await asyncio.to_thread(clear_routed_namespace_binding, bridge_dir)
+            elif (
+                routed_assessment is not None
+                and routed_assessment.resolved_target is not None
+                and final_assessment.resolved_target is not None
+                and (
+                    final_assessment.target_kind != routed_assessment.target_kind
+                    or final_assessment.resolved_target != routed_assessment.resolved_target
+                )
+            ):
+                raise CodexRoutedModelUnavailableError(
+                    dataclasses.replace(
+                        final_assessment,
+                        status="unavailable",
+                        reason="alias_retargeted",
+                        launched_model=None,
+                    )
+                )
+            elif (
+                final_assessment.resolved_target is not None
+                and final_assessment.target_kind is not None
+                and final_assessment.route_home is not None
+                and final_assessment.port is not None
+                and final_assessment.zone is not None
+                and final_assessment.namespace is not None
+                and final_assessment.pick is not None
+            ):
+                candidate_binding = RoutedNamespaceBinding(
+                    pick=final_assessment.pick,
+                    namespace=final_assessment.namespace,
+                    kind=final_assessment.target_kind,
+                    target=final_assessment.resolved_target,
+                    route_home=str(final_assessment.route_home.absolute()),
+                    source_home=str(_codex_source_home.resolve()),
+                    port=final_assessment.port,
+                    zone=final_assessment.zone,
+                    host=final_assessment.host,
+                    harness=final_assessment.harness or "codex-native",
+                    policy_revision=final_assessment.policy_revision,
+                    readiness_generation=final_assessment.readiness_generation,
+                    binding_ref=final_assessment.binding_ref,
+                    snapshot_id=final_assessment.snapshot_id,
+                    thread_id=launch_config.external_session_id,
+                    requested_effort=launch_config.reasoning_effort,
+                    resolved_effort=final_assessment.resolved_effort,
+                    # A fresh launch of the same model can replace a pending thread discovery.
+                    native_launch_id=uuid.uuid4().hex,
+                )
+                wrote = await asyncio.to_thread(
+                    write_routed_namespace_binding,
+                    bridge_dir,
+                    candidate_binding,
+                )
+                if not wrote and (
+                    final_assessment.binding_ref or final_assessment.target_kind == "alias"
+                ):
+                    raise CodexRoutedModelUnavailableError(
+                        dataclasses.replace(
+                            final_assessment,
+                            status="unavailable",
+                            reason="binding_write_failed",
+                            launched_model=None,
+                        )
+                    )
+                if wrote:
+                    written_routed_binding = candidate_binding
+                bound_model_config = final_assessment.bound_model_config
+            elif (
+                final_assessment.status == "not_applicable"
+                or final_assessment.reason == "auto_route"
+            ):
+                await asyncio.to_thread(clear_routed_namespace_binding, bridge_dir)
+        elif launch_config.model_override is None or pick_to_reset is not None:
+            await asyncio.to_thread(clear_routed_namespace_binding, bridge_dir)
 
+        if bound_model_config:
+            terminal_args = list(launch_config.terminal_launch_args or ())
+            for key, value in bound_model_config.items():
+                override = f"{key}={json.dumps(value)}"
+                app_server.config_overrides.append(override)
+                terminal_args = with_codex_config_override(terminal_args, override)
+            launch_config = dataclasses.replace(launch_config, terminal_launch_args=terminal_args)
         app_server.listen_url = codex_ws_url
         await _start_native_backend(session_id, "codex-native", app_server)
     except BaseException:
@@ -7140,6 +7420,7 @@ async def _auto_create_codex_terminal(
     if launch_config.external_session_id is not None:
         from omnigent.harnesses.codex_native.main import _find_codex_rollout
 
+        saved_kit_binding = await asyncio.to_thread(read_kit_session_binding, bridge_dir)
         try:
             resume_rollout = await asyncio.to_thread(
                 _find_codex_rollout, codex_home, launch_config.external_session_id
@@ -7147,11 +7428,35 @@ async def _auto_create_codex_terminal(
             terminal_cli = await _resolve_codex_terminal_cli(
                 workspace=workspace, app_server=app_server, resume=True
             )
+            verified_route = (
+                written_routed_binding is not None
+                and written_routed_binding.binding_ref is not None
+            )
+            resume_provider = None
+            if verified_route or native_codex_launch_pins_model_provider(_codex_launch):
+                resume_provider = await asyncio.to_thread(
+                    codex_session_meta_model_provider,
+                    _codex_launch,
+                    codex_home=codex_home,
+                    terminal_launch_args=launch_config.terminal_launch_args or (),
+                    codex_version=terminal_cli.codex_cli_version,
+                )
             # The rollout was written above, so a missing one is codex still
             # indexing it or skipping a file it cannot read: retry, then reset.
             for retry_delay_s in (*_CODEX_MISSING_ROLLOUT_RETRY_DELAYS_S, None):
                 try:
-                    retained_resume_client = await preload_codex_thread_for_resume(
+                    preload_call = (
+                        functools.partial(
+                            preload_codex_thread_for_resume,
+                            bound_model_config=bound_model_config,
+                            bound_model=written_routed_binding.pick
+                            if written_routed_binding
+                            else None,
+                        )
+                        if verified_route
+                        else preload_codex_thread_for_resume
+                    )
+                    retained_resume_client = await preload_call(
                         codex_ws_url,
                         launch_config.external_session_id,
                         terminal_launch_args=[
@@ -7164,35 +7469,77 @@ async def _auto_create_codex_terminal(
                         agent_pid=app_server.agent_pid,
                         session_id=session_id,
                         cwd=Path(workspace),
-                        model_provider=(
-                            codex_session_meta_model_provider(_codex_launch)
-                            if native_codex_launch_pins_model_provider(_codex_launch)
-                            else None
-                        ),
+                        model_provider=resume_provider,
                         retain_client=codex_remote_resume_omits_permission_args(
                             terminal_cli.codex_cli_version
                         ),
-                        rollout_path=resume_rollout,
+                        # Native Codex can repair a stale rollout by moving it to
+                        # a different provider. A verified route must keep its provider.
+                        rollout_path=None if verified_route else resume_rollout,
                         codex_home=codex_home,
                         codex_path=_codex_cli_path,
+                        compaction_overrides=(
+                            saved_kit_binding.effective_compaction
+                            if saved_kit_binding is not None
+                            else None
+                        ),
+                        expected_last_turn_id=(
+                            saved_kit_binding.last_completed_turn_id
+                            if saved_kit_binding is not None
+                            else None
+                        ),
+                        strict_identity=(
+                            kit_session_home is not None
+                            or saved_kit_binding is not None
+                            or has_kit_marker
+                        ),
                     )
+                    if kit_session_home is not None:
+                        if app_server._resume_bindings is None:
+                            raise KitSessionHomeRefused("session_binding_missing")
+                        await asyncio.to_thread(
+                            publish_verified_resume, bridge_dir, *app_server._resume_bindings
+                        )
+                        app_server._resume_bindings = None
                     break
                 except Exception as exc:
-                    if retry_delay_s is None or not is_missing_rollout_error(exc):
+                    if (
+                        isinstance(exc, KitSessionHomeRefused)
+                        or kit_session_home is not None
+                        or saved_kit_binding is not None
+                        or has_kit_marker
+                        or retry_delay_s is None
+                        or not is_missing_rollout_error(exc)
+                    ):
                         raise
                     await asyncio.sleep(retry_delay_s)
             if retained_resume_client is not None:
                 event_client = retained_resume_client
         except BaseException as exc:
-            if not isinstance(exc, Exception) or not (
-                is_unreadable_thread_error(exc) or is_missing_rollout_error(exc)
+            if (
+                isinstance(exc, KitSessionHomeRefused)
+                or kit_session_home is not None
+                or saved_kit_binding is not None
+                or has_kit_marker
+                or (written_routed_binding is not None and written_routed_binding.binding_ref)
+                or not isinstance(exc, Exception)
+                or not (is_unreadable_thread_error(exc) or is_missing_rollout_error(exc))
             ):
                 # The app-server started above must not outlive a refused resume:
                 # without this close, every retry stacked another live codex
                 # process (and only the newest stayed tracked for teardown).
+                if retained_resume_client is not None:
+                    with contextlib.suppress(Exception):
+                        await retained_resume_client.close()
                 with contextlib.suppress(Exception):
                     await _close_native_backend(session_id, "codex-native", app_server)
                 _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+                if _codex_router is not None:
+                    with contextlib.suppress(Exception):
+                        await _shutdown_session_router_async(session_id, _codex_router)
+                if _codex_turn_router is not None:
+                    with contextlib.suppress(Exception):
+                        await _shutdown_session_turn_router_async(session_id, _codex_turn_router)
                 raise
             # Codex cannot load this thread's rollout, so no further retry can
             # resume it. Start a fresh thread on the same app-server instead of
@@ -7230,13 +7577,17 @@ async def _auto_create_codex_terminal(
             _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
             raise
 
+    bound_effort = bound_model_config.get("model_reasoning_effort")
+    verified_effort = bound_effort if isinstance(bound_effort, str) else None
+    effective_effort = verified_effort or launch_config.reasoning_effort
     apply_plan_mode = (
         functools.partial(
             _apply_codex_launch_plan_mode,
             bridge_dir=bridge_dir,
             codex_ws_url=codex_ws_url,
             model=_codex_launch.model,
-            effort=launch_config.reasoning_effort,
+            effort=effective_effort,
+            effort_is_bound=verified_effort is not None,
         )
         if launch_config.plan_mode
         else None
@@ -7263,21 +7614,22 @@ async def _auto_create_codex_terminal(
     # ``_AUTO_CODEX_APP_SERVERS`` entry, or the failure leaks the app-server.
     try:
         if launch_config.external_session_id is not None:
-            if launch_config.reasoning_effort:
+            if effective_effort:
                 # A resumed thread runs the rollout's effort, not the config pin.
                 try:
                     await apply_codex_thread_effort(
                         codex_ws_url,
                         launch_config.external_session_id,
-                        launch_config.reasoning_effort,
+                        effective_effort,
                         model=_codex_launch.model,
                         bridge_dir=bridge_dir,
+                        **({"effort_is_bound": True} if verified_effort is not None else {}),
                     )
                 except Exception:
                     _logger.warning(
                         "codex-native: could not apply reasoning effort %r to resumed thread "
                         "%s for session %s; the next web turn re-applies it",
-                        launch_config.reasoning_effort,
+                        effective_effort,
                         launch_config.external_session_id,
                         session_id,
                         exc_info=True,
@@ -7301,6 +7653,19 @@ async def _auto_create_codex_terminal(
                     if app_server.workspace_profile
                     else None,
                 ),
+            )
+        fresh_provider = None
+        if (
+            launch_config.external_session_id is None
+            and written_routed_binding is not None
+            and written_routed_binding.binding_ref
+        ):
+            fresh_provider = await asyncio.to_thread(
+                codex_session_meta_model_provider,
+                _codex_launch,
+                codex_home=codex_home,
+                terminal_launch_args=launch_config.terminal_launch_args or (),
+                codex_version=app_server.codex_cli_version,
             )
         launched = await _launch_codex_native_tui(
             session_id,
@@ -7380,6 +7745,8 @@ async def _auto_create_codex_terminal(
                 # resumed thread got its notice when it first started.
                 unlisted_model=unlisted_pick,
                 relaunch_terminal=relaunch_terminal,
+                routed_binding=written_routed_binding,
+                routed_model_provider=fresh_provider,
             )
             if launch_config.external_session_id is None
             else _codex_forward_known_thread(
@@ -7630,6 +7997,7 @@ async def _apply_codex_launch_plan_mode(
     codex_ws_url: str,
     model: str | None,
     effort: str | None,
+    effort_is_bound: bool = False,
 ) -> None:
     """Enable Plan before exposing the bridge, or stop queued turns with the cause."""
     from omnigent.harnesses.codex_native.app_server import apply_codex_thread_collaboration_mode
@@ -7643,7 +8011,12 @@ async def _apply_codex_launch_plan_mode(
         if not model:
             raise RuntimeError("no model is known for the thread")
         await apply_codex_thread_collaboration_mode(
-            codex_ws_url, thread_id, "plan", model=model, effort=effort
+            codex_ws_url,
+            thread_id,
+            "plan",
+            model=model,
+            effort=effort,
+            **({"effort_is_bound": True} if effort_is_bound else {}),
         )
     except Exception as exc:
         # Never execute a queued implementation request after its Plan switch failed.
@@ -7674,6 +8047,8 @@ async def _codex_discover_thread_and_forward(
     turn_router: TurnRouter | None = None,
     unlisted_model: str | None = None,
     relaunch_terminal: Callable[[str, str], Awaitable[None]] | None = None,
+    routed_binding: RoutedNamespaceBinding | None = None,
+    routed_model_provider: str | None = None,
 ) -> None:
     """
     Adopt the fresh Codex TUI's thread, then mirror it into the Omnigent session.
@@ -7732,8 +8107,13 @@ async def _codex_discover_thread_and_forward(
         model list did not name it. Sent with the thread binding so the server
         posts its notice only for a launch whose thread started.
     :param relaunch_terminal: Forwarded to :func:`supervise_forwarder`.
+    :param routed_binding: Selection written by this launch, if it bound a route.
+    :param routed_model_provider: Local wire provider expected for the verified route.
     """
-    from omnigent.harnesses.codex_native.app_server import apply_codex_thread_permissions
+    from omnigent.harnesses.codex_native.app_server import (
+        CodexThreadRouteError,
+        apply_codex_thread_permissions,
+    )
     from omnigent.harnesses.codex_native.bridge import (
         CODEX_NATIVE_DIRECT_THREAD_START_TIMEOUT_SECONDS,
         CodexNativeBridgeState,
@@ -7783,19 +8163,27 @@ async def _codex_discover_thread_and_forward(
     sign_in_recorded = False
     cancelled = False
     try:
+        wait_for_start = wait_for_thread_started
+        if routed_binding is not None and routed_binding.binding_ref:
+            if not routed_model_provider:
+                raise CodexThreadRouteError("Missing Codex wire provider for pinned launch")
+            wait_for_start = functools.partial(
+                wait_for_thread_started,
+                expected_route=(routed_model_provider, routed_binding.pick),
+            )
         while True:
             try:
                 if login_required or startup_pending_recorded:
                     # No deadline: the turn-facing cause is already recorded,
                     # so this wait only serves a possible interactive sign-in.
-                    thread_started = wait_for_thread_started(event_client, timeout=None)
+                    thread_started = wait_for_start(event_client, timeout=None)
                 elif thread_start_timeout_seconds is not None:
-                    thread_started = wait_for_thread_started(
+                    thread_started = wait_for_start(
                         event_client,
                         timeout=thread_start_timeout_seconds,
                     )
                 else:
-                    thread_started = wait_for_thread_started(event_client)
+                    thread_started = wait_for_start(event_client)
                 thread_id = (
                     await thread_started
                     if terminal_instance is None
@@ -7813,6 +8201,8 @@ async def _codex_discover_thread_and_forward(
                     )
                 )
                 break
+            except CodexThreadRouteError:
+                raise
             except (TimeoutError, RuntimeError) as exc:
                 if terminal_instance is not None and (
                     isinstance(exc, _CodexSignInPromptSeen)
@@ -7986,6 +8376,23 @@ async def _codex_discover_thread_and_forward(
             clear_bridge_startup_error(bridge_dir)
         if apply_plan_mode is not None:
             await apply_plan_mode(thread_id)
+        if routed_binding is not None and app_server is not None:
+            from omnigent.harnesses.codex_native.local_route_guard import (
+                backfill_routed_namespace_binding_thread_id,
+            )
+
+            if _AUTO_CODEX_APP_SERVERS.get(session_id) is not app_server:
+                return
+            backfilled = await asyncio.to_thread(
+                backfill_routed_namespace_binding_thread_id,
+                bridge_dir,
+                thread_id,
+                expected_binding=routed_binding,
+            )
+            if _AUTO_CODEX_APP_SERVERS.get(session_id) is not app_server:
+                return
+            if not backfilled and routed_binding.binding_ref:
+                raise CodexThreadRouteError("Codex route changed during thread discovery")
         write_bridge_state(
             bridge_dir,
             CodexNativeBridgeState(
@@ -8074,6 +8481,9 @@ async def _codex_discover_thread_and_forward(
             on_background_terminals=owner.note_background_terminals,
             relaunch_terminal=relaunch_terminal,
         )
+    except CodexThreadRouteError as exc:
+        if app_server is None or _AUTO_CODEX_APP_SERVERS.get(session_id) is app_server:
+            write_bridge_startup_error(bridge_dir, str(exc), code="codex_routed_model_unavailable")
     except asyncio.CancelledError:
         cancelled = True
         raise
@@ -13163,6 +13573,12 @@ async def _launch_codex(ctx: NativeLaunchContext) -> SessionResourceView:
     try:
         return await launch()
     except Exception as exc:
+        from omnigent.harnesses.codex_native.local_route_guard import (
+            CodexRoutedModelUnavailableError,
+        )
+
+        if isinstance(exc, CodexRoutedModelUnavailableError):
+            raise
         if is_active_writer_error(exc):
             _logger.warning(
                 "Codex thread for session=%s still has another writer; reaping it and retrying",

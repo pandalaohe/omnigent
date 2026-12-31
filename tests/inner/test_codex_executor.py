@@ -12130,3 +12130,80 @@ async def test_codex_windows_subprocesses_set_create_no_window(
         tmp_path / "out", codex_path="/opt/work/bin/codex"
     )
     assert sync_flags == [no_window, no_window]
+
+
+async def test_codex_sdk_model_change_recreates_app_session_and_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prove M2: CodexExecutor includes model in session signature and starts a new thread."""
+    from omnigent.inner import codex_executor as module
+    from omnigent.inner.executor import ExecutorConfig, TurnComplete
+
+    monkeypatch.setattr(module, "_codex_home_config_source_from_env", lambda: tmp_path)
+    monkeypatch.setattr(module, "_populate_codex_home_config", lambda *a, **kw: None)
+    monkeypatch.setattr(module, "populate_codex_skills_from_bundle", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.local_route_guard.resolve_local_router_context",
+        lambda *_a, **_kw: None,
+    )
+    thread_starts: list[str] = []
+    created_sessions: list[_CodexAppServerSession] = []
+
+    def factory(**kwargs):
+        idx = len(created_sessions) + 1
+        session = _CodexAppServerSession(**kwargs)
+        session._proc = _FakeProcess()
+        session._started = True
+        session._cleaned = True
+        session.start = AsyncMock()
+        session.close = AsyncMock()
+
+        async def request(method: str, params: dict[str, object]) -> dict[str, object]:
+            if method == "thread/start":
+                tid = f"sdk-thread-{idx}"
+                thread_starts.append(tid)
+                return {"result": {"thread": {"id": tid}}}
+            if method == "thread/settings/update":
+                return {"result": {}}
+            if method == "turn/start":
+                turn = {"id": f"turn-{idx}"}
+                asyncio.get_running_loop().call_soon(
+                    session._events.put_nowait,
+                    {"method": "turn/completed", "params": {"turn": turn}},
+                )
+                return {"result": {"turn": turn}}
+            raise AssertionError(f"unexpected RPC: {method} {params}")
+
+        session._request = request
+        created_sessions.append(session)
+        return session
+
+    executor = CodexExecutor(
+        codex_path="/opt/work/bin/codex",
+        cwd=str(tmp_path),
+        app_session_factory=factory,
+    )
+    first = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": "turn 1", "session_id": "s1"}],
+            tools=[],
+            system_prompt="",
+            config=ExecutorConfig(model="north/m1"),
+        )
+    ]
+    assert isinstance(first[-1], TurnComplete)
+    second = [
+        event
+        async for event in executor.run_turn(
+            messages=[{"role": "user", "content": "turn 2", "session_id": "s1"}],
+            tools=[],
+            system_prompt="",
+            config=ExecutorConfig(model="south/m1"),
+        )
+    ]
+    assert isinstance(second[-1], TurnComplete)
+    # M2 confirmed: switching model tears down the app session and creates a second thread.
+    assert len(created_sessions) == 2
+    created_sessions[0].close.assert_awaited_once()
+    assert thread_starts == ["sdk-thread-1", "sdk-thread-2"]

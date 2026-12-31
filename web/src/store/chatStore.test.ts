@@ -13947,6 +13947,41 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(useChatStore.getState().pendingModelChange).toBe("haiku");
     });
 
+    it("clears pending and keeps effective model when codex-native defers switch", async () => {
+      const toastEvents: unknown[] = [];
+      const listener = (ev: Event) => {
+        toastEvents.push((ev as CustomEvent<{ content: unknown }>).detail?.content);
+      };
+      window.addEventListener("omnigent:toast", listener);
+      onTestFinished(() => window.removeEventListener("omnigent:toast", listener));
+
+      seedSession("conv_codex_defer", []);
+      useChatStore.setState({
+        sessionModelOverride: "north/m1",
+        llmModel: "north/m1",
+      });
+      await useChatStore.getState().switchTo("conv_codex_defer");
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const path = (typeof input === "string" ? input : input.toString()).split("?")[0];
+        if (path === "/v1/sessions/conv_codex_defer" && init?.method === "PATCH") {
+          return Promise.resolve(
+            mockResponse({
+              id: "conv_codex_defer",
+              model_override: "north/m1",
+              codex_settings: { state: "deferred", model: "south/m1", effort: null },
+            }),
+          );
+        }
+        return defaultFetchHandler(input, init);
+      });
+
+      await useChatStore.getState().setModel("south/m1", { expectConfirmation: true });
+      const state = useChatStore.getState();
+      expect(state.pendingModelChange).toBeNull();
+      expect(state.sessionModelOverride).toBe("north/m1");
+      expect(toastEvents).toContain("Model selection saved for the next Codex turn.");
+    });
+
     it("updates session.running only for confirmed harness reports, not speculative router picks", () => {
       client.setQueryData(["session", "conv_speculative"], {
         id: "conv_speculative",

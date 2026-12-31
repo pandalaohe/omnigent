@@ -1062,8 +1062,8 @@ async def test_selection_reads_cached_codex_models_without_probing(
     probe = AsyncMock(side_effect=AssertionError("selection must not launch a probe"))
     monkeypatch.setattr(app_server, "codex_launch_catalog", probe)
     rows = [{"id": "provider-example/gpt-example"}]
-    fingerprint = app_server.codex_catalog_fingerprint(launch)
-    namespace = "codex-native"
+    fingerprint = app_server.codex_catalog_fingerprint(launch, harness=harness)
+    namespace = harness
     if source_kind != "native":
         model_catalog_store.write_catalog("codex-native", fingerprint, [{"id": "native-only"}])
         source = model_source.ModelSource(
@@ -5071,6 +5071,8 @@ async def test_connected_host_forwards_results_using_its_connect_headers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     host = _make_host_process()
+    # AG pool discovery can run two unrelated CLI probes before registration.
+    monkeypatch.setattr("omnigent.usage.ag_router.host_members", lambda: (0.0, {}))
     spool = tmp_path / "run" / "test-results.d"
     spool.mkdir(parents=True)
     path = spool / "ci--sample.json"
@@ -6275,6 +6277,34 @@ async def test_model_catalog_prewarm_requires_both_catalogs(
     assert await _REAL_PREWARM_MODEL_OPTIONS(host) is expected
 
 
+async def test_boot_prewarm_serves_both_cached_codex_harnesses(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.harnesses.codex_native import app_server
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    launch = app_server.NativeCodexLaunch([], None, None)
+    monkeypatch.setattr(app_server, "resolve_native_codex_launch", lambda **kw: launch)
+    monkeypatch.setattr(app_server, "_find_codex_cli", lambda: sys.executable)
+    probe = AsyncMock(return_value=[{"id": "alpha/demo"}])
+    monkeypatch.setattr(app_server, "probe_codex_model_options", probe)
+    host = _make_host_process()
+    monkeypatch.setattr(host, "_probed_claude_model_options", AsyncMock(return_value=True))
+    monkeypatch.setattr(host, "_prewarm_model_sources", AsyncMock(return_value=True))
+    try:
+        assert await _REAL_PREWARM_MODEL_OPTIONS(host)
+        before = probe.await_count
+        for harness in ("codex-native", "codex"):
+            result = await host._handle_model_options(
+                HostModelOptionsFrame(request_id=harness, harness=harness, refresh="cached")
+            )
+            assert result.status == "ok"
+            assert [row["id"] for row in result.models] == ["alpha/demo"]
+        assert probe.await_count == before
+    finally:
+        _cleanup_host(host)
+
+
 async def test_model_catalog_prewarm_failure_does_not_block_host(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -6557,8 +6587,11 @@ async def test_hello_advertises_managed_tools_for_configured_builtin_ag_acp(monk
 
 async def test_hello_does_not_wait_for_forkserver_control(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     host = _make_host_process()
+    # Only forkserver contention should affect this handshake.
+    monkeypatch.setattr("omnigent.usage.ag_router.host_members", lambda: (0.0, {}))
     manager = ZygoteManager()
     proc = ZygoteRunnerProc(os.getpid(), manager)
     host._runners["runner_alive"] = _RunnerHandle(proc=proc, log_path=tmp_path / "runner.log")
@@ -11505,11 +11538,11 @@ async def test_slow_codex_picker_keeps_probe_running_and_serves_matching_cache(
         "omnigent.host.connect._model_configuration_source_for_harness", lambda _: None
     )
     if cached:
-        store.write_catalog("codex-native", "target", [{"id": "last-good"}])
-        path = store.catalog_path("codex-native", "target")
+        store.write_catalog(harness, "target", [{"id": "last-good"}])
+        path = store.catalog_path(harness, "target")
         old = path.stat().st_mtime - store.CATALOG_STALE_AFTER_S - 1
         os.utime(path, (old, old))
-    store.write_catalog("codex-native", "other-config", [{"id": "wrong-provider"}])
+    store.write_catalog(harness, "other-config", [{"id": "wrong-provider"}])
     release = asyncio.Event()
     started = asyncio.Event()
     calls = 0
@@ -11533,10 +11566,10 @@ async def test_slow_codex_picker_keeps_probe_running_and_serves_matching_cache(
         again = await asyncio.wait_for(host._handle_model_options(frame), 0.5)
         assert again.models == result.models
         assert calls == 1
-        task = store._inflight[("codex-native", "target")]
+        task = store._inflight[(harness, "target")]
         release.set()
         await task
-        assert store.read_catalog("codex-native", "target") == [{"id": "refreshed"}]
+        assert store.read_catalog(harness, "target") == [{"id": "refreshed"}]
     finally:
         release.set()
         await store.shutdown_catalog_probes()

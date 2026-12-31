@@ -5334,6 +5334,48 @@
         "title": "CodexPermissionObservation",
         "type": "object"
       },
+      "CodexSessionSettingsReadback": {
+        "description": "Codex-native controls deferred until the next user turn.",
+        "properties": {
+          "effort": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effort"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "state": {
+            "enum": [
+              "applied",
+              "unchanged",
+              "deferred",
+              "observed"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "title": "CodexSessionSettingsReadback",
+        "type": "object"
+      },
       "ColdSessionDetailResponse": {
         "description": "Preserved cold-archive index summary returned by `GET /v1/sessions/cold/{root_id}`.",
         "properties": {
@@ -24179,6 +24221,16 @@
               }
             ],
             "title": "Choice Source"
+          },
+          "codex_settings": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CodexSessionSettingsReadback"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "context_window": {
             "anyOf": [

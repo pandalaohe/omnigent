@@ -1906,6 +1906,634 @@ async def test_model_override_falls_back_to_request_when_no_option_echoed() -> N
 
 
 # ---------------------------------------------------------------------------
+# routed AG host session-continuation policy on warm model switches
+# ---------------------------------------------------------------------------
+
+
+def _routed_agy_executor(protocol: str, tmp_path: Path) -> AcpExecutor:
+    executor = AcpExecutor(
+        AcpAgentConfig(command="agy acp --stdio", omnigent_mcp=False), cwd=str(tmp_path)
+    )
+    executor._ag_binding = json.dumps(
+        {"id": "gw-" + "a" * 28, "model": "model-a", "pool": "gemini"}
+    )
+    executor._session_id = "s1"
+    executor._system_prompt_sent = True
+    executor._proc = Mock(returncode=None)
+    if protocol == "config":
+        executor._handle_session_update(_model_option("model-a", "model-a", "model-b"))
+    else:
+        executor._note_session_models(_models_result("model-a", "model-a", "model-b"))
+    return executor
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["config", "catalog"])
+@pytest.mark.parametrize("policy", ["always", "quota", "new_session", None])
+async def test_agy_warm_model_switch_enforces_host_continuation_policy(
+    protocol: str, policy: str | None, tmp_path: Path
+) -> None:
+    """Refuse before RPC on new_session; allow always/quota/legacy on the real path."""
+    import threading
+
+    from omnigent.inner.acp_executor import AcpLiveModelRejected
+    from omnigent.usage import ag_router
+
+    executor = _routed_agy_executor(protocol, tmp_path)
+    calls: list[tuple[str, dict]] = []
+
+    async def fake_rpc(method, params, timeout=30.0):
+        calls.append((method, params))
+        if method == "session/set_model":
+            return {"result": {}}
+        return {"result": {"configOptions": [{"id": "model", "currentValue": params["value"]}]}}
+
+    executor._rpc = fake_rpc  # type: ignore[assignment]
+    loop_thread = threading.get_ident()
+    worker_threads: list[int] = []
+
+    def collab(*args: str):
+        worker_threads.append(threading.get_ident())
+        if policy is None:
+            return {"effective": {}}
+        return {"effective": {"session_continuation": policy}}
+
+    with patch.object(ag_router, "_collab", side_effect=collab) as collab_mock:
+        if policy == "new_session":
+            with pytest.raises(AcpLiveModelRejected, match="new session"):
+                await executor.apply_live_settings({"model": "model-b"})
+            assert calls == []
+            assert executor._active_model == "model-a"
+            assert executor._model_switch_supported is True
+            assert executor._settings_recovery is None
+        else:
+            applied = await executor.apply_live_settings({"model": "model-b"})
+            assert applied is not None and applied["state"] == "applied"
+            expected = (
+                "session/set_model" if protocol == "catalog" else "session/set_config_option"
+            )
+            assert [method for method, _ in calls] == [expected]
+            assert executor._active_model == "model-b"
+        collab_mock.assert_called_once_with("router", "ag", "host", "show", "--json")
+    assert worker_threads and worker_threads[0] != loop_thread
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["config", "catalog"])
+async def test_agy_run_turn_policy_refusal_stops_before_model_rpc_or_prompt(
+    protocol: str, tmp_path: Path
+) -> None:
+    """The turn path surfaces the new-session refusal and never sends a prompt."""
+    from omnigent.usage import ag_router
+
+    executor = _routed_agy_executor(protocol, tmp_path)
+    executor._initialized = True
+    executor._reader_task = Mock(spec=asyncio.Task)
+    executor._reader_task.done.return_value = False
+    executor._rpc = AsyncMock()  # type: ignore[assignment]
+    executor._send = AsyncMock()  # type: ignore[method-assign]
+    with patch.object(
+        ag_router,
+        "_collab",
+        return_value={"effective": {"session_continuation": "new_session"}},
+    ):
+        events = [
+            event
+            async for event in executor.run_turn(
+                [{"role": "user", "content": "hi"}],
+                [],
+                "",
+                ExecutorConfig(model="model-b"),
+            )
+        ]
+    assert len(events) == 1
+    error = events[0]
+    assert isinstance(error, ExecutorError)
+    assert "new session" in error.message
+    assert not error.retryable and error.preserve_session
+    executor._rpc.assert_not_awaited()
+    executor._send.assert_not_awaited()
+    assert executor._active_model == "model-a"
+    assert executor._model_switch_supported is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [{}, {"effective": None}, {"effective": []}])
+@pytest.mark.parametrize("protocol", ["config", "catalog"])
+async def test_agy_warm_model_switch_host_policy_unavailable_is_not_new_session(
+    protocol: str, response: dict, tmp_path: Path
+) -> None:
+    """A failed or malformed host report fails unavailable, not as a policy refusal."""
+    from omnigent.inner.acp_executor import AcpLiveModelRejected, _AcpHostPolicyUnavailable
+    from omnigent.usage import ag_router
+
+    executor = _routed_agy_executor(protocol, tmp_path)
+    calls: list[tuple[str, dict]] = []
+
+    async def fake_rpc(method, params, timeout=30.0):
+        calls.append((method, params))
+        return {"result": {}}
+
+    executor._rpc = fake_rpc  # type: ignore[assignment]
+    with patch.object(ag_router, "_collab", return_value=response) as collab:
+        with pytest.raises(_AcpHostPolicyUnavailable, match="effective") as exc_info:
+            await executor.apply_live_settings({"model": "model-b"})
+        assert not isinstance(exc_info.value, AcpLiveModelRejected)
+    assert calls == []
+    assert executor._active_model == "model-a"
+    assert executor._model_switch_supported is True
+    assert executor._settings_recovery is None
+    collab.assert_called_once_with("router", "ag", "host", "show", "--json")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [{}, {"effective": None}])
+async def test_agy_run_turn_host_policy_unavailable_sends_no_prompt(
+    response: dict, tmp_path: Path
+) -> None:
+    """Unavailable host policy is retryable and stops before any model RPC or prompt."""
+    from omnigent.usage import ag_router
+
+    executor = _routed_agy_executor("config", tmp_path)
+    executor._initialized = True
+    executor._reader_task = Mock(spec=asyncio.Task)
+    executor._reader_task.done.return_value = False
+    executor._rpc = AsyncMock()  # type: ignore[assignment]
+    executor._send = AsyncMock()  # type: ignore[method-assign]
+    with patch.object(ag_router, "_collab", return_value=response):
+        events = [
+            event
+            async for event in executor.run_turn(
+                [{"role": "user", "content": "hi"}],
+                [],
+                "",
+                ExecutorConfig(model="model-b"),
+            )
+        ]
+    assert len(events) == 1
+    error = events[0]
+    assert isinstance(error, ExecutorError)
+    assert error.retryable and error.preserve_session
+    assert "new session" not in error.message
+    executor._rpc.assert_not_awaited()
+    executor._send.assert_not_awaited()
+    assert executor._active_model == "model-a"
+    assert executor._model_switch_supported is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["same-model", "unrouted", "initial-selection", "non-agy", "effort-only"]
+)
+async def test_agy_warm_model_guard_skips_unrelated_changes(case: str, tmp_path: Path) -> None:
+    from omnigent.usage import ag_router
+
+    executor = _routed_agy_executor("config", tmp_path)
+    if case == "unrouted":
+        executor._ag_binding = None
+    elif case == "initial-selection":
+        executor._system_prompt_sent = False
+        executor._active_model = None
+    elif case == "non-agy":
+        executor = AcpExecutor(
+            AcpAgentConfig(command="example-agent --acp", omnigent_mcp=False), cwd=str(tmp_path)
+        )
+        executor._ag_binding = json.dumps(
+            {"id": "gw-" + "a" * 28, "model": "model-a", "pool": "gemini"}
+        )
+        executor._session_id = "s1"
+        executor._system_prompt_sent = True
+        executor._proc = Mock(returncode=None)
+        executor._handle_session_update(_model_option("model-a", "model-a", "model-b"))
+    elif case == "effort-only":
+        executor._handle_session_update(
+            {
+                "sessionUpdate": "config_option_update",
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "currentValue": "model-a",
+                        "options": [{"value": "model-a"}, {"value": "model-b"}],
+                    },
+                    {
+                        "id": "think",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": "low",
+                        "options": [{"value": "low"}, {"value": "high"}],
+                    },
+                ],
+            }
+        )
+    calls: list[tuple[str, dict]] = []
+
+    async def fake_rpc(method, params, timeout=30.0):
+        calls.append((method, params))
+        if params.get("configId") == "think":
+            return {
+                "result": {
+                    "configOptions": [
+                        {
+                            "id": "model",
+                            "currentValue": "model-a",
+                            "options": [{"value": "model-a"}, {"value": "model-b"}],
+                        },
+                        {
+                            "id": "think",
+                            "category": "thought_level",
+                            "type": "select",
+                            "currentValue": "high",
+                            "options": [{"value": "low"}, {"value": "high"}],
+                        },
+                    ]
+                }
+            }
+        return {"result": {"configOptions": [{"id": "model", "currentValue": params["value"]}]}}
+
+    executor._rpc = fake_rpc  # type: ignore[assignment]
+    with patch.object(ag_router, "_collab") as collab_mock:
+        if case == "effort-only":
+            applied = await executor.apply_live_settings({"effort": "high"})
+            assert applied is not None and applied["effort"] == "high"
+        else:
+            requested = "model-a" if case in {"same-model", "initial-selection"} else "model-b"
+            await executor._apply_model_override("s1", requested)
+        collab_mock.assert_not_called()
+    if case == "same-model":
+        assert calls == []
+    else:
+        assert calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["new_session", "unavailable"])
+async def test_agy_clear_session_model_switch_still_enforces_host_continuation_policy(
+    case: str, tmp_path: Path
+) -> None:
+    """After /clear the routed subprocess still honors or verifies host policy."""
+    from omnigent.inner.acp_executor import AcpLiveModelRejected, _AcpHostPolicyUnavailable
+    from omnigent.usage import ag_router
+
+    executor = _routed_agy_executor("config", tmp_path)
+    executor._reset_session_state()
+    executor._session_id = "s2"
+    calls: list[tuple[str, dict]] = []
+
+    async def fake_rpc(method, params, timeout=30.0):
+        calls.append((method, params))
+        return {"result": {}}
+
+    executor._rpc = fake_rpc  # type: ignore[assignment]
+    response = (
+        {"effective": {"session_continuation": "new_session"}} if case == "new_session" else {}
+    )
+    with patch.object(ag_router, "_collab", return_value=response) as collab:
+        expected = AcpLiveModelRejected if case == "new_session" else _AcpHostPolicyUnavailable
+        with pytest.raises(expected):
+            await executor.apply_live_settings({"model": "model-b"})
+    assert calls == []
+    assert executor._active_model is None
+    assert executor._model_switch_supported is True
+    assert executor._settings_recovery is None
+    collab.assert_called_once_with("router", "ag", "host", "show", "--json")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["selected-other", "unverified-binding"])
+async def test_agy_pre_prompt_guard_fails_closed_for_selected_or_unverified_state(
+    case: str, tmp_path: Path
+) -> None:
+    from omnigent.inner.acp_executor import AcpLiveModelRejected
+    from omnigent.usage import ag_router
+
+    executor = _routed_agy_executor("config", tmp_path)
+    executor._system_prompt_sent = False
+    if case == "selected-other":
+        executor._active_model = "model-b"
+        requested = "model-a"
+    else:
+        executor._active_model = None
+        executor._ag_binding = "not-json"
+        requested = "model-a"
+    calls: list[tuple[str, dict]] = []
+
+    async def fake_rpc(method, params, timeout=30.0):
+        calls.append((method, params))
+        return {"result": {}}
+
+    executor._rpc = fake_rpc  # type: ignore[assignment]
+    with patch.object(
+        ag_router,
+        "_collab",
+        return_value={"effective": {"session_continuation": "new_session"}},
+    ) as collab:
+        with pytest.raises(AcpLiveModelRejected, match="new session"):
+            await executor.apply_live_settings({"model": requested})
+    assert calls == []
+    collab.assert_called_once_with("router", "ag", "host", "show", "--json")
+
+
+def _routed_agy_reported_default_result(
+    protocol: str,
+    *,
+    session_id: str = "s1",
+    current_model: str = "model-d",
+    models: tuple[str, ...] = ("model-d", "model-a", "model-b"),
+) -> dict:
+    if protocol == "config":
+        return {
+            "sessionId": session_id,
+            "configOptions": [
+                {
+                    "id": "model",
+                    "category": "model",
+                    "currentValue": current_model,
+                    "options": [{"value": model} for model in models],
+                }
+            ],
+        }
+    return {
+        "sessionId": session_id,
+        "models": {
+            "currentModelId": current_model,
+            "availableModels": [{"modelId": model} for model in models],
+        },
+    }
+
+
+def _routed_agy_reported_default_executor(protocol: str, tmp_path: Path) -> AcpExecutor:
+    """Bind a real session/new result whose CLI default differs from the admitted model."""
+    executor = AcpExecutor(
+        AcpAgentConfig(command="agy acp --stdio", omnigent_mcp=False), cwd=str(tmp_path)
+    )
+    executor._ag_binding = json.dumps(
+        {"id": "gw-" + "a" * 28, "model": "model-a", "pool": "gemini"}
+    )
+    executor._proc = Mock(returncode=None)
+    executor._bind_session_result(
+        executor._proc,
+        {"result": _routed_agy_reported_default_result(protocol)},
+        fallback_session_id=None,
+        method="session/new",
+    )
+    assert executor._session_id == "s1"
+    assert executor._active_model == "model-d"
+    assert executor._initial_model == "model-d"
+    assert executor._system_prompt_sent is False
+    assert executor._ag_model_selected is False
+    return executor
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["config", "catalog"])
+@pytest.mark.parametrize("stage", ["initial", "after-clear"])
+async def test_agy_reported_cli_default_allows_initial_bound_model_selection(
+    protocol: str, stage: str, tmp_path: Path
+) -> None:
+    """First turn and post-/clear may select the admitted model without host policy."""
+    from omnigent.usage import ag_router
+
+    executor = _routed_agy_reported_default_executor(protocol, tmp_path)
+    calls: list[tuple[str, dict]] = []
+
+    async def fake_rpc(method, params, timeout=30.0):
+        calls.append((method, params))
+        if method == "session/new":
+            return {"result": _routed_agy_reported_default_result(protocol, session_id="s2")}
+        if method == "session/set_model":
+            return {"result": {}}
+        if method == "session/set_config_option":
+            return {
+                "result": {"configOptions": [{"id": "model", "currentValue": params["value"]}]}
+            }
+        raise AssertionError(f"unexpected ACP method {method}")
+
+    executor._rpc = fake_rpc  # type: ignore[assignment]
+    if stage == "after-clear":
+        assert await executor.clear_session("conv-1") is True
+        assert executor._session_id == "s2"
+        assert executor._active_model == "model-d"
+        assert executor._initial_model == "model-d"
+        assert executor._system_prompt_sent is False
+        assert executor._ag_model_selected is False
+        calls.clear()
+    executor._initialized = True
+    executor._reader_task = Mock(spec=asyncio.Task)
+    executor._reader_task.done.return_value = False
+    sent: list[dict] = []
+
+    async def fake_send(message: dict) -> None:
+        sent.append(message)
+        if message.get("method") == "session/prompt":
+            executor._pending[message["id"]].set_result({"result": {"stopReason": "end_turn"}})
+
+    executor._send = fake_send  # type: ignore[method-assign]
+    with patch.object(ag_router, "_collab") as collab_mock:
+        events = [
+            event
+            async for event in executor.run_turn(
+                [{"role": "user", "content": "hi"}],
+                [],
+                "",
+                ExecutorConfig(model="model-a"),
+            )
+        ]
+    assert not any(isinstance(event, ExecutorError) for event in events)
+    assert any(isinstance(event, TurnComplete) for event in events)
+    collab_mock.assert_not_called()
+    expected = "session/set_model" if protocol == "catalog" else "session/set_config_option"
+    assert [method for method, _ in calls] == [expected]
+    assert executor._active_model == "model-a"
+    assert executor._ag_model_selected is True
+    assert executor._system_prompt_sent is True
+    assert [message.get("method") for message in sent] == ["session/prompt"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["config", "catalog"])
+@pytest.mark.parametrize("entry", ["apply_live_settings", "run_turn"])
+@pytest.mark.parametrize("policy", ["new_session", "unavailable"])
+async def test_agy_reported_cli_default_switch_to_default_enforces_host_policy(
+    protocol: str, entry: str, policy: str, tmp_path: Path
+) -> None:
+    """Switching to agy's already-active CLI default still consults the host policy."""
+    from omnigent.inner.acp_executor import AcpLiveModelRejected, _AcpHostPolicyUnavailable
+    from omnigent.usage import ag_router
+
+    executor = _routed_agy_reported_default_executor(protocol, tmp_path)
+    calls: list[tuple[str, dict]] = []
+
+    async def fake_rpc(method, params, timeout=30.0):
+        calls.append((method, params))
+        raise AssertionError(f"unexpected model RPC {method}")
+
+    executor._rpc = fake_rpc  # type: ignore[assignment]
+    response = (
+        {"effective": {"session_continuation": "new_session"}} if policy == "new_session" else {}
+    )
+    with patch.object(ag_router, "_collab", return_value=response) as collab_mock:
+        if entry == "apply_live_settings":
+            expected = (
+                AcpLiveModelRejected if policy == "new_session" else _AcpHostPolicyUnavailable
+            )
+            with pytest.raises(expected):
+                await executor.apply_live_settings({"model": "model-d"})
+        else:
+            executor._initialized = True
+            executor._reader_task = Mock(spec=asyncio.Task)
+            executor._reader_task.done.return_value = False
+            executor._send = AsyncMock()  # type: ignore[method-assign]
+            events = [
+                event
+                async for event in executor.run_turn(
+                    [{"role": "user", "content": "hi"}],
+                    [],
+                    "",
+                    ExecutorConfig(model="model-d"),
+                )
+            ]
+            assert len(events) == 1 and isinstance(events[0], ExecutorError)
+            if policy == "new_session":
+                assert "new session" in events[0].message
+                assert not events[0].retryable
+            else:
+                assert "new session" not in events[0].message
+                assert events[0].retryable
+            executor._send.assert_not_awaited()
+    collab_mock.assert_called_once_with("router", "ag", "host", "show", "--json")
+    assert calls == []
+    assert executor._active_model == "model-d"
+    assert executor._ag_model_selected is False
+    assert executor._system_prompt_sent is False
+    assert executor._settings_recovery is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["config", "catalog"])
+async def test_agy_reported_cli_default_noop_selection_ends_initial_window(
+    protocol: str, tmp_path: Path
+) -> None:
+    """Explicitly selecting the reported default requires policy to switch back."""
+    from omnigent.inner.acp_executor import AcpLiveModelRejected
+    from omnigent.usage import ag_router
+
+    executor = _routed_agy_reported_default_executor(protocol, tmp_path)
+    calls: list[tuple[str, dict]] = []
+
+    async def fake_rpc(method, params, timeout=30.0):
+        calls.append((method, params))
+        raise AssertionError(f"unexpected model RPC {method}")
+
+    executor._rpc = fake_rpc  # type: ignore[assignment]
+    with patch.object(
+        ag_router,
+        "_collab",
+        return_value={"effective": {"session_continuation": "always"}},
+    ) as allowed:
+        applied = await executor.apply_live_settings({"model": "model-d"})
+    assert applied is not None and applied["state"] == "unchanged"
+    assert executor._active_model == "model-d"
+    assert executor._ag_model_selected is True
+    assert allowed.call_count == 1
+    with patch.object(
+        ag_router,
+        "_collab",
+        return_value={"effective": {"session_continuation": "new_session"}},
+    ) as refused:
+        with pytest.raises(AcpLiveModelRejected, match="new session"):
+            await executor.apply_live_settings({"model": "model-a"})
+    assert refused.call_count == 1
+    assert executor._active_model == "model-d"
+    assert calls == []
+    assert executor._settings_recovery is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protocol", ["config", "catalog"])
+async def test_agy_reported_cli_default_failed_settings_restore_initial_window(
+    protocol: str, tmp_path: Path
+) -> None:
+    """A failed apply restores the pre-selection window after rolling the model back."""
+    from omnigent.inner.acp_executor import AcpLiveSettingsRejected
+    from omnigent.usage import ag_router
+
+    executor = _routed_agy_reported_default_executor(protocol, tmp_path)
+    calls: list[tuple[str, dict]] = []
+
+    async def fake_rpc(method, params, timeout=30.0):
+        calls.append((method, params))
+        if method == "session/set_model":
+            return {"result": {}}
+        if method == "session/set_config_option":
+            return {
+                "result": {"configOptions": [{"id": "model", "currentValue": params["value"]}]}
+            }
+        raise AssertionError(f"unexpected ACP method {method}")
+
+    executor._rpc = fake_rpc  # type: ignore[assignment]
+    with patch.object(ag_router, "_collab") as collab_mock:
+        with pytest.raises(AcpLiveSettingsRejected):
+            await executor.apply_live_settings({"model": "model-a", "effort": "high"})
+        collab_mock.assert_not_called()
+    assert executor._active_model == "model-d"
+    assert executor._ag_model_selected is False
+    assert executor._settings_recovery is None
+    calls.clear()
+    with patch.object(ag_router, "_collab") as collab_mock:
+        applied = await executor.apply_live_settings({"model": "model-a"})
+        collab_mock.assert_not_called()
+    assert applied is not None and applied["model"] == "model-a"
+    expected = "session/set_model" if protocol == "catalog" else "session/set_config_option"
+    assert [method for method, _ in calls] == [expected]
+    assert executor._ag_model_selected is True
+
+
+@pytest.mark.asyncio
+async def test_routed_agy_launch_records_binding_for_warm_guard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A routed spawn binds the warm guard; process exit clears it."""
+    from omnigent.usage import ag_router
+    from omnigent.usage.ag_receipts import Launch
+
+    binding = json.dumps({"id": "gw-" + "a" * 28, "model": "model-a", "pool": "gemini"})
+    executor = AcpExecutor(
+        AcpAgentConfig(command="agy acp --stdio", omnigent_mcp=False), cwd=str(tmp_path)
+    )
+    attempt = Mock(launch_id="b" * 32)
+    release = asyncio.Event()
+
+    async def wait() -> int:
+        await release.wait()
+        return 0
+
+    process = Mock(pid=12345, returncode=None, wait=wait)
+    spawn = AsyncMock(return_value=process)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(executor, "_read_stdout", AsyncMock())
+    monkeypatch.setattr(executor, "_read_stderr", AsyncMock())
+    try:
+        with (
+            patch.dict(os.environ, {ag_router.BINDING_ENV: binding}),
+            patch.object(ag_router, "launch_account", return_value="antigravity-one"),
+            patch.object(Launch, "prepare", return_value=attempt),
+        ):
+            await executor._start_process()
+        assert executor._ag_binding == binding
+        assert spawn.await_args.kwargs["env"][ag_router.ACCOUNT_ENV] == "antigravity-one"
+        release.set()
+        await asyncio.gather(*executor._ag_exits)
+        assert executor._ag_binding is None
+    finally:
+        for task in (executor._reader_task, executor._stderr_task):
+            if task is not None:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        executor._close_workspace_fd()
+        executor._cleanup_agy_runtime_temp_dir()
+
+
+# ---------------------------------------------------------------------------
 # interrupt → session/cancel
 # ---------------------------------------------------------------------------
 

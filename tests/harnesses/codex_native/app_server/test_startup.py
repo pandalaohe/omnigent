@@ -124,11 +124,12 @@ async def test_launch_enables_mcp_catalog_refresh_for_supported_codex(
         )
     _set_codex_version(monkeypatch, version)
     server.config_profile = profile
-    server.config_overrides = ["features.mcp_tool_list_changed=false"]
+    server.config_overrides = ['model="beta/demo-astra"', "features.mcp_tool_list_changed=false"]
     if profile:
         server.config_overrides.append(f"profiles.{profile}.features.mcp_tool_list_changed=false")
     try:
         await server.start()
+        assert [x for x in launched[0] if x.startswith("model=")] == ['model="beta/demo-astra"']
         assert [x for x in launched[0] if x.startswith("features.mcp_tool_list_changed=")] == [
             f"features.mcp_tool_list_changed={'true' if enabled else 'false'}"
         ]
@@ -162,7 +163,6 @@ async def test_start_reuses_initialized_readiness_client_for_hook_trust(
         return (0, 147, 0)
 
     startup_client = _FakeStartupClient()
-    monkeypatch.setattr(startup_client, "request", AsyncMock(), raising=False)
     trusted_with: list[object] = []
 
     async def _ready(_self: CodexNativeAppServer) -> _FakeStartupClient:
@@ -1788,8 +1788,10 @@ async def test_disabled_mcp_early_exit_waits_for_returncode(tmp_path, monkeypatc
         '[mcp_servers.fixture]\ncommand="true"\n'
     )
     harness.server.active_harnesses = ["codex"]
+    harness.server.config_overrides.append('model="beta/demo-astra"')
     try:
         await harness.server.start()
+        assert all('model="beta/demo-astra"' in args for args in attempts)
         assert attempts[0] == (
             *attempts[1][:-1],
             "mcp_servers.fixture.enabled=false",
@@ -2039,6 +2041,7 @@ async def test_native_launch_proceeds_when_registry_lock_stalled(
             elapsed = time.monotonic() - started
 
         assert elapsed < 1.5
+        assert "Codex user hook approval inheritance failed" not in caplog.text
         assert server.proc is not None
         assert server._resident_spawned is True
         assert server.process_owner_lock is None

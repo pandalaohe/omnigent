@@ -399,6 +399,11 @@ export interface Session {
     model: string | null;
     effort: string | null;
   };
+  codexSettings?: {
+    state: "applied" | "unchanged" | "deferred" | "observed";
+    model: string | null;
+    effort: string | null;
+  };
   agentId: string;
   agentTemplateId?: string | null;
   /**

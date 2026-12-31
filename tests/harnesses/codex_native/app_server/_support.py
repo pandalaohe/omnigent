@@ -130,6 +130,12 @@ class _FakeStartupClient:
 
     close_calls: int = 0
 
+    async def request(self, method: str, params: dict[str, object]) -> dict[str, object]:
+        """Report no user hooks to inherit during startup."""
+        if method == "hooks/list":
+            return {"result": {"data": []}}
+        raise AssertionError(f"unexpected startup RPC method {method!r}")
+
     async def close(self) -> None:
         self.close_calls += 1
 

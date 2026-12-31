@@ -116,7 +116,7 @@ from omnigent.server.session_choice_external import (
 from omnigent.server.user_preferences_store import SessionChoiceSnapshot
 from omnigent.usage.contract import PoolAdmissionObservation, QuotaResolution
 from omnigent.usage.route_holds import ROUTE_PROBE_INTERVAL, RouteAdmission, RouteHold
-from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
+from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL, codex_model_endpoint
 
 CHOICE_PROTOCOL_HEADER = "x-omnigent-session-choice"
 _logger = logging.getLogger(__name__)
@@ -1352,6 +1352,7 @@ def _quota_route_query_params(
     route: str,
     groups: ProviderGroups,
     host_routes: Mapping[str, Any] | None,
+    harness: str | None = None,
     saved_route: str | None = None,
     has_bound_routes: bool = False,
     endpoint_override: Any = _UNSET,
@@ -1367,7 +1368,10 @@ def _quota_route_query_params(
     route_prefix = m_prefix if m_sep else None
     host_route = (host_routes or {}).get(product) if product else None
     reported = (
-        host_route.providers.get(m_prefix if m_sep else host_route.default_provider)
+        (
+            codex_model_endpoint(host_route, model, harness)
+            or host_route.providers.get(m_prefix if m_sep else host_route.default_provider)
+        )
         if product == "codex" and host_route is not None
         else None
     )
@@ -1507,6 +1511,15 @@ def _recovery_clear_evidence(
         if host_route is not None
         else []
     )
+    # A model-specific binding is an additional user of the shared endpoint.
+    # Evidence for a sibling model (even with the same prefix) cannot clear it.
+    uncovered_models = {
+        name
+        for name in getattr(host_route, "model_endpoints", {})
+        if host_route is not None
+        and route_product == "codex"
+        and codex_model_endpoint(host_route, name, "codex-native") == provider
+    }
     if not declared and _ENDPOINT_ID_RE.fullmatch(provider):
         return False, None
     current = (agent_id, model, pool)
@@ -1522,14 +1535,16 @@ def _recovery_clear_evidence(
         evidence_times.append(float(current_evidence))
     covered_prefixes: set[str] = set()
 
-    def _mark_covered(candidate_model: str | None) -> None:
+    def _mark_covered(candidate_model: str | None, candidate_harness: str | None) -> None:
         if not declared or host_route is None:
             return
+        if candidate_model and candidate_harness == "codex-native":
+            uncovered_models.discard(candidate_model)
         prefix = _observed_route_prefix(candidate_model, host_route.default_provider)
         if prefix is not None and prefix in declared:
             covered_prefixes.add(prefix)
 
-    _mark_covered(model)
+    _mark_covered(model, harness)
     raw_links: list[Link] = []
     for tiers in settings.hosts.get(request.host, {}).values():
         for tier in tiers:
@@ -1558,7 +1573,7 @@ def _recovery_clear_evidence(
             continue
         identity = (cand.agent_id, cand.model, peer_pool)
         if identity == current:
-            _mark_covered(cand.model)
+            _mark_covered(cand.model, request.harnesses.get(cand.agent_id))
             continue
         scoped = _recoverable_for_candidate(
             rec_map, link=cand, raw_link=raw_link, pool=peer_pool, routes=(route,)
@@ -1575,8 +1590,8 @@ def _recovery_clear_evidence(
             return False, None
         if recoverable is not None:
             evidence_times.append(float(scoped[route]))
-        _mark_covered(cand.model)
-    if not all(prefix in covered_prefixes for prefix in declared):
+        _mark_covered(cand.model, request.harnesses.get(cand.agent_id))
+    if uncovered_models or not all(prefix in covered_prefixes for prefix in declared):
         return False, None
     if recoverable is None:
         return True, None
@@ -1679,12 +1694,25 @@ async def _admit_routes_joined(
 
 
 def _session_route_scope(
+    app: Any,
     owner: str,
     session: Conversation,
     identity: RunningIdentity,
     groups: ProviderGroups,
     connection: Any,
 ) -> ChoiceRequest:
+    from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
+
+    harness = (
+        _resolve_harness_impl(
+            session,
+            agent_store=getattr(app.state, "agent_store", None),
+            agent_cache=getattr(app.state, "agent_cache", None),
+            preserve_acp_namespace=True,
+        )
+        if identity.product == "codex" and hasattr(session, "harness_override")
+        else None
+    )
     hello = getattr(connection, "hello", None)
     return ChoiceRequest(
         owner=owner,
@@ -1692,9 +1720,7 @@ def _session_route_scope(
         products={session.agent_id: identity.product}
         if session.agent_id and identity.product
         else {},
-        harnesses={session.agent_id: "codex-native"}
-        if session.agent_id and identity.product == "codex"
-        else {},
+        harnesses={session.agent_id: harness} if session.agent_id and harness else {},
         provider_groups=groups,
         host_routes=getattr(hello, "routes", {}),
         host_capabilities=tuple(getattr(hello, "capabilities", ())),
@@ -1782,7 +1808,12 @@ def _reconcile_route_hold_with_quota(
             object.__setattr__(session_link, "_bound_pool", bound_pool)
         if raw_pool is not None:
             object.__setattr__(session_link, "_bound_raw_pool", raw_pool)
+        route_scope_request = _session_route_scope(
+            app, owner, session, identity, groups, connection
+        )
+        harness = route_scope_request.harnesses.get(session.agent_id) if session.agent_id else None
         params = _quota_route_query_params(
+            harness=harness,
             host=host,
             agent_id=session.agent_id,
             product=identity.product,
@@ -1801,7 +1832,6 @@ def _reconcile_route_hold_with_quota(
             **canonical_pool_values(settings.limits, groups),
         }
         flags = record.get("flags", ()) if record else ()
-        route_scope_request = _session_route_scope(owner, session, identity, groups, connection)
         clear_recoverable = _recovery_clear_evidence(
             settings,
             route_scope_request,
@@ -1811,7 +1841,7 @@ def _reconcile_route_hold_with_quota(
             pool=pool,
             recoverable=None,
             product=identity.product,
-            harness=None,
+            harness=harness,
         )[0]
         kwargs = _filter_supported_kwargs(
             cast(Callable[..., Any], resolve_fn),
@@ -2471,7 +2501,7 @@ async def record_provider_recovery(
             registry = getattr(app.state, "host_registry", None)
             connection = registry.get(current.host) if registry and current.host else None
             groups = attempt.provider_groups
-            scope = _session_route_scope(owner, session, current, groups, connection)
+            scope = _session_route_scope(app, owner, session, current, groups, connection)
             model_key = canonical_model(current.model or "", groups)
             pool = (
                 attempt.pool
@@ -2489,7 +2519,7 @@ async def record_provider_recovery(
                     pool=pool,
                     recoverable=None,
                     product=current.product,
-                    harness=None,
+                    harness=scope.harnesses.get(session.agent_id) if session.agent_id else None,
                 )[0]
 
             clear_outer = bool(
@@ -3681,6 +3711,7 @@ def with_resolved_quotas(
                     route=route,
                     groups=request.provider_groups,
                     host_routes=request.host_routes,
+                    harness=request.harnesses.get(cand.agent_id),
                     saved_route=saved_route,
                     has_bound_routes=bool(cand._bound_routes),
                 )

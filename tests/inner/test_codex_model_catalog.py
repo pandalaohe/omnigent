@@ -280,10 +280,7 @@ def test_a_transient_probe_failure_is_retried_after_the_ttl(
     assert len(calls) == 2
 
 
-def test_the_catalog_probe_runs_off_the_event_loop(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_the_catalog_probe_runs_off_the_event_loop() -> None:
     """
     ``codex debug models`` is a ~10 s subprocess, so it must not run inline.
 
@@ -291,17 +288,30 @@ def test_the_catalog_probe_runs_off_the_event_loop(
     to the probe) through ``asyncio.to_thread``; run on the loop it stalled every
     other session sharing it for the probe's whole timeout.
     """
+    import ast
     import inspect
+    import textwrap
 
     from omnigent.harnesses.codex_native import app_server as codex_native_app_server
 
-    for module in (codex_executor, codex_native_app_server):
-        source = inspect.getsource(module)
-        assert "await asyncio.to_thread(\n            _populate_codex_home_config," in source, (
-            f"{module.__name__} must populate the codex home off the event loop"
-        )
-        assert "\n        _populate_codex_home_config(" not in source
-    del tmp_path, monkeypatch
+    for caller in (
+        codex_executor._CodexAppServerSession._start_unchecked,
+        codex_native_app_server.CodexNativeAppServer.prepare_home_config,
+    ):
+        tree = ast.parse(textwrap.dedent(inspect.getsource(caller)))
+        populate = "_populate_codex_home_config"
+        references = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == populate]
+        offloaded = [
+            n.value.args[0]
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Await)
+            and isinstance(n.value, ast.Call)
+            and ast.unparse(n.value.func) == "asyncio.to_thread"
+            and n.value.args
+            and isinstance(n.value.args[0], ast.Name)
+            and n.value.args[0].id == populate
+        ]
+        assert references and references == offloaded, caller.__qualname__
 
 
 @pytest.mark.parametrize(

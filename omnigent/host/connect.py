@@ -4969,17 +4969,18 @@ class HostProcess:
         """
         Fill the on-disk model catalogs for the probing harnesses at boot.
 
-        Runs both harness probes CONCURRENTLY, as detached background work —
+        Runs the harness probes concurrently, as detached background work —
         nothing (the tunnel, registration, readiness reporting, launches)
         ever waits on this. A picker request racing the boot probe joins the
         same single-flight probe through the shared store instead of
         starting a second one.
 
-        :returns: Whether both catalogs were available. Probe failures are
+        :returns: Whether all catalogs were available. Probe failures are
             absorbed by the probe wrappers.
         """
         results = await asyncio.gather(
-            self._probed_codex_model_options(),
+            self._probed_codex_model_options(harness="codex-native"),
+            self._probed_codex_model_options(harness="codex"),
             self._probed_claude_model_options(),
             self._prewarm_model_sources(),
             return_exceptions=True,
@@ -5017,7 +5018,7 @@ class HostProcess:
         )
 
     async def _probed_codex_model_options(
-        self, refresh: str | None = None
+        self, refresh: str | None = None, *, harness: str = "codex-native"
     ) -> ModelOptionsResult | None:
         """
         Store-backed harness-truth Codex listing, or ``None`` on failure.
@@ -5037,10 +5038,14 @@ class HostProcess:
         try:
             if refresh == "cached":
                 launch = await asyncio.to_thread(resolve_native_codex_launch, model=None)
-                rows = await asyncio.to_thread(fresh_codex_launch_catalog, launch=launch)
+                rows = await asyncio.to_thread(
+                    fresh_codex_launch_catalog, launch=launch, harness=harness
+                )
             else:
                 # The server records a successful forced refresh as a fresh snapshot.
-                rows = await codex_launch_catalog(refresh=refresh, preview=refresh != "force")
+                rows = await codex_launch_catalog(
+                    refresh=refresh, preview=refresh != "force", harness=harness
+                )
         except Exception:
             _logger.warning("Codex model catalog unavailable", exc_info=True)
             return None
@@ -5124,7 +5129,7 @@ class HostProcess:
                         if not catalog_is_stale(namespace, key):
                             rows = read_catalog(namespace, key)
                 elif harness in {"codex", "codex-native"}:
-                    cached = await self._probed_codex_model_options("cached")
+                    cached = await self._probed_codex_model_options("cached", harness=harness)
                     rows = with_source(cached.models) if cached is not None else None
                 elif harness in {"pi", "pi-native"}:
                     from omnigent.models.model_catalog_store import (
@@ -5206,7 +5211,7 @@ class HostProcess:
             # shared catalog, probed from the configured Codex binary itself.
             # No curated fallback and no serving-endpoints listing — a probe
             # that cannot run is a failed lookup, not a successful empty catalog.
-            probed = await self._probed_codex_model_options(frame.refresh)
+            probed = await self._probed_codex_model_options(frame.refresh, harness=harness)
             if probed is not None:
                 return HostModelOptionsResultFrame(
                     request_id=frame.request_id,

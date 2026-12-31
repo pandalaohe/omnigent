@@ -388,6 +388,7 @@ from omnigent.server.schemas import (
     AutomaticSessionRenameRequest,
     AutomaticSessionRenameResponse,
     AutoRotationPatch,
+    CodexSessionSettingsReadback,
     CreatedSessionResponse,
     PaginatedList,
     PiSessionSettingsReadback,
@@ -10244,6 +10245,7 @@ def register_core_routes(
         )
         acp_settings = None
         pi_settings = None
+        codex_settings: CodexSessionSettingsReadback | None = None
         runtime_runner_deferred = False
         acp_options: list[dict[str, Any]] = []
         acp_selection_id = secrets.token_hex(16) if acp_permission_mode else None
@@ -10547,7 +10549,10 @@ def register_core_routes(
             if combined_model_forward:
                 _model_forward = effort_forward
             if codex_native and model_applied and effort_forward is not None:
-                if _runner_reply_field(effort_forward.body, "codex_settings_applied") is not True:
+                if (
+                    _runner_reply_field(effort_forward.body, "codex_settings_applied") is not True
+                    and _runner_reply_field(effort_forward.body, "deferred") is not True
+                ):
                     # Older runners apply only the model; reset against that
                     # model after its update has completed.
                     effort_forward = await _forward_session_change_to_runner(
@@ -10629,9 +10634,16 @@ def register_core_routes(
                 )
                 if restore_model:
                     message = await _record_patch_model_failure(_CODEX_SETTINGS_RESTORED_MESSAGE)
+                error_code = (
+                    ErrorCode.CONFLICT
+                    if effort_forward is not None and effort_forward.status_code == 409
+                    else ErrorCode.INVALID_INPUT
+                    if effort_forward is not None and effort_forward.status_code == 400
+                    else ErrorCode.RUNNER_UNAVAILABLE
+                )
                 raise OmnigentError(
                     message,
-                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                    code=error_code,
                 )
         native_model_applied = False
         if live_model_change:
@@ -10727,76 +10739,139 @@ def register_core_routes(
             # full rationale. live_forward (== not silent) already excludes
             # bind-time auto-applies, so only an explicit /model lands a note.
             if await asyncio.to_thread(_is_native_terminal_session, updated):
-                # Neither a lost request nor a refusal confirms a model switch, but an
-                # unconfirmed Codex update may still apply; the next turn re-applies it.
-                unconfirmed = _model_forward is not None and _codex_update_unconfirmed(
-                    _model_forward
-                )
-                # A model the terminal can't select is a bad request, not a failed session.
-                unsupported = _unsupported_model_detail(_model_forward)
-                forward_failed = (
-                    unsupported is None
-                    and not unconfirmed
-                    and await _surface_model_change_forward_failure(
-                        session_id,
-                        updated.model_override,
-                        _model_forward,
-                        conversation_store,
-                    )
-                )
-                if conv is not None and (
-                    unsupported is not None
-                    or (wake_for_model_change and (_model_forward is None or forward_failed))
-                    or (forward_failed and configured_snapshot(conv.inference_snapshot))
+                if (
+                    codex_native
+                    and _model_forward is not None
+                    and 200 <= _model_forward.status_code < 300
+                    and _runner_reply_field(_model_forward.body, "deferred") is True
                 ):
-                    if combined_model_forward:
-                        # The lost request also carried the effort, so restore both.
+                    # Deferred Codex picker selections stay effective at the prior model
+                    # until the next completed turn confirms the provider.
+                    if conv is not None:
                         await _restore_refused_settings(
                             conversation_store,
                             session_id,
                             previous=conv,
                             attempted=updated,
                             restore_model=True,
+                            restore_effort=combined_model_forward,
                             live_change=live_change,
                             began=began,
                             saved=saved,
                         )
+                    raw_deferred_model = _runner_reply_field(_model_forward.body, "model")
+                    raw_deferred_effort = _runner_reply_field(_model_forward.body, "effort")
+                    deferred_model = (
+                        raw_deferred_model
+                        if isinstance(raw_deferred_model, str)
+                        else updated.model_override
+                    )
+                    deferred_effort = (
+                        raw_deferred_effort
+                        if isinstance(raw_deferred_effort, str)
+                        else (updated.reasoning_effort if combined_model_forward else None)
+                    )
+                    codex_settings = CodexSessionSettingsReadback(
+                        state="deferred",
+                        model=deferred_model,
+                        effort=deferred_effort,
+                    )
+                else:
+                    # Neither a lost request nor a refusal confirms a model switch, but an
+                    # unconfirmed Codex update may still apply; the next turn re-applies it.
+                    unconfirmed = _model_forward is not None and _codex_update_unconfirmed(
+                        _model_forward
+                    )
+                    # A model the terminal can't select is a bad request, not a failed session.
+                    unsupported = _unsupported_model_detail(_model_forward)
+                    forward_failed = (
+                        unsupported is None
+                        and not unconfirmed
+                        and await _surface_model_change_forward_failure(
+                            session_id,
+                            updated.model_override,
+                            _model_forward,
+                            conversation_store,
+                        )
+                    )
+                    if conv is not None and (
+                        unsupported is not None
+                        or (wake_for_model_change and (_model_forward is None or forward_failed))
+                        or (
+                            forward_failed
+                            and (codex_native or configured_snapshot(conv.inference_snapshot))
+                        )
+                    ):
+                        if combined_model_forward:
+                            # The lost request also carried the effort, so restore both.
+                            await _restore_refused_settings(
+                                conversation_store,
+                                session_id,
+                                previous=conv,
+                                attempted=updated,
+                                restore_model=True,
+                                live_change=live_change,
+                                began=began,
+                                saved=saved,
+                            )
+                            message = await _record_patch_model_failure(
+                                _CODEX_SETTINGS_RESTORED_MESSAGE
+                            )
+                            error_code = (
+                                ErrorCode.CONFLICT
+                                if codex_native
+                                and _model_forward is not None
+                                and _model_forward.status_code == 409
+                                else ErrorCode.INVALID_INPUT
+                                if codex_native
+                                and _model_forward is not None
+                                and _model_forward.status_code == 400
+                                else ErrorCode.RUNNER_UNAVAILABLE
+                            )
+                            raise OmnigentError(message, code=error_code)
+                        await _restore_refused_settings(
+                            conversation_store,
+                            session_id,
+                            previous=conv,
+                            attempted=updated,
+                            restore_model=True,
+                            restore_effort=False,
+                            live_change=live_change,
+                            began=began,
+                            saved=saved,
+                        )
+                        if unsupported is not None:
+                            raise OmnigentError(
+                                await _record_patch_model_failure(unsupported),
+                                code=ErrorCode.INVALID_INPUT,
+                            )
                         message = await _record_patch_model_failure(
-                            _CODEX_SETTINGS_RESTORED_MESSAGE
+                            "The terminal did not apply the model change. "
+                            "Please check the current selection and try again."
                         )
-                        raise OmnigentError(message, code=ErrorCode.RUNNER_UNAVAILABLE)
-                    await _restore_refused_settings(
-                        conversation_store,
-                        session_id,
-                        previous=conv,
-                        attempted=updated,
-                        restore_model=True,
-                        restore_effort=False,
-                        live_change=live_change,
-                        began=began,
-                        saved=saved,
-                    )
-                    if unsupported is not None:
-                        raise OmnigentError(
-                            await _record_patch_model_failure(unsupported),
-                            code=ErrorCode.INVALID_INPUT,
+                        error_code = (
+                            ErrorCode.CONFLICT
+                            if codex_native
+                            and _model_forward is not None
+                            and _model_forward.status_code == 409
+                            else ErrorCode.INVALID_INPUT
+                            if codex_native
+                            and _model_forward is not None
+                            and _model_forward.status_code == 400
+                            else ErrorCode.RUNNER_UNAVAILABLE
                         )
-                    message = await _record_patch_model_failure(
-                        "The terminal did not apply the model change. "
-                        "Please check the current selection and try again."
-                    )
-                    raise OmnigentError(message, code=ErrorCode.RUNNER_UNAVAILABLE)
-                if _native_model_change_confirmed(
-                    _model_forward,
-                    model_override=updated.model_override,
-                    clear_model=clear_model,
-                    codex_native=codex_native,
-                    agy_native=agy_native,
-                    unconfirmed=unconfirmed,
-                    unsupported=unsupported,
-                    forward_failed=forward_failed,
-                ):
-                    native_model_applied = True
+                        raise OmnigentError(message, code=error_code)
+                    if _native_model_change_confirmed(
+                        _model_forward,
+                        model_override=updated.model_override,
+                        clear_model=clear_model,
+                        codex_native=codex_native,
+                        agy_native=agy_native,
+                        unconfirmed=unconfirmed,
+                        unsupported=unsupported,
+                        forward_failed=forward_failed,
+                    ):
+                        native_model_applied = True
             elif not (acp_harness or pi_rpc) or (
                 runtime_settings is not None and runtime_settings.state == "applied"
             ):
@@ -11314,6 +11389,8 @@ def register_core_routes(
             snapshot.acp_settings = acp_settings
         if pi_settings is not None:
             snapshot.pi_settings = pi_settings
+        if codex_settings is not None:
+            snapshot.codex_settings = codex_settings
         return snapshot
 
     # ── POST /sessions/{source_id}/fork ─────────────────────────

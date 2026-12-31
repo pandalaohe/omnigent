@@ -627,6 +627,14 @@ class _AcpModelSwitchError(RuntimeError):
     """A rejected model selection, before the ACP prompt is sent."""
 
 
+class _AcpNewSessionRequired(_AcpModelSwitchError):
+    """The host policy requires a new session for this existing-session change."""
+
+
+class _AcpHostPolicyUnavailable(RuntimeError):
+    """The host's AG session continuation policy could not be verified."""
+
+
 class _AcpEffortSelectionError(RuntimeError):
     """An effort refusal or unconfirmed selection that retrying cannot resolve."""
 
@@ -650,6 +658,7 @@ class _AcpSettingsRecovery:
     effort_override: str | None
     uncertain_field: str | None = None
     pending_rpc: asyncio.Future[_AcpJsonObject] | None = None
+    ag_model_selected: bool = False
 
 
 class _AcpRequestError(Exception):
@@ -2658,6 +2667,9 @@ class AcpExecutor(Executor):
         self._settings_recovery: _AcpSettingsRecovery | None = None
         self._model_config_option_id: str | None = None
         self._initial_model: str | None = None
+        # Whether an explicit model selection has been confirmed on this ACP
+        # session; the routed AG pre-prompt window only allows the admitted model.
+        self._ag_model_selected: bool = False
         self._effort_option: _AcpJsonObject | None = None
         self._effort_defaults: dict[str | None, str] = {}
         self._effort_overridden = False
@@ -2686,6 +2698,7 @@ class AcpExecutor(Executor):
 
         self._proc: asyncio.subprocess.Process | None = None
         self.ag_launch: Launch | None = None
+        self._ag_binding: str | None = None
         self.ag_changed: Callable[[Launch | None], None] | None = None
         self._ag_exits: set[asyncio.Task[None]] = set()
         self._queue: asyncio.Queue[_AcpJsonObject] = asyncio.Queue()
@@ -2879,6 +2892,7 @@ class AcpExecutor(Executor):
             from omnigent.usage.ag_router import ACCOUNT_ENV, BINDING_ENV, launch_account
 
             self.ag_launch = None
+            self._ag_binding = None
             if self.ag_changed:
                 self.ag_changed(None)
             env.pop(LAUNCH_ENV, None)
@@ -2892,6 +2906,7 @@ class AcpExecutor(Executor):
                 )
                 self.ag_launch = await asyncio.to_thread(Launch.prepare, env[ACCOUNT_ENV], binding)
                 env[LAUNCH_ENV] = self.ag_launch.launch_id
+                self._ag_binding = binding
             resolved_argv: list[str] | None = None if launch_argv == self._argv else launch_argv
             if IS_WINDOWS:
                 resolved_argv, shim_env = resolve_windows_command_argv(
@@ -2939,6 +2954,7 @@ class AcpExecutor(Executor):
             )
         except BaseException:
             self.ag_launch = None
+            self._ag_binding = None
             if self.ag_changed:
                 self.ag_changed(None)
             self._cleanup_agy_runtime_temp_dir()
@@ -2959,6 +2975,7 @@ class AcpExecutor(Executor):
         exit_code = await process.wait()
         if self.ag_launch is launch:
             self.ag_launch = None
+            self._ag_binding = None
             if self.ag_changed:
                 self.ag_changed(None)
         await asyncio.to_thread(launch.finish, exit_code)
@@ -6640,6 +6657,7 @@ class AcpExecutor(Executor):
         self._session_context_established = False
         self._initial_model = None
         self._active_model = None
+        self._ag_model_selected = False
         self._active_mode = None
         self._settings_recovery = None
         self._mode_config_option_id = None
@@ -7730,6 +7748,40 @@ class AcpExecutor(Executor):
             default_model = self._initial_model
         return model or default_model
 
+    async def _enforce_ag_session_continuation(
+        self, model: str | None, *, force: bool = False
+    ) -> None:
+        """Refuse a warm AGY model change when the host requires a new session."""
+        if force or not (self._is_agy_acp and self._ag_binding and self._session_id is not None):
+            return
+        target = self._model_override_target(model)
+        if not target:
+            return
+        from omnigent.usage.ag_router import (
+            AgSessionChangeRefused,
+            binding_model,
+            require_ag_session_change_allowed,
+        )
+
+        pre_initial_selection = (
+            not self._system_prompt_sent
+            and not self._ag_model_selected
+            and self._active_model in (None, self._initial_model)
+        )
+        if pre_initial_selection:
+            bound_model = binding_model(self._ag_binding)
+            if bound_model is not None and target == bound_model:
+                return
+        elif target == self._active_model:
+            return
+
+        try:
+            await asyncio.to_thread(require_ag_session_change_allowed)
+        except AgSessionChangeRefused as exc:
+            raise _AcpNewSessionRequired(str(exc)) from exc
+        except RuntimeError as exc:
+            raise _AcpHostPolicyUnavailable(str(exc)) from exc
+
     async def _apply_model_override(
         self,
         session_id: str,
@@ -7737,6 +7789,7 @@ class AcpExecutor(Executor):
         *,
         require_live: bool = False,
         force: bool = False,
+        _ag_policy_checked: bool = False,
     ) -> None:
         """Warm-switch the agent's model via ACP ``session/set_config_option``.
 
@@ -7761,7 +7814,10 @@ class AcpExecutor(Executor):
             raise _AcpModelSwitchError(
                 f"Model {model!r} is not in this ACP agent's configured model list."
             )
+        if not _ag_policy_checked:
+            await self._enforce_ag_session_continuation(model, force=force)
         if model == self._active_model and not force:
+            self._ag_model_selected = True
             return
         if not self._model_switch_supported:
             if available or require_live:
@@ -7838,6 +7894,7 @@ class AcpExecutor(Executor):
             raise _AcpModelSwitchError(
                 f"ACP agent selected {echoed_model!r} instead of requested model {model!r}."
             )
+        self._ag_model_selected = True
         self._update_effort_catalog()
         logger.info(
             "acp[%s] model set to %s (transcript kept)", self._config.name, self._active_model
@@ -7890,6 +7947,7 @@ class AcpExecutor(Executor):
             result.get("configOptions") if isinstance(result, dict) else None,
             model_switch=True,
         )
+        self._ag_model_selected = True
         self._update_effort_catalog()
         logger.info(
             "acp[%s] model set to %s via %s (transcript kept)",
@@ -7944,6 +8002,7 @@ class AcpExecutor(Executor):
                 raise RuntimeError("ACP did not restore its previous settings.")
         self._effort_overridden = recovery.effort_overridden
         self._effort_override_value = recovery.effort_override
+        self._ag_model_selected = recovery.ag_model_selected
         self._settings_recovery = None
 
     async def apply_live_settings(
@@ -7976,7 +8035,10 @@ class AcpExecutor(Executor):
         ):
             raise AcpLiveModelRejected(f"ACP model {model!r} is unavailable.")
         recovery = _AcpSettingsRecovery(
-            before, self._effort_overridden, self._effort_override_value
+            before,
+            self._effort_overridden,
+            self._effort_override_value,
+            ag_model_selected=self._ag_model_selected,
         )
         self._settings_recovery = recovery
         active_field = None
@@ -8021,7 +8083,9 @@ class AcpExecutor(Executor):
             rejected = isinstance(
                 exc, (_AcpModelSwitchError, _AcpEffortSelectionError, AcpLiveSettingsRejected)
             )
-            recovery.uncertain_field = None if rejected else active_field
+            recovery.uncertain_field = (
+                None if rejected or isinstance(exc, _AcpHostPolicyUnavailable) else active_field
+            )
             if isinstance(exc, asyncio.CancelledError):
                 raise
             await self._recover_live_settings(session_id)
@@ -8211,6 +8275,24 @@ class AcpExecutor(Executor):
             # In agy Auto, tools can run without a client permission request.
             # Keep the CLI in its request-producing mode for a host-tier session.
             requested_mode = "default"
+        try:
+            await self._enforce_ag_session_continuation(requested_model)
+        except _AcpNewSessionRequired as exc:
+            yield ExecutorError(
+                message=f"ACP model selection requires a new session: {exc}. "
+                "No prompt was sent; start a new session.",
+                retryable=False,
+                preserve_session=True,
+            )
+            return
+        except _AcpHostPolicyUnavailable as exc:
+            yield ExecutorError(
+                message=f"ACP could not verify the host session policy: {exc}. "
+                "No prompt was sent; retry.",
+                retryable=True,
+                preserve_session=True,
+            )
+            return
         mode_notice = await self._apply_session_mode(session_id, requested_mode)
         if managed_agy and self._active_mode != "default":
             yield ExecutorError(
@@ -8221,10 +8303,18 @@ class AcpExecutor(Executor):
             )
             return
         try:
-            await self._apply_model_override(session_id, requested_model)
+            await self._apply_model_override(session_id, requested_model, _ag_policy_checked=True)
             if agy_command and requested_model and self._active_model != requested_model:
                 raise _AcpModelSwitchError("AG ACP did not confirm the requested model")
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, _AcpNewSessionRequired):
+                yield ExecutorError(
+                    message=f"ACP model selection requires a new session: {exc}. "
+                    "No prompt was sent; start a new session.",
+                    retryable=False,
+                    preserve_session=True,
+                )
+                return
             if self._config.available_models or (agy_command and requested_model):
                 if not isinstance(exc, _AcpModelSwitchError):
                     # A transport failure leaves the actual selection uncertain.

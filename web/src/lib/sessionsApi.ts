@@ -187,6 +187,7 @@ interface SessionResponseWire {
     permission_mode: string | null;
   } | null;
   pi_settings?: Session["piSettings"] | null;
+  codex_settings?: Session["codexSettings"] | null;
   agent_id: string;
   agent_template_id?: string | null;
   /** Human-readable name of the bound agent, e.g. ``"research-agent"``. */
@@ -528,6 +529,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
         }
       : {}),
     ...(wire.pi_settings ? { piSettings: wire.pi_settings } : {}),
+    ...(wire.codex_settings ? { codexSettings: wire.codex_settings } : {}),
     llmModel: wire.llm_model,
     harness: wire.harness ?? null,
     harnessNamespace: wire.harness_namespace ?? null,

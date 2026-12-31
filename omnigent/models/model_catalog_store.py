@@ -26,7 +26,7 @@ import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 _logger = logging.getLogger(__name__)
 
@@ -103,6 +103,31 @@ def catalog_path(harness: str, fingerprint: str) -> Path:
     return _data_dir() / "cache" / "model-catalogs" / f"{harness}-{fingerprint}.json"
 
 
+def read_catalog_with_meta(
+    harness: str, fingerprint: str
+) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None]:
+    """Read stored catalog rows and optional provenance metadata for *(harness, fingerprint)*."""
+    path = catalog_path(harness, fingerprint)
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(payload, dict):
+        return None, None
+    rows = payload.get("models")
+    if not isinstance(rows, list):
+        return None, None
+    filtered = [
+        row
+        for row in rows
+        if isinstance(row, dict)
+        and (row.get("id") or (harness == "acp-modes" and row.get("value")))
+    ]
+    raw_meta = payload.get("catalog_meta")
+    meta = dict(raw_meta) if isinstance(raw_meta, dict) else None
+    return filtered, meta
+
+
 def read_catalog(harness: str, fingerprint: str) -> list[dict[str, Any]] | None:
     """Read the stored catalog rows for one (harness, fingerprint).
 
@@ -110,20 +135,8 @@ def read_catalog(harness: str, fingerprint: str) -> list[dict[str, Any]] | None:
     :param fingerprint: The launch-config fingerprint.
     :returns: The verbatim rows, or ``None`` on a miss / damaged file.
     """
-    path = catalog_path(harness, fingerprint)
-    try:
-        payload = json.loads(path.read_text())
-    except (OSError, ValueError):
-        return None
-    rows = payload.get("models") if isinstance(payload, dict) else None
-    if not isinstance(rows, list):
-        return None
-    return [
-        row
-        for row in rows
-        if isinstance(row, dict)
-        and (row.get("id") or (harness == "acp-modes" and row.get("value")))
-    ]
+    rows, _meta = read_catalog_with_meta(harness, fingerprint)
+    return rows
 
 
 def catalog_age_s(harness: str, fingerprint: str) -> float | None:
@@ -149,20 +162,29 @@ def catalog_is_stale(harness: str, fingerprint: str) -> bool:
     return age is not None and age > CATALOG_STALE_AFTER_S
 
 
-def write_catalog(harness: str, fingerprint: str, rows: list[dict[str, Any]]) -> None:
+def write_catalog(
+    harness: str,
+    fingerprint: str,
+    rows: list[dict[str, Any]],
+    *,
+    catalog_meta: dict[str, Any] | None = None,
+) -> None:
     """Persist catalog rows atomically (best-effort; failures only log).
 
     :param harness: Canonical harness name.
     :param fingerprint: The launch-config fingerprint.
     :param rows: Verbatim harness rows to persist.
+    :param catalog_meta: Optional bounded provenance metadata to store alongside rows.
     """
     path = catalog_path(harness, fingerprint)
-    payload = {
+    payload: dict[str, Any] = {
         "harness": harness,
         "fingerprint": fingerprint,
         "written_at": time.time(),
         "models": rows,
     }
+    if isinstance(catalog_meta, dict):
+        payload["catalog_meta"] = catalog_meta
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         handle, tmp_name = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
@@ -181,7 +203,27 @@ def write_catalog(harness: str, fingerprint: str, rows: list[dict[str, Any]]) ->
 #: In-flight probes, keyed (harness, fingerprint) — the thin single-flight
 #: wrapper the design keeps process-side: concurrent misses join one probe
 #: instead of each spawning CLI processes.
-_inflight: dict[tuple[str, str], asyncio.Task[list[dict[str, Any]] | None]] = {}
+_inflight: dict[tuple[str, str], asyncio.Task[Any]] = {}
+
+
+def catalog_probe_task[Result](
+    harness: str, fingerprint: str, probe: Callable[[], Awaitable[Result]]
+) -> asyncio.Task[Result]:
+    """Start or join one probe. Each fingerprint must use one result type."""
+    key = (harness, fingerprint)
+    task = _inflight.get(key)
+    if task is not None and not task.done():
+        return cast(asyncio.Task[Result], task)
+
+    async def run() -> Result:
+        try:
+            return await probe()
+        finally:
+            _inflight.pop(key, None)
+
+    task = asyncio.create_task(run(), name=f"model-catalog-{harness}")
+    _inflight[key] = task
+    return task
 
 
 async def shutdown_catalog_probes() -> None:
@@ -220,22 +262,14 @@ async def ensure_catalog(
         if catalog_is_stale(harness, fingerprint):
             _refresh_in_background(harness, fingerprint, resolve)
         return cached
-    key = (harness, fingerprint)
-    task = _inflight.get(key)
-    if task is None or task.done():
 
-        async def _run() -> list[dict[str, Any]] | None:
-            try:
-                rows = await resolve()
-            finally:
-                _inflight.pop(key, None)
-            if rows is not None:
-                write_catalog(harness, fingerprint, rows)
-            return rows
+    async def probe() -> list[dict[str, Any]] | None:
+        rows = await resolve()
+        if rows is not None:
+            write_catalog(harness, fingerprint, rows)
+        return rows
 
-        task = asyncio.create_task(_run(), name=f"model-catalog-{harness}")
-        _inflight[key] = task
-    return await asyncio.shield(task)
+    return await asyncio.shield(catalog_probe_task(harness, fingerprint, probe))
 
 
 def _refresh_in_background(
@@ -253,10 +287,6 @@ def _refresh_in_background(
     :param fingerprint: The launch-config fingerprint.
     :param resolve: Probe coroutine factory producing verbatim rows.
     """
-    key = (harness, fingerprint)
-    task = _inflight.get(key)
-    if task is not None and not task.done():
-        return
 
     async def _run() -> list[dict[str, Any]] | None:
         try:
@@ -267,10 +297,8 @@ def _refresh_in_background(
         except Exception:
             _logger.warning("background %s catalog refresh failed", harness, exc_info=True)
             return None
-        finally:
-            _inflight.pop(key, None)
 
-    _inflight[key] = asyncio.create_task(_run(), name=f"model-catalog-refresh-{harness}")
+    catalog_probe_task(harness, fingerprint, _run)
 
 
 async def reprobe_catalog(
@@ -333,6 +361,7 @@ __all__ = [
     "ensure_catalog",
     "fingerprint_of",
     "read_catalog",
+    "read_catalog_with_meta",
     "reprobe_catalog",
     "shutdown_catalog_probes",
     "write_catalog",

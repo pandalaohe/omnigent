@@ -401,6 +401,39 @@ class TestMemberAdmission(unittest.TestCase):
             ):
                 ag_router.launch_account(binding, MODEL, "agy")
 
+    def test_host_session_continuation_policy(self):
+        for policy in ("always", "quota", "new_session"):
+            with patch.object(
+                ag_router,
+                "_collab",
+                return_value={"effective": {"session_continuation": policy}},
+            ) as collab:
+                self.assertEqual(ag_router.host_session_continuation(), policy)
+                collab.assert_called_once_with("router", "ag", "host", "show", "--json")
+        with patch.object(ag_router, "_collab", return_value={"effective": {}}):
+            self.assertIsNone(ag_router.host_session_continuation())
+            ag_router.require_ag_session_change_allowed()
+        for malformed in ({}, {"effective": None}, {"effective": []}):
+            with patch.object(ag_router, "_collab", return_value=malformed):
+                with self.assertRaisesRegex(ag_router.AgSessionPolicyUnavailable, "effective"):
+                    ag_router.host_session_continuation()
+                with self.assertRaises(ag_router.AgSessionPolicyUnavailable):
+                    ag_router.require_ag_session_change_allowed()
+        with patch.object(
+            ag_router,
+            "_collab",
+            return_value={"effective": {"session_continuation": "new_session"}},
+        ):
+            with self.assertRaisesRegex(ag_router.AgSessionChangeRefused, "new session"):
+                ag_router.require_ag_session_change_allowed()
+        with patch.object(
+            ag_router,
+            "_collab",
+            return_value={"effective": {"session_continuation": "bogus"}},
+        ):
+            with self.assertRaisesRegex(RuntimeError, "unsupported session continuation"):
+                ag_router.host_session_continuation()
+
     def test_member_meter_keeps_group_reserve(self):
         choice, _, _ = scenario(meter=IDS[0])
         self.assertNotEqual(choice.outcome, "pick")

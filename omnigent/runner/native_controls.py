@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
     from omnigent.harnesses.codex_native.app_server import CodexNativeAppServer
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
+    from omnigent.harnesses.codex_native.kit_session_home import KitSessionHomeConfig
     from omnigent.inner.terminal import TerminalInstance
 
 import httpx
@@ -458,6 +459,7 @@ def build_native_controls(
     _is_stale_for_cancel: Callable[[str, Mapping[str, object] | None], bool] | None = None,
     _record_input_stamp: Callable[[str, Mapping[str, object] | None], int] | None = None,
     _stale_cancel_response: Callable[[], JSONResponse] | None = None,
+    kit_session_home_provider: Callable[[str, Path], KitSessionHomeConfig | None] | None = None,
 ) -> NativeControls:
     """Build the native-harness control handlers over the runner app's session state.
 
@@ -490,8 +492,12 @@ def build_native_controls(
                 allow_cold_start=allow_cold_start,
                 checked_terminal=checked_terminal,
             )
-            if "effort" in settings and (
-                response.status_code == 504 or (legacy_server and response.status_code == 503)
+            if (
+                "effort" in settings
+                and "effort" in resolved
+                and (
+                    response.status_code == 504 or (legacy_server and response.status_code == 503)
+                )
             ):
                 # The server keeps this selection, so the next turn applies it; a
                 # resolved Default must stay explicit, as Codex reads null as unchanged.
@@ -651,8 +657,14 @@ def build_native_controls(
         from omnigent.harnesses.codex_native.bridge import (
             bridge_dir_for_codex_home,
             mirror_applied_codex_settings,
+            read_bridge_state,
             read_codex_config_effort,
             read_codex_config_model,
+        )
+        from omnigent.inner.codex_native_executor import (
+            _clear_routed_binding_if_current,
+            _clear_uncertain_settings_update_if_matching,
+            _record_uncertain_settings_update,
         )
         from omnigent.runner.native.orchestration import _AUTO_CODEX_APP_SERVERS
         from omnigent.util.reasoning_effort import effort_for_model_switch
@@ -667,11 +679,27 @@ def build_native_controls(
             )
         backend_before_ready = _AUTO_CODEX_APP_SERVERS.get(conv_id)
         process_before_ready = getattr(backend_before_ready, "proc", None)
+        resetting = "model" in settings and settings["model"] is None
+        reset_binding = None
+        directory = None
         try:
-            state = await asyncio.wait_for(
-                _ready_codex_bridge_for_settings(conv_id, checked_terminal),
-                timeout=ready_deadline - asyncio.get_running_loop().time(),
-            )
+            if resetting:
+                from omnigent.harnesses.codex_native.local_route_guard import (
+                    read_routed_namespace_binding,
+                )
+
+                state, directory = await _codex_native_bridge_state_and_dir_for_session(
+                    conv_id, action="model reset", missing_state_log_level=logging.DEBUG
+                )
+                reset_binding = await asyncio.to_thread(read_routed_namespace_binding, directory)
+                if reset_binding is None:
+                    return Response(status_code=204), {}
+                retry_unreachable = False
+            else:
+                state = await asyncio.wait_for(
+                    _ready_codex_bridge_for_settings(conv_id, checked_terminal),
+                    timeout=ready_deadline - asyncio.get_running_loop().time(),
+                )
         except TimeoutError:
             # A cold relaunch can outlast the budget. The next web turn applies the
             # persisted selection, so report it unconfirmed instead of refusing it.
@@ -721,6 +749,428 @@ def build_native_controls(
 
         bridge_dir = bridge_dir_for_codex_home(Path(state.codex_home))
         settings = dict(settings)
+        if reset_binding is not None:
+            from omnigent.harnesses.codex_native.app_server import (
+                fresh_codex_launch_catalog,
+                resolve_native_codex_launch,
+            )
+            from omnigent.harnesses.codex_native.bridge import read_codex_home_config_model
+            from omnigent.harnesses.codex_native.local_route_guard import AUTOMATIC_MODEL_NAMESPACE
+            from omnigent.inner.codex_executor import _codex_home_config_source_from_env
+            from omnigent.models.model_catalog_store import default_row
+
+            spec = await _resolve_session_agent_spec(conv_id)
+
+            def automatic_default() -> str | None:
+                launch = resolve_native_codex_launch(model=None, spec=spec)
+                default = default_row(fresh_codex_launch_catalog(launch=launch) or [])
+                configured = read_codex_home_config_model(_codex_home_config_source_from_env())
+                for value in ((default or {}).get("id"), configured):
+                    if (
+                        isinstance(value, str)
+                        and value.startswith(AUTOMATIC_MODEL_NAMESPACE + "/")
+                        and value.partition("/")[2]
+                    ):
+                        return value
+                return None
+
+            automatic = await asyncio.to_thread(automatic_default)
+            if (
+                not automatic
+                or bridge_dir != directory
+                or reset_binding.thread_id not in (None, state.thread_id)
+            ):
+                return JSONResponse(
+                    status_code=409, content={"error": "codex_automatic_route_unavailable"}
+                ), {}
+            settings["model"] = automatic
+        from omnigent.harnesses.codex_native.kit_session_home import (
+            KitSessionHomeConfig,
+            KitSessionHomeRefused,
+            PendingModelPickRecord,
+            cancel_observed_pending_model_pick,
+            clear_pending_model_pick,
+            has_kit_session_binding_marker,
+            kit_session_home_config_from_env,
+            legacy_picker_config,
+            live_picker_owner,
+            pending_pick_is_locked_or_unresolved,
+            pending_pick_matches_instance,
+            query_kit_thread_route,
+            read_kit_session_binding,
+            read_pending_model_pick,
+            resolve_kit_session_launch,
+            stage_pending_model_pick,
+            validate_cross_provider_target,
+            verify_kit_bridge_instance,
+        )
+
+        def _is_virgin_idle_bridge_state(st: CodexNativeBridgeState) -> bool:
+            return (
+                st.active_turn_id is None
+                and st.pending_shell_command_id is None
+                and st.active_shell_turn_id is None
+                and st.last_terminal_turn_id is None
+                and st.input_turn_id is None
+                and not st.pending_server_request_ids
+            )
+
+        virgin_empty_route_switch = False
+
+        kit_binding = (
+            await asyncio.to_thread(read_kit_session_binding, bridge_dir)
+            if "model" in settings
+            else None
+        )
+        kit_config = None
+        if "model" in settings:
+            kit_config = (
+                kit_session_home_provider(conv_id, bridge_dir)
+                if kit_session_home_provider is not None
+                else None
+            ) or kit_session_home_config_from_env()
+            if kit_binding is None and kit_config is None and "/" in str(settings["model"]):
+                kit_config = await asyncio.to_thread(legacy_picker_config, bridge_dir)
+            if kit_binding is None and has_kit_session_binding_marker(bridge_dir):
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": "codex_native_settings_update_failed",
+                        "detail": "The original Codex launch binding cannot be verified.",
+                    },
+                ), settings
+        if "model" in settings and (kit_binding is not None or kit_config is not None):
+            import uuid as _uuid
+
+            owner = kit_binding or live_picker_owner(bridge_dir, state)
+            if (
+                owner is None
+                or owner.session_id != conv_id
+                or owner.thread_id not in (None, state.thread_id)
+            ):
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": "codex_native_settings_update_failed",
+                        "detail": "Selection not applied. Cannot verify this Codex thread.",
+                    },
+                ), settings
+            target_model = settings.get("model")
+            if not isinstance(target_model, str) or not target_model.strip():
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "invalid_input", "detail": "Model selection must be text."},
+                ), settings
+            target_model = target_model.strip()
+            unmirrored = await asyncio.to_thread(_unmirrored_codex_settings, bridge_dir)
+            previous_model = unmirrored.get("model") or await asyncio.to_thread(
+                read_codex_config_model, bridge_dir
+            )
+            kit_config = kit_config or KitSessionHomeConfig()
+            existing_pick = await asyncio.to_thread(read_pending_model_pick, bridge_dir)
+            if (
+                existing_pick is not None
+                and existing_pick.state == "staged"
+                and not pending_pick_matches_instance(existing_pick, owner, state)
+            ):
+                await asyncio.to_thread(
+                    clear_pending_model_pick,
+                    bridge_dir,
+                    pick_id=existing_pick.pick_id,
+                    expected_state="staged",
+                    expected_input_id=existing_pick.input_id,
+                    expected_attempt_id=existing_pick.attempt_id,
+                )
+                existing_pick = await asyncio.to_thread(read_pending_model_pick, bridge_dir)
+            if pending_pick_is_locked_or_unresolved(existing_pick):
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": "codex_native_model_switch_pending",
+                        "detail": (
+                            "The previous model switch needs reconciliation "
+                            "before selecting another model."
+                        ),
+                    },
+                ), settings
+            try:
+                source_provider = await query_kit_thread_route(
+                    kit_config, state.thread_id, require_row=False
+                )
+            except KitSessionHomeRefused as exc:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "codex_native_settings_update_failed",
+                        "detail": str(exc),
+                    },
+                ), settings
+            if source_provider is None:
+                live_state = await asyncio.to_thread(read_bridge_state, bridge_dir)
+                if (
+                    kit_binding is None
+                    or kit_binding.last_completed_turn_id is not None
+                    or kit_binding.last_completion_sequence != 0
+                    or live_state is None
+                    or not _is_virgin_idle_bridge_state(state)
+                    or not _is_virgin_idle_bridge_state(live_state)
+                ):
+                    return JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": "codex_native_settings_update_failed",
+                            "detail": "Cannot verify the current provider binding.",
+                        },
+                    ), settings
+                probe_client = client_for_transport(
+                    state.socket_path,
+                    client_name="omnigent-codex-native-runner",
+                )
+                try:
+                    await asyncio.wait_for(
+                        probe_client.connect(),
+                        timeout=_CODEX_SETTINGS_CONTROL_TIMEOUT_S,
+                    )
+                    if not verify_kit_bridge_instance(
+                        bridge_dir, kit_binding, state, probe_client
+                    ):
+                        return JSONResponse(
+                            status_code=503,
+                            content={
+                                "error": "codex_native_settings_update_failed",
+                                "detail": "Cannot verify the current provider binding.",
+                            },
+                        ), settings
+                    thread_reply = await asyncio.wait_for(
+                        probe_client.request(
+                            "thread/read",
+                            {"threadId": state.thread_id, "includeTurns": True},
+                        ),
+                        timeout=_CODEX_SETTINGS_CONTROL_TIMEOUT_S,
+                    )
+                    thread_result = thread_reply.get("result")
+                    thread_obj = (
+                        thread_result.get("thread") if isinstance(thread_result, dict) else None
+                    )
+                    thread_turns = (
+                        thread_obj.get("turns") if isinstance(thread_obj, dict) else None
+                    )
+                    if not isinstance(thread_turns, list) or thread_turns:
+                        return JSONResponse(
+                            status_code=503,
+                            content={
+                                "error": "codex_native_settings_update_failed",
+                                "detail": "Cannot verify the current provider binding.",
+                            },
+                        ), settings
+                except (OSError, RuntimeError, WebSocketException, ValueError):
+                    return JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": "codex_native_settings_update_failed",
+                            "detail": "Cannot verify the current provider binding.",
+                        },
+                    ), settings
+                finally:
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(
+                            probe_client.close(), timeout=_CODEX_SETTINGS_CLOSE_TIMEOUT_S
+                        )
+                try:
+                    plan = await resolve_kit_session_launch(
+                        kit_config,
+                        model=target_model,
+                        bridge_dir=bridge_dir,
+                        thread_id=state.thread_id,
+                        saved_binding=kit_binding,
+                    )
+                except KitSessionHomeRefused as exc:
+                    return JSONResponse(
+                        status_code=409 if exc.refusal_class == "conflict_or_mismatch" else 503,
+                        content={
+                            "error": "codex_native_settings_update_failed",
+                            "detail": str(exc),
+                        },
+                    ), settings
+                except (OSError, TimeoutError):
+                    _logger.warning(
+                        "Could not resolve Codex Kit launch for session=%s",
+                        conv_id,
+                        exc_info=True,
+                        extra={"session_id": conv_id},
+                    )
+                    return JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": "codex_native_settings_update_failed",
+                            "detail": "Cannot verify the Codex launch.",
+                        },
+                    ), settings
+                if (
+                    plan.transition_required
+                    or plan.launch_binding_ref != kit_binding.launch_binding_ref
+                ):
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "codex_native_settings_update_failed",
+                            "detail": (
+                                "Cross-home provider switch requires starting a new session."
+                            ),
+                        },
+                    ), settings
+                current_state = await asyncio.to_thread(read_bridge_state, bridge_dir)
+                if (
+                    current_state is None
+                    or (
+                        current_state.session_id,
+                        current_state.thread_id,
+                        current_state.socket_path,
+                        current_state.codex_home,
+                        current_state.active_turn_revision,
+                    )
+                    != (
+                        state.session_id,
+                        state.thread_id,
+                        state.socket_path,
+                        state.codex_home,
+                        state.active_turn_revision,
+                    )
+                    or not _is_virgin_idle_bridge_state(current_state)
+                ):
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "codex_native_settings_update_failed",
+                            "detail": "Selection not applied. The Codex thread is no longer idle.",
+                        },
+                    ), settings
+                try:
+                    rechecked_route = await query_kit_thread_route(
+                        kit_config, state.thread_id, require_row=False
+                    )
+                except KitSessionHomeRefused as exc:
+                    return JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": "codex_native_settings_update_failed",
+                            "detail": str(exc),
+                        },
+                    ), settings
+                if rechecked_route is not None:
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "codex_native_settings_update_failed",
+                            "detail": "Selection not applied. The Codex thread route changed.",
+                        },
+                    ), settings
+                cleared = await asyncio.to_thread(
+                    cancel_observed_pending_model_pick,
+                    bridge_dir,
+                    expected_pick_id=existing_pick.pick_id if existing_pick is not None else None,
+                )
+                if not cleared:
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "codex_native_model_switch_pending",
+                            "detail": (
+                                "The previous model switch needs reconciliation "
+                                "before selecting another model."
+                            ),
+                        },
+                    ), settings
+                virgin_empty_route_switch = True
+            elif not isinstance(source_provider, str) or not source_provider:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "codex_native_settings_update_failed",
+                        "detail": "Cannot verify the current provider binding.",
+                    },
+                ), settings
+            if source_provider is not None and "/" in target_model:
+                from omnigent.harnesses.codex_native.session_switch import matches_saved_alias
+
+                if not isinstance(previous_model, str) or not validate_cross_provider_target(
+                    prior_alias_verified=matches_saved_alias(
+                        bridge_dir, state.thread_id, previous_model, source_provider
+                    ),
+                    source_provider=source_provider,
+                    previous_model=previous_model,
+                    target_model=target_model,
+                ):
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": "invalid_input",
+                            "detail": "Select a fully qualified provider and model.",
+                        },
+                    ), settings
+                staged_effort = settings.get("effort")
+                record = PendingModelPickRecord(
+                    pick_id=_uuid.uuid4().hex,
+                    session_id=state.session_id,
+                    thread_id=state.thread_id,
+                    bridge_key=owner.bridge_key,
+                    instance_id=owner.instance_id,
+                    launch_binding_ref=owner.launch_binding_ref,
+                    session_home_ref=owner.session_home_ref,
+                    source_provider=source_provider,
+                    previous_model=previous_model,
+                    model=target_model,
+                    reset_effort="effort" in settings and staged_effort is None,
+                    effort=staged_effort
+                    if isinstance(staged_effort, str) and staged_effort
+                    else None,
+                    state="staged",
+                )
+                staged = await asyncio.to_thread(
+                    stage_pending_model_pick,
+                    bridge_dir,
+                    record,
+                    expected_pick_id=existing_pick.pick_id if existing_pick is not None else None,
+                )
+                if not staged:
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "codex_native_model_switch_pending",
+                            "detail": (
+                                "The previous model switch needs reconciliation "
+                                "before selecting another model."
+                            ),
+                        },
+                    ), settings
+                # Only the matching completed turn can confirm the provider.
+                return JSONResponse(
+                    status_code=202,
+                    content={
+                        "deferred": True,
+                        "state": "deferred",
+                        "model": target_model,
+                        "previous_model": previous_model,
+                        **({"effort": record.effort} if record.effort is not None else {}),
+                    },
+                ), settings
+            if not virgin_empty_route_switch:
+                cleared = await asyncio.to_thread(
+                    cancel_observed_pending_model_pick,
+                    bridge_dir,
+                    expected_pick_id=existing_pick.pick_id if existing_pick is not None else None,
+                )
+                if not cleared:
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "codex_native_model_switch_pending",
+                            "detail": (
+                                "The previous model switch needs reconciliation "
+                                "before selecting another model."
+                            ),
+                        },
+                    ), settings
         model = None
         unmirrored: dict[str, str] = {}
         if "model" in settings or "effort" in settings:
@@ -746,6 +1196,152 @@ def build_native_controls(
                 conv_id,
                 extra={"session_id": conv_id},
             )
+        pre_assessment: Any = None
+        prior_binding: Any = None
+        prewritten_binding: Any = None
+        binding_prewritten = False
+        source_home: Path | None = None
+        effort = None
+        if "model" in settings or "effort" in settings:
+            # An omitted effort inherits the current setting. A null selects the route default.
+            requested_effort = (
+                settings["effort"]
+                if "effort" in settings
+                else unmirrored.get("effort") or read_codex_config_effort(bridge_dir)
+            )
+            effort = requested_effort if isinstance(requested_effort, str) else None
+        if isinstance(model, str) and "/" in model:
+            from omnigent.harnesses.codex_native.app_server import resolve_native_codex_launch
+            from omnigent.harnesses.codex_native.local_route_guard import (
+                CodexRoutedModelAssessment,
+                CodexRoutedModelUnavailableError,
+                assess_codex_routed_model_pick,
+                read_routed_namespace_binding,
+            )
+            from omnigent.inner.codex_executor import _codex_home_config_source_from_env
+
+            prior_binding = await asyncio.to_thread(read_routed_namespace_binding, bridge_dir)
+            namespace = model.partition("/")[0]
+            binding_required = (
+                prior_binding is not None
+                and prior_binding.namespace == namespace
+                and prior_binding.binding_ref is not None
+            )
+            try:
+                spec = await _resolve_session_agent_spec(conv_id)
+                if spec is not None:
+                    launch = await asyncio.to_thread(
+                        resolve_native_codex_launch, model=None, spec=spec
+                    )
+                    source_home = _codex_home_config_source_from_env()
+                    session_home = Path(state.codex_home)
+                    pre_assessment = await asyncio.to_thread(
+                        assess_codex_routed_model_pick,
+                        model,
+                        launch=launch,
+                        source_home=source_home,
+                        codex_home=(
+                            session_home if (session_home / "config.toml").is_file() else None
+                        ),
+                        bridge_dir=bridge_dir,
+                        harness="codex-native",
+                        effort=effort,
+                        thread_id=state.thread_id,
+                        allow_alias_reselect=isinstance(settings.get("model"), str),
+                    )
+            except Exception:
+                _logger.warning(
+                    "Could not validate routed model selection for session=%s",
+                    conv_id,
+                    exc_info=True,
+                    extra={"session_id": conv_id},
+                )
+            if binding_required and (
+                pre_assessment is None
+                or (not pre_assessment.blocks_launch and pre_assessment.binding_ref is None)
+            ):
+                pre_assessment = CodexRoutedModelAssessment(
+                    status="unavailable",
+                    reason="binding_unverified",
+                    pick=model,
+                    namespace=namespace,
+                )
+            if pre_assessment is not None and pre_assessment.blocks_launch:
+                retry_binding = pre_assessment.reason == "binding_unverified"
+                return (
+                    JSONResponse(
+                        status_code=503 if retry_binding else 409,
+                        content={
+                            "error": "codex_routed_model_unavailable",
+                            "detail": str(CodexRoutedModelUnavailableError(pre_assessment)),
+                        },
+                    ),
+                    {} if retry_binding else settings,
+                )
+        if reset_binding is not None and (
+            prior_binding != reset_binding
+            or pre_assessment is None
+            or pre_assessment.reason != "auto_route"
+        ):
+            return JSONResponse(
+                status_code=409, content={"error": "codex_automatic_route_unavailable"}
+            ), {}
+        reset_intent = None
+        if reset_binding is not None:
+            from omnigent.harnesses.codex_native.bridge import (
+                CODEX_APP_SERVER_STOPPED,
+                read_bridge_startup_failure,
+            )
+
+            # A stopped bridge will be recreated from the saved Default.
+            # Connection refusal alone does not establish that its owner exited.
+            if (
+                _AUTO_CODEX_APP_SERVERS.get(conv_id) is None
+                and read_bridge_startup_failure(bridge_dir) == CODEX_APP_SERVER_STOPPED
+            ):
+                if await asyncio.to_thread(
+                    _clear_routed_binding_if_current,
+                    bridge_dir,
+                    state,
+                    expected_binding=reset_binding,
+                ):
+                    return Response(status_code=204), {}
+                return JSONResponse(
+                    status_code=409, content={"error": "codex_route_reset_unconfirmed"}
+                ), {}
+
+        async def _rollback_prewritten_routed_binding() -> None:
+            if prewritten_binding is None:
+                return
+            from omnigent.harnesses.codex_native.local_route_guard import (
+                clear_routed_namespace_binding,
+                read_routed_namespace_binding,
+                write_routed_namespace_binding,
+            )
+
+            current_binding = await asyncio.to_thread(read_routed_namespace_binding, bridge_dir)
+            if current_binding != prewritten_binding:
+                # A concurrent writer replaced the prewritten binding; leave it alone.
+                return
+            if prior_binding is not None:
+                restored = await asyncio.to_thread(
+                    write_routed_namespace_binding,
+                    bridge_dir,
+                    prior_binding,
+                    expected_binding=prewritten_binding,
+                )
+                if not restored:
+                    _logger.warning(
+                        "Could not restore prewritten Codex routed namespace binding "
+                        "for session=%s",
+                        conv_id,
+                        extra={"session_id": conv_id},
+                    )
+            else:
+                await asyncio.to_thread(
+                    clear_routed_namespace_binding, bridge_dir, expected_binding=prewritten_binding
+                )
+
         codex_client = client_for_transport(
             state.socket_path,
             client_name="omnigent-codex-native-runner",
@@ -777,28 +1373,95 @@ def build_native_controls(
                     retry_unreachable=False,
                 )
             if "model" in settings or "effort" in settings:
-                # Only an absent key inherits config; null selects the model's default.
-                effort = (
-                    settings["effort"]
-                    if "effort" in settings
-                    else unmirrored.get("effort") or read_codex_config_effort(bridge_dir)
+                if pre_assessment is not None and pre_assessment.harness is not None:
+                    resolved_effort = pre_assessment.resolved_effort
+                    if isinstance(effort, str) and resolved_effort != effort:
+                        raise ValueError("The router did not confirm the requested Codex effort")
+                    if "effort" in settings and resolved_effort is None:
+                        raise ValueError("The routed Codex model did not provide a default effort")
+                    if resolved_effort is not None:
+                        settings["effort"] = resolved_effort
+                elif isinstance(model, str):
+                    if "model" in settings and "effort" not in settings and effort is None:
+                        effort = effort_for_model_switch(None, model)
+                    if isinstance(effort, str) or "effort" in settings:
+                        settings["effort"] = await resolve_codex_effort_for_model(
+                            codex_client, effort, model, transport=state.socket_path
+                        )
+            if (
+                pre_assessment is not None
+                and source_home is not None
+                and pre_assessment.resolved_target is not None
+                and pre_assessment.target_kind is not None
+                and pre_assessment.route_home is not None
+                and pre_assessment.port is not None
+                and pre_assessment.zone is not None
+                and pre_assessment.namespace is not None
+                and pre_assessment.pick is not None
+            ):
+                from omnigent.harnesses.codex_native.local_route_guard import (
+                    CodexRoutedModelUnavailableError,
+                    RoutedNamespaceBinding,
+                    write_routed_namespace_binding,
                 )
-                if (
-                    "model" in settings
-                    and "effort" not in settings
-                    and isinstance(model, str)
-                    and effort is None
+
+                new_binding = RoutedNamespaceBinding(
+                    pick=pre_assessment.pick,
+                    namespace=pre_assessment.namespace,
+                    kind=pre_assessment.target_kind,
+                    target=pre_assessment.resolved_target,
+                    route_home=str(pre_assessment.route_home.absolute()),
+                    source_home=str(source_home.resolve()),
+                    port=pre_assessment.port,
+                    zone=pre_assessment.zone,
+                    host=pre_assessment.host,
+                    harness=pre_assessment.harness or "codex-native",
+                    policy_revision=pre_assessment.policy_revision,
+                    readiness_generation=pre_assessment.readiness_generation,
+                    binding_ref=pre_assessment.binding_ref,
+                    snapshot_id=pre_assessment.snapshot_id,
+                    thread_id=state.thread_id,
+                    requested_effort=effort,
+                    resolved_effort=pre_assessment.resolved_effort,
+                )
+                wrote = await asyncio.to_thread(
+                    write_routed_namespace_binding, bridge_dir, new_binding
+                )
+                if not wrote and (
+                    pre_assessment.binding_ref or pre_assessment.target_kind == "alias"
                 ):
-                    effort = effort_for_model_switch(None, model)
-                    if effort is not None:
-                        settings["effort"] = effort
-                if isinstance(model, str) and (
-                    isinstance(effort, str) or ("effort" in settings and effort is None)
-                ):
-                    resolved = await resolve_codex_effort_for_model(
-                        codex_client, effort, model, transport=state.socket_path
+                    failed_assessment = dataclasses.replace(
+                        pre_assessment,
+                        status="unavailable",
+                        reason="binding_write_failed",
+                        launched_model=None,
                     )
-                    settings["effort"] = resolved
+                    return (
+                        JSONResponse(
+                            status_code=503,
+                            content={
+                                "error": "codex_routed_binding_write_failed",
+                                "detail": str(CodexRoutedModelUnavailableError(failed_assessment)),
+                            },
+                        ),
+                        settings,
+                    )
+                binding_prewritten = bool(wrote)
+                if binding_prewritten:
+                    prewritten_binding = new_binding
+            if reset_binding is not None:
+                reset_intent = await asyncio.to_thread(
+                    _record_uncertain_settings_update,
+                    bridge_dir,
+                    state,
+                    requested_model=model if isinstance(model, str) else None,
+                    requested_effort=None,
+                    prior_binding=reset_binding,
+                    pending_binding=None,
+                    automatic_reset=True,
+                )
+                if reset_intent is None:
+                    raise RuntimeError("Could not record the automatic Codex model change")
             update_pending = False
             try:
                 async with asyncio.timeout(
@@ -807,13 +1470,136 @@ def build_native_controls(
                         max(0.0, control_deadline - asyncio.get_running_loop().time()),
                     )
                 ):
+
+                    async def _verify_virgin_empty_thread_still_eligible(
+                        client: Any,
+                        *,
+                        allow_thread_not_found: bool,
+                    ) -> JSONResponse | None:
+                        current_state = await asyncio.to_thread(read_bridge_state, bridge_dir)
+                        if (
+                            current_state is None
+                            or kit_binding is None
+                            or kit_config is None
+                            or (
+                                current_state.session_id,
+                                current_state.thread_id,
+                                current_state.socket_path,
+                                current_state.codex_home,
+                                current_state.active_turn_revision,
+                            )
+                            != (
+                                state.session_id,
+                                state.thread_id,
+                                state.socket_path,
+                                state.codex_home,
+                                state.active_turn_revision,
+                            )
+                            or not _is_virgin_idle_bridge_state(current_state)
+                            or not verify_kit_bridge_instance(
+                                bridge_dir, kit_binding, current_state, client
+                            )
+                        ):
+                            return JSONResponse(
+                                status_code=409,
+                                content={
+                                    "error": "codex_native_settings_update_failed",
+                                    "detail": (
+                                        "Selection not applied. "
+                                        "The Codex thread is no longer idle."
+                                    ),
+                                },
+                            )
+                        try:
+                            thread_reply = await client.request(
+                                "thread/read",
+                                {"threadId": state.thread_id, "includeTurns": True},
+                            )
+                        except CodexAppServerResponseError as exc:
+                            if (
+                                allow_thread_not_found
+                                and exc.code == -32600
+                                and exc.message == f"thread not found: {state.thread_id}"
+                            ):
+                                raise
+                            return JSONResponse(
+                                status_code=409,
+                                content={
+                                    "error": "codex_native_settings_update_failed",
+                                    "detail": (
+                                        "Selection not applied. Cannot confirm empty thread state."
+                                    ),
+                                },
+                            )
+                        thread_result = thread_reply.get("result")
+                        thread_obj = (
+                            thread_result.get("thread")
+                            if isinstance(thread_result, dict)
+                            else None
+                        )
+                        thread_turns = (
+                            thread_obj.get("turns") if isinstance(thread_obj, dict) else None
+                        )
+                        if not isinstance(thread_turns, list) or thread_turns:
+                            return JSONResponse(
+                                status_code=409,
+                                content={
+                                    "error": "codex_native_settings_update_failed",
+                                    "detail": (
+                                        "Selection not applied. "
+                                        "The Codex thread already has turns."
+                                    ),
+                                },
+                            )
+                        try:
+                            rechecked_route = await query_kit_thread_route(
+                                kit_config, state.thread_id, require_row=False
+                            )
+                        except KitSessionHomeRefused as exc:
+                            return JSONResponse(
+                                status_code=503,
+                                content={
+                                    "error": "codex_native_settings_update_failed",
+                                    "detail": str(exc),
+                                },
+                            )
+                        if rechecked_route is not None:
+                            return JSONResponse(
+                                status_code=409,
+                                content={
+                                    "error": "codex_native_settings_update_failed",
+                                    "detail": (
+                                        "Selection not applied. The Codex thread route changed."
+                                    ),
+                                },
+                            )
+                        return None
+
                     params = {"threadId": state.thread_id, **settings}
-                    update_pending = True
                     try:
-                        await codex_client.request("thread/settings/update", params)
+                        if virgin_empty_route_switch:
+                            refusal = await _verify_virgin_empty_thread_still_eligible(
+                                codex_client, allow_thread_not_found=True
+                            )
+                            if refusal is not None:
+                                if binding_prewritten:
+                                    await _rollback_prewritten_routed_binding()
+                                return refusal, settings
+                        update_pending = True
+                        reply = await codex_client.request("thread/settings/update", params)
+                        if resetting:
+                            result = reply.get("result")
+                            if (
+                                reply.get("error") is not None
+                                or not isinstance(result, dict)
+                                or result.get("model", model) != model
+                                or result.get("threadId", state.thread_id) != state.thread_id
+                            ):
+                                raise RuntimeError("Codex did not confirm the automatic model")
                     except CodexAppServerResponseError as exc:
                         if (
-                            exc.code != -32600
+                            resetting
+                            or exc.code != -32600
                             or exc.message != f"thread not found: {state.thread_id}"
                         ):
                             raise
@@ -823,6 +1609,14 @@ def build_native_controls(
                         await codex_client.request(
                             "thread/resume", {"threadId": state.thread_id, "excludeTurns": True}
                         )
+                        if virgin_empty_route_switch:
+                            refusal = await _verify_virgin_empty_thread_still_eligible(
+                                codex_client, allow_thread_not_found=False
+                            )
+                            if refusal is not None:
+                                if binding_prewritten:
+                                    await _rollback_prewritten_routed_binding()
+                                return refusal, settings
                         update_pending = True
                         await codex_client.request("thread/settings/update", params)
             except TimeoutError:
@@ -842,6 +1636,19 @@ def build_native_controls(
                     },
                 ), settings
         except Exception as exc:
+            if reset_intent is not None:
+                if not isinstance(exc, CodexAppServerResponseError):
+                    return JSONResponse(
+                        status_code=504, content={"error": "codex_native_settings_update_timeout"}
+                    ), settings
+                await asyncio.to_thread(
+                    _clear_uncertain_settings_update_if_matching,
+                    bridge_dir,
+                    state,
+                    expected_intent_id=reset_intent,
+                )
+            if binding_prewritten:
+                await _rollback_prewritten_routed_binding()
             _logger.warning(
                 "Codex-native thread/settings/update failed for session=%s thread=%s settings=%s",
                 conv_id,
@@ -879,6 +1686,34 @@ def build_native_controls(
             failed = await asyncio.to_thread(mirror_applied_codex_settings, bridge_dir, applied)
             for key in failed:
                 _logger.warning("Could not mirror Codex %s for session=%s", key, conv_id)
+        if reset_binding is not None:
+            if not await asyncio.to_thread(
+                _clear_routed_binding_if_current, bridge_dir, state, expected_binding=reset_binding
+            ) or not await asyncio.to_thread(
+                _clear_uncertain_settings_update_if_matching,
+                bridge_dir,
+                state,
+                expected_intent_id=reset_intent,
+            ):
+                return JSONResponse(
+                    status_code=504, content={"error": "codex_native_settings_update_timeout"}
+                ), settings
+        elif isinstance(model, str) and (
+            not model.strip()
+            or "/" not in model
+            or (
+                pre_assessment is not None
+                and (
+                    pre_assessment.status == "not_applicable"
+                    or pre_assessment.reason == "auto_route"
+                )
+            )
+        ):
+            from omnigent.harnesses.codex_native.local_route_guard import (
+                clear_routed_namespace_binding,
+            )
+
+            await asyncio.to_thread(clear_routed_namespace_binding, bridge_dir)
         if isinstance(effort, str) and effort:
             # Codex emits no settings notification when normalization leaves
             # its effort unchanged, so confirm the applied value explicitly.
@@ -1397,12 +2232,20 @@ def build_native_controls(
         conv_id: str, *, retry_unreachable: bool = True
     ) -> list[_JsonObject]:
         from omnigent.harnesses.codex_native.app_server import (
+            _codex_current_route_identity,
             client_for_transport,
             codex_catalog_is_packaged,
             list_codex_model_options,
             mark_launch_default,
         )
-        from omnigent.harnesses.codex_native.bridge import read_codex_home_config_model
+        from omnigent.harnesses.codex_native.bridge import (
+            bridge_dir_for_codex_home,
+            read_codex_home_config_model,
+        )
+        from omnigent.harnesses.codex_native.local_route_guard import (
+            is_local_codex_router_url,
+            read_codex_home_provider_identity,
+        )
         from omnigent.runner.native.orchestration import _AUTO_CODEX_APP_SERVERS
 
         state, bridge_dir = await _codex_native_bridge_state_and_dir_for_session(
@@ -1413,6 +2256,84 @@ def build_native_controls(
         if state is None:
             raise _CodexNativeModelOptionsNotReady("Codex-native model options are not ready yet.")
         codex_home = Path(state.codex_home)
+        active_bridge_dir = (
+            bridge_dir if bridge_dir is not None else bridge_dir_for_codex_home(codex_home)
+        )
+        unmirrored = await asyncio.to_thread(_unmirrored_codex_settings, active_bridge_dir)
+        active_model = unmirrored.get("model") or await asyncio.to_thread(
+            read_codex_home_config_model,
+            codex_home,
+        )
+        pre_route_identity = (await asyncio.to_thread(_codex_current_route_identity)) or "none"
+        pre_session_provider, pre_session_url, pre_session_ok = await asyncio.to_thread(
+            read_codex_home_provider_identity, codex_home
+        )
+        # A running session's provider can differ from the current launch defaults.
+        # Only probe Kit when the existing home points at the local Codex router.
+        if pre_session_ok and is_local_codex_router_url(pre_session_url):
+            try:
+                from omnigent.harnesses.codex_native.app_server import (
+                    NativeCodexLaunch,
+                    _kit_catalog_needs_relay_fallback_refresh,
+                    resolve_native_codex_launch,
+                )
+                from omnigent.harnesses.codex_native.kit_cx_catalog import (
+                    fetch_kit_cx_catalog,
+                    kit_cx_capabilities,
+                )
+                from omnigent.harnesses.codex_native.local_route_guard import (
+                    resolve_local_router_context,
+                )
+                from omnigent.inner.codex_executor import _codex_home_config_source_from_env
+
+                spec = await _resolve_session_agent_spec(conv_id)
+                try:
+                    launch = await asyncio.to_thread(
+                        resolve_native_codex_launch, model=None, spec=spec
+                    )
+                except Exception:
+                    if spec is not None:
+                        raise
+                    launch = NativeCodexLaunch([], None, None)
+                router_ctx = await asyncio.to_thread(
+                    resolve_local_router_context,
+                    launch,
+                    source_home=_codex_home_config_source_from_env(),
+                    codex_home=codex_home,
+                )
+                if router_ctx is not None:
+                    caps = await asyncio.to_thread(kit_cx_capabilities)
+                    if caps.catalog:
+                        kit_result = await asyncio.to_thread(
+                            fetch_kit_cx_catalog,
+                            router_ctx[0],
+                            harness="codex-native",
+                            refresh=None,
+                            command=caps.command,
+                        )
+                        if kit_result is not None and _kit_catalog_needs_relay_fallback_refresh(
+                            getattr(kit_result, "raw", None)
+                        ):
+                            refreshed = await asyncio.to_thread(
+                                fetch_kit_cx_catalog,
+                                router_ctx[0],
+                                harness="codex-native",
+                                refresh="force",
+                                command=caps.command,
+                            )
+                            if refreshed is not None:
+                                kit_result = refreshed
+                        if kit_result is not None:
+                            return mark_launch_default(kit_result.rows, active_model)
+                        raise _CodexNativeModelOptionsNotReady(
+                            "Codex-native Kit model catalog is unavailable."
+                        )
+            except _CodexNativeModelOptionsNotReady:
+                raise
+            except Exception as exc:
+                raise _CodexNativeModelOptionsNotReady(
+                    "Codex-native Kit model catalog is unavailable."
+                ) from exc
 
         codex_client = client_for_transport(
             state.socket_path,
@@ -1456,48 +2377,103 @@ def build_native_controls(
         finally:
             with contextlib.suppress(Exception):
                 await codex_client.close()
-        active_model = await asyncio.to_thread(
-            read_codex_home_config_model,
-            codex_home,
-        )
         marked = mark_launch_default(rows, active_model)
         # Write the live account rows back to the shared catalog store so the
         # pre-launch picker converges to account truth after the first
         # session — keeping the SHAPE's stored default (a session's own pin
         # must not become the host-wide default).
         asyncio.get_running_loop().create_task(
-            _write_back_codex_catalog(conv_id, [dict(row) for row in rows], codex_home)
+            _write_back_codex_catalog(
+                conv_id,
+                [dict(row) for row in rows],
+                codex_home,
+                pre_route_identity=pre_route_identity,
+                pre_session_provider=pre_session_provider,
+                pre_session_url=pre_session_url,
+                pre_session_ok=pre_session_ok,
+            )
         )
         return marked
 
     async def _write_back_codex_catalog(
-        session_id: str, rows: list[_JsonObject], codex_home: Path
+        session_id: str,
+        rows: list[_JsonObject],
+        codex_home: Path,
+        *,
+        pre_route_identity: str | None = None,
+        pre_session_provider: str | None = None,
+        pre_session_url: str | None = None,
+        pre_session_ok: bool = True,
     ) -> None:
         try:
             from omnigent.harnesses.codex_native.app_server import (
+                _catalog_fingerprint_and_stored,
                 _codex_current_route_identity,
-                codex_catalog_fingerprint,
                 mark_launch_default,
                 resolve_native_codex_launch,
-                stored_codex_launch_catalog,
             )
-            from omnigent.inner.codex_executor import _CODEX_HOME_ROUTE_RECORD
+            from omnigent.harnesses.codex_native.local_route_guard import (
+                is_local_codex_router_launch,
+                is_local_codex_router_url,
+                read_codex_home_provider_identity,
+                resolve_effective_codex_provider_identity,
+            )
+            from omnigent.inner.codex_executor import (
+                _CODEX_HOME_ROUTE_RECORD,
+                _codex_home_config_source_from_env,
+            )
             from omnigent.models import model_catalog_store
 
             spec = await _resolve_session_agent_spec(session_id)
             if spec is None:
                 return
             launch = await asyncio.to_thread(resolve_native_codex_launch, model=None, spec=spec)
-            fingerprint = codex_catalog_fingerprint(launch)
-            try:
-                route_identity = (codex_home / _CODEX_HOME_ROUTE_RECORD).read_text(
-                    encoding="utf-8"
-                )
-            except FileNotFoundError:
-                route_identity = "none"
-            if route_identity != (_codex_current_route_identity() or "none"):
+            current_route = (await asyncio.to_thread(_codex_current_route_identity)) or "none"
+            if pre_route_identity is not None and pre_route_identity != current_route:
                 return
-            stored = stored_codex_launch_catalog(launch)
+
+            def _read_route_record() -> str:
+                try:
+                    return (codex_home / _CODEX_HOME_ROUTE_RECORD).read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    return "none"
+
+            route_identity = await asyncio.to_thread(_read_route_record)
+            if route_identity != current_route:
+                return
+            session_provider, session_url, session_ok = await asyncio.to_thread(
+                read_codex_home_provider_identity, codex_home
+            )
+            if not pre_session_ok or not session_ok:
+                return
+            if is_local_codex_router_url(pre_session_url) or is_local_codex_router_url(
+                session_url
+            ):
+                return
+            if (pre_session_provider, (pre_session_url or "").rstrip("/")) != (
+                session_provider,
+                (session_url or "").rstrip("/"),
+            ):
+                return
+            if launch.profile is None:
+                source_home = _codex_home_config_source_from_env()
+                if await asyncio.to_thread(
+                    is_local_codex_router_launch, launch, source_home=source_home
+                ):
+                    return
+                launch_provider, launch_url = await asyncio.to_thread(
+                    resolve_effective_codex_provider_identity,
+                    launch,
+                    source_home=source_home,
+                )
+                if (session_provider, (session_url or "").rstrip("/")) != (
+                    launch_provider,
+                    (launch_url or "").rstrip("/"),
+                ):
+                    return
+            fingerprint, stored = await asyncio.to_thread(
+                _catalog_fingerprint_and_stored, launch, codex_path=None
+            )
             stored_default = next(
                 (row.get("id") for row in stored or [] if row.get("isDefault") is True),
                 None,
@@ -2466,6 +3442,12 @@ def build_native_controls(
             split_agy_effort_suffix,
         )
         from omnigent.runner.native.orchestration import _session_payload_for_host_spawn_check
+        from omnigent.usage.ag_router import (
+            AgSessionChangeRefused,
+            binding_model,
+            require_ag_session_change_allowed,
+            session_binding,
+        )
         from omnigent.util.reasoning_effort import EFFORT_ALIASES, clamp_antigravity_effort
 
         if not model or not model.strip():
@@ -2489,6 +3471,39 @@ def build_native_controls(
             raw_effort = _session_reasoning_effort.get(conv_id) or snapshot.get("reasoning_effort")
             effort = raw_effort if isinstance(raw_effort, str) else None
         base_model, suffix_effort = split_agy_effort_suffix(model.strip())
+        binding = session_binding(labels)
+        if binding:
+            current_model = snapshot.get("model_override")
+            if not isinstance(current_model, str) or not current_model.strip():
+                current_model = snapshot.get("llm_model")
+            if not isinstance(current_model, str) or not current_model.strip():
+                current_model = binding_model(binding)
+            same_model = (
+                isinstance(current_model, str)
+                and bool(current_model.strip())
+                and split_agy_effort_suffix(current_model.strip())[0] == base_model
+            )
+            if not same_model:
+                try:
+                    await asyncio.to_thread(require_ag_session_change_allowed)
+                except AgSessionChangeRefused as exc:
+                    return JSONResponse(
+                        status_code=409,
+                        content={
+                            "error": "antigravity_native_new_session_required",
+                            "detail": str(exc),
+                        },
+                    )
+                except RuntimeError as exc:
+                    return JSONResponse(
+                        status_code=503,
+                        content={
+                            "error": "antigravity_native_session_policy_unverified",
+                            "detail": _client_safe_error_detail(
+                                exc, context="antigravity-native session policy"
+                            ),
+                        },
+                    )
         requested_effort = effort or suffix_effort
         applied_effort = clamp_antigravity_effort(
             requested_effort, base_model, catalog_models=catalog_models

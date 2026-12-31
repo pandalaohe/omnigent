@@ -42,6 +42,7 @@ from omnigent.harnesses.codex_native.app_server import (
     CodexAppServerClient,
     CodexAppServerResponseError,
     CodexMessage,
+    CodexThreadRouteError,
     _codex_resume_permission_params,
     apply_codex_thread_permissions,
     client_for_transport,
@@ -53,9 +54,11 @@ from omnigent.harnesses.codex_native.bridge import (
     MCP_STARTUP_STATES,
     CodexNativeBridgeState,
     DeveloperInstructionsReadState,
+    add_pending_server_request,
     clear_active_child_turn,
     clear_active_turn_id_if_matches,
     clear_certificate_failure,
+    clear_pending_server_requests,
     codex_config_revision,
     codex_home_for_bridge_dir,
     fail_pending_mcp_startup,
@@ -68,9 +71,11 @@ from omnigent.harnesses.codex_native.bridge import (
     read_codex_config_effort,
     read_codex_config_model,
     read_mcp_startup,
+    read_unmirrored_codex_settings,
     record_child_usage_baseline,
     record_failed_turn,
     record_resumed_terminal,
+    remove_pending_server_request,
     resolve_codex_auto_compact_token_limit,
     settle_pending_mcp_startup,
     update_active_child_turn,
@@ -85,6 +90,15 @@ from omnigent.harnesses.codex_native.elicitation import (
 )
 from omnigent.harnesses.codex_native.elicitation import (
     is_codex_request_id as _is_codex_request_id,
+)
+from omnigent.harnesses.codex_native.kit_session_home import (
+    kit_session_home_config_from_env,
+    legacy_picker_config,
+    read_kit_session_binding,
+    read_pending_model_pick,
+    reconcile_pending_model_pick,
+    record_kit_completed_turn,
+    refresh_compaction_after_turn,
 )
 from omnigent.harnesses.codex_native.launch_args import PROFILE_ID, codex_stance_is_workspace_write
 from omnigent.harnesses.codex_native.timeouts import HELPER_STOP_EVENT_TIMEOUT_SECONDS
@@ -3034,6 +3048,7 @@ class _PendingCodexElicitation:
     turn_id: str | None
     request_id: int | str
     elicitation_id: str
+    session_id: str = ""
 
 
 class _CodexElicitationTaskTracker:
@@ -3048,14 +3063,50 @@ class _CodexElicitationTaskTracker:
     exact ``serverRequest/resolved`` notification for the same request id.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        bridge_dir: Path | None = None,
+        session_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> None:
         """
         Initialize an empty pending-task tracker.
 
         :returns: None.
         """
-        self._pending: dict[asyncio.Task[None], _PendingCodexElicitation] = {}
+        self._bridge_dir = bridge_dir
+        self._pending: dict[asyncio.Task[bool], _PendingCodexElicitation] = {}
+        self._unanswered_live: dict[str, _PendingCodexElicitation] = {}
+        self._resolved_bridge_ids: set[str] = set()
         self._posted_resolutions: set[str] = set()
+        if bridge_dir is not None:
+            with contextlib.suppress(OSError):
+                clear_pending_server_requests(
+                    bridge_dir,
+                    session_id=session_id,
+                    thread_id=thread_id,
+                )
+
+    def _clear_bridge_pending_request(self, pending: _PendingCodexElicitation) -> None:
+        if self._bridge_dir is None:
+            return
+        with contextlib.suppress(OSError):
+            remove_pending_server_request(
+                self._bridge_dir,
+                pending.elicitation_id,
+                session_id=pending.session_id or None,
+                thread_id=pending.thread_id,
+            )
+
+    def _all_tracked(self) -> list[_PendingCodexElicitation]:
+        seen: set[str] = set()
+        items: list[_PendingCodexElicitation] = []
+        for pending in (*self._pending.values(), *self._unanswered_live.values()):
+            if pending.elicitation_id not in seen:
+                seen.add(pending.elicitation_id)
+                items.append(pending)
+        return items
 
     def start(
         self,
@@ -3091,7 +3142,7 @@ class _CodexElicitationTaskTracker:
             ),
             name="codex-native-elicitation-hook",
         )
-        self._pending[task] = _PendingCodexElicitation(
+        pending = _PendingCodexElicitation(
             thread_id=_thread_id_from_params(params),
             turn_id=_turn_id_from_payload(params.get("turn")) or _turn_id_from_payload(params),
             request_id=request_id,
@@ -3100,7 +3151,17 @@ class _CodexElicitationTaskTracker:
                 method,
                 request_id,
             ),
+            session_id=session_id,
         )
+        self._pending[task] = pending
+        if self._bridge_dir is not None:
+            with contextlib.suppress(OSError):
+                add_pending_server_request(
+                    self._bridge_dir,
+                    pending.elicitation_id,
+                    session_id=session_id,
+                    thread_id=pending.thread_id,
+                )
         task.add_done_callback(self._discard_done)
 
     async def resolve_by_server_notification(
@@ -3121,12 +3182,15 @@ class _CodexElicitationTaskTracker:
         """
         request_id = params.get("requestId")
         thread_id = _thread_id_from_params(params)
-        for _task, pending in list(self._pending.items()):
+        for pending in self._all_tracked():
             if _pending_elicitation_matches_resolution(
                 pending,
                 request_id=request_id,
                 thread_id=thread_id,
             ):
+                self._unanswered_live.pop(pending.elicitation_id, None)
+                self._resolved_bridge_ids.add(pending.elicitation_id)
+                self._clear_bridge_pending_request(pending)
                 await self._post_resolved_once(client, session_id, pending)
                 return
 
@@ -3155,12 +3219,15 @@ class _CodexElicitationTaskTracker:
         """
         thread_id = _thread_id_from_params(params)
         turn_id = _turn_id_from_payload(params.get("turn")) or _turn_id_from_payload(params)
-        for _task, pending in list(self._pending.items()):
+        for pending in self._all_tracked():
             if _pending_elicitation_matches_terminal_turn(
                 pending,
                 thread_id=thread_id,
                 turn_id=turn_id,
             ):
+                self._unanswered_live.pop(pending.elicitation_id, None)
+                self._resolved_bridge_ids.add(pending.elicitation_id)
+                self._clear_bridge_pending_request(pending)
                 await self._post_resolved_once(client, session_id, pending)
 
     async def drain(self) -> None:
@@ -3180,13 +3247,19 @@ class _CodexElicitationTaskTracker:
 
         :returns: None after all background hook tasks have finished.
         """
-        if not self._pending:
+        if not self._pending and not self._unanswered_live:
             return
         tasks = list(self._pending)
+        pendings = self._all_tracked()
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for pending in pendings:
+            self._clear_bridge_pending_request(pending)
         self._pending.clear()
+        self._unanswered_live.clear()
+        self._resolved_bridge_ids.clear()
         self._posted_resolutions.clear()
 
     async def _run_one(
@@ -3196,7 +3269,7 @@ class _CodexElicitationTaskTracker:
         *,
         session_id: str,
         event: CodexMessage,
-    ) -> None:
+    ) -> bool:
         """
         Run one hook bridge and log non-cancellation failures.
 
@@ -3204,10 +3277,10 @@ class _CodexElicitationTaskTracker:
         :param codex_client: Connected Codex app-server client.
         :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
         :param event: Codex JSON-RPC request envelope.
-        :returns: None.
+        :returns: ``True`` if a reply was sent to the app-server.
         """
         try:
-            await _handle_codex_elicitation_request(
+            return await _handle_codex_elicitation_request(
                 client,
                 codex_client,
                 session_id=session_id,
@@ -3221,8 +3294,9 @@ class _CodexElicitationTaskTracker:
                 event.get("method"),
                 exc_info=True,
             )
+            return False
 
-    def _discard_done(self, task: asyncio.Task[None]) -> None:
+    def _discard_done(self, task: asyncio.Task[bool]) -> None:
         """
         Remove a completed task and consume its terminal state.
 
@@ -3230,13 +3304,24 @@ class _CodexElicitationTaskTracker:
         :returns: None.
         """
         pending = self._pending.pop(task, None)
-        if task.cancelled():
-            if pending is not None:
-                self._posted_resolutions.discard(pending.elicitation_id)
+        if pending is None:
             return
-        task.exception()
-        if pending is not None:
+        if task.cancelled():
+            self._unanswered_live.pop(pending.elicitation_id, None)
+            self._resolved_bridge_ids.discard(pending.elicitation_id)
             self._posted_resolutions.discard(pending.elicitation_id)
+            self._clear_bridge_pending_request(pending)
+            return
+        exc = task.exception()
+        answered = exc is None and task.result() is True
+        if answered or pending.elicitation_id in self._resolved_bridge_ids:
+            self._unanswered_live.pop(pending.elicitation_id, None)
+            self._resolved_bridge_ids.discard(pending.elicitation_id)
+            self._posted_resolutions.discard(pending.elicitation_id)
+            self._clear_bridge_pending_request(pending)
+            return
+        # Hook timed out or failed without answering app-server; keep the guard until resolved.
+        self._unanswered_live[pending.elicitation_id] = pending
 
     async def _post_resolved_once(
         self,
@@ -3415,7 +3500,11 @@ async def supervise_forwarder(
             thread_id=thread_id,
             delta_coalescer=_OutputTextDeltaCoalescer(ap_client, session_id),
             usage_coalescer=_SessionUsageCoalescer(ap_client, session_id, bridge_dir=bridge_dir),
-            elicitation_tracker=_CodexElicitationTaskTracker(),
+            elicitation_tracker=_CodexElicitationTaskTracker(
+                bridge_dir=bridge_dir,
+                session_id=session_id,
+                thread_id=thread_id,
+            ),
         )
         forwarder_state = _CodexForwarderState(
             parent_session_id=session_id,
@@ -4050,7 +4139,11 @@ async def _maybe_rotate_session_on_thread_started(
         new_session_id,
         bridge_dir=bridge_dir,
     )
-    target.elicitation_tracker = _CodexElicitationTaskTracker()
+    target.elicitation_tracker = _CodexElicitationTaskTracker(
+        bridge_dir=bridge_dir,
+        session_id=new_session_id,
+        thread_id=new_thread_id,
+    )
     await old_delta_coalescer.close()
     await old_usage_coalescer.close()
     await old_elicitation_tracker.close()
@@ -4527,7 +4620,10 @@ async def _finish_subscription(
             forwarder_state=forwarder_state,
             idle_recovery_turn=idle_recovery_turn,
         )
-        await _sync_model_change(ap_client, session_id=session_id, forwarder_state=forwarder_state)
+        if read_pending_model_pick(bridge_dir) is None:
+            await _sync_model_change(
+                ap_client, session_id=session_id, forwarder_state=forwarder_state
+            )
         await _sync_service_tier_change(
             ap_client, session_id=session_id, forwarder_state=forwarder_state
         )
@@ -6903,9 +6999,10 @@ async def _maybe_handle_turn_event(
                 _refresh_model_from_config(bridge_dir, forwarder_state)
                 _refresh_developer_instructions_from_config(bridge_dir, forwarder_state)
                 _refresh_effort_from_config(bridge_dir, forwarder_state)
-                await _sync_model_change(
-                    client, session_id=session_id, forwarder_state=forwarder_state
-                )
+                if read_pending_model_pick(bridge_dir) is None:
+                    await _sync_model_change(
+                        client, session_id=session_id, forwarder_state=forwarder_state
+                    )
                 # Only sync once config.toml has revealed an effort: without one the
                 # unseeded baseline would mirror a spurious ``None`` on every session.
                 # A fresh session's first turn/started posts the launch effort itself
@@ -6943,13 +7040,28 @@ async def _maybe_handle_turn_event(
         return True
     if method == "thread/settings/updated":
         if forwarder_state is not None:
+            pending = read_pending_model_pick(bridge_dir) if bridge_dir is not None else None
+            settings = params.get("threadSettings")
+            if pending is not None and isinstance(settings, dict):
+                # A settings ACK may precede a rejected or lost turn/start.
+                # Preserve unrelated notifications without advancing the model.
+                params = {
+                    **params,
+                    "threadSettings": {
+                        key: value
+                        for key, value in settings.items()
+                        if key not in {"model", "effort", "reasoningEffort", "reasoning_effort"}
+                    },
+                }
             forwarder_state.note_thread_settings_updated(params)
-            await _sync_model_change(
-                client, session_id=session_id, forwarder_state=forwarder_state
-            )
-            await _sync_reasoning_effort_change(
-                client, session_id=session_id, forwarder_state=forwarder_state
-            )
+            if pending is None:
+                await _sync_model_change(
+                    client, session_id=session_id, forwarder_state=forwarder_state
+                )
+            if pending is None:
+                await _sync_reasoning_effort_change(
+                    client, session_id=session_id, forwarder_state=forwarder_state
+                )
             await _sync_service_tier_change(
                 client, session_id=session_id, forwarder_state=forwarder_state
             )
@@ -7347,6 +7459,77 @@ async def _handle_terminal_turn_boundary_inner(
             params=params,
             forwarder_state=forwarder_state,
         )
+    if handled and bridge_dir is not None and codex_client is not None:
+        try:
+            kit_cfg = kit_session_home_config_from_env()
+            pending = read_pending_model_pick(bridge_dir)
+            if kit_cfg is None and pending is not None and pending.launch_binding_ref is None:
+                kit_cfg = await asyncio.to_thread(legacy_picker_config, bridge_dir)
+            if kit_cfg is not None:
+                kit_binding = await asyncio.to_thread(read_kit_session_binding, bridge_dir)
+                idle_state = read_bridge_state(bridge_dir)
+                if (
+                    (kit_binding is not None or pending is not None)
+                    and idle_state is not None
+                    and idle_state.active_turn_id is None
+                ):
+                    confirmed = await reconcile_pending_model_pick(
+                        bridge_dir, client=codex_client, config=kit_cfg
+                    )
+                    remaining = read_pending_model_pick(bridge_dir)
+                    if (
+                        pending is not None
+                        and pending.state != "staged"
+                        and remaining is None
+                        and forwarder_state is not None
+                        and pending.thread_id == idle_state.thread_id
+                        and pending.session_id == session_id
+                    ):
+                        # Publish even an in-place pin or rollback so the
+                        # session picker settles against the actual result.
+                        settled = confirmed or read_codex_config_model(bridge_dir)
+                        if settled:
+                            if pending.effort or pending.reset_effort:
+                                forwarder_state.effort = (
+                                    pending.effort if confirmed else pending.previous_effort
+                                )
+                                forwarder_state.posted_effort_known = False
+                                await _sync_reasoning_effort_change(
+                                    client, session_id=session_id, forwarder_state=forwarder_state
+                                )
+                            forwarder_state.model = forwarder_state.settings_model = settled
+                            forwarder_state.posted_model = None
+                            await _sync_model_change(
+                                client, session_id=session_id, forwarder_state=forwarder_state
+                            )
+                    if (
+                        method == "turn/completed"
+                        and kit_binding is not None
+                        and (remaining is None or remaining.state == "staged")
+                        and terminal.edge is not None
+                        and terminal.edge.terminal_outcome == "completed"
+                        and kit_cfg.completion_observations_path is not None
+                    ):
+                        unmirrored = await asyncio.to_thread(
+                            read_unmirrored_codex_settings, bridge_dir
+                        )
+                        effective_model = unmirrored.get("model") or await asyncio.to_thread(
+                            read_codex_config_model, bridge_dir
+                        )
+                        if isinstance(effective_model, str) and effective_model:
+                            await refresh_compaction_after_turn(
+                                bridge_dir,
+                                client=codex_client,
+                                config=kit_cfg,
+                                status="completed",
+                                model=effective_model,
+                            )
+        except Exception:
+            _logger.warning(
+                "Kit post-turn reconciliation or compaction refresh failed",
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
     if handled:
         await usage_coalescer.flush()
 
@@ -7897,7 +8080,7 @@ async def _handle_codex_elicitation_request(
     *,
     session_id: str,
     event: CodexMessage,
-) -> None:
+) -> bool:
     """
     Forward one Codex input request to Omnigent and reply to app-server.
 
@@ -7913,22 +8096,23 @@ async def _handle_codex_elicitation_request(
         send JSON-RPC results.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
     :param event: Codex JSON-RPC request envelope.
-    :returns: None.
+    :returns: ``True`` when a JSON-RPC reply was sent to app-server.
     """
     request_id = event.get("id")
     # JSON-RPC notifications have no response channel for an elicitation result.
     if not isinstance(request_id, (int, str)):
-        return
+        return False
     result = await _codex_elicitation_hook_result(
         client,
         session_id,
         event=event,
     )
     if result is None:
-        return
+        return False
     result.pop("usage_admission", None)
     result.pop("admission_id", None)
     await codex_client.respond(request_id, result)
+    return True
 
 
 async def _codex_elicitation_hook_result(
@@ -9043,6 +9227,12 @@ def _terminal_turn_status_edge(
             # The model answered, so a certificate failure recorded at launch
             # no longer describes this app-server's egress.
             clear_certificate_failure(bridge_dir)
+            if terminal_turn_id:
+                record_kit_completed_turn(
+                    bridge_dir,
+                    bridge_thread_id or _thread_id_from_params(params) or "",
+                    terminal_turn_id,
+                )
     return _CodexTurnStatusEdge(
         status="idle" if method == "turn/completed" else "failed",
         turn_id=terminal_turn_id,
@@ -13402,6 +13592,7 @@ async def wait_for_thread_started(
     client: CodexAppServerClient,
     *,
     timeout: float | None = CODEX_NATIVE_DIRECT_THREAD_START_TIMEOUT_SECONDS,
+    expected_route: tuple[str, str] | None = None,
 ) -> str:
     """
     Wait for a freshly launched Codex TUI to create its app-server thread.
@@ -13417,6 +13608,7 @@ async def wait_for_thread_started(
 
     :param client: A connected :class:`CodexAppServerClient` listening for
         app-server notifications.
+    :param expected_route: Wire provider and qualified model for a pinned launch.
     :param timeout: Seconds to wait for ``thread/started`` before failing,
         or ``None`` to wait without a deadline (used when startup failure
         was already recorded up front and the wait only serves a possible
@@ -13430,6 +13622,40 @@ async def wait_for_thread_started(
         async for event in client.iter_events():
             thread_id = _thread_id_from_started_event(event)
             if thread_id is not None:
+                if expected_route is not None:
+                    provider, pick = expected_route
+                    params = event.get("params")
+                    thread = params.get("thread") if isinstance(params, dict) else None
+                    if (
+                        not isinstance(params, dict)
+                        or not isinstance(thread, dict)
+                        or thread.get("modelProvider") != provider
+                        or params.get("modelProvider", provider) != provider
+                        or thread.get("model") not in (None, pick)
+                        or params.get("model") not in (None, pick)
+                    ):
+                        raise CodexThreadRouteError("Codex started a thread on a different route")
+                    # Thread notifications can omit the model. In that case
+                    # require the server to accept the pin before admitting input.
+                    if thread.get("model") is None and params.get("model") is None:
+                        try:
+                            reply = await client.request(
+                                "thread/settings/update", {"threadId": thread_id, "model": pick}
+                            )
+                        except Exception as exc:
+                            raise CodexThreadRouteError(
+                                "Codex did not accept the selected model"
+                            ) from exc
+                        # Codex acknowledges this update with an object, normally {}.
+                        result = reply.get("result")
+                        if (
+                            reply.get("error") is not None
+                            or not isinstance(result, dict)
+                            or result.get("model", pick) != pick
+                            or result.get("modelProvider", provider) != provider
+                            or result.get("threadId", thread_id) != thread_id
+                        ):
+                            raise CodexThreadRouteError("Codex did not confirm the selected model")
                 return thread_id
     raise RuntimeError("Codex app-server event stream ended before thread startup.")
 

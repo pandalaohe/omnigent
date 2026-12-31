@@ -12,7 +12,7 @@ import shutil
 import sys
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -895,6 +895,9 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         rollout_path: Path | None = None,
         codex_home: Path | None = None,
         codex_path: str | None = None,
+        compaction_overrides: Mapping[str, int] | None = None,
+        expected_last_turn_id: str | None = None,
+        strict_identity: bool = False,
     ) -> Any:
         """
         Record preloading of the known Codex thread.
@@ -903,6 +906,9 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         :param loaded_thread_id: Thread id passed to ``thread/resume``.
         :returns: None.
         """
+        assert compaction_overrides is None
+        assert expected_last_turn_id is None
+        assert strict_identity is False
         assert relay_ready, "MCP relay must precede thread resume"
         assert codex_native_bridge.read_bridge_state(bridge_dir) is None, (
             "stale bridge state must be cleared until the new app-server has "
@@ -1522,6 +1528,9 @@ async def test_auto_create_codex_terminal_fork_clones_rollout_and_resumes(
         rollout_path: Path | None = None,
         codex_home: Path | None = None,
         codex_path: str | None = None,
+        compaction_overrides: Mapping[str, int] | None = None,
+        expected_last_turn_id: str | None = None,
+        strict_identity: bool = False,
     ) -> None:
         """
         Record preloading of the cloned Codex thread.
@@ -1530,6 +1539,9 @@ async def test_auto_create_codex_terminal_fork_clones_rollout_and_resumes(
         :param loaded_thread_id: Thread id passed to ``thread/resume``.
         :returns: None.
         """
+        assert compaction_overrides is None
+        assert expected_last_turn_id is None
+        assert strict_identity is False
         assert codex_native_bridge.read_bridge_state(bridge_dir) is None, (
             "fork-resume must not expose stale bridge state before preload"
         )
@@ -1850,8 +1862,14 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
         rollout_path: Path | None = None,
         codex_home: Path | None = None,
         codex_path: str | None = None,
+        compaction_overrides: Mapping[str, int] | None = None,
+        expected_last_turn_id: str | None = None,
+        strict_identity: bool = False,
     ) -> None:
         """:param transport: App-server URL. :param loaded_thread_id: Resumed thread."""
+        assert compaction_overrides is None
+        assert expected_last_turn_id is None
+        assert strict_identity is False
         assert terminal_launch_args == []
         preload_calls.append((transport, loaded_thread_id))
 
@@ -6188,6 +6206,9 @@ async def test_auto_create_codex_terminal_default_pin_requires_a_fresh_catalog(
         rollout_path: Path | None = None,
         codex_home: Path | None = None,
         codex_path: str | None = None,
+        compaction_overrides: Mapping[str, int] | None = None,
+        expected_last_turn_id: str | None = None,
+        strict_identity: bool = False,
     ) -> None:
         """
         Accept preloading of the known Codex thread.
@@ -6196,6 +6217,9 @@ async def test_auto_create_codex_terminal_default_pin_requires_a_fresh_catalog(
         :param loaded_thread_id: Thread id passed to ``thread/resume``.
         :param terminal_launch_args: Pass-through args, unused.
         """
+        assert compaction_overrides is None
+        assert expected_last_turn_id is None
+        assert strict_identity is False
         del transport, loaded_thread_id, terminal_launch_args
 
     async def _fake_forward_known_thread(**kwargs: Any) -> None:
@@ -6440,8 +6464,14 @@ async def test_auto_create_codex_terminal_accepts_gateway_spelled_override(
         rollout_path: Path | None = None,
         codex_home: Path | None = None,
         codex_path: str | None = None,
+        compaction_overrides: Mapping[str, int] | None = None,
+        expected_last_turn_id: str | None = None,
+        strict_identity: bool = False,
     ) -> None:
         """Accept preloading of the known Codex thread."""
+        assert compaction_overrides is None
+        assert expected_last_turn_id is None
+        assert strict_identity is False
         del transport, loaded_thread_id, terminal_launch_args
 
     async def _fake_forward_known_thread(**kwargs: Any) -> None:

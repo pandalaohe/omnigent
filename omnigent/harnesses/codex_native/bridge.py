@@ -239,6 +239,7 @@ class CodexNativeBridgeState:
     active_turn_revision: int = 0
     last_terminal_turn_id: str | None = None
     last_terminal_outcome: str | None = None
+    pending_server_request_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1559,7 +1560,17 @@ def write_codex_config_effort(bridge_dir: Path, effort: str) -> bool:
     )
 
 
-def mirror_applied_codex_settings(bridge_dir: Path, applied: Mapping[str, str]) -> dict[str, str]:
+class CodexSettingsMirrorError(RuntimeError):
+    """A guarded mirror could not retain settings for its original owner."""
+
+
+def mirror_applied_codex_settings(
+    bridge_dir: Path,
+    applied: Mapping[str, str],
+    *,
+    expected_state: CodexNativeBridgeState | None = None,
+    before_write: Callable[[], None] | None = None,
+) -> dict[str, str]:
     """Write applied Codex settings into ``config.toml``, recording any that fail.
 
     The model is written first, since that write clamps a stale effort. Settings
@@ -1567,7 +1578,10 @@ def mirror_applied_codex_settings(bridge_dir: Path, applied: Mapping[str, str]) 
 
     :param bridge_dir: The session's native-Codex bridge directory.
     :param applied: Applied values keyed ``model``, ``effort``, or ``service_tier``.
-    :returns: The values whose write failed.
+    :param expected_state: When provided, require this same idle bridge snapshot.
+    :param before_write: Commit the verified route receipt under the same directory lock.
+    :returns: The values whose config write failed.
+    :raises CodexSettingsMirrorError: A guarded write lost ownership or its fallback.
     """
     writers = {
         "model": write_codex_config_model,
@@ -1580,6 +1594,16 @@ def mirror_applied_codex_settings(bridge_dir: Path, applied: Mapping[str, str]) 
     # The runner, hook, and executor run in separate processes; one must not stamp
     # another's superseded record against the config revision it just wrote.
     with _bridge_state_lock(bridge_dir, _UNMIRRORED_SETTINGS_LOCK_FILE):
+        # All bridge updates and owner transfers take the same directory lock.
+        # Check here, after the worker handoff, before even writing a pending record.
+        if expected_state is not None and (
+            expected_state.active_turn_id is not None
+            or read_bridge_state(bridge_dir) != expected_state
+            or read_bridge_resource_owner(bridge_dir) != expected_state.session_id
+        ):
+            raise CodexSettingsMirrorError("The Codex thread changed before saving its settings.")
+        if before_write is not None:
+            before_write()
         expected = codex_config_revision(bridge_dir)
         pending = read_unmirrored_codex_settings(bridge_dir)
         for key, write in writers.items():
@@ -1592,6 +1616,10 @@ def mirror_applied_codex_settings(bridge_dir: Path, applied: Mapping[str, str]) 
         # Codex rewrites config.toml without this lock, so stamp the revision our own
         # writes left; any rewrite after them then supersedes the record.
         write_unmirrored_codex_settings(bridge_dir, {**pending, **failed}, revision=expected)
+        if expected_state is not None and failed:
+            recorded = read_unmirrored_codex_settings(bridge_dir)
+            if any(recorded.get(key) != value for key, value in failed.items()):
+                raise CodexSettingsMirrorError("Could not retain the applied Codex settings.")
     return failed
 
 
@@ -1742,6 +1770,11 @@ def _write_bridge_state_unlocked(bridge_dir: Path, state: CodexNativeBridgeState
                         if state.last_terminal_turn_id is not None
                         else {}
                     ),
+                    **(
+                        {"pending_server_request_ids": list(state.pending_server_request_ids)}
+                        if state.pending_server_request_ids
+                        else {}
+                    ),
                 },
                 handle,
                 sort_keys=True,
@@ -1769,10 +1802,19 @@ def write_bridge_state(bridge_dir: Path, state: CodexNativeBridgeState) -> None:
             state.session_id,
             state.thread_id,
         ):
+            same_incarnation = (previous.socket_path, previous.codex_home) == (
+                state.socket_path,
+                state.codex_home,
+            )
             state = replace(
                 state,
                 last_terminal_turn_id=previous.last_terminal_turn_id,
                 last_terminal_outcome=previous.last_terminal_outcome,
+                pending_server_request_ids=(
+                    state.pending_server_request_ids or previous.pending_server_request_ids
+                    if same_incarnation
+                    else state.pending_server_request_ids
+                ),
             )
         current = previous
         if current is not None and current.session_id == state.session_id:
@@ -1796,6 +1838,82 @@ def write_bridge_state(bridge_dir: Path, state: CodexNativeBridgeState) -> None:
         _write_bridge_state_unlocked(bridge_dir, state)
     # A new or rotated session's policies were never checked.
     policy_allow_cache.invalidate(bridge_dir)
+
+
+def add_pending_server_request(
+    bridge_dir: Path,
+    request_id: str,
+    *,
+    session_id: str | None = None,
+    thread_id: str | None = None,
+) -> bool:
+    """Record an unresolved server-to-client request id on the current bridge state."""
+    if not request_id:
+        return False
+    with _bridge_state_lock(bridge_dir):
+        current = read_bridge_state(bridge_dir)
+        if (
+            current is None
+            or (session_id is not None and current.session_id != session_id)
+            or (thread_id is not None and current.thread_id != thread_id)
+        ):
+            return False
+        if request_id in current.pending_server_request_ids:
+            return True
+        updated = replace(
+            current,
+            pending_server_request_ids=(*current.pending_server_request_ids, request_id),
+        )
+        _write_bridge_state_unlocked(bridge_dir, updated)
+        return True
+
+
+def remove_pending_server_request(
+    bridge_dir: Path,
+    request_id: str,
+    *,
+    session_id: str | None = None,
+    thread_id: str | None = None,
+) -> bool:
+    """Remove a resolved server-to-client request id from the current bridge state."""
+    if not request_id:
+        return False
+    with _bridge_state_lock(bridge_dir):
+        current = read_bridge_state(bridge_dir)
+        if (
+            current is None
+            or (session_id is not None and current.session_id != session_id)
+            or (thread_id is not None and current.thread_id != thread_id)
+        ):
+            return False
+        if request_id not in current.pending_server_request_ids:
+            return False
+        remaining = tuple(rid for rid in current.pending_server_request_ids if rid != request_id)
+        _write_bridge_state_unlocked(
+            bridge_dir, replace(current, pending_server_request_ids=remaining)
+        )
+        return True
+
+
+def clear_pending_server_requests(
+    bridge_dir: Path,
+    *,
+    session_id: str | None = None,
+    thread_id: str | None = None,
+) -> bool:
+    """Clear all pending server-to-client request ids on the current bridge state."""
+    with _bridge_state_lock(bridge_dir):
+        current = read_bridge_state(bridge_dir)
+        if (
+            current is None
+            or (session_id is not None and current.session_id != session_id)
+            or (thread_id is not None and current.thread_id != thread_id)
+        ):
+            return False
+        if not current.pending_server_request_ids:
+            return False
+        _write_bridge_state_unlocked(bridge_dir, replace(current, pending_server_request_ids=()))
+        return True
 
 
 def read_bridge_resource_owner(bridge_dir: Path) -> str | None:
@@ -2555,6 +2673,11 @@ def read_bridge_state_result(bridge_dir: Path) -> CodexNativeBridgeStateRead:
                 if isinstance(value := raw.get("last_terminal_outcome"), str)
                 and value in {"completed", "cancelled", "failed"}
                 else None
+            ),
+            pending_server_request_ids=(
+                tuple(item for item in raw_ids if isinstance(item, str) and item)
+                if isinstance(raw_ids := raw.get("pending_server_request_ids"), list)
+                else ()
             ),
         ),
         "ready",
