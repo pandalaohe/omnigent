@@ -58,6 +58,72 @@ it("reads all four fixed ranges once without changing the selected analysis rang
   expect(screen.getByRole("status").textContent).toContain("API valuation unavailable");
 });
 
+it.each([
+  ["account", "mini", "EX·A", "EX·A"],
+  ["account", "std", "EX·A", "Example plan"],
+  ["account", "mini", null, "Example plan"],
+  ["account", "mini", "   ", "Example plan"],
+  ["native", "mini", "EX·A", "Example plan"],
+] as const)("uses scoped labels for %s %s tiles with %s", (kind, density, compact_label, title) => {
+  mount(
+    <UsageTile
+      account={{
+        ...usageBoardData().accounts[0],
+        kind,
+        compact_label,
+        display_name: "Example plan",
+      }}
+      density={density}
+      pinnedWindowId={undefined}
+      renewal={null}
+      onOpen={() => {}}
+    />,
+  );
+  const tile = screen.getByTestId("usage-tile");
+  const control =
+    density === "mini" ? tile : within(tile).getByRole("button", { name: "Example plan" });
+  expect(control).toHaveAccessibleName(/Example plan/);
+  if (title === "EX·A") expect(control).toHaveAccessibleName(/^EX·A\. Example plan/);
+  expect(within(tile).getByText(title)).toBeVisible();
+  if (title === "Example plan") expect(tile).not.toHaveTextContent("EX·A");
+});
+
+it("uses the merged display name instead of the lead account compact label in mini tiles", () => {
+  const base = usageBoardData().accounts[0];
+  const lead = {
+    ...base,
+    id: "merged-lead",
+    kind: "account" as const,
+    display_name: "Lead plan",
+    compact_label: "EX·A",
+  };
+  const sibling = {
+    ...base,
+    id: "merged-sibling",
+    kind: "account" as const,
+    display_name: "Sibling plan",
+    compact_label: "EX·B",
+  };
+  mount(
+    <UsageTile
+      account={lead}
+      displayName="Merged plan"
+      mergedPools={[
+        { account: lead, groupId: "A", tag: "A", stale: false, empty: false },
+        { account: sibling, groupId: "B", tag: "B", stale: false, empty: false },
+      ]}
+      density="mini"
+      pinnedWindowId={undefined}
+      renewal={null}
+      onOpen={() => {}}
+    />,
+  );
+  const tile = screen.getByTestId("usage-tile");
+  expect(within(tile).getByText("Merged plan")).toBeVisible();
+  expect(tile).not.toHaveTextContent("EX·A");
+  expect(tile).toHaveAccessibleName(/^Merged plan\./);
+});
+
 it("keeps independent pool links inside a single account tile, with a main ring and satellites", () => {
   const account = usageBoardData().accounts[0];
   account.windows = account.windows.flatMap((window) => [

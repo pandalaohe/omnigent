@@ -2745,6 +2745,7 @@ async def test_executor_adapter_forwards_model_override_to_config() -> None:
         ):
             assert config is not None
             captured["model"] = config.model
+            captured["extra"] = dict(config.extra)
             yield TurnComplete(response="ok")
 
     adapter = ExecutorAdapter(executor_factory=lambda: _CaptureExecutor())
@@ -2765,6 +2766,59 @@ async def test_executor_adapter_forwards_model_override_to_config() -> None:
     # — that request.model_override lands on the config it hands
     # to the executor.
     assert captured["model"] == "openai/gpt-5.4-mini"
+    assert "model_override_source" not in captured["extra"]
+
+
+@pytest.mark.asyncio
+async def test_executor_adapter_marks_codex_explicit_model_override_source() -> None:
+    """Codex gets the per-turn explicit-source signal; default requests omit it."""
+    import asyncio
+
+    from omnigent.inner.codex_executor import CodexExecutor
+    from omnigent.inner.executor import ExecutorConfig, Message, ToolSpec, TurnComplete
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    captured: list[dict[str, object]] = []
+
+    class _CaptureCodexExecutor(CodexExecutor):
+        def __init__(self) -> None:
+            pass
+
+        async def run_turn(
+            self,
+            messages: list[Message],
+            tools: list[ToolSpec],
+            system_prompt: str,
+            config: ExecutorConfig | None = None,
+        ):
+            assert config is not None
+            captured.append({"model": config.model, "extra": dict(config.extra)})
+            yield TurnComplete(response="ok")
+
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: _CaptureCodexExecutor(), startup_source="codex"
+    )
+
+    async def _run(request: CreateResponseRequest, response_id: str) -> None:
+        ctx = TurnContext(
+            response_id=response_id, event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+        )
+        await adapter.run_turn(request, ctx)
+
+    await _run(
+        CreateResponseRequest(model="codex", input="hi", model_override="cxrouter/demo-astra"),
+        "resp_codex_explicit",
+    )
+    await _run(CreateResponseRequest(model="codex", input="hi"), "resp_codex_default")
+    assert captured == [
+        {
+            "model": "cxrouter/demo-astra",
+            "extra": {"model_override_source": "explicit"},
+        },
+        {"model": None, "extra": {}},
+    ]
 
 
 class _AcceptingInjectionExecutor:

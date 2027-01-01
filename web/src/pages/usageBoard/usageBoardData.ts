@@ -88,6 +88,7 @@ export interface UsageAccountView {
   id: string;
   kind: "native" | "account";
   display_name: string;
+  compact_label?: string | null;
   plan: string | null;
   band: string | null;
   product: string | null;

@@ -29998,6 +29998,17 @@
             ],
             "title": "Band"
           },
+          "compact_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Compact Label"
+          },
           "deciding_window": {
             "anyOf": [
               {
@@ -47214,6 +47225,18 @@
                             ],
                             "title": "Band"
                           },
+                          "compact_label": {
+                            "anyOf": [
+                              {
+                                "maxLength": 64,
+                                "type": "string"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "title": "Compact Label"
+                          },
                           "details_url": {
                             "anyOf": [
                               {
@@ -49620,6 +49643,18 @@
                           }
                         ],
                         "title": "Band"
+                      },
+                      "compact_label": {
+                        "anyOf": [
+                          {
+                            "maxLength": 64,
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "title": "Compact Label"
                       },
                       "details_url": {
                         "anyOf": [

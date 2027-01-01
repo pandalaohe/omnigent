@@ -27,11 +27,11 @@ from omnigent.host.frames import (
     decode_host_frame,
     encode_host_frame,
 )
-from omnigent.server.agent_quota import AgentQuotaService
+from omnigent.server.agent_quota import AgentQuotaService, _merge_account_records
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.user_preferences_store import SESSION_COLLAB_NAMESPACE
-from omnigent.usage.contract import UsageReportV2
+from omnigent.usage.contract import UsageReport, UsageReportV2
 
 NOW = 1_800_000_060.0
 NOW_INT = int(NOW)
@@ -688,3 +688,343 @@ def test_group_chain_caps_leaf_fresh_until() -> None:
         now=NOW,
     )
     assert res["provider_usage_limits"]["windows"][0]["fresh_until"] == NOW_INT + 10
+
+
+def test_krill_completion_uses_only_same_round_shared_total() -> None:
+    conv = _make_conv("c_a", THREAD_A)
+    obs = _index(
+        _snapshot(
+            rows=[_row(THREAD_A, provider_id="krill", pool_id="krill")],
+            route_identities={"krill": IDGEN_TR, "beta": IDGEN_KR},
+        )
+    )
+
+    def resolve(
+        *,
+        source: str = "krill",
+        host: str | None = None,
+        window_id: str = "card",
+        split: bool = False,
+        stale: bool = False,
+    ) -> dict[str, Any]:
+        svc = AgentQuotaService(
+            conversation_store=cast(Any, _MemConvs({"c_a": conv})),
+            permission_store=None,
+            preferences_store=cast(Any, _MemPrefs({"krill": "krill"})),
+            host_registry=None,
+            host_store=None,
+        )
+        group = {
+            "pick": "card-b",
+            "hosts": [host] if host else [],
+            "members": [{"account_id": "card-b", "label": "B"}],
+        }
+        payload: dict[str, Any] = {
+            "schema_version": 2,
+            "source": source,
+            "observed_at": NOW_INT - 20,
+            "fresh_until": NOW_INT - 1 if stale else NOW_INT + 60,
+            "windows": [
+                {
+                    "id": window_id,
+                    "kind": "other",
+                    "unit": "USD",
+                    "used_value": 2,
+                    "limit_value": 10,
+                    "resets_at": NOW_INT + 600,
+                }
+            ],
+        }
+        if not split:
+            payload["account_group"] = group
+        svc.report_account(
+            RESERVED_USER_LOCAL, "krill", UsageReportV2.model_validate(payload), now=NOW
+        )
+        if split:
+            svc.report_account(
+                RESERVED_USER_LOCAL,
+                "krill",
+                UsageReportV2.model_validate(
+                    {
+                        "schema_version": 2,
+                        "source": source,
+                        "observed_at": NOW_INT - 10,
+                        "fresh_until": NOW_INT + 180,
+                        "account_group": group,
+                    }
+                ),
+                now=NOW,
+            )
+        return svc.codex_rate_limits_for_session(
+            owner_id=RESERVED_USER_LOCAL,
+            host_id=HOST_ID,
+            conversation=conv,
+            model="cxrouter/model-m1",
+            completion_observations=obs,
+            expected_host="ALPHA",
+            now=NOW,
+        )
+
+    result = resolve()
+    assert result["pool"] == "krill"
+    assert result["session_provider"] == "krill"
+    (window,) = result["provider_usage_limits"]["windows"]
+    assert window["used_percent"] == 20
+    assert window["fresh_until"] == NOW_INT + 60
+    for rejected in (
+        resolve(source="other"),
+        resolve(host=HOST_ID),
+        resolve(window_id="whole-card"),
+        resolve(split=True),
+        resolve(stale=True),
+    ):
+        assert rejected["provider_usage_limits"] is None
+        assert rejected["pool"] is None
+
+
+def test_krill_completion_rejects_anonymous_split_v1_and_partial_evidence() -> None:
+    conv = _make_conv("c_split", THREAD_A)
+    obs = _index(
+        _snapshot(
+            rows=[_row(THREAD_A, provider_id="krill", pool_id="krill")],
+            route_identities={"krill": IDGEN_TR, "beta": IDGEN_KR},
+        )
+    )
+    group = {
+        "pick": "card-b",
+        "hosts": [],
+        "members": [{"account_id": "card-b", "label": "B"}],
+    }
+
+    def card(used: int = 2, percent: float | None = None) -> dict[str, Any]:
+        window: dict[str, Any] = {
+            "id": "card",
+            "kind": "other",
+            "unit": "USD",
+            "used_value": used,
+            "limit_value": 10,
+            "resets_at": NOW_INT + 600,
+        }
+        if percent is not None:
+            window["percent_used"] = percent
+        return window
+
+    def make_service() -> AgentQuotaService:
+        return AgentQuotaService(
+            conversation_store=cast(Any, _MemConvs({"c_split": conv})),
+            permission_store=None,
+            preferences_store=cast(Any, _MemPrefs({"krill": "krill"})),
+            host_registry=None,
+            host_store=None,
+        )
+
+    def push(
+        svc: AgentQuotaService,
+        *,
+        observed: float,
+        source: str | object | None = ...,
+        windows: list[dict[str, Any]] | None = None,
+        group_flag: bool = True,
+        fresh_until: float = NOW_INT + 60,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "schema_version": 2,
+            "observed_at": observed,
+            "fresh_until": fresh_until,
+        }
+        if source is not ...:
+            payload["source"] = source
+        if windows is not None:
+            payload["windows"] = windows
+        if group_flag:
+            payload["account_group"] = group
+        svc.report_account(
+            RESERVED_USER_LOCAL, "krill", UsageReportV2.model_validate(payload), now=NOW
+        )
+
+    def resolve(svc: AgentQuotaService) -> dict[str, Any]:
+        return svc.codex_rate_limits_for_session(
+            owner_id=RESERVED_USER_LOCAL,
+            host_id=HOST_ID,
+            conversation=conv,
+            model="cxrouter/model-m1",
+            completion_observations=obs,
+            expected_host="ALPHA",
+            now=NOW,
+        )
+
+    def assert_rejected(svc: AgentQuotaService) -> None:
+        result = resolve(svc)
+        assert result["provider_usage_limits"] is None
+        assert result["pool"] is None
+
+    # A fresh valid same-report observation still works.
+    valid = make_service()
+    push(valid, observed=NOW_INT - 20, source="krill", windows=[card()])
+    assert resolve(valid)["provider_usage_limits"]["windows"][0]["used_percent"] == 20
+
+    # Anonymous follow-up must not inherit the earlier explicit Krill source.
+    anonymous_followup = make_service()
+    push(
+        anonymous_followup,
+        observed=NOW_INT - 40,
+        source="krill",
+        windows=[card(1)],
+        fresh_until=NOW_INT - 30,
+    )
+    push(anonymous_followup, observed=NOW_INT - 20, source=None, windows=[card(4)])
+    assert_rejected(anonymous_followup)
+
+    # Same-timestamp split reports cannot combine windows from one source with
+    # another source's account group.
+    for first_source in ("other", None):
+        split = make_service()
+        push(
+            split,
+            observed=NOW_INT - 20,
+            source=first_source,
+            windows=[card()],
+            group_flag=False,
+        )
+        push(split, observed=NOW_INT - 20, source="krill", group_flag=True)
+        assert_rejected(split)
+
+    # Reusing Krill's earlier group at the same timestamp cannot relabel a new
+    # anonymous v2 window overwrite.
+    anonymous_overwrite = make_service()
+    push(anonymous_overwrite, observed=NOW_INT - 20, source="krill", windows=[card()])
+    push(
+        anonymous_overwrite,
+        observed=NOW_INT - 20,
+        source=None,
+        windows=[card(5)],
+        group_flag=False,
+    )
+    assert_rejected(anonymous_overwrite)
+
+    anonymous_both = make_service()
+    push(anonymous_both, observed=NOW_INT - 20, source="krill", windows=[card()])
+    push(anonymous_both, observed=NOW_INT - 20, source=None, windows=[card(5)])
+    assert_rejected(anonymous_both)
+
+    # A v1 window overwrite at the same timestamp cannot reuse v2 Krill evidence.
+    legacy_v1 = make_service()
+    push(legacy_v1, observed=NOW_INT - 20, source="krill", windows=[card()])
+    legacy_v1.report_account(
+        RESERVED_USER_LOCAL,
+        "krill",
+        UsageReport.model_validate(
+            {
+                "observed_at": NOW_INT - 20,
+                "fresh_until": NOW_INT + 60,
+                "windows": [card(5)],
+            }
+        ),
+        now=NOW,
+    )
+    assert_rejected(legacy_v1)
+
+    # A partial update at the same timestamp breaks the same-report pairing.
+    partial = make_service()
+    push(partial, observed=NOW_INT - 20, source="krill", windows=[card()])
+    push(partial, observed=NOW_INT - 20, source="krill", group_flag=True)
+    assert_rejected(partial)
+
+    # A rejected per-window replay leaves an earlier same-timestamp card in the
+    # section, but it is not evidence from the Krill group report.
+    per_window = make_service()
+    per_window.report_account(
+        RESERVED_USER_LOCAL,
+        "krill",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "source": "krill",
+                "observed_at": NOW_INT - 30,
+                "fresh_until": NOW_INT + 100,
+                "windows": [card(5, 50)],
+                "account_group": group,
+                "quota_lockout_retirement": {
+                    "account_id": "krill",
+                    "window_id": "card",
+                    "published_at": NOW_INT + 10,
+                },
+            }
+        ),
+        now=NOW,
+    )
+    push(
+        per_window,
+        observed=NOW_INT - 20,
+        source="other",
+        windows=[card(1)],
+        group_flag=False,
+        fresh_until=NOW_INT + 100,
+    )
+    push(
+        per_window,
+        observed=NOW_INT - 20,
+        source="krill",
+        windows=[card(10, 100)],
+        group_flag=True,
+        fresh_until=NOW_INT + 100,
+    )
+    assert_rejected(per_window)
+
+    # Persisted legacy sections without the same-report evidence fail closed.
+    legacy_sections = make_service()
+    push(legacy_sections, observed=NOW_INT - 20, source="krill", windows=[card()])
+    record = next(iter(legacy_sections._accounts.values()))
+    record["sections"]["windows"].pop("source", None)
+    record["sections"]["windows"].pop("with_group_at", None)
+    record["sections"]["account_group"].pop("explicit_source", None)
+    record["sections"]["account_group"].pop("with_windows_at", None)
+    assert_rejected(legacy_sections)
+
+
+def test_same_report_evidence_is_dropped_when_equal_timestamp_records_disagree() -> None:
+    timestamp = NOW_INT - 20
+    first = {
+        "last_report_at": timestamp,
+        "sections": {
+            "windows": {
+                "read_at": timestamp,
+                "last_attempt_at": timestamp,
+                "source": "krill",
+                "with_group_at": timestamp,
+            },
+            "account_group": {
+                "observed_at": timestamp,
+                "last_attempt_at": timestamp,
+                "source": "krill",
+                "explicit_source": "krill",
+                "with_windows_at": timestamp,
+            },
+        },
+        "report": {},
+    }
+    second = {
+        "last_report_at": timestamp,
+        "sections": {
+            "windows": {
+                "read_at": timestamp,
+                "last_attempt_at": timestamp,
+                "source": "other",
+                "with_group_at": timestamp,
+            },
+            "account_group": {
+                "observed_at": timestamp,
+                "last_attempt_at": timestamp,
+                "source": "other",
+                "explicit_source": "other",
+                "with_windows_at": timestamp,
+            },
+        },
+        "report": {},
+    }
+    merged = _merge_account_records(first, second)
+    assert merged is not None
+    assert "source" not in merged["sections"]["windows"]
+    assert "with_group_at" not in merged["sections"]["windows"]
+    assert "explicit_source" not in merged["sections"]["account_group"]
+    assert "with_windows_at" not in merged["sections"]["account_group"]

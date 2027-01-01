@@ -1,5 +1,6 @@
 import { CalendarIcon, ChevronDownIcon, XIcon } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { useUsageContextPreferences } from "@/hooks/useUsageContextPreferences";
 import type { UsageAnalysisV2 } from "./usageAnalysisData";
 import {
   analysisDimensions,
@@ -72,6 +73,7 @@ export function UsageAnalysisRail({
   sort: { key: number; direction: 1 | -1 };
   onSortChange: (next: { key: number; direction: 1 | -1 }) => void;
 }) {
+  const hidden = new Set(useUsageContextPreferences().board.hidden);
   const withDay = (day: string | null): PageFilter => ({
     ...filter,
     day,
@@ -161,10 +163,14 @@ export function UsageAnalysisRail({
               typeof item.key === "string" ? [[item.key, item.tokens ?? null] as const] : [],
             ),
           );
-          if (dimension === "account" && !facets)
-            for (const key of accounts) options.set(key, null);
+          if (dimension === "account") {
+            for (const key of hidden) if (!filter.account.includes(key)) options.delete(key);
+            for (const key of accounts) {
+              if (!hidden.has(key) && !options.has(key)) options.set(key, null);
+            }
+          }
           for (const key of filter[dimension])
-            if (!options.has(key)) options.set(key, facets ? 0 : null);
+            if (!options.has(key)) options.set(key, facets && dimension !== "account" ? 0 : null);
           return (
             <Popover key={dimension}>
               <PopoverTrigger asChild>
@@ -227,7 +233,9 @@ export function UsageAnalysisRail({
                 key={JSON.stringify([dimension, key])}
                 text={`${dimensionLabels[dimension]}: ${label(dimension, key)}`}
                 absent={
-                  !!facets && !facets[dimension].some((item) => item.key === key || item.remainder)
+                  dimension !== "account" &&
+                  !!facets &&
+                  !facets[dimension].some((item) => item.key === key || item.remainder)
                 }
                 onClick={() => onChange(toggleAnalysisValue(filter, dimension, key))}
               />

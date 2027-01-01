@@ -633,7 +633,9 @@ function HourRequestsPanel({
           <div className="ua-rec-req-table" role="table" aria-label={t("perRequestUsage")}>
             <div className="ua-rec-req-head" role="row">
               <span role="columnheader">{t("timeLabel")}</span>
-              <span role="columnheader">{t("hostAgentModel")}</span>
+              <span role="columnheader">
+                {t("dimensionAccount")} · {t("hostAgentModel")}
+              </span>
               <span role="columnheader">{t("tokensLabel")}</span>
               <span role="columnheader">{t("overviewCost")}</span>
               <span role="columnheader">{t("latencyLabel")}</span>
@@ -660,6 +662,7 @@ function HourRequestsPanel({
                 >
                   <span role="cell">{formatRequestTime(row.at, tz)}</span>
                   <span role="cell" className="ua-rec-req-target">
+                    <UsageName>{label("account", row.account ?? "")}</UsageName>
                     <UsageName>{`${hostName} · ${agentName} · ${modelName}`}</UsageName>
                   </span>
                   <span role="cell" className="ua-rec-num" title={split || undefined}>

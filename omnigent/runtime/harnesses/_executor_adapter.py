@@ -362,6 +362,14 @@ class ExecutorAdapter(HarnessApp):
         if authoritative_session_id:
             extra["conversation_id"] = authoritative_session_id
         # model_override is the per-request override; takes precedence over the spec default.
+        if request.model_override:
+            from omnigent.inner.codex_executor import CodexExecutor
+
+            if isinstance(executor, CodexExecutor):
+                # Distinguish an explicit per-turn pick from an omitted override so
+                # Codex's automatic-namespace guard can preserve the former and
+                # still hand the latter back to Codex's own default.
+                extra["model_override_source"] = "explicit"
         config = ExecutorConfig(
             model=request.model_override,
             permission_mode=request.permission_mode,

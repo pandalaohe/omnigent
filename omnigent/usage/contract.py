@@ -495,6 +495,7 @@ class PoolAdmissionReport(BaseModel):
 
 class UsageReportV2(_ReportFields):
     schema_version: Literal[2]
+    compact_label: str | None = Field(default=None, max_length=64)
     windows: Annotated[list[UsageWindow], Field(max_length=16)] = Field(default_factory=list)
     balances: Annotated[list[UsageBalance], Field(max_length=16)] = Field(default_factory=list)
     activity: Annotated[list[ActivityEntryV2] | None, Field(max_length=500)] = None
@@ -628,6 +629,7 @@ class UsageAccountView(BaseModel):
     id: str
     kind: Literal["native", "account"]
     display_name: str
+    compact_label: str | None = None
     plan: str | None = None
     band: str | None = None
     product: str | None = None

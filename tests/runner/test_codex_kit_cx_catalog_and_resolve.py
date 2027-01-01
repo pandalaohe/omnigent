@@ -1044,6 +1044,96 @@ def test_codex_sdk_executor_preserves_manual_routed_pick_and_fails_closed(
     assert "binding" in events_bad[0].message.lower()
 
 
+def test_codex_sdk_explicit_cxrouter_picker_via_message_event_on_reused_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Per-request model_override survives the auto namespace guard across turns."""
+    from omnigent.inner import codex_executor
+    from omnigent.inner.executor import TurnComplete
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import MessageEvent, TurnContext
+
+    fake_home, source_home = _setup_local_router(tmp_path)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("CODEX_HOME", str(source_home))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(codex_executor, "codex_home_staging_root", lambda: tmp_path / "staging")
+    default_model = "cxrouter/demo-astra"
+    changed_model = "cxrouter/demo-mini"
+    # The retired launch-environment marker must have no influence: it matches
+    # the default id, so any ambient-env pin would break the clear-to-automatic case.
+    monkeypatch.setenv("HARNESS_CODEX_EXPLICIT_MODEL", default_model)
+
+    fake_codex = tmp_path / "codex"
+    fake_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_codex.chmod(0o755)
+
+    seen_models: list[str | None] = []
+    seen_sessions: list[int] = []
+    session_count = 0
+
+    class _FakeSession:
+        def __init__(self, **_kwargs: Any) -> None:
+            nonlocal session_count
+            self.session_index = session_count
+            session_count += 1
+            self.thread_id = f"thr_sdk_explicit_{self.session_index}"
+            self._transport_error = None
+            self._closing = False
+            self.cleaned = True
+
+        async def run_turn(self, *, model: str | None, **_kwargs: Any):
+            seen_models.append(model)
+            seen_sessions.append(self.session_index)
+            yield TurnComplete(response="ok")
+
+        async def close(self) -> None:
+            pass
+
+    executor = CodexExecutor(
+        codex_path=str(fake_codex),
+        cwd=str(tmp_path),
+        model=default_model,
+        app_session_factory=_FakeSession,  # type: ignore[arg-type]
+    )
+    adapter = ExecutorAdapter(
+        executor_factory=lambda: executor,
+        harness_label="Codex",
+        startup_source="codex",
+    )
+
+    async def _run(override: str | None) -> None:
+        body: dict[str, Any] = {
+            "type": "message",
+            "role": "user",
+            "content": "hello",
+            "model": "codex",
+        }
+        if override is not None:
+            body["model_override"] = override
+        request = MessageEvent.model_validate(body).to_create_request()
+        ctx = TurnContext(
+            response_id=f"resp_explicit_{len(seen_models)}",
+            event_queue=asyncio.Queue(),
+            cancelled=asyncio.Event(),
+        )
+        await adapter.run_turn(request, ctx)
+        assert adapter._executor is executor
+
+    async def _exercise() -> None:
+        # Explicit pick equal to the spec default, twice (warm session reuse).
+        await _run(default_model)
+        await _run(default_model)
+        # Explicit change to another model (cold session replacement).
+        await _run(changed_model)
+        # Omitted override clears back to automatic on the same reused executor.
+        await _run(None)
+
+    asyncio.run(_exercise())
+    assert seen_models == [default_model, default_model, changed_model, None]
+    assert seen_sessions == [0, 0, 1, 2]
+
+
 @pytest.mark.parametrize(
     "app_server_default", [None, "low"], ids=["kit-only", "different-default"]
 )

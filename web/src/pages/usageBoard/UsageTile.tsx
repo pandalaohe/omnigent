@@ -312,11 +312,13 @@ export function UsageTile({
     const miniAriaLabel = poolViews
       ? mergedTileLabel(name, poolViews)
       : tileLabel(account, picks, stale);
+    const title =
+      (!poolViews && account.kind === "account" && account.compact_label?.trim()) || name;
     return (
       <div
         role="link"
         tabIndex={0}
-        aria-label={miniAriaLabel}
+        aria-label={title === name ? miniAriaLabel : `${title}. ${miniAriaLabel}`}
         onClick={(event) => {
           if (!(event.target as HTMLElement).closest("details")) activate();
         }}
@@ -337,7 +339,7 @@ export function UsageTile({
       >
         {!miniHasWindow ? null : <UsageRing window={miniWindow} stale={miniStale} size={48} />}
         <div className="flex min-w-0 flex-1 flex-col gap-0.5 leading-tight">
-          <UsageName className="usage-mini-name">{name}</UsageName>
+          <UsageName className="usage-mini-name">{title}</UsageName>
           {planDisplay ? <UsageName className="usage-caption">{planDisplay}</UsageName> : null}
           {shownModel && <UsageName className="usage-caption">{shownModel}</UsageName>}
           {stitched ? (

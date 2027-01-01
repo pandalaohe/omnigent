@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { USAGE_CONTEXT_STORAGE_KEY } from "@/lib/usageContextPreferences";
 import { UsageCostPage } from "./UsageCostPage";
 import { usageAnalysisV2Fixture } from "./usageActivityFixtures";
 import type { AnalysisHour, UsageAnalysisV2, UsageRequestRow } from "./usageAnalysisData";
@@ -10,7 +11,10 @@ const { fetchMock, locale } = vi.hoisted(() => ({
   fetchMock: vi.fn(),
   locale: { value: "en" },
 }));
-vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetchMock }));
+vi.mock(import("@/lib/identity"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  authenticatedFetch: fetchMock,
+}));
 vi.mock("@/lib/uiLanguage", () => ({
   get uiLanguage() {
     return locale.value;
@@ -160,6 +164,78 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it("preserves real zeros and selected quiet sources while respecting hidden accounts", async () => {
+  vi.spyOn(Storage.prototype, "getItem").mockImplementation((key) =>
+    key === USAGE_CONTEXT_STORAGE_KEY
+      ? JSON.stringify({ board: { hidden: ["litellm", "hidden"] } })
+      : null,
+  );
+  fetchMock.mockImplementation(async (path: string) => {
+    const url = new URL(path, "https://app.example.test");
+    if (url.pathname.endsWith("/analysis")) {
+      const fixture = usageAnalysisV2Fixture(url.searchParams);
+      return Response.json({
+        ...fixture,
+        facets: {
+          ...fixture.facets,
+          account: [
+            { key: "litellm", tokens: 2 },
+            { key: "zero", tokens: 0 },
+          ],
+        },
+      });
+    }
+    return Response.json({
+      accounts: ["quiet", "zero", "hidden", "litellm"].map((id) => ({ id, display_name: id })),
+    });
+  });
+  mount("?range=d30&account=quiet");
+  await screen.findByRole("region", { name: "Usage records" });
+  fireEvent.click(screen.getByRole("button", { name: "Filter by Account" }));
+  expect(await screen.findByRole("checkbox", { name: /quiet.*—/ })).toBeChecked();
+  expect(screen.getByRole("checkbox", { name: /zero.*0/ })).not.toBeChecked();
+  expect(screen.queryByRole("checkbox", { name: /hidden|litellm/ })).toBeNull();
+});
+
+it.each([2, 0])(
+  "keeps real facet tokens %s for an actively selected hidden account",
+  async (tokens) => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation((key) =>
+      key === USAGE_CONTEXT_STORAGE_KEY
+        ? JSON.stringify({ board: { hidden: ["litellm", "hidden"] } })
+        : null,
+    );
+    fetchMock.mockImplementation(async (path: string) => {
+      const url = new URL(path, "https://app.example.test");
+      if (url.pathname.endsWith("/analysis")) {
+        const fixture = usageAnalysisV2Fixture(url.searchParams);
+        return Response.json({
+          ...fixture,
+          facets: {
+            ...fixture.facets,
+            account: [
+              { key: "litellm", tokens },
+              { key: "hidden", tokens: 9 },
+            ],
+          },
+        });
+      }
+      return Response.json({
+        accounts: ["litellm", "hidden"].map((id) => ({ id, display_name: id })),
+      });
+    });
+    mount("?range=d30&account=litellm");
+    await screen.findByRole("region", { name: "Usage records" });
+    fireEvent.click(screen.getByRole("button", { name: "Filter by Account" }));
+    const selected = await screen.findByRole("checkbox", {
+      name: new RegExp(`litellm.*${tokens}`),
+    });
+    expect(selected).toBeChecked();
+    expect(selected.closest("label")?.textContent).not.toContain("—");
+    expect(screen.queryByRole("checkbox", { name: /hidden/ })).toBeNull();
+  },
+);
+
 it("paginates 90 days at 10 per page and closes the open day when paging", async () => {
   const baseDay = Date.UTC(2026, 10, 5, 0, 0, 0) / 1000;
   const ninetyDays = Array.from({ length: 90 }, (_, index) => {
@@ -281,11 +357,22 @@ it("drills hours newest-first, preserves 23h/25h DST days and current-hour today
         sections: null,
       });
     }
-    return Response.json({ accounts: [] });
+    return Response.json({
+      accounts: [
+        { id: "claude", display_name: "Example One" },
+        { id: "codex", display_name: "Example Two" },
+        { id: "quiet", display_name: "Example Quiet" },
+      ],
+    });
   });
 
   mount("?range=d30");
   const section = await screen.findByRole("region", { name: "Usage records" });
+  const accountFilter = screen.getByRole("button", { name: "Filter by Account" });
+  fireEvent.click(accountFilter);
+  const quiet = await screen.findByRole("checkbox", { name: /Example Quiet/ });
+  expect(quiet.closest("label")).toHaveTextContent("—");
+  fireEvent.click(accountFilter);
   expect(within(section).getByLabelText("2026-03-08 hourly strip (23 hours)")).toBeVisible();
   expect(within(section).getByLabelText("2026-11-01 hourly strip (25 hours)")).toBeVisible();
   expect(within(section).getByLabelText("2026-11-05 hourly strip (12 hours)")).toBeVisible();
@@ -307,11 +394,15 @@ it("drills hours newest-first, preserves 23h/25h DST days and current-hour today
       `hour-requests-${1793505600 + 2 * 3600}`,
     );
     await waitFor(() => expect(within(reqPanel).getAllByText(/^OK$/)).toHaveLength(8));
+    expect(within(reqPanel).getAllByText("Example One")).toHaveLength(7);
+    expect(within(reqPanel).getByText("Example Two")).toBeVisible();
     expect(consoleError.mock.calls.flat().join(" ")).not.toContain("same key");
     expect(within(reqPanel).getByText("Page 1 · 8 per page")).toBeVisible();
 
     fireEvent.click(within(reqPanel).getByRole("button", { name: "Next" }));
     await waitFor(() => expect(within(reqPanel).getAllByText(/^OK$/)).toHaveLength(3));
+    expect(within(reqPanel).getAllByText("Example One")).toHaveLength(3);
+    expect(within(reqPanel).queryByText("Example Two")).toBeNull();
     expect(within(reqPanel).getByText("Page 2 · 8 per page")).toBeVisible();
     expect(within(reqPanel).getByRole("button", { name: "Next" })).toBeDisabled();
   } finally {

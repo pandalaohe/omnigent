@@ -884,6 +884,195 @@ def test_custom_rejects_invalid_pairs(changes):
         range_spans("custom", NOW, ZoneInfo("UTC"), **changes)
 
 
+@pytest.mark.parametrize("first,second", [("a", "b"), ("b", "a"), ("z", "b")])
+def test_shared_product_never_assigns_unmetered_hours_by_sort_order(first, second):
+    accounts = {first: {"product": "codex"}, second: {"product": "codex"}, "empty": {}}
+    one = row(account_id=first, total_tokens=12, cost_usd=0.12, hour_utc=HOUR - 86400)
+    two = row(account_id=second, total_tokens=11, cost_usd=0.11, host_id="west")
+    native = row(account_id="native:codex", total_tokens=27, cost_usd=0.27)
+    rows = [one, two, native]
+    for defaults in ({}, {"codex": "native:codex"}):
+        generic = defaults.get("codex", "codex")
+        assert attributed_rows(rows, accounts, {}, native_defaults=defaults) == {
+            first: [one],
+            second: [two],
+            generic: [native],
+        }
+    _, models, _ = AgentQuotaService._usage_cohort({"codex"}, accounts, {}, {})
+    assert models["codex"] == (True, set())
+    _, models, _ = AgentQuotaService._usage_cohort({first, second}, accounts, {}, {})
+    assert "codex" not in models
+    meter = {("codex", native.model): {first}}
+    assert attributed_rows(rows, accounts, meter)[first] == [one, native]
+    zero = replace(native, account_id=first, total_tokens=0, cost_usd=0)
+    assert attributed_rows([zero, native], accounts, meter) == {first: [zero]}
+    assert attributed_rows([zero, native], accounts, {}) == {first: [zero], "codex": [native]}
+
+
+def test_shared_product_keeps_generic_hours_when_plain_id_has_quota(service):
+    service.preferences.replace_session_choice(
+        OWNER,
+        {"codexRoutePools": {"official": "codex"}},
+        service.preferences.session_choice(OWNER)["revision"],
+    )
+    for account, tokens in [("codex", 12), ("other", 11)]:
+        service.report_account(
+            OWNER,
+            account,
+            UsageReportV2(
+                schema_version=2,
+                observed_at=NOW,
+                product="codex",
+                activity=[
+                    ActivityEntryV2(hour=HOUR, host="east", tokens=tokens, cost_usd=tokens / 100)
+                ],
+            ),
+            now=NOW,
+        )
+    service.hours_store.add_turn(
+        OWNER, "native:codex", HOUR, "m", "east", "metered", True, 27, 0, 0, 0, 27, 0.27
+    )
+    views = {a.id: a for a in service.overview(OWNER, now=NOW).accounts}
+    assert views["native:codex"].kind == "native" and not views["native:codex"].windows
+    for account, tokens in [("codex", 12), ("other", 11), ("native:codex", 27)]:
+        result = service.activity(OWNER, account=account, now=NOW)["accounts"]
+        assert len(result) == 1 and result[0]["account"] == account
+        assert result[0]["totals"]["tokens"] == tokens
+        assert result[0]["totals"]["counted_cost_usd"] == tokens / 100
+    assert service.archive_account(OWNER, "other", now=NOW + 1)
+    visible = {a.id for a in service.overview(OWNER, now=NOW + 1).accounts}
+    assert "other" not in visible and "native:codex" in visible
+    generic = service.activity(OWNER, account="native:codex", now=NOW + 1)["accounts"]
+    assert generic[0]["totals"]["tokens"] == 27
+    assert generic[0]["totals"]["counted_cost_usd"] == 0.27
+
+
+def test_non_usage_pool_relation_keeps_native_ambiguity_across_reads(service, db_uri):
+    service.pool_store = UsagePoolStore(db_uri)
+    service.report_account(
+        OWNER,
+        "codex-main",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 600,
+                "product": "codex",
+                "windows": [
+                    {
+                        "id": "7d",
+                        "kind": "weekly",
+                        "percent_used": 20,
+                        "window_minutes": 10080,
+                        "resets_at": NOW + 600,
+                    }
+                ],
+            }
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "codex-cost",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "product": "codex",
+                "pool_relation": {
+                    "parent_account_id": "codex-main",
+                    "pool_id": "source:codex",
+                    "channel": "list_cost",
+                    "effective_from_hour": HOUR,
+                },
+            }
+        ),
+        now=NOW,
+    )
+    service.hours_store.add_turn(
+        OWNER, "native:codex", HOUR, "m", "host", "metered", True, 27, 0, 0, 0, 27, 0.27
+    )
+    views = {item.id: item for item in service.overview(OWNER, now=NOW).accounts}
+    assert views["codex"].kind == "native"
+    activity = {
+        item["account"]: item["totals"]["tokens"]
+        for item in service.activity(OWNER, now=NOW)["accounts"]
+        if item["totals"]["tokens"]
+    }
+    assert activity == {"codex": 27}
+    analysis = service.analysis(OWNER, now=NOW)
+    analysis_tokens = {row.account_id: row.tokens for row in analysis.rows if row.tokens}
+    assert analysis_tokens == {"codex": 27}
+
+
+def test_compact_label_is_scoped_and_survives_partial_reports(service, db_uri):
+    def update(account, offset, **fields):
+        service.report_account(
+            OWNER,
+            account,
+            UsageReportV2.model_validate(
+                {"schema_version": 2, "observed_at": NOW + offset, **fields}
+            ),
+            now=NOW + 10,
+        )
+
+    def views():
+        return {a.id: a for a in service.overview(OWNER, now=NOW + 10).accounts}
+
+    update("first", 0, display_name="Example one", compact_label=" EX·A ")
+    quiet = views()["first"]
+    assert quiet.compact_label == "EX·A" and quiet.display_name == "Example one"
+    assert quiet.read_at is None and quiet.last_activity_at is None and not quiet.windows
+    service.report_account(
+        "another",
+        "first",
+        UsageReportV2(schema_version=2, observed_at=NOW, compact_label="Other"),
+        now=NOW,
+    )
+    other = next(a for a in service.overview("another", now=NOW).accounts if a.id == "first")
+    assert other.compact_label == "Other" and views()["first"].compact_label == "EX·A"
+    update("first", 2, windows=[{"id": "week", "used_value": 0}])
+    update("first", 1, compact_label=None)
+    update("first", 3, display_name="Updated")
+    tile = views()["first"]
+    assert tile.compact_label == "EX·A" and tile.display_name == "Updated"
+    assert tile.read_at == NOW + 2 and tile.windows[0].used_value == 0
+    update("second", 4, display_name="Example two", compact_label="ex·a")
+    assert all(views()[key].compact_label is None for key in ("first", "second"))
+    update("second", 5, compact_label="   ")
+    assert views()["second"].compact_label is None and views()["first"].compact_label == "EX·A"
+    update("second", 6, compact_label="Updated")
+    assert views()["second"].compact_label is None
+    update("second", 7, compact_label="EX·B")
+    update("second", 8, compact_label=None)
+    update("second", 7, compact_label="EX·B")
+    assert views()["second"].compact_label is None
+    service.flush(force=True)
+    restored = AgentQuotaService(
+        SqlAlchemyConversationStore(db_uri), None, None, None, None, UsageSnapshotStore(db_uri)
+    )
+    labels = {a.id: a.compact_label for a in restored.overview(OWNER, now=NOW + 10).accounts}
+    assert labels["first"] == "EX·A" and labels["second"] is None
+    assert labels["codex"] is None
+    service.report_account(
+        OWNER, "first", UsageReport(observed_at=NOW + 11, windows=[]), now=NOW + 11
+    )
+    assert views()["first"].compact_label == "EX·A"
+
+
+def test_quiet_metadata_is_owner_scoped_without_a_reading(service):
+    service.report_account(
+        OWNER,
+        "quiet",
+        UsageReportV2(schema_version=2, observed_at=NOW, display_name="Quiet"),
+        now=NOW,
+    )
+    tile = next(a for a in service.overview(OWNER, now=NOW).accounts if a.id == "quiet")
+    assert tile.display_name == "Quiet"
+    assert not tile.windows and tile.read_at is None and tile.last_activity_at is None
+    assert all(a.id != "quiet" for a in service.overview("another", now=NOW).accounts)
+
+
 def test_attribution_requires_all_links_to_agree_and_own_activity_wins():
     accounts = {"kimi-code": {}, "linked": {"product": "pi"}}
     source = row()

@@ -84,6 +84,7 @@ def test_usage_overview_geometry_and_navigation(
         }
         for i in range(50)
     ]
+    accounts[0]["compact_label"] = "EX·A"
     accounts[1]["windows"] = [
         {**window, "id": "short", "group": None, "state": "low", "percent_used": 96},
         {**window, "id": "month", "group": None, "state": "ok", "percent_used": 1.09},
@@ -508,6 +509,17 @@ def test_usage_overview_geometry_and_navigation(
     expect(selected_source).to_be_visible()
     expect(page.get_by_text("Other sources · 1", exact=True)).to_be_visible()
     expect(overview.locator('[data-account="another-source"]')).to_have_count(0)
+
+    preferences["settings"]["usage_context"]["board"]["density"] = "mini"
+    page.goto(overview_url + "?pool=plan-0&poolView=settings")
+    preview = page.get_by_role("dialog", name="Example plan 0").get_by_test_id("usage-tile")
+    title = preview.locator(".usage-mini-name")
+    expect(title).to_have_text("EX·A")
+    expect(preview).to_have_accessible_name(re.compile(r"^EX·A\. Example plan 0"))
+    preview.scroll_into_view_if_needed()
+    assert title.evaluate("el => el.clientWidth >= el.scrollWidth")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    page.screenshot(path=str(output / f"usage-mini-{width}.png"), full_page=False)
 
 
 @pytest.mark.parametrize("width", [1440, 390])

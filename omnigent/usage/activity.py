@@ -29,6 +29,33 @@ class MarkSettings(BaseModel):
         return self
 
 
+def ambiguous_native_targets(accounts: Mapping[str, Mapping[str, Any]]) -> dict[str, str]:
+    """Keep unclaimed activity separate even if the product ID is itself a report."""
+    seen: set[str] = set()
+    targets: dict[str, str] = {}
+    for record in accounts.values():
+        product = record.get("product")
+        if not isinstance(product, str) or not product or product in targets:
+            continue
+        if product in seen:
+            # Report IDs cannot contain a colon.
+            targets[product] = f"native:{product}" if product in accounts else product
+        seen.add(product)
+    return targets
+
+
+def native_activity_targets(
+    accounts: Mapping[str, Mapping[str, Any]], native_defaults: Mapping[str, str]
+) -> dict[str, str]:
+    """Scan and project unmetered hours using only unambiguous product links."""
+    linked = dict(native_defaults)
+    for account, record in accounts.items():
+        product = record.get("product")
+        if isinstance(product, str) and product and product not in native_defaults:
+            linked[product] = account
+    return linked
+
+
 def attributed_rows(
     rows: Sequence[HourRow],
     accounts: Mapping[str, Mapping[str, Any]],
@@ -77,11 +104,8 @@ def attributed_rows(
         == 1
         and record.get("activity_writer") != "otlp"
     )
-    native_defaults = native_defaults or {}
-    linked = dict(native_defaults)
-    for account, record in sorted(accounts.items()):
-        if record.get("product"):
-            linked.setdefault(str(record["product"]), account)
+    native_defaults = {**ambiguous_native_targets(accounts), **(native_defaults or {})}
+    linked = native_activity_targets(accounts, native_defaults)
     # Historical rows written before AG ACP unified onto native:antigravity.
     legacy_native_products = {"ag-acp": "antigravity"}
 

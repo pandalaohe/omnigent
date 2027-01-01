@@ -9,7 +9,7 @@ import os
 import re
 import threading
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
@@ -79,7 +79,12 @@ from omnigent.usage.account_groups import (
 from omnigent.usage.account_groups import (
     quota_window_inputs as _quota_window_inputs,
 )
-from omnigent.usage.activity import MarkSettings, attributed_rows
+from omnigent.usage.activity import (
+    MarkSettings,
+    ambiguous_native_targets,
+    attributed_rows,
+    native_activity_targets,
+)
 from omnigent.usage.analysis import (
     MAX_ANALYSIS_ROWS,
     PoolProjection,
@@ -596,6 +601,16 @@ def _merge_account_records(
                 merged_report.pop(sec_name, None)
             elif bool(m_sec.get("cleared")) == bool(o_sec.get("cleared")):
                 tie_sec = dict(m_sec)
+                if sec_name in ("windows", "account_group"):
+                    evidence_keys = (
+                        "source",
+                        "explicit_source",
+                        "with_group_at",
+                        "with_windows_at",
+                    )
+                    if any(m_sec.get(key) != o_sec.get(key) for key in evidence_keys):
+                        for key in evidence_keys:
+                            tie_sec.pop(key, None)
                 m_recv = _finite_number(m_sec.get("first_received_at"))
                 o_recv = _finite_number(o_sec.get("first_received_at"))
                 if m_recv is not None and o_recv is not None:
@@ -2307,8 +2322,12 @@ class AgentQuotaService:
         stored.update(schema_version=2)
         stored["observed_at"] = max(observed, float(stored.get("observed_at") or 0))
         fields = report.model_fields_set
+        # Keep presentation metadata outside the replaceable v1 report body.
+        if "compact_label" in fields and not older_report:
+            record["compact_label"] = (report.compact_label or "").strip() or None
         data = report.model_dump(mode="json")
         for name in fields - {
+            "compact_label",
             "windows",
             "balances",
             "activity",
@@ -2337,6 +2356,7 @@ class AgentQuotaService:
         explicit_source = report.source or (event or {}).get("source")
         effective_source = explicit_source or record.get("source") or source
         publisher_source = explicit_source or source
+        explicit_publisher = str(publisher_source)[:64] if publisher_source is not None else None
         if effective_source is not None and (not older_report or record.get("source") is None):
             record["source"] = str(effective_source)[:64]
             record["source_at"] = observed
@@ -2348,6 +2368,10 @@ class AgentQuotaService:
         if report.status == "unavailable" and not reading_sections:
             reading_sections = {"windows", "balances"}
         sections = dict(record.get("sections") or {})
+        windows_section_touched = False
+        windows_current_write = False
+        group_section_touched = False
+        group_current_write = False
         # Old accounts already have a windows reading, predating section metadata.
         sections.setdefault(
             "windows",
@@ -2398,6 +2422,7 @@ class AgentQuotaService:
             older = observed < last_attempt
             section_data = data[name]
             retired_window = None
+            held: set[str] = set()
             if name == "windows" and report.status == "available":
                 retirements = dict(record.get("quota_lockout_retirements") or {})
                 held = {
@@ -2447,6 +2472,8 @@ class AgentQuotaService:
             section.update(
                 last_attempt_at=max(last_attempt, observed), last_attempt_status=report.status
             )
+            if name == "windows":
+                windows_section_touched = True
             if report.status == "available":
                 if name == "windows" and not section_data and stored.get("windows"):
                     # Keep the last known windows (with their read_at) across an empty refresh.
@@ -2497,6 +2524,13 @@ class AgentQuotaService:
                         section["first_received_at"] = win_received
                     else:
                         section.pop("first_received_at", None)
+                    if name == "windows":
+                        if explicit_publisher is not None:
+                            section["source"] = explicit_publisher
+                        else:
+                            section.pop("source", None)
+                        if not older and not held:
+                            windows_current_write = True
             else:
                 self._append_log(
                     owner, record, "read_failed", observed, section=name, session=session
@@ -2536,6 +2570,8 @@ class AgentQuotaService:
                     "first_received_at": now,
                     "cleared": True,
                 }
+                if name == "account_group":
+                    group_section_touched = True
                 continue
             is_replay = (not section.get("cleared")) and bool(section) and observed == last_attempt
             prev_recv = _finite_number(section.get("first_received_at"))
@@ -2573,13 +2609,29 @@ class AgentQuotaService:
             if name == "account_group":
                 assert isinstance(value, AccountGroupSection)
                 self._check_account_group_hierarchy(key[:2], account_id, value)
+                if explicit_publisher is not None:
+                    sec_entry["explicit_source"] = explicit_publisher
                 sections[name] = sec_entry
+                group_section_touched = True
+                group_current_write = True
             else:
                 assert isinstance(value, RouteClaim)
                 if now <= section_fresh_until:
                     self._check_route_claim_uniqueness(key[:2], account_id, value, publisher, now)
                 sections[name] = sec_entry
             stored[name] = value.model_dump(mode="json", exclude_none=True)
+        if windows_section_touched or group_section_touched:
+            windows_section = sections.get("windows")
+            group_section = sections.get("account_group")
+            for marker_section in (windows_section, group_section):
+                if isinstance(marker_section, dict):
+                    marker_section.pop("with_group_at", None)
+                    marker_section.pop("with_windows_at", None)
+            if windows_current_write and group_current_write:
+                if isinstance(windows_section, dict):
+                    windows_section["with_group_at"] = observed
+                if isinstance(group_section, dict):
+                    group_section["with_windows_at"] = observed
         record["sections"] = sections
         stored.setdefault("windows", [])
         stored.setdefault("balances", [])
@@ -2893,6 +2945,11 @@ class AgentQuotaService:
                         ),
                     },
                 }
+                for section_name in ("account_group", "route"):
+                    section_meta = record["sections"].get(section_name)
+                    if isinstance(section_meta, dict):
+                        section_meta.pop("with_group_at", None)
+                        section_meta.pop("with_windows_at", None)
             self._accounts[key] = record
             self._dirty[(key[0], owner, self._account_key(account_id))] = record
             if product is not None and not windows_held:
@@ -5958,12 +6015,20 @@ class AgentQuotaService:
                 )
             else:
                 native_products.add(product)
-        for product in sorted(native_products - linked):
+        # A quota attachment does not identify unmetered usage. Keep its
+        # remainder selectable without repeating the attached quota reading.
+        # Historical hours still see archived links, even when their tiles are hidden.
+        ambiguous = ambiguous_native_targets(all_owner_map)
+        for product in sorted(native_products):
+            if product in linked and product not in ambiguous:
+                continue
             raw_records = [item for item in display_records if item[1] == product]
+            if product in linked:
+                raw_records = []
             native_id = (
                 codex_native_pool
                 if product == "codex" and codex_native_pool.startswith("native:")
-                else None
+                else ambiguous.get(product)
             )
             native_scope = resolve_pool_scope(
                 native_id or product, settings, None, None, model_groups=model_groups
@@ -6022,11 +6087,26 @@ class AgentQuotaService:
             account_scopes=account_scopes,
             visible_account_ids=visible_account_ids,
         )
-        for account_id, _ in sorted(account_records):
+        for account_id, record in sorted(account_records):
             if visible_account_ids is not None and account_id not in visible_account_ids:
                 continue
-            accounts.append(all_views_by_id[account_id])
+            view = all_views_by_id[account_id]
+            view.compact_label = record.get("compact_label")
+            accounts.append(view)
+        # Suppress ambiguous titles only in this overview, keeping the stored
+        # labels available if a conflicting account is renamed or removed.
+        names = Counter(
+            label
+            for account in accounts
+            for label in {
+                account.display_name.strip().casefold(),
+                (account.compact_label or "").casefold(),
+            }
+            if label
+        )
         for account in accounts:
+            if account.compact_label and names[account.compact_label.casefold()] > 1:
+                account.compact_label = None
             account.member_of = list(member_of_map.get(account.id, ()))
         from omnigent.harness_plugins import native_agents
 
@@ -6393,14 +6473,21 @@ class AgentQuotaService:
         return payload
 
     @staticmethod
-    def _usage_cohort(requested, records, meters, views, relations=None):
+    def _usage_cohort(
+        requested, records, meters, views, relations=None, *, ambiguity_records=None
+    ):
         # Overview gives native tiles distinct IDs when a reported account
         # takes the plain product ID. The scan and projection share that default.
-        native_defaults = {
-            view.product: view.id
-            for view in views.values()
-            if view.kind == "native" and view.product is not None and view.id != view.product
-        }
+        native_defaults = ambiguous_native_targets(
+            records if ambiguity_records is None else ambiguity_records
+        )
+        native_defaults.update(
+            {
+                view.product: view.id
+                for view in views.values()
+                if view.kind == "native" and view.product is not None and view.id != view.product
+            }
+        )
         if requested is None:
             return None, {}, native_defaults
         cohort = requested | {
@@ -6412,10 +6499,7 @@ class AgentQuotaService:
         for aid in records:
             if _attachment_activity_target(aid, records, requested_targets) is not None:
                 cohort.add(aid)
-        linked = dict(native_defaults)
-        for account_id, record in sorted(records.items()):
-            if record.get("product"):
-                linked.setdefault(str(record["product"]), account_id)
+        linked = native_activity_targets(records, native_defaults)
         native_models = {}
         for product in set(linked) | {product for product, _ in meters} | set(views):
             default = linked.get(product, product)
@@ -6570,7 +6654,7 @@ class AgentQuotaService:
             key: matches - non_usage for key, matches in self._activity_meters(owner).items()
         }
         cohort, native_models, native_defaults = self._usage_cohort(
-            requested, usage_records, meters, views, relations
+            requested, usage_records, meters, views, relations, ambiguity_records=records
         )
         hostless = self.hours_store.hostless_accounts(owner) if self.hours_store else set()
         cost_classes = (
@@ -7895,7 +7979,9 @@ class AgentQuotaService:
         record_fresh_until: float | None = None
         chain_fresh_until: float | None = None
         while (group := _has_active_account_group(current_rec)) is not None:
-            section = (current_rec.get("sections") or {}).get("account_group") or {}
+            sections = current_rec.get("sections") or {}
+            section = sections.get("account_group") or {}
+            win_section = sections.get("windows") or {}
             unavailable_at = _finite_number(current_rec.get("last_unavailable_at")) or 0.0
             section_fresh_until = strict_fresh_until(section.get("fresh_until"))
             if (
@@ -7913,7 +7999,48 @@ class AgentQuotaService:
             seen.add(current_id)
             pick = group.host_picks.get(host_id)
             if pick is None:
-                return None
+                # Krill reports a shared, measured card total in the same observation
+                # as the group. Its global pick never identifies a session's member.
+                readings = _active_window_readings(current_rec)
+                total = readings.get("card") or {}
+                read_at = section.get("observed_at")
+                if (
+                    current_rec is not record
+                    or account_id != "krill"
+                    or pool_id != account_id
+                    or current_rec.get("source") != "krill"
+                    or section.get("source") != "krill"
+                    or section.get("explicit_source") != "krill"
+                    or win_section.get("source") != "krill"
+                    or section.get("host_id")
+                    or group.hosts
+                    or group.host_picks
+                    or current_rec.get("host_id")
+                    or _windows_host_id(current_rec)
+                    or read_at != current_rec.get("read_at")
+                    or read_at != total.get("captured_at")
+                    or win_section.get("with_group_at") != read_at
+                    or section.get("with_windows_at") != read_at
+                    or self._freshness(current_rec, now) != "fresh"
+                    or not _window_reading_fresh(total, now)
+                ):
+                    return None
+                try:
+                    card = UsageWindow.model_validate(total.get("window"))
+                except ValidationError:
+                    return None
+                if (
+                    card.id != "card"
+                    or not card.unit
+                    or not card.limit_value
+                    or card.used_value is None
+                    or card.resets_at is None
+                    or not applicable(card.kind, card.models)
+                ):
+                    return None
+                account_windows = [card]
+                record_fresh_until = chain_fresh_until
+                break
             member = next((item for item in group.members if item.member_id == pick), None)
             if member is None:
                 return None
