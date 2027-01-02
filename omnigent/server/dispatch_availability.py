@@ -718,8 +718,21 @@ class DispatchAvailabilityNotices:
             )
             routes = choice.link._bound_routes or (route,)
             pool = choice.pool or pool_of(settings, choice.link, product, request.provider_groups)
+            from omnigent.server.session_choice_runtime import router_group_quota_bypass_plan
+
             recoverable, clear_recoverable, clear_evidence = _route_admission_evidence(
                 settings, request, choice.link, pool, routes, product
+            )
+            quota_bypass_deadlines, quota_bypass_validator = router_group_quota_bypass_plan(
+                settings,
+                request,
+                choice.link,
+                pool,
+                routes,
+                state,
+                watch.owner,
+                now,
+                readings=readings,
             )
             if not await asyncio.to_thread(
                 state.route_holds.can_admit_routes,
@@ -730,8 +743,11 @@ class DispatchAvailabilityNotices:
                 recoverable=recoverable,
                 clear_recoverable=clear_recoverable,
                 clear_evidence=clear_evidence,
+                quota_bypass_deadlines=quota_bypass_deadlines,
+                quota_bypass_validator=quota_bypass_validator,
             ):
-                return False, None, route_release_deadline(state, watch.owner, routes, now)
+                deadline = route_release_deadline(state, watch.owner, routes, now)
+                return False, None, deadline
             return True, choice.pool, None
         candidates = [
             ts

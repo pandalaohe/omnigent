@@ -99,9 +99,11 @@ from omnigent.server.session_choice import (
     pool_of_session,
     provider_route,
     quota_reset_at,
+    ready_pool_keys,
     resolve_work_type,
     resolved_link,
     revalidate_drain_locks,
+    router_group_quota_bypass_deadline,
     state_for,
     tile_line,
     unknown_quota_warning,
@@ -1668,6 +1670,8 @@ async def _admit_routes_joined(
     recovery_deadlines: Mapping[str, float],
     clear_recoverable: bool = True,
     clear_evidence: Mapping[str, float] | None = None,
+    quota_bypass_deadlines: Mapping[str, float] | None = None,
+    quota_bypass_validator: Callable[[str, float], bool] | None = None,
 ) -> RouteAdmission | Literal["cancelled"]:
     """Join admission on cancellation and keep any route changes that already committed."""
     cancel_event = threading.Event()
@@ -1683,6 +1687,8 @@ async def _admit_routes_joined(
             recovery_deadlines=recovery_deadlines,
             clear_recoverable=clear_recoverable,
             clear_evidence=clear_evidence,
+            quota_bypass_deadlines=quota_bypass_deadlines,
+            quota_bypass_validator=quota_bypass_validator,
         )
     )
     try:
@@ -1884,6 +1890,209 @@ def _reconcile_route_hold_with_quota(
         return None
 
 
+def _pool_still_ready_validator(
+    state: ChoiceState,
+    owner: str,
+    host: str,
+    pool: str,
+    groups: ProviderGroups,
+    *,
+    reading_id: str | None = None,
+    pick: str | None = None,
+) -> Callable[[str, float], bool]:
+    """Build a pure in-memory check revalidating current owner/host/pool admission at commit."""
+    check_keys = tuple(key for key in (pool, reading_id, pick) if key)
+    ready_keys = tuple(key for key in (pool, reading_id) if key)
+
+    def _is_ready(_route: str, checked_at: float) -> bool:
+        observations = state.pool_admission.active(owner, checked_at, host=host)
+        if not observations:
+            return False
+        blocked_pools: dict[str, float] = {}
+        for obs in observations:
+            if obs.admission == "unavailable":
+                canon = canonical_pool(obs.pool, groups)
+                until = obs.valid_until.timestamp()
+                blocked_pools[obs.pool] = max(blocked_pools.get(obs.pool, 0.0), until)
+                blocked_pools[canon] = max(blocked_pools.get(canon, 0.0), until)
+        if any(blocked_pools.get(key, 0.0) > checked_at for key in check_keys):
+            return False
+        ready_pools = ready_pool_keys(
+            observations, host, groups, checked_at, blocked=blocked_pools
+        )
+        return any(ready_pools.get(key, 0.0) > checked_at for key in ready_keys)
+
+    return _is_ready
+
+
+def router_group_quota_bypass_plan(
+    settings: SessionChoice,
+    request: ChoiceRequest,
+    link: Link,
+    pool: str,
+    routes: Sequence[str],
+    state: ChoiceState,
+    owner: str,
+    now: float,
+    *,
+    readings: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, float], Callable[[str, float], bool] | None]:
+    """Return ``(deadlines, live_validator)`` for routes eligible for router-group bypass."""
+    cand_link = _candidate_link(settings, link, request)
+    resolved = request.quota_for_link(cand_link)
+    view = resolved.view if resolved is not None else None
+    if view is None and readings is not None:
+        raw_map = getattr(readings, "raw", None)
+        if isinstance(raw_map, Mapping):
+            view = raw_map.get(pool)
+        if view is None:
+            view = readings.get(pool)
+    raw_pool = cand_link._bound_raw_pool or cand_link.meter
+    deadlines: dict[str, float] = {}
+    for route in routes:
+        deadline = router_group_quota_bypass_deadline(
+            view,
+            pool=pool,
+            route=route,
+            pool_admission_ready=request.pool_admission_ready,
+            pool_admission_blocks=request.pool_admission_blocks,
+            now=now,
+            raw_pool=raw_pool,
+        )
+        if deadline is not None:
+            deadlines[route] = deadline
+    if not deadlines or view is None or view.group is None:
+        return deadlines, None
+    validator = _pool_still_ready_validator(
+        state,
+        owner,
+        request.host,
+        pool,
+        request.provider_groups,
+        reading_id=view.id,
+        pick=view.group.pick,
+    )
+    return deadlines, validator
+
+
+def _session_router_group_quota_bypass_plan(
+    app: Any,
+    session: Conversation,
+    host: str | None,
+    owner: str,
+    route: str,
+    now: float,
+    state: ChoiceState,
+    *,
+    pool_hint: str | None = None,
+) -> tuple[float, Callable[[str, float], bool]] | None:
+    """Return ``(ready_expiry, live_validator)`` for a healthy router group, else ``None``."""
+    from omnigent.usage.ag_router import MEMBER
+
+    if not host:
+        return None
+    service = getattr(app.state, "agent_quota_service", None)
+    if service is None:
+        return None
+    try:
+        parsed_route = json.loads(route)
+    except ValueError:
+        return None
+    if isinstance(parsed_route, list) and len(parsed_route) == 3:
+        provider = parsed_route[2]
+        if isinstance(provider, str) and (
+            _ENDPOINT_ID_RE.fullmatch(provider) or MEMBER.fullmatch(provider)
+        ):
+            return None
+    record = choice_record(session)
+    raw_pool = (
+        record.get("rawPool")
+        if record and isinstance(record.get("rawPool"), str)
+        else (record.get("meter") if record and isinstance(record.get("meter"), str) else None)
+    )
+    if raw_pool and MEMBER.fullmatch(raw_pool):
+        return None
+
+    def _lookup() -> tuple[float, Callable[[str, float], bool]] | None:
+        groups = read_provider_groups(
+            getattr(app.state, "user_preferences_store", None), owner, strict=True
+        )
+        observations = state.pool_admission.active(owner, now, host=host)
+        if not observations:
+            return None
+        blocked_pools: dict[str, float] = {}
+        for obs in observations:
+            if obs.admission == "unavailable":
+                canon = canonical_pool(obs.pool, groups)
+                until = obs.valid_until.timestamp()
+                blocked_pools[obs.pool] = max(blocked_pools.get(obs.pool, 0.0), until)
+                blocked_pools[canon] = max(blocked_pools.get(canon, 0.0), until)
+        ready_pools = ready_pool_keys(observations, host, groups, now, blocked=blocked_pools)
+        if not ready_pools:
+            return None
+        readings = _pool_readings(service, QuotaContext(owner, host), now=now, read_only=True)
+        raw_key = pool_hint or (
+            record.get("pool") if record and isinstance(record.get("pool"), str) else None
+        )
+        if not raw_key:
+            settings = choice_settings(app, owner)
+            raw_key = tile_of_session(
+                session,
+                settings,
+                readings,
+                session_products(app, settings, host=host, owner=owner),
+                agent_store=getattr(app.state, "agent_store", None),
+                agent_cache=getattr(app.state, "agent_cache", None),
+                groups=groups,
+                host=host,
+                enforcing=False,
+            )
+        if not raw_key:
+            return None
+        canon_key = canonical_pool(raw_key, groups)
+        reading = readings.get(canon_key) or readings.get(raw_key)
+        deadline = router_group_quota_bypass_deadline(
+            reading,
+            pool=canon_key,
+            route=route,
+            pool_admission_ready=ready_pools,
+            pool_admission_blocks=blocked_pools,
+            now=now,
+            raw_pool=raw_pool,
+        )
+        if deadline is None or reading is None or reading.group is None:
+            return None
+        validator = _pool_still_ready_validator(
+            state,
+            owner,
+            host,
+            canon_key,
+            groups,
+            reading_id=reading.id,
+            pick=reading.group.pick,
+        )
+        return deadline, validator
+
+    return _read(app, owner, "router group quota bypass", _lookup, None)
+
+
+def _session_router_group_quota_bypass_deadline(
+    app: Any,
+    session: Conversation,
+    host: str | None,
+    owner: str,
+    route: str,
+    now: float,
+    state: ChoiceState,
+    *,
+    pool_hint: str | None = None,
+) -> float | None:
+    plan = _session_router_group_quota_bypass_plan(
+        app, session, host, owner, route, now, state, pool_hint=pool_hint
+    )
+    return plan[0] if plan is not None else None
+
+
 async def admit_ordinary_route(app: Any, session: Conversation, host: str) -> None:
     """Apply route limits at the host admission seam when queue release is not owning it."""
     if choice_record(session) is not None and session.labels.get(SLOT_LABEL, "").startswith(
@@ -1906,17 +2115,35 @@ async def admit_ordinary_route(app: Any, session: Conversation, host: str) -> No
         recovery = await asyncio.to_thread(
             _reconcile_route_hold_with_quota, app, session, host, owner, route, now, state
         )
-        if recovery is not None:
-            evidence_at, deadline, clear = recovery
+        bypass_plan = await asyncio.to_thread(
+            _session_router_group_quota_bypass_plan,
+            app,
+            session,
+            host,
+            owner,
+            route,
+            now,
+            state,
+        )
+        if recovery is not None or bypass_plan is not None:
+            recoverable_map: dict[str, float] = {}
+            recovery_deadlines_map: dict[str, float] = {}
+            clear = True
+            if recovery is not None:
+                evidence_at, deadline, clear = recovery
+                recoverable_map[route] = evidence_at
+                recovery_deadlines_map[route] = deadline
             outcome = await asyncio.to_thread(
                 state.route_holds.admit_routes,
                 owner,
                 (route,),
                 store,
                 now,
-                recoverable={route: evidence_at},
-                recovery_deadlines={route: deadline},
+                recoverable=recoverable_map or None,
+                recovery_deadlines=recovery_deadlines_map or None,
                 clear_recoverable=clear,
+                quota_bypass_deadlines=({route: bypass_plan[0]} if bypass_plan else None),
+                quota_bypass_validator=(bypass_plan[1] if bypass_plan else None),
             )
             if outcome == "blocked":
                 raise ProviderRouteLimited()
@@ -2239,6 +2466,33 @@ async def record_quota_exhaustion(
             route, started_at = attempt.route, attempt.started_at
         store = _route_snapshot_store(app)
         await asyncio.to_thread(_hydrate_route_holds, app, state, owner, now)
+        if (
+            reason is None
+            and not relay_until
+            and (quota_until or refusal_until_ts)
+            and (
+                await asyncio.to_thread(
+                    _session_router_group_quota_bypass_deadline,
+                    app,
+                    session,
+                    current.host,
+                    owner,
+                    route,
+                    now,
+                    state,
+                    pool_hint=pool,
+                )
+            )
+            is not None
+        ):
+            _logger.info(
+                "Skipping launcher-wide provider_quota_reached hold for healthy router group "
+                "session=%s pool=%s route=%s",
+                session.id,
+                pool,
+                route,
+            )
+            return
         previous = state.route_holds.get(owner, route)
         if (
             previous
@@ -3103,6 +3357,7 @@ def _context_request(
             else:
                 unavailable.add(agent_id)
     groups = read_provider_groups(getattr(app.state, "user_preferences_store", None), owner)
+    admission_now = time.time()
     pool_admission_blocks: dict[str, float] = {}
     pool_admission_retry_at: dict[str, float] = {}
     pool_admission_reason_valid_until: dict[str, dict[str | None, float]] = {}
@@ -3120,6 +3375,9 @@ def _context_request(
                 pool_admission_retry_at[pool] = (
                     retry_ts if existing_retry is None else min(existing_retry, retry_ts)
                 )
+    pool_admission_ready = ready_pool_keys(
+        tuple(pool_admission), host, groups, admission_now, blocked=pool_admission_blocks
+    )
     state = peek_state_for(app)
     pool_refusals = (
         state.active_router_refusals(owner, time.time(), host=host, groups=groups)
@@ -3338,6 +3596,7 @@ def _context_request(
         ),
         host_capabilities=host_capabilities,
         pool_admission_blocks=pool_admission_blocks,
+        pool_admission_ready=pool_admission_ready,
         pool_admission_retry_at=pool_admission_retry_at,
         pool_admission_reason_valid_until=pool_admission_reason_valid_until,
         pool_refusals=pool_refusals,
@@ -5731,6 +5990,17 @@ async def admit_create(
             admit_recoverable, clear_recoverable, clear_evidence = _route_admission_evidence(
                 settings, request, link, admitted_pool, (pool_route,), product
             )
+            quota_bypass_deadlines, quota_bypass_validator = router_group_quota_bypass_plan(
+                settings,
+                request,
+                link,
+                admitted_pool,
+                (pool_route,),
+                state,
+                owner,
+                admit_now,
+                readings=readings,
+            )
             if not await asyncio.to_thread(
                 state.route_holds.can_admit_routes,
                 owner,
@@ -5740,6 +6010,8 @@ async def admit_create(
                 recoverable=admit_recoverable,
                 clear_recoverable=clear_recoverable,
                 clear_evidence=clear_evidence,
+                quota_bypass_deadlines=quota_bypass_deadlines,
+                quota_bypass_validator=quota_bypass_validator,
             ):
                 raise _route_limited()
             route_changed: bool | None = None
@@ -5761,6 +6033,8 @@ async def admit_create(
                     recovery_deadlines=request.recovery_deadlines,
                     clear_recoverable=clear_recoverable,
                     clear_evidence=clear_evidence,
+                    quota_bypass_deadlines=quota_bypass_deadlines,
+                    quota_bypass_validator=quota_bypass_validator,
                 )
                 if outcome in ("admitted", "committed"):
                     route_changed = outcome == "committed"
@@ -6317,15 +6591,29 @@ async def plan_release_choice(
                 settings, checked, candidate, pool, routes, candidate_product
             )
             store = _route_snapshot_store(app)
+            check_now = time.time()
+            quota_bypass_deadlines, quota_bypass_validator = router_group_quota_bypass_plan(
+                settings,
+                checked,
+                candidate,
+                pool,
+                routes,
+                state,
+                owner,
+                check_now,
+                readings=readings,
+            )
             if not await asyncio.to_thread(
                 state.route_holds.can_admit_routes,
                 owner,
                 routes,
                 store,
-                time.time(),
+                check_now,
                 recoverable=recoverable,
                 clear_recoverable=clear_recoverable,
                 clear_evidence=clear_evidence,
+                quota_bypass_deadlines=quota_bypass_deadlines,
+                quota_bypass_validator=quota_bypass_validator,
             ):
                 return None
 
@@ -6340,6 +6628,8 @@ async def plan_release_choice(
                     recovery_deadlines=checked.recovery_deadlines,
                     clear_recoverable=clear_recoverable,
                     clear_evidence=clear_evidence,
+                    quota_bypass_deadlines=quota_bypass_deadlines,
+                    quota_bypass_validator=quota_bypass_validator,
                 )
 
             return commit
@@ -6890,6 +7180,23 @@ def release_choice_retry_at(
     route = record.get("poolRoute")
     if isinstance(route, str) and (hold := state.route_holds.get(owner, route)) is not None:
         if hold.blocks(check_now):
-            if (ts := _finite_future(hold.until or hold.probe_after, check_now)) is not None:
-                candidates.append(ts)
+            if not (
+                hold.state == "limited"
+                and hold.code == "provider_quota_reached"
+                and (
+                    _session_router_group_quota_bypass_deadline(
+                        app,
+                        session,
+                        host,
+                        owner,
+                        route,
+                        check_now,
+                        state,
+                        pool_hint=pool,
+                    )
+                    is not None
+                )
+            ):
+                if (ts := _finite_future(hold.until or hold.probe_after, check_now)) is not None:
+                    candidates.append(ts)
     return max(candidates) if candidates else None

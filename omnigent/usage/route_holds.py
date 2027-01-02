@@ -7,7 +7,7 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, FiniteFloat, ValidationError
@@ -76,8 +76,15 @@ def _plan_route_admission(
     *,
     clear_recoverable: bool = True,
     clear_evidence: Mapping[str, float] | None = None,
+    quota_bypasses: Collection[str] = (),
 ) -> tuple[Literal["ok", "write", "blocked"], RouteHold | None]:
     if existing is None or not existing.active(now):
+        return "ok", None
+    if (
+        existing.state == "limited"
+        and existing.code == "provider_quota_reached"
+        and route in quota_bypasses
+    ):
         return "ok", None
     if existing.blocks(now):
         evidence_at = recoverable.get(route)
@@ -378,12 +385,20 @@ class RouteHolds:
         recoverable: Mapping[str, float] | None = None,
         clear_recoverable: bool = True,
         clear_evidence: Mapping[str, float] | None = None,
+        quota_bypass_deadlines: Mapping[str, float] | None = None,
+        quota_bypass_validator: Callable[[str, float], bool] | None = None,
     ) -> bool:
         """Read-only check confirming every route is clear, due for probe, or recoverable."""
         unique_routes = list(dict.fromkeys(routes))
         if not unique_routes:
             return True
         recovery_map = recoverable or {}
+        active_bypasses = frozenset(
+            route
+            for route, deadline in (quota_bypass_deadlines or {}).items()
+            if now < deadline
+            and (quota_bypass_validator is None or quota_bypass_validator(route, now))
+        )
         if store is None:
             with self._lock:
                 owner_holds = self._holds.get(owner, {})
@@ -395,6 +410,7 @@ class RouteHolds:
                         recovery_map,
                         clear_recoverable=clear_recoverable,
                         clear_evidence=clear_evidence,
+                        quota_bypasses=active_bypasses,
                     )[0]
                     != "blocked"
                     for route in unique_routes
@@ -441,6 +457,7 @@ class RouteHolds:
                 recovery_map,
                 clear_recoverable=clear_recoverable,
                 clear_evidence=clear_evidence,
+                quota_bypasses=active_bypasses,
             )[0]
             != "blocked"
             for route in unique_routes
@@ -458,6 +475,8 @@ class RouteHolds:
         recovery_deadlines: Mapping[str, float] | None = None,
         clear_recoverable: bool = True,
         clear_evidence: Mapping[str, float] | None = None,
+        quota_bypass_deadlines: Mapping[str, float] | None = None,
+        quota_bypass_validator: Callable[[str, float], bool] | None = None,
     ) -> RouteAdmission:
         """Admit all routes atomically, returning 'committed' when holds changed."""
         unique_routes = list(dict.fromkeys(routes))
@@ -476,6 +495,18 @@ class RouteHolds:
                 if checked_at <= recovery_deadlines.get(route, 0.0)
             }
 
+        def current_quota_bypasses() -> frozenset[str]:
+            # Re-check ready observation expiry and revocation after any lock wait.
+            if not quota_bypass_deadlines:
+                return frozenset()
+            checked_at = max(now, time.time())
+            return frozenset(
+                route
+                for route, deadline in quota_bypass_deadlines.items()
+                if checked_at < deadline
+                and (quota_bypass_validator is None or quota_bypass_validator(route, checked_at))
+            )
+
         key_by_route = {route: _route_storage_key(route) for route in unique_routes}
         ordered_routes = sorted(unique_routes, key=lambda route: key_by_route[route])
         ordered_keys = tuple(key_by_route[route] for route in ordered_routes)
@@ -493,6 +524,7 @@ class RouteHolds:
                         current_evidence(),
                         clear_recoverable=clear_recoverable,
                         clear_evidence=clear_evidence,
+                        quota_bypasses=current_quota_bypasses(),
                     )
                     if action == "blocked":
                         return "blocked"
@@ -541,6 +573,7 @@ class RouteHolds:
                             current_evidence(),
                             clear_recoverable=clear_recoverable,
                             clear_evidence=clear_evidence,
+                            quota_bypasses=current_quota_bypasses(),
                         )
                         if action == "blocked":
                             return "blocked", existing_by_route
@@ -583,6 +616,8 @@ class RouteHolds:
                 recoverable=recovery_map,
                 clear_recoverable=clear_recoverable,
                 clear_evidence=clear_evidence,
+                quota_bypass_deadlines=quota_bypass_deadlines,
+                quota_bypass_validator=quota_bypass_validator,
             ):
                 return "blocked"
             prior_db: dict[str, dict | None] = {}
@@ -604,6 +639,7 @@ class RouteHolds:
                         current_evidence(),
                         clear_recoverable=clear_recoverable,
                         clear_evidence=clear_evidence,
+                        quota_bypasses=current_quota_bypasses(),
                     )
                     if action == "blocked":
                         return "blocked"

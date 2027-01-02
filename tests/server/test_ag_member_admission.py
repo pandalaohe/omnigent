@@ -1819,5 +1819,1185 @@ class TestMemberAdmission(unittest.TestCase):
         self.assertEqual(skip.why, "ag_reading_stale")
 
 
+class TestRouterGroupQuotaHoldBypass(unittest.TestCase):
+    def _ready_obs(self, pool: str, *, host: str = "east", admission: str = "ready"):
+        from datetime import UTC, datetime, timedelta
+
+        from omnigent.usage.contract import PoolAdmissionObservation
+
+        now_dt = datetime.fromtimestamp(NOW, tz=UTC)
+        return PoolAdmissionObservation.model_validate(
+            {
+                "host": host,
+                "pool": pool,
+                "admission": admission,
+                "reason": None,
+                "observedAt": now_dt.isoformat(),
+                "validUntil": (now_dt + timedelta(minutes=15)).isoformat(),
+                "retryAt": None,
+            }
+        )
+
+    def _router_view(self, *, pool: str = POOL, total: int = 3, usable: int = 2):
+        raw = scenario(remaining=(0.0, 98, 96))[2]
+        assert raw.group is not None
+        members = list(raw.group.members[:total])
+        group = raw.group.model_copy(
+            update={
+                "declared_by": "router",
+                "total": total,
+                "usable": usable,
+                "pick": members[1].id if total > 1 else members[0].id,
+                "members": members,
+            }
+        )
+        return raw.model_copy(update={"id": pool, "group": group, "state": "ok"})
+
+    def test_multi_account_ready_router_group_bypasses_provider_quota_hold(self):
+        from omnigent.server.session_choice import (
+            EffectiveQuotaReadings,
+            _advisory_pool_entries,
+            build_pool_state_summary,
+            state_for,
+        )
+        from omnigent.usage.route_holds import RouteHold
+
+        host = "east"
+        route = json.dumps([host, "orch", "launcher"])
+        app = SimpleNamespace(state=SimpleNamespace())
+        state = state_for(app)
+        hold = RouteHold(
+            route=route,
+            state="limited",
+            until=NOW + 5 * 86400,
+            code="provider_quota_reached",
+            observed_at=NOW - 60,
+        )
+        state.route_holds.record("owner", hold, None)
+        gemini_view = self._router_view(pool="gemini", total=3, usable=2)
+        claude_view = self._router_view(pool="claude-gpt", total=3, usable=0)
+        readings = EffectiveQuotaReadings(
+            {"gemini": gemini_view, "claude-gpt": claude_view}, state, "owner", NOW
+        )
+        obs = [
+            self._ready_obs("gemini", admission="ready"),
+            self._ready_obs("claude-gpt", admission="unavailable"),
+        ]
+        settings = SessionChoice.model_validate(
+            {
+                "enabled": True,
+                "workTypes": [{"id": "debug", "label": "Debug"}],
+                "hosts": {
+                    host: {
+                        "debug": [
+                            [{"links": [{"agent": "orch", "model": MODEL, "meter": "gemini"}]}]
+                        ]
+                    }
+                },
+            }
+        )
+        req = ChoiceRequest(
+            "owner",
+            host,
+            {"orch": "antigravity"},
+            harnesses={"orch": "ag-acp"},
+            pool_admission_ready={"gemini": NOW + 900},
+            pool_admission_blocks={"claude-gpt": NOW + 600},
+        )
+        # Advisory summary: gemini admitted with no phantom passive_hold, claude-gpt held.
+        adv = _advisory_pool_entries(
+            None,
+            ChoiceRequest("owner", host, {"orch": "antigravity"}),
+            {"gemini": gemini_view, "claude-gpt": claude_view},
+            NOW,
+            pool_admissions=obs,
+            route_holds=[hold],
+        )
+        by_pool = {entry.pool: entry for entry in adv}
+        self.assertEqual(by_pool["gemini"].admission, "admitted")
+        self.assertEqual(by_pool["claude-gpt"].admission, "held")
+        self.assertEqual(set(by_pool), {"gemini", "claude-gpt"})
+
+        # Selector + configured pool state summary bypass hold for ready gemini.
+        choice = choose(settings, "debug", req, readings, {}, {}, {}, {}, now=NOW)
+        self.assertEqual(choice.outcome, "pick", choice.skipped)
+        summary = build_pool_state_summary(
+            settings,
+            req,
+            readings,
+            {},
+            {},
+            {},
+            now=NOW,
+            work_type="debug",
+            pool_admissions=obs,
+            route_holds=[hold],
+        )
+        self.assertEqual(summary[0].admission, "admitted")
+
+        # Single-account, usable=0, missing ready obs, billing stop, relay_limit,
+        # explicit member pin, and pinned endpoint all stay blocked.
+        for case in (
+            "single_account",
+            "usable_zero",
+            "no_ready_obs",
+            "billing_stop",
+            "relay_limit",
+            "member_pin",
+            "endpoint_pin",
+        ):
+            with self.subTest(case=case):
+                case_app = SimpleNamespace(state=SimpleNamespace())
+                case_state = state_for(case_app)
+                case_route = (
+                    json.dumps([host, "orch", "ep-1234567890ab"])
+                    if case == "endpoint_pin"
+                    else route
+                )
+                case_hold = RouteHold(
+                    route=case_route,
+                    state="stopped" if case == "billing_stop" else "limited",
+                    until=None if case == "billing_stop" else NOW + 5 * 86400,
+                    code=(
+                        "billing_disabled"
+                        if case == "billing_stop"
+                        else "relay_limit"
+                        if case == "relay_limit"
+                        else "provider_quota_reached"
+                    ),
+                    observed_at=NOW - 60,
+                )
+                case_state.route_holds.record("owner", case_hold, None)
+                case_view = self._router_view(
+                    pool="gemini",
+                    total=1 if case == "single_account" else 3,
+                    usable=0 if case == "usable_zero" else (1 if case == "single_account" else 2),
+                )
+                case_obs = (
+                    []
+                    if case == "no_ready_obs"
+                    else [self._ready_obs("gemini", admission="ready")]
+                )
+                case_adv = _advisory_pool_entries(
+                    None,
+                    ChoiceRequest("owner", host, {"orch": "antigravity"}),
+                    {"gemini": case_view},
+                    NOW,
+                    pool_admissions=case_obs,
+                    route_holds=[case_hold],
+                )
+                if case not in {"member_pin"}:
+                    self.assertEqual(case_adv[0].admission, "held", case)
+                if case == "member_pin":
+                    from omnigent.server.session_choice import hold_bypassed_for_router_group
+
+                    self.assertFalse(
+                        hold_bypassed_for_router_group(
+                            case_hold,
+                            case_view,
+                            pool="gemini",
+                            route=case_route,
+                            pool_admission_ready={"gemini": NOW + 900},
+                            pool_admission_blocks={},
+                            now=NOW,
+                            raw_pool=IDS[0],
+                        )
+                    )
+                if case == "endpoint_pin":
+                    from omnigent.server.session_choice import hold_bypassed_for_router_group
+
+                    self.assertFalse(
+                        hold_bypassed_for_router_group(
+                            case_hold,
+                            case_view,
+                            pool="gemini",
+                            route=case_route,
+                            pool_admission_ready={"gemini": NOW + 900},
+                            pool_admission_blocks={},
+                            now=NOW,
+                        )
+                    )
+
+    def test_record_quota_exhaustion_skips_hold_only_for_healthy_router_group(self):
+        from contextlib import asynccontextmanager
+        from datetime import UTC, datetime, timedelta
+
+        from omnigent.server.session_choice import state_for
+        from omnigent.server.session_choice_runtime import (
+            admit_ordinary_route,
+            record_quota_exhaustion,
+            release_choice_retry_at,
+        )
+        from omnigent.usage.contract import PoolAdmissionObservation
+        from omnigent.usage.route_holds import RouteHold
+
+        class _Locks:
+            @asynccontextmanager
+            async def hold(self, _key: str):
+                yield
+
+        async def _verify(usable: int, admission_state: str | None) -> bool:
+            host = "east"
+            conv = Conversation(
+                id="conv_ag_rg",
+                root_conversation_id="conv_ag_rg",
+                host_id=host,
+                agent_id="orch",
+                model_override=MODEL,
+                harness_override="ag-acp",
+                created_at=int(NOW),
+                updated_at=int(NOW),
+                labels={"omnigent.session_choice": json.dumps({"pool": "gemini"})},
+            )
+            store = SimpleNamespace(
+                get_conversation=lambda sid: conv if sid == conv.id else None,
+                get_conversations=lambda ids: [conv] if conv.id in ids else [],
+            )
+            view = self._router_view(pool="gemini", total=3, usable=usable)
+            service = SimpleNamespace(pool_readings=lambda _ctx, now: {"gemini": view})
+            app = SimpleNamespace(
+                state=SimpleNamespace(
+                    conversation_store=store,
+                    child_cap_locks=_Locks(),
+                    agent_quota_service=service,
+                )
+            )
+            state = state_for(app)
+            if admission_state is not None:
+                now_dt = datetime.now(tz=UTC)
+                state.pool_admission.record(
+                    "local",
+                    (
+                        PoolAdmissionObservation.model_validate(
+                            {
+                                "host": host,
+                                "pool": "gemini",
+                                "admission": admission_state,
+                                "reason": None,
+                                "observedAt": now_dt.isoformat(),
+                                "validUntil": (now_dt + timedelta(minutes=15)).isoformat(),
+                                "retryAt": None,
+                            }
+                        ),
+                    ),
+                    time.time(),
+                )
+            with (
+                patch(
+                    "omnigent.server.session_collab.collab_owner_for",
+                    return_value="local",
+                ),
+                patch(
+                    "omnigent.server.session_choice_runtime._session_provider_route",
+                    return_value=json.dumps([host, "orch", "launcher"]),
+                ),
+                patch(
+                    "omnigent.server.session_choice_runtime._pool_readings",
+                    return_value={"gemini": view},
+                ),
+            ):
+                await record_quota_exhaustion(
+                    app,
+                    conv,
+                    "⚠ Third-party quota reached. Please try again later. Resets in 2h15m",
+                    actor=None,
+                    from_runner=True,
+                    response_id="resp-ag-rg-1",
+                )
+                return bool(state.route_holds.active_for("local", time.time()))
+
+        self.assertFalse(asyncio.run(_verify(usable=2, admission_state="ready")))
+        self.assertTrue(asyncio.run(_verify(usable=0, admission_state="ready")))
+        self.assertTrue(asyncio.run(_verify(usable=2, admission_state=None)))
+        self.assertTrue(asyncio.run(_verify(usable=2, admission_state="unavailable")))
+
+        # Pre-existing launcher hold is bypassed by admit_ordinary_route & release_choice_retry_at.
+        async def _verify_bypass() -> None:
+            host = "east"
+            route = json.dumps([host, "orch", "launcher"])
+            conv = Conversation(
+                id="conv_ag_bypass",
+                root_conversation_id="conv_ag_bypass",
+                host_id=host,
+                agent_id="orch",
+                model_override=MODEL,
+                harness_override="ag-acp",
+                created_at=int(NOW),
+                updated_at=int(NOW),
+                labels={
+                    "omnigent.session_choice": json.dumps({"pool": "gemini", "poolRoute": route}),
+                },
+            )
+            queued_conv = replace(
+                conv,
+                labels={
+                    **conv.labels,
+                    "omnigent.startup.session_choice": "queued@east@gemini",
+                },
+            )
+            store = SimpleNamespace(
+                get_conversation=lambda sid: conv if sid == conv.id else None,
+            )
+            view = self._router_view(pool="gemini", total=3, usable=2)
+            service = SimpleNamespace(pool_readings=lambda _ctx, now: {"gemini": view})
+            app = SimpleNamespace(
+                state=SimpleNamespace(
+                    conversation_store=store,
+                    permission_store=None,
+                    child_cap_locks=_Locks(),
+                    agent_quota_service=service,
+                )
+            )
+            state = state_for(app)
+            now_ts = time.time()
+            state.route_holds.record(
+                "local",
+                RouteHold(
+                    route=route,
+                    state="limited",
+                    until=now_ts + 5 * 86400,
+                    code="provider_quota_reached",
+                    observed_at=now_ts - 60,
+                ),
+                None,
+            )
+            now_dt = datetime.fromtimestamp(now_ts, tz=UTC)
+            state.pool_admission.record(
+                "local",
+                (
+                    PoolAdmissionObservation.model_validate(
+                        {
+                            "host": host,
+                            "pool": "gemini",
+                            "admission": "ready",
+                            "reason": None,
+                            "observedAt": now_dt.isoformat(),
+                            "validUntil": (now_dt + timedelta(minutes=15)).isoformat(),
+                            "retryAt": None,
+                        }
+                    ),
+                ),
+                now_ts,
+            )
+            with (
+                patch(
+                    "omnigent.server.session_collab.collab_owner_for",
+                    return_value="local",
+                ),
+                patch(
+                    "omnigent.server.session_choice_runtime._session_admission_route",
+                    return_value=route,
+                ),
+                patch(
+                    "omnigent.server.session_choice_runtime._pool_readings",
+                    return_value={"gemini": view},
+                ),
+            ):
+                await admit_ordinary_route(app, conv, host)
+                self.assertIsNone(release_choice_retry_at(app, queued_conv, host, now=now_ts))
+
+        asyncio.run(_verify_bypass())
+
+    def test_transactional_quota_bypass_checks_db_replacement_expiry_and_errors(self):
+        from contextlib import asynccontextmanager
+        from datetime import UTC, datetime, timedelta
+
+        from omnigent.server.session_choice import state_for
+        from omnigent.server.session_choice_runtime import (
+            ProviderRouteLimited,
+            _session_router_group_quota_bypass_deadline,
+            admit_ordinary_route,
+            record_quota_exhaustion,
+            release_choice_retry_at,
+        )
+        from omnigent.usage.contract import PoolAdmissionObservation
+        from omnigent.usage.route_holds import RouteHold, RouteHolds, _route_storage_key
+
+        class _Locks:
+            @asynccontextmanager
+            async def hold(self, _key: str):
+                yield
+
+        class _FakeStore:
+            def __init__(self) -> None:
+                self.rows: dict[tuple[str, str], dict] = {}
+                self.on_read_hook = None
+
+            def read(self, owner: str, *, prefix: str = "") -> dict[str, dict]:
+                if self.on_read_hook is not None:
+                    hook = self.on_read_hook
+                    self.on_read_hook = None
+                    hook()
+                return {
+                    key: dict(val)
+                    for (row_owner, key), val in self.rows.items()
+                    if row_owner == owner and key.startswith(prefix)
+                }
+
+            def write(self, owner: str, key: str, payload: dict) -> None:
+                self.rows[(owner, key)] = dict(payload)
+
+            def delete(self, owner: str, key: str) -> None:
+                self.rows.pop((owner, key), None)
+
+            def upsert(self, owner: str, key: str, merge):
+                existing = self.rows.get((owner, key))
+                merged = merge(existing)
+                if merged is None:
+                    return existing, False
+                self.rows[(owner, key)] = dict(merged)
+                return dict(merged), True
+
+            def update_existing(self, owner: str, key: str, update):
+                existing = self.rows.get((owner, key))
+                if existing is None:
+                    return None, False
+                updated = update(existing)
+                if updated is None:
+                    return existing, False
+                self.rows[(owner, key)] = dict(updated)
+                return dict(updated), True
+
+        host = "east"
+        route = json.dumps([host, "orch", "launcher"])
+        key = _route_storage_key(route)
+        now_ts = time.time()
+
+        # 1. Replaced hold (billing_disabled / relay_limit) blocks at DB admission time.
+        for replacement_state, replacement_code in (
+            ("stopped", "billing_disabled"),
+            ("limited", "relay_limit"),
+        ):
+            with self.subTest(replacement=replacement_code):
+                store = _FakeStore()
+                store.write(
+                    "local",
+                    key,
+                    RouteHold(
+                        route=route,
+                        state="limited",
+                        until=now_ts + 5 * 86400,
+                        code="provider_quota_reached",
+                        observed_at=now_ts - 60,
+                    ).model_dump(),
+                )
+                holds = RouteHolds()
+                holds.hydrate("local", store, now_ts)  # type: ignore[arg-type]
+                self.assertTrue(
+                    holds.can_admit_routes(
+                        "local",
+                        (route,),
+                        store,  # type: ignore[arg-type]
+                        now_ts,
+                        quota_bypass_deadlines={route: now_ts + 60},
+                    )
+                )
+                # Another replica replaces the hold before commit.
+                store.write(
+                    "local",
+                    key,
+                    RouteHold(
+                        route=route,
+                        state=replacement_state,  # type: ignore[arg-type]
+                        until=None if replacement_state == "stopped" else now_ts + 3600,
+                        code=replacement_code,
+                        observed_at=now_ts,
+                    ).model_dump(),
+                )
+                self.assertEqual(
+                    holds.admit_routes(
+                        "local",
+                        (route,),
+                        store,  # type: ignore[arg-type]
+                        now_ts,
+                        quota_bypass_deadlines={route: now_ts + 60},
+                    ),
+                    "blocked",
+                )
+
+        # 2. Expired ready observation blocks commit.
+        exp_store = _FakeStore()
+        exp_store.write(
+            "local",
+            key,
+            RouteHold(
+                route=route,
+                state="limited",
+                until=now_ts + 5 * 86400,
+                code="provider_quota_reached",
+                observed_at=now_ts - 60,
+            ).model_dump(),
+        )
+        exp_holds = RouteHolds()
+        exp_holds.hydrate("local", exp_store, now_ts)  # type: ignore[arg-type]
+        self.assertEqual(
+            exp_holds.admit_routes(
+                "local",
+                (route,),
+                exp_store,  # type: ignore[arg-type]
+                now_ts,
+                quota_bypass_deadlines={route: now_ts - 1.0},
+            ),
+            "blocked",
+        )
+
+        # 3. admit_ordinary_route hits authoritative store even when cached hold is quota.
+        async def _verify_ordinary_replacement() -> None:
+            store = _FakeStore()
+            store.write(
+                "local",
+                key,
+                RouteHold(
+                    route=route,
+                    state="limited",
+                    until=now_ts + 5 * 86400,
+                    code="provider_quota_reached",
+                    observed_at=now_ts - 60,
+                ).model_dump(),
+            )
+            conv = Conversation(
+                id="conv_ag_db_race",
+                root_conversation_id="conv_ag_db_race",
+                host_id=host,
+                agent_id="orch",
+                model_override=MODEL,
+                harness_override="ag-acp",
+                created_at=int(now_ts),
+                updated_at=int(now_ts),
+                labels={
+                    "omnigent.session_choice": json.dumps({"pool": "gemini", "poolRoute": route}),
+                },
+            )
+            conv_store = SimpleNamespace(
+                get_conversation=lambda sid: conv if sid == conv.id else None,
+            )
+            view = self._router_view(pool="gemini", total=3, usable=2)
+            service = SimpleNamespace(pool_readings=lambda _ctx, now: {"gemini": view})
+            app = SimpleNamespace(
+                state=SimpleNamespace(
+                    conversation_store=conv_store,
+                    permission_store=None,
+                    child_cap_locks=_Locks(),
+                    agent_quota_service=service,
+                    usage_snapshot_store=store,
+                )
+            )
+            state = state_for(app)
+            now_dt = datetime.fromtimestamp(now_ts, tz=UTC)
+            state.pool_admission.record(
+                "local",
+                (
+                    PoolAdmissionObservation.model_validate(
+                        {
+                            "host": host,
+                            "pool": "gemini",
+                            "admission": "ready",
+                            "reason": None,
+                            "observedAt": now_dt.isoformat(),
+                            "validUntil": (now_dt + timedelta(minutes=15)).isoformat(),
+                            "retryAt": None,
+                        }
+                    ),
+                ),
+                now_ts,
+            )
+            state.route_holds.hydrate("local", store, now_ts)  # type: ignore[arg-type]
+            # Replace DB row with billing_disabled while cache still holds provider_quota_reached.
+            store.write(
+                "local",
+                key,
+                RouteHold(
+                    route=route,
+                    state="stopped",
+                    until=None,
+                    code="billing_disabled",
+                    observed_at=now_ts + 1,
+                ).model_dump(),
+            )
+            with (
+                patch("omnigent.server.session_collab.collab_owner_for", return_value="local"),
+                patch(
+                    "omnigent.server.session_choice_runtime._session_admission_route",
+                    return_value=route,
+                ),
+                patch(
+                    "omnigent.server.session_choice_runtime._route_snapshot_store",
+                    return_value=store,
+                ),
+                patch(
+                    "omnigent.server.session_choice_runtime._pool_readings",
+                    return_value={"gemini": view},
+                ),
+            ):
+                with self.assertRaises(ProviderRouteLimited):
+                    await admit_ordinary_route(app, conv, host)
+
+        asyncio.run(_verify_ordinary_replacement())
+
+        # 4. Lookup errors fail closed (preserve hold) without crashing callers.
+        async def _verify_lookup_error_boundary() -> None:
+            conv = Conversation(
+                id="conv_ag_err_boundary",
+                root_conversation_id="conv_ag_err_boundary",
+                host_id=host,
+                agent_id="orch",
+                model_override=MODEL,
+                harness_override="ag-acp",
+                created_at=int(now_ts),
+                updated_at=int(now_ts),
+                labels={
+                    "omnigent.session_choice": json.dumps({"pool": "gemini", "poolRoute": route}),
+                },
+            )
+            queued = replace(
+                conv,
+                labels={
+                    **conv.labels,
+                    "omnigent.startup.session_choice": "queued@east@gemini",
+                },
+            )
+            service = SimpleNamespace(pool_readings=lambda _ctx, now: {})
+            app = SimpleNamespace(
+                state=SimpleNamespace(
+                    conversation_store=SimpleNamespace(
+                        get_conversation=lambda sid: conv if sid == conv.id else None
+                    ),
+                    permission_store=None,
+                    child_cap_locks=_Locks(),
+                    agent_quota_service=service,
+                )
+            )
+            state = state_for(app)
+            now_dt = datetime.fromtimestamp(now_ts, tz=UTC)
+            state.pool_admission.record(
+                "local",
+                (
+                    PoolAdmissionObservation.model_validate(
+                        {
+                            "host": host,
+                            "pool": "gemini",
+                            "admission": "ready",
+                            "reason": None,
+                            "observedAt": now_dt.isoformat(),
+                            "validUntil": (now_dt + timedelta(minutes=15)).isoformat(),
+                            "retryAt": None,
+                        }
+                    ),
+                ),
+                now_ts,
+            )
+            state.route_holds.record(
+                "local",
+                RouteHold(
+                    route=route,
+                    state="limited",
+                    until=now_ts + 5 * 86400,
+                    code="provider_quota_reached",
+                    observed_at=now_ts - 60,
+                ),
+                None,
+            )
+            with (
+                patch("omnigent.server.session_collab.collab_owner_for", return_value="local"),
+                patch(
+                    "omnigent.server.session_choice_runtime._session_admission_route",
+                    return_value=route,
+                ),
+                patch(
+                    "omnigent.server.session_choice_runtime._session_provider_route",
+                    return_value=route,
+                ),
+                patch(
+                    "omnigent.server.session_choice_runtime._pool_readings",
+                    side_effect=RuntimeError("quota store down"),
+                ),
+            ):
+                self.assertIsNone(
+                    _session_router_group_quota_bypass_deadline(
+                        app, conv, host, "local", route, now_ts, state, pool_hint="gemini"
+                    )
+                )
+                with self.assertRaises(ProviderRouteLimited):
+                    await admit_ordinary_route(app, conv, host)
+                self.assertIsNotNone(release_choice_retry_at(app, queued, host, now=now_ts))
+                await record_quota_exhaustion(
+                    app,
+                    conv,
+                    "⚠ Third-party quota reached. Please try again later. Resets in 2h15m",
+                    actor=None,
+                    from_runner=True,
+                    response_id="resp-err-1",
+                )
+                self.assertTrue(state.route_holds.active_for("local", now_ts))
+
+        asyncio.run(_verify_lookup_error_boundary())
+
+    def test_create_release_and_availability_enforce_quota_bypass_atomically(self):
+        from datetime import UTC, datetime
+
+        from fastapi import HTTPException
+        from pydantic import BaseModel
+
+        from omnigent.server.dispatch_availability import (
+            DispatchAvailabilityNotices,
+            _DispatchWatch,
+        )
+        from omnigent.server.session_choice import (
+            CHOICE_LABEL,
+            SLOT_LABEL,
+            RunningIdentity,
+            state_for,
+        )
+        from omnigent.server.session_choice_runtime import admit_create, plan_release_choice
+        from omnigent.usage.contract import PoolAdmissionObservation
+        from omnigent.usage.route_holds import RouteHold
+        from omnigent.usage.routes import HarnessRoutes
+        from tests.server.test_route_admission import _make_recovery_env
+
+        class _Body(BaseModel):
+            parent_session_id: str | None = None
+            work_type: str | None = "work"
+            agent_id: str | None = "c" * 32
+            user_named: bool = False
+            choice_reason: str | None = "probe"
+            model_override: str | None = MODEL
+            reasoning_effort: str | None = None
+            permission_tier: str | None = None
+            permission_mode: str | None = None
+            host_id: str | None = "a" * 32
+            host_type: str = "host"
+            project_id: str | None = None
+            sandbox_provider: str | None = None
+            sub_agent_name: str | None = None
+            harness_override: str | None = None
+            exclude: list[str] = []
+            differ_from: str | None = None
+            require_work_type: bool = False
+
+        owner = "owner@example.test"
+        host = "a" * 32
+        agent = "c" * 32
+        t0 = NOW
+        ag_routes = {
+            "antigravity": HarnessRoutes(
+                default_provider="launcher",
+                providers={},
+                launcher=True,
+                official=False,
+            )
+        }
+        route = json.dumps([host, agent, "launcher"])
+
+        async def _run_case(case: str) -> None:
+            with TemporaryDirectory() as tmpdir:
+                db_uri = f"sqlite:///{Path(tmpdir) / f'{case}.db'}"
+                app, _service, store, convs, prefs, _settings, _rm = _make_recovery_env(
+                    db_uri,
+                    mode="meter",
+                    host_routes=ag_routes,
+                    agent=agent,
+                    model=MODEL,
+                )
+                settings = SessionChoice.model_validate(
+                    {
+                        "schemaVersion": 1,
+                        "enabled": True,
+                        "workTypes": [{"id": "work", "label": "Work"}],
+                        "hosts": {
+                            host: {
+                                "work": [
+                                    [
+                                        {
+                                            "links": [
+                                                {
+                                                    "agent": agent,
+                                                    "model": MODEL,
+                                                    "meter": "gemini",
+                                                }
+                                            ]
+                                        }
+                                    ]
+                                ]
+                            }
+                        },
+                    }
+                )
+                prefs.replace_session_choice(
+                    owner,
+                    settings.model_dump(mode="json", by_alias=True, exclude_none=True),
+                    prefs.session_choice(owner)["revision"],
+                )
+                state = state_for(app)
+                clock = [t0]
+                ready_until = t0 + 120.0
+                now_dt = datetime.fromtimestamp(t0, tz=UTC)
+                state.pool_admission.record(
+                    owner,
+                    (
+                        PoolAdmissionObservation.model_validate(
+                            {
+                                "host": host,
+                                "pool": "gemini",
+                                "admission": "ready",
+                                "reason": None,
+                                "observedAt": now_dt.isoformat(),
+                                "validUntil": datetime.fromtimestamp(
+                                    ready_until, tz=UTC
+                                ).isoformat(),
+                                "retryAt": None,
+                            }
+                        ),
+                    ),
+                    t0,
+                )
+                state.route_holds.record(
+                    owner,
+                    RouteHold(
+                        route=route,
+                        state="limited",
+                        until=t0 + 5 * 86400,
+                        code="provider_quota_reached",
+                        observed_at=t0 - 60,
+                    ),
+                    store,
+                )
+                view = self._router_view(
+                    pool="gemini",
+                    total=1 if case == "single_account" else 3,
+                    usable=0 if case == "usable_zero" else (1 if case == "single_account" else 2),
+                )
+                caller = convs.create_conversation(host_id=host, workspace="/opt/work/project")
+                queued = convs.create_conversation(
+                    host_id=host,
+                    agent_id=agent,
+                    model_override=MODEL,
+                    workspace="/opt/work/project",
+                    labels={
+                        SLOT_LABEL: f"queued@{host}@gemini",
+                        CHOICE_LABEL: json.dumps(
+                            {
+                                "agent": agent,
+                                "model": MODEL,
+                                "meter": "gemini",
+                                "pool": "gemini",
+                                "poolRoute": route,
+                                "work_type": "work",
+                            }
+                        ),
+                    },
+                )
+                req = ChoiceRequest(
+                    owner,
+                    host,
+                    products={agent: "antigravity"},
+                    harnesses={agent: "ag-acp"},
+                    host_routes=ag_routes,
+                    pool_admission_ready={"gemini": ready_until},
+                )
+
+                async def _ctx(*_a, **_kw):
+                    return replace(req, preview=bool(_kw.get("preview", False)))
+
+                async def _auth(_a, r):
+                    return r
+
+                with (
+                    patch("omnigent.server.session_choice_runtime.time.time", lambda: clock[0]),
+                    patch("omnigent.usage.route_holds.time.time", lambda: clock[0]),
+                    patch("omnigent.server.session_collab.collab_owner_for", return_value=owner),
+                    patch(
+                        "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
+                        return_value="ag-acp",
+                    ),
+                    patch(
+                        "omnigent.server.session_choice_runtime.session_identity",
+                        lambda _a, s, *_args, **_kw: RunningIdentity(
+                            s.id, agent, host, MODEL, product="antigravity"
+                        ),
+                    ),
+                    patch(
+                        "omnigent.server.session_choice_runtime.choice_settings_snapshot",
+                        return_value=(settings, SimpleNamespace(revision="rev-1", locks={})),
+                    ),
+                    patch(
+                        "omnigent.server.session_choice_runtime.choice_settings",
+                        return_value=settings,
+                    ),
+                    patch(
+                        "omnigent.server.session_choice_runtime.read_provider_groups",
+                        return_value={},
+                    ),
+                    patch("omnigent.server.session_choice_runtime.context_request", _ctx),
+                    patch("omnigent.server.session_choice_runtime.authorize_agents", _auth),
+                    patch(
+                        "omnigent.server.session_choice_runtime._pool_readings",
+                        return_value={"gemini": view},
+                    ),
+                    patch(
+                        "omnigent.server.session_choice_runtime.inputs",
+                        return_value=({"gemini": view}, {}, {}),
+                    ),
+                ):
+                    notices = DispatchAvailabilityNotices(convs)
+                    watch = _DispatchWatch(
+                        owner=owner,
+                        parent_id=caller.id,
+                        host_id=host,
+                        work_type="work",
+                        pools=frozenset({"gemini"}),
+                        routes=frozenset({route}),
+                        created_at=t0,
+                        expires_at=t0 + 600,
+                    )
+                    if case == "healthy":
+                        async with admit_create(
+                            app, _Body(parent_session_id=caller.id), caller, owner
+                        ) as chosen:
+                            self.assertIsNotNone(chosen)
+                            assert (
+                                chosen is not None and chosen._commit_route_admission is not None
+                            )
+                            self.assertFalse(await chosen._commit_route_admission(True))
+                        plan = await plan_release_choice(app, queued, host)
+                        self.assertEqual(plan.action, "admit")
+                        assert plan.commit_route is not None
+                        self.assertEqual(await plan.commit_route(), "admitted")
+                        ready, picked_pool, _dl = await notices._probe_routing_ready(
+                            app, caller, watch, t0
+                        )
+                        self.assertTrue(ready)
+                        self.assertEqual(picked_pool, "gemini")
+                    elif case == "replaced_billing":
+                        with self.assertRaises(HTTPException) as ctx:
+                            async with admit_create(
+                                app, _Body(parent_session_id=caller.id), caller, owner
+                            ) as chosen:
+                                assert (
+                                    chosen is not None
+                                    and chosen._commit_route_admission is not None
+                                )
+                                store.upsert(
+                                    owner,
+                                    RouteHold(
+                                        route=route,
+                                        state="stopped",
+                                        code="billing_disabled",
+                                        observed_at=t0 + 1,
+                                    ).storage_key(),
+                                    lambda _old: RouteHold(
+                                        route=route,
+                                        state="stopped",
+                                        code="billing_disabled",
+                                        observed_at=t0 + 1,
+                                    ).model_dump(),
+                                )
+                        self.assertEqual(ctx.exception.status_code, 409)
+                        ready, _picked, _dl = await notices._probe_routing_ready(
+                            app, caller, watch, t0
+                        )
+                        self.assertFalse(ready)
+                    elif case == "expired_before_commit":
+                        plan = await plan_release_choice(app, queued, host)
+                        self.assertEqual(plan.action, "admit")
+                        assert plan.commit_route is not None
+                        clock[0] = ready_until + 5.0
+                        self.assertEqual(await plan.commit_route(), "blocked")
+                    elif case == "revoked_unavailable_before_commit":
+                        plan = await plan_release_choice(app, queued, host)
+                        self.assertEqual(plan.action, "admit")
+                        assert plan.commit_route is not None
+                        with self.assertRaises(HTTPException) as ctx:
+                            async with admit_create(
+                                app, _Body(parent_session_id=caller.id), caller, owner
+                            ):
+                                state.pool_admission.record(
+                                    owner,
+                                    (
+                                        PoolAdmissionObservation.model_validate(
+                                            {
+                                                "host": host,
+                                                "pool": "gemini",
+                                                "admission": "unavailable",
+                                                "reason": "agrouter_exhausted",
+                                                "observedAt": datetime.fromtimestamp(
+                                                    t0 + 1, tz=UTC
+                                                ).isoformat(),
+                                                "validUntil": datetime.fromtimestamp(
+                                                    ready_until + 60, tz=UTC
+                                                ).isoformat(),
+                                                "retryAt": None,
+                                            }
+                                        ),
+                                    ),
+                                    t0 + 1,
+                                )
+                        self.assertEqual(ctx.exception.status_code, 409)
+                        self.assertEqual(await plan.commit_route(), "blocked")
+                    else:
+                        # single_account / usable_zero stay held at all 3 entry points.
+                        with self.assertRaises(HTTPException) as ctx:
+                            async with admit_create(
+                                app, _Body(parent_session_id=caller.id), caller, owner
+                            ):
+                                pass
+                        self.assertEqual(ctx.exception.status_code, 409)
+                        plan = await plan_release_choice(app, queued, host)
+                        self.assertNotEqual(plan.action, "admit")
+                        ready, _picked, _dl = await notices._probe_routing_ready(
+                            app, caller, watch, t0
+                        )
+                        self.assertFalse(ready)
+
+        for case in (
+            "healthy",
+            "replaced_billing",
+            "expired_before_commit",
+            "revoked_unavailable_before_commit",
+            "single_account",
+            "usable_zero",
+        ):
+            with self.subTest(case=case):
+                asyncio.run(_run_case(case))
+
+    def test_unlabeled_ordinary_session_quota_bypass_and_strict_read_failures(self):
+        from datetime import UTC, datetime
+
+        from fastapi import HTTPException
+
+        from omnigent.server.session_choice import state_for
+        from omnigent.server.session_choice_runtime import (
+            ProviderRouteLimited,
+            admit_ordinary_route,
+        )
+        from omnigent.usage.contract import PoolAdmissionObservation
+        from omnigent.usage.route_holds import RouteHold
+        from omnigent.usage.routes import HarnessRoutes
+        from tests.server.test_route_admission import _make_recovery_env
+
+        owner = "owner@example.test"
+        host = "a" * 32
+        agent = "c" * 32
+        t0 = time.time()
+        ag_routes = {
+            "antigravity": HarnessRoutes(
+                default_provider="launcher",
+                providers={},
+                launcher=True,
+                official=False,
+            )
+        }
+        route = json.dumps([host, agent, "launcher"])
+
+        async def _run(mode: str) -> None:
+            with TemporaryDirectory() as tmpdir:
+                db_uri = f"sqlite:///{Path(tmpdir) / f'{mode}.db'}"
+                app, _service, store, convs, prefs, _settings, _rm = _make_recovery_env(
+                    db_uri,
+                    mode="meter",
+                    host_routes=ag_routes,
+                    agent=agent,
+                    model=MODEL,
+                )
+                settings = SessionChoice.model_validate(
+                    {
+                        "schemaVersion": 1,
+                        "enabled": True,
+                        "workTypes": [{"id": "work", "label": "Work"}],
+                        "hosts": {
+                            host: {
+                                "work": [
+                                    [
+                                        {
+                                            "links": [
+                                                {
+                                                    "agent": agent,
+                                                    "model": MODEL,
+                                                    "meter": "gemini",
+                                                }
+                                            ]
+                                        }
+                                    ]
+                                ]
+                            }
+                        },
+                    }
+                )
+                prefs.replace_session_choice(
+                    owner,
+                    settings.model_dump(mode="json", by_alias=True, exclude_none=True),
+                    prefs.session_choice(owner)["revision"],
+                )
+                conv = convs.create_conversation(
+                    host_id=host,
+                    agent_id=agent,
+                    model_override=MODEL,
+                    harness_override="ag-acp",
+                    workspace="/opt/work/project",
+                    labels={},
+                )
+                state = state_for(app)
+                state.route_holds.record(
+                    owner,
+                    RouteHold(
+                        route=route,
+                        state="limited",
+                        until=t0 + 5 * 86400,
+                        code="provider_quota_reached",
+                        observed_at=t0 - 60,
+                    ),
+                    store,
+                )
+                state.pool_admission.record(
+                    owner,
+                    (
+                        PoolAdmissionObservation.model_validate(
+                            {
+                                "host": host,
+                                "pool": "gemini",
+                                "admission": "ready",
+                                "reason": None,
+                                "observedAt": datetime.fromtimestamp(t0, tz=UTC).isoformat(),
+                                "validUntil": datetime.fromtimestamp(t0 + 120, tz=UTC).isoformat(),
+                                "retryAt": None,
+                            }
+                        ),
+                    ),
+                    t0,
+                )
+                view = self._router_view(pool="gemini", total=3, usable=2)
+                with (
+                    patch("omnigent.server.session_collab.collab_owner_for", return_value=owner),
+                    patch(
+                        "omnigent.server.session_choice_runtime._session_admission_route",
+                        return_value=route,
+                    ),
+                    patch(
+                        "omnigent.server.session_choice_runtime._pool_readings",
+                        return_value={"gemini": view},
+                    ),
+                    patch(
+                        "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
+                        return_value="ag-acp",
+                    ),
+                ):
+                    if mode == "healthy_unlabeled":
+                        await admit_ordinary_route(app, conv, host)
+                    elif mode == "strict_alias_error":
+                        with patch.object(prefs, "get", side_effect=RuntimeError("prefs down")):
+                            with self.assertRaises(ProviderRouteLimited):
+                                await admit_ordinary_route(app, conv, host)
+                    else:
+                        with patch(
+                            "omnigent.server.session_choice_runtime.choice_settings",
+                            side_effect=HTTPException(503, "settings unavailable"),
+                        ):
+                            with self.assertRaises(ProviderRouteLimited):
+                                await admit_ordinary_route(app, conv, host)
+
+        for mode in ("healthy_unlabeled", "strict_alias_error", "settings_error"):
+            with self.subTest(mode=mode):
+                asyncio.run(_run(mode))
+
+
 if __name__ == "__main__":
     unittest.main()

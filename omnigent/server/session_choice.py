@@ -1399,6 +1399,7 @@ class ChoiceRequest:
     host_capabilities: tuple[str, ...] = ()
     calling_models: Mapping[str, ModelResolution] = field(default_factory=dict)
     pool_admission_blocks: Mapping[str, float] = field(default_factory=dict)
+    pool_admission_ready: Mapping[str, float] = field(default_factory=dict)
     pool_admission_retry_at: Mapping[str, float] = field(default_factory=dict)
     pool_admission_reason_valid_until: Mapping[str, Mapping[str | None, float]] = field(
         default_factory=dict
@@ -1624,6 +1625,26 @@ def _readings_for_candidate(
         for route in routes
         if (link.agent_id, link.model, pool, route) in request.recoverable_route_holds
     }
+    raw_reading = injected_view or source_readings.raw.get(pool)
+    for route in routes:
+        if route in ignore_holds:
+            continue
+        saved = readings.state.route_holds.get(readings.owner, route)
+        if (
+            saved is not None
+            and saved.blocks(readings.now)
+            and hold_bypassed_for_router_group(
+                saved,
+                raw_reading,
+                pool=pool,
+                route=route,
+                pool_admission_ready=request.pool_admission_ready,
+                pool_admission_blocks=request.pool_admission_blocks,
+                now=readings.now,
+                raw_pool=link._bound_raw_pool or link.meter,
+            )
+        ):
+            ignore_holds.add(route)
     scoped = source_readings.for_routes(routes, pool, ignore_holds=ignore_holds)
     if injected_view is not None:
         hold = max(
@@ -3207,6 +3228,147 @@ def _matching_pool_admission(
     return None
 
 
+def ready_pool_keys(
+    pool_admissions: Sequence[PoolAdmissionObservation],
+    host: str,
+    groups: ProviderGroups,
+    now: float,
+    *,
+    base_ready: Mapping[str, float] | None = None,
+    blocked: Mapping[str, float] | None = None,
+) -> dict[str, float]:
+    """Return raw and canonical pool keys mapped to their latest fresh ``ready`` deadline."""
+    block_map = blocked or {}
+    ready: dict[str, float] = {
+        key: until
+        for key, until in (base_ready or {}).items()
+        if key and until > now and block_map.get(key, 0.0) <= now
+    }
+    for obs in pool_admissions:
+        obs_host = getattr(obs, "host", host)
+        if obs_host != host or obs.admission != "ready":
+            continue
+        until = obs.valid_until.timestamp()
+        if until <= now:
+            continue
+        canon = canonical_pool(obs.pool, groups)
+        if block_map.get(obs.pool, 0.0) <= now and block_map.get(canon, 0.0) <= now:
+            ready[obs.pool] = max(ready.get(obs.pool, 0.0), until)
+            ready[canon] = max(ready.get(canon, 0.0), until)
+    return ready
+
+
+def router_group_quota_bypass_deadline(
+    reading: UsageAccountView | None,
+    *,
+    pool: str,
+    route: str,
+    pool_admission_ready: Mapping[str, float],
+    pool_admission_blocks: Mapping[str, float],
+    now: float,
+    raw_pool: str | None = None,
+) -> float | None:
+    """Return the ``ready`` expiry while a healthy multi-account router group may bypass quota."""
+    from omnigent.server.agent_quota import _ENDPOINT_ID_RE
+    from omnigent.usage.ag_router import MEMBER
+
+    _host, _agent, provider = _parse_route_key(route)
+    if provider and (_ENDPOINT_ID_RE.fullmatch(provider) or MEMBER.fullmatch(provider)):
+        return None
+    if reading is None or reading.group is None:
+        return None
+    if reading.group.declared_by != "router":
+        return None
+    if reading.group.total <= 1 or reading.group.usable <= 0:
+        return None
+    if reading.state in {"disabled", "stopped", "exhausted"}:
+        return None
+    if raw_pool and MEMBER.fullmatch(raw_pool):
+        return None
+    check_keys = [key for key in (pool, reading.id, reading.group.pick) if key]
+    if any(pool_admission_blocks.get(key, 0.0) > now for key in check_keys):
+        return None
+    deadlines = [
+        dl
+        for key in (pool, reading.id)
+        if key and (dl := pool_admission_ready.get(key, 0.0)) > now
+    ]
+    return max(deadlines) if deadlines else None
+
+
+def is_multi_account_router_group_ready(
+    reading: UsageAccountView | None,
+    *,
+    pool: str,
+    pool_admission_ready: Mapping[str, float] | Collection[str],
+    pool_admission_blocks: Mapping[str, float],
+    now: float,
+    raw_pool: str | None = None,
+) -> bool:
+    """Whether a multi-account router group has healthy usable members ready for dispatch."""
+    from omnigent.usage.ag_router import MEMBER
+
+    if reading is None or reading.group is None:
+        return False
+    if reading.group.declared_by != "router":
+        return False
+    if reading.group.total <= 1 or reading.group.usable <= 0:
+        return False
+    if reading.state in {"disabled", "stopped", "exhausted"}:
+        return False
+    if raw_pool and MEMBER.fullmatch(raw_pool):
+        return False
+    check_keys = [key for key in (pool, reading.id, reading.group.pick) if key]
+    if any(pool_admission_blocks.get(key, 0.0) > now for key in check_keys):
+        return False
+    if isinstance(pool_admission_ready, Mapping):
+        return any(pool_admission_ready.get(key, 0.0) > now for key in (pool, reading.id) if key)
+    return any(key in pool_admission_ready for key in (pool, reading.id) if key)
+
+
+def hold_bypassed_for_router_group(
+    hold: RouteHold,
+    reading: UsageAccountView | None,
+    *,
+    pool: str,
+    route: str,
+    pool_admission_ready: Mapping[str, float] | Collection[str],
+    pool_admission_blocks: Mapping[str, float],
+    now: float,
+    raw_pool: str | None = None,
+) -> bool:
+    """Bypass a launcher-wide quota hold when a multi-account router group stays healthy."""
+    from omnigent.server.agent_quota import _ENDPOINT_ID_RE
+    from omnigent.usage.ag_router import MEMBER
+
+    if hold.state != "limited" or hold.code != "provider_quota_reached":
+        return False
+    if isinstance(pool_admission_ready, Mapping):
+        return (
+            router_group_quota_bypass_deadline(
+                reading,
+                pool=pool,
+                route=route,
+                pool_admission_ready=pool_admission_ready,
+                pool_admission_blocks=pool_admission_blocks,
+                now=now,
+                raw_pool=raw_pool,
+            )
+            is not None
+        )
+    _host, _agent, provider = _parse_route_key(route)
+    if provider and (_ENDPOINT_ID_RE.fullmatch(provider) or MEMBER.fullmatch(provider)):
+        return False
+    return is_multi_account_router_group_ready(
+        reading,
+        pool=pool,
+        pool_admission_ready=pool_admission_ready,
+        pool_admission_blocks=pool_admission_blocks,
+        now=now,
+        raw_pool=raw_pool,
+    )
+
+
 def _matching_hold_until(
     route: str,
     route_holds: Sequence[RouteHold],
@@ -3242,30 +3404,60 @@ def _advisory_pool_entries(
     route_holds: Sequence[RouteHold],
 ) -> tuple[PoolStateEntry, ...]:
     groups = request.provider_groups
+    ready_pools = ready_pool_keys(
+        pool_admissions,
+        request.host,
+        groups,
+        now,
+        base_ready=request.pool_admission_ready,
+        blocked=request.pool_admission_blocks,
+    )
     entries: list[PoolStateEntry] = []
     seen_pools: set[str] = set()
-    holds_by_product: dict[str, tuple[float | None, str | None]] = {}
+    bypassed_routes: set[str] = set()
+    holds_by_product: dict[str, list[RouteHold]] = {}
     for hold in route_holds:
         if not hold.blocks(now):
             continue
         hold_host, hold_agent, _ = _parse_route_key(hold.route)
         if hold_host not in (None, request.host) or not hold_agent:
             continue
-        holds_by_product[hold_agent] = (hold.until or hold.probe_after, hold.code)
+        holds_by_product.setdefault(hold_agent, []).append(hold)
         product = request.products.get(hold_agent, hold_agent)
         if product and product != hold_agent:
-            holds_by_product[product] = (hold.until or hold.probe_after, hold.code)
+            holds_by_product.setdefault(product, []).append(hold)
 
     for pool_key in sorted(readings):
         reading = readings[pool_key]
         seen_pools.add(pool_key)
         win = _reading_window_for(reading, None)
-        hold_until, hold_code = holds_by_product.get(
-            reading.product or pool_key, holds_by_product.get(pool_key, (None, None))
+        candidate_holds = holds_by_product.get(
+            reading.product or pool_key, holds_by_product.get(pool_key, [])
         )
+        effective_holds: list[RouteHold] = []
+        for hold in candidate_holds:
+            if hold_bypassed_for_router_group(
+                hold,
+                reading,
+                pool=pool_key,
+                route=hold.route,
+                pool_admission_ready=ready_pools,
+                pool_admission_blocks=request.pool_admission_blocks,
+                now=now,
+            ):
+                bypassed_routes.add(hold.route)
+                continue
+            effective_holds.append(hold)
+        active_hold = max(
+            effective_holds,
+            key=lambda item: (item.state == "stopped", item.observed_at),
+            default=None,
+        )
+        hold_until = (active_hold.until or active_hold.probe_after) if active_hold else None
+        hold_code = active_hold.code if active_hold else None
         admission: PoolAdmissionStateLiteral
         clears_at: float | None = None
-        if hold_until is not None or reading.state == "stopped":
+        if active_hold is not None or reading.state == "stopped":
             admission = "held"
             clears_at = hold_until or (reading.mark or {}).get("provider_refusal", {}).get(
                 "resets_at"
@@ -3314,7 +3506,7 @@ def _advisory_pool_entries(
         )
 
     for hold in route_holds:
-        if not hold.blocks(now):
+        if not hold.blocks(now) or hold.route in bypassed_routes:
             continue
         hold_host, hold_agent, provider = _parse_route_key(hold.route)
         if hold_host not in (None, request.host) or not hold_agent:
@@ -3388,6 +3580,19 @@ def build_pool_state_summary(
         )
 
     groups = request.provider_groups
+    ready_pools = ready_pool_keys(
+        pool_admissions,
+        request.host,
+        groups,
+        now,
+        base_ready=request.pool_admission_ready,
+        blocked=request.pool_admission_blocks,
+    )
+    eff_request = (
+        replace(request, pool_admission_ready=ready_pools)
+        if ready_pools != request.pool_admission_ready
+        else request
+    )
     collected: dict[tuple[Any, ...], PoolStateEntry] = {}
     models_by_key: dict[tuple[Any, ...], list[str]] = {}
     ordered_keys: list[tuple[Any, ...]] = []
@@ -3442,15 +3647,33 @@ def build_pool_state_summary(
                             harness=request.harnesses.get(link.agent_id),
                             host_capabilities=request.host_capabilities,
                         )
-                        scoped = _readings_for_candidate(settings, link, request, readings, pool)
+                        scoped = _readings_for_candidate(
+                            settings, link, eff_request, readings, pool
+                        )
                         reading = scoped.get(pool)
                         admission_keys = _candidate_admission_keys(
-                            settings, link, request, readings, pool, raw_pool
+                            settings, link, eff_request, readings, pool, raw_pool
                         )
                         admission_dict = _matching_pool_admission(
-                            pool_admissions, request.host, admission_keys
+                            pool_admissions, eff_request.host, admission_keys
                         )
-                        hold_until, hold_code = _matching_hold_until(route, route_holds, now)
+                        effective_route_holds = [
+                            hold
+                            for hold in route_holds
+                            if not hold_bypassed_for_router_group(
+                                hold,
+                                reading,
+                                pool=pool,
+                                route=route,
+                                pool_admission_ready=ready_pools,
+                                pool_admission_blocks=eff_request.pool_admission_blocks,
+                                now=now,
+                                raw_pool=raw_pool,
+                            )
+                        ]
+                        hold_until, hold_code = _matching_hold_until(
+                            route, effective_route_holds, now
+                        )
 
                         failure: Skipped | None = None
                         lines: tuple[tuple[TileLimits, TileLine], ...] = ()
@@ -3510,7 +3733,7 @@ def build_pool_state_summary(
                                         settings,
                                         work,
                                         link,
-                                        request,
+                                        eff_request,
                                         readings,
                                         running,
                                         floor_off,
@@ -3526,7 +3749,7 @@ def build_pool_state_summary(
                                         failure = _v2_cap_skip(
                                             settings,
                                             link,
-                                            request,
+                                            eff_request,
                                             running,
                                             now,
                                             pool=pool,
@@ -3537,7 +3760,7 @@ def build_pool_state_summary(
                             lines = candidate_lines(
                                 settings,
                                 link,
-                                request,
+                                eff_request,
                                 readings,
                                 floor_off,
                                 now,

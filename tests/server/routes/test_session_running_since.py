@@ -438,3 +438,61 @@ async def test_get_session_running_since_memory_wins_over_stale_label(
     finally:
         _session_status_cache.pop(sid, None)
         _session_running_since_cache.pop(sid, None)
+
+
+async def test_idle_parent_with_running_child_clears_running_since_but_rolls_up_sidebar(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    seeded: str,
+) -> None:
+    """An idle parent with an active child clears ``running_since`` while sidebar rolls up."""
+    from omnigent.server.child_idle import _is_linked_child_settled
+    from omnigent.server.routes._sessions.helpers import (
+        _session_status_from_cache,
+        _session_status_with_child_rollup,
+    )
+
+    parent_id = seeded
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    child = conv_store.create_conversation(parent_conversation_id=parent_id, kind="sub_agent")
+    try:
+        conv_store.set_labels(parent_id, {_RUNNING_SINCE_LABEL_KEY: "1700000000"})
+        conv_store.set_session_live_status(parent_id, "idle")
+        conv_store.set_session_live_status(child.id, "running")
+        _session_status_cache[parent_id] = "idle"
+        _session_status_cache[child.id] = "running"
+
+        resp = await client.get(f"/v1/sessions/{parent_id}")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "idle"
+        assert body["running_since"] is None
+        assert _session_status_from_cache(parent_id, "idle") == "idle"
+        assert _session_status_with_child_rollup(parent_id, [child.id], "idle") == "running"
+
+        fresh_child = conv_store.get_conversation(child.id)
+        assert fresh_child is not None
+        assert _is_linked_child_settled(fresh_child, int(time.time())) is False
+
+        # Downstream eligibility: idle parent is unblocked for follow-up/owner-wake
+        # and keep-warm status gate; waiting/running remain blocked.
+        from dataclasses import replace as dc_replace
+
+        from omnigent.server.child_idle import ChildIdleSweeper
+        from omnigent.server.child_keep_warm import _BLOCKER_STATUS
+        from omnigent.server.routes._sessions.helpers import _session_status_from_cache as _cached
+
+        fresh_parent = conv_store.get_conversation(parent_id)
+        assert fresh_parent is not None
+        idle_mgr = ChildIdleSweeper.__new__(ChildIdleSweeper)
+        assert idle_mgr._owner_transient_block(fresh_parent) is None
+        waiting_parent = dc_replace(fresh_parent, live_status="waiting")
+        _session_status_cache[parent_id] = "waiting"
+        assert idle_mgr._owner_transient_block(waiting_parent) == "owner_busy"
+        _session_status_cache[parent_id] = "idle"
+        assert _cached(parent_id, "idle") == "idle"
+        assert _BLOCKER_STATUS["n"] == "status_not_idle"
+    finally:
+        _session_status_cache.pop(parent_id, None)
+        _session_status_cache.pop(child.id, None)
+        _session_running_since_cache.pop(parent_id, None)

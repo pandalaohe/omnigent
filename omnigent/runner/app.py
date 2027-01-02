@@ -511,6 +511,15 @@ _WAITING_STATUS_MIN_SERVER_VERSION = "0.3.0"
 # runner alive too. A ``running`` turn parked on a dialog is a human wait
 # instead, bounded by ``_resolve_human_wait_hold_s``.
 _IN_FLIGHT_SESSION_STATUSES = ("running", "waiting")
+# Bound post-stream cleanup so dead-turn dispatch tasks (e.g. a parked 24h ASK
+# gate) cannot strand a finished turn in _active_turns while still giving fast
+# completions and ACP sub-agent mirror posts time to land.
+_TURN_DISPATCH_CLOSE_GRACE_S: float = 1.0
+_MIRROR_DISPATCH_DRAIN_TIMEOUT_S: float = 5.0
+_DISPATCH_CANCEL_TIMEOUT_S: float = 2.0
+_TURN_CANCEL_TIMEOUT_S: float = 5.0
+_INTERRUPT_GET_CLIENT_TIMEOUT_S: float = 3.0
+_INJECTION_CONFLICT_RESYNC_GRACE_S: float = 2.0
 _STEERABLE_NATIVE_HARNESSES = frozenset(
     {
         "claude-native",
@@ -936,6 +945,34 @@ def _response_body_preview(resp: object, *, limit: int = 500) -> str:
     if isinstance(content, str):
         return content[:limit]
     return ""
+
+
+def _is_no_active_turn_injection_conflict(resp: object) -> bool:
+    """Whether *resp* is a 409 stating there is no active turn to inject into."""
+    if getattr(resp, "status_code", None) != 409:
+        return False
+    preview = _response_body_preview(resp, limit=2048)
+    if not preview:
+        return False
+    needle = "no active turn to inject into"
+    try:
+        parsed = json.loads(preview)
+    except ValueError:
+        return preview.strip().lower() == needle
+    if not isinstance(parsed, dict):
+        return False
+    err = parsed.get("error")
+    if isinstance(err, str):
+        return err.strip().lower() == needle
+    if isinstance(err, dict):
+        msg = err.get("message")
+        code = err.get("code")
+        return (
+            isinstance(msg, str)
+            and msg.strip().lower() == needle
+            and (code is None or code == "conflict")
+        )
+    return False
 
 
 @dataclasses.dataclass
@@ -3634,7 +3671,92 @@ def create_runner_app(
     _sign_in_watchers: dict[str, asyncio.Task[None]] = {}
     _subagent_recovery_tasks: dict[str, asyncio.Task[None]] = {}
     _subagent_wake_pending: set[str] = set()
+    _subagent_wake_token_seq = itertools.count(1)
+    _subagent_wake_tokens: dict[str, int] = {}
+    _waiting_for_subagent_wake: dict[str, int] = {}
+    _closing_turn_epochs: dict[str, int] = {}
+    _injection_conflict_resync_tasks: dict[str, tuple[int, str, asyncio.Task[None]]] = {}
     _last_rewake_notice: dict[str, str] = {}
+
+    def _invalidate_subagent_wake_state(session_id: str, *, clear_token: bool = False) -> None:
+        _subagent_wake_pending.discard(session_id)
+        _waiting_for_subagent_wake.pop(session_id, None)
+        if clear_token:
+            _subagent_wake_tokens.pop(session_id, None)
+        elif session_id in _subagent_wake_tokens:
+            _subagent_wake_tokens[session_id] = next(_subagent_wake_token_seq)
+
+    def _cancel_injection_conflict_resync(
+        conv_id: str,
+        *,
+        expected_turn_epoch: int | None = None,
+        expected_response_id: str | None = None,
+    ) -> None:
+        entry = _injection_conflict_resync_tasks.get(conv_id)
+        if entry is None:
+            return
+        if expected_turn_epoch is not None and entry[0] != expected_turn_epoch:
+            return
+        if expected_response_id is not None and entry[1] != expected_response_id:
+            return
+        _injection_conflict_resync_tasks.pop(conv_id, None)
+        if not entry[2].done():
+            entry[2].cancel()
+
+    def _schedule_injection_conflict_resync(
+        conv_id: str,
+        *,
+        expected_response_id: str,
+        expected_turn_epoch: int,
+    ) -> None:
+        existing = _injection_conflict_resync_tasks.get(conv_id)
+        if existing is not None:
+            ex_epoch, ex_resp_id, ex_task = existing
+            if not ex_task.done() and (ex_epoch, ex_resp_id) == (
+                expected_turn_epoch,
+                expected_response_id,
+            ):
+                return
+            if not ex_task.done():
+                ex_task.cancel()
+            _injection_conflict_resync_tasks.pop(conv_id, None)
+
+        async def _resync_after_conflict() -> None:
+            try:
+                await asyncio.sleep(_INJECTION_CONFLICT_RESYNC_GRACE_S)
+                if (
+                    conv_id not in _active_turns
+                    or _turn_bind_epoch.get(conv_id, 0) != expected_turn_epoch
+                    or _live_response_id.get(conv_id) != expected_response_id
+                    or _closing_turn_epochs.get(conv_id) == expected_turn_epoch
+                ):
+                    return
+                _logger.warning(
+                    "Mid-turn injection got 409 'no active turn to inject into' and turn "
+                    "remained active after %.2fs grace; triggering turn resync for %s",
+                    _INJECTION_CONFLICT_RESYNC_GRACE_S,
+                    conv_id,
+                    extra={"session_id": conv_id, "response_id": expected_response_id},
+                )
+                await _resync_turn_state(
+                    conv_id,
+                    "injection_no_active_turn",
+                    owner_response_id=expected_response_id,
+                )
+            finally:
+                current = _injection_conflict_resync_tasks.get(conv_id)
+                if current is not None and current[2] is asyncio.current_task():
+                    _injection_conflict_resync_tasks.pop(conv_id, None)
+
+        task = asyncio.create_task(_resync_after_conflict())
+        _injection_conflict_resync_tasks[conv_id] = (
+            expected_turn_epoch,
+            expected_response_id,
+            task,
+        )
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
+
     # Parents whose wake POST exhausted its bounded retries while their inbox
     # still held a sub-agent result (typically: the server was down when the
     # child finished). The catch-up scan re-attempts these on tunnel reconnect.
@@ -7123,7 +7245,9 @@ def create_runner_app(
                 del _succeeded_parents[_old_id]
         _subagent_recovery_done.discard(session_id)
         _subagent_recovery_locks.pop(session_id, None)
-        _subagent_wake_pending.discard(session_id)
+        _invalidate_subagent_wake_state(session_id, clear_token=True)
+        _closing_turn_epochs.pop(session_id, None)
+        _cancel_injection_conflict_resync(session_id)
         _stranded_wake_parents.discard(session_id)
         _last_rewake_notice.pop(session_id, None)
         _latest_async_results.pop(session_id, None)
@@ -7343,6 +7467,8 @@ def create_runner_app(
             # A new turn pulls any backed-off native idle watcher back to the
             # base cadence so session status tracks the turn, not a slow poll.
             resource_registry.wake_session_terminal_watchers(conv_id)
+        if status != "waiting":
+            _waiting_for_subagent_wake.pop(conv_id, None)
         if status == "waiting" and not (
             _server_version is not None and _version_supports_waiting_status(_server_version)
         ):
@@ -9073,6 +9199,7 @@ def create_runner_app(
         if _active_turns.get(conv_id) is not occupant:
             return False
         _active_turns.pop(conv_id, None)
+        _closing_turn_epochs.pop(conv_id, None)
         _turn_pending_ids.pop(conv_id, None)
         _turn_history_entries.pop(conv_id, None)
         _release_live_turn_markers(conv_id)
@@ -9470,6 +9597,8 @@ def create_runner_app(
                     item for item in history if id(item) not in compact_ids
                 ]
         _unknown_sdk_peers(conv_id, "runner_turn_ended")
+        _cancel_injection_conflict_resync(conv_id)
+        _closing_turn_epochs.pop(conv_id, None)
         _active_turns.pop(conv_id, None)
         _turn_pending_ids.pop(conv_id, None)
         if error is not None and error.get("undelivered") is True:
@@ -9549,14 +9678,17 @@ def create_runner_app(
                 # An intermediate idle lets headless clients stop the runner early.
                 _rewake_parent_if_inbox_stranded(conv_id)
                 inbox_recovery_checked = True
-                children = _subagent_work_by_parent.get(conv_id, set())
-                has_running_children = any(
-                    (entry := _subagent_work_by_child.get(child_id)) is not None
-                    and entry.disposed_reason is None
-                    and entry.status in ("launching", "launch_unconfirmed", "running", "waiting")
-                    for child_id in children
-                )
-                waiting = has_running_children or conv_id in _subagent_wake_pending
+                # Only a pending inbox-recovery wake keeps the parent in "waiting" so
+                # headless clients do not stop before that wake turn starts. Running
+                # children roll up separately for the sidebar and must not block peer
+                # messages, check-ins, owner-wakes, keep-warm, or running_since.
+                wake_token = _subagent_wake_tokens.get(conv_id)
+                waiting = conv_id in _subagent_wake_pending and wake_token is not None
+                if waiting:
+                    assert wake_token is not None
+                    _waiting_for_subagent_wake[conv_id] = wake_token
+                else:
+                    _waiting_for_subagent_wake.pop(conv_id, None)
                 _publish_turn_status(conv_id, "waiting" if waiting else "idle")
         pi_peer_turn = _pi_peer_turns.pop(conv_id, None)
         if _was_acp_auto_compact:
@@ -9713,8 +9845,21 @@ def create_runner_app(
             "desync_recovery" if conv_id in _desynced_sessions else "interrupt_or_stop",
         )
         turn_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await turn_task
+        _, still_running = await asyncio.wait({turn_task}, timeout=_TURN_CANCEL_TIMEOUT_S)
+        if still_running:
+            _logger.warning(
+                "Timed out waiting for cancelled turn task in %s (timeout=%.2fs); "
+                "forcing turn-slot cleanup",
+                conv_id,
+                _TURN_CANCEL_TIMEOUT_S,
+                extra={"session_id": conv_id},
+            )
+            turn_task.add_done_callback(
+                lambda task: None if task.cancelled() else task.exception()
+            )
+        else:
+            with contextlib.suppress(asyncio.CancelledError):
+                await turn_task
         # A replacement can start and finish while cancellation unwinds.
         if _turn_bind_epoch.get(conv_id, 0) != turn_epoch:
             return True
@@ -9754,7 +9899,23 @@ def create_runner_app(
         if process_manager is None:
             return
         try:
-            harness_client = await process_manager.get_client(conv_id, "any")
+            client_task = asyncio.create_task(process_manager.get_client(conv_id, "any"))
+            _done, _pending = await asyncio.wait(
+                {client_task}, timeout=_INTERRUPT_GET_CLIENT_TIMEOUT_S
+            )
+            if _pending:
+                client_task.cancel()
+                client_task.add_done_callback(
+                    lambda task: None if task.cancelled() else task.exception()
+                )
+                _logger.warning(
+                    "Timed out acquiring harness client for interrupt on %s (timeout=%.2fs)",
+                    conv_id,
+                    _INTERRUPT_GET_CLIENT_TIMEOUT_S,
+                    extra={"session_id": conv_id},
+                )
+                return
+            harness_client = client_task.result()
             if _turn_bind_epoch.get(conv_id, 0) != turn_epoch:
                 return
             await harness_client.post(
@@ -9810,7 +9971,20 @@ def create_runner_app(
         )
         await _forward_harness_interrupt(conv_id, turn_epoch=turn_epoch)
         if dispatch_tasks:
-            await asyncio.gather(*dispatch_tasks, return_exceptions=True)
+            pending_dispatch = [task for task in dispatch_tasks if not task.done()]
+            if pending_dispatch:
+                _, still_pending = await asyncio.wait(
+                    pending_dispatch, timeout=_DISPATCH_CANCEL_TIMEOUT_S
+                )
+                if still_pending:
+                    _logger.warning(
+                        "Timed out waiting for %d cancelled dispatch task(s) in %s "
+                        "(timeout=%.2fs)",
+                        len(still_pending),
+                        conv_id,
+                        _DISPATCH_CANCEL_TIMEOUT_S,
+                        extra={"session_id": conv_id},
+                    )
         # Floor: force-cancel the runner Task when we own one. In stream mode
         # there is no Task here — ``_resync_turn_state`` owns the sentinel pop,
         # and direct interrupt/stop callers rely on the forwarded interrupt
@@ -10705,7 +10879,11 @@ def create_runner_app(
         is_rewake: bool = False,
         wake_generation: int | None = None,
         wake_meta: dict[str, Any] | None = None,
+        wake_token: int | None = None,
     ) -> None:
+        def _owns_wake() -> bool:
+            return wake_token is None or _subagent_wake_tokens.get(parent_id) == wake_token
+
         # A failed child has already reported a terminal result to its parent.
         # A dedicated child runner can learn the lineage from the session snapshot.
         if _native_pane_status.get(parent_id) == "failed":
@@ -10714,7 +10892,12 @@ def create_runner_app(
                 or (await _session_snapshot(parent_id)).parent_session_id is not None
             )
             if has_parent and _native_pane_status.get(parent_id) == "failed":
-                _subagent_wake_pending.discard(parent_id)
+                if _owns_wake():
+                    _subagent_wake_pending.discard(parent_id)
+                    if wake_token is not None and (
+                        _waiting_for_subagent_wake.get(parent_id) == wake_token
+                    ):
+                        _waiting_for_subagent_wake.pop(parent_id, None)
                 return
         outcome = await _deliver_subagent_wake_post_outcome(
             server_client,
@@ -10724,18 +10907,40 @@ def create_runner_app(
             wake_generation=wake_generation,
             wake_meta=wake_meta,
         )
+        if not _owns_wake():
+            return
         if outcome == "batched":
             # Server durably buffered this ordinary completion in the mother's digest;
             # clear pending so sibling completions also join the open window.
             _subagent_wake_pending.discard(parent_id)
             _stranded_wake_parents.discard(parent_id)
+            if (
+                parent_id in _waiting_for_subagent_wake
+                and (wake_token is None or _waiting_for_subagent_wake.get(parent_id) == wake_token)
+                and parent_id not in _active_turns
+                and not _session_message_buffers.get(parent_id)
+                and parent_id not in _subagent_wake_pending
+            ):
+                _waiting_for_subagent_wake.pop(parent_id, None)
+                _publish_turn_status(parent_id, "idle")
         elif outcome == "delivered":
+            if wake_token is None or _waiting_for_subagent_wake.get(parent_id) == wake_token:
+                _waiting_for_subagent_wake.pop(parent_id, None)
             _stranded_wake_parents.discard(parent_id)
             if is_rewake:
                 _last_rewake_notice[parent_id] = notice
         else:
             _subagent_wake_pending.discard(parent_id)
             _stranded_wake_parents.add(parent_id)
+            if (
+                parent_id in _waiting_for_subagent_wake
+                and (wake_token is None or _waiting_for_subagent_wake.get(parent_id) == wake_token)
+                and parent_id not in _active_turns
+                and not _session_message_buffers.get(parent_id)
+                and parent_id not in _subagent_wake_pending
+            ):
+                _waiting_for_subagent_wake.pop(parent_id, None)
+                _publish_turn_status(parent_id, "idle")
             _logger.warning(
                 "Sub-agent wake POST failed for parent=%s child=%s after %d attempt(s); "
                 "result remains in the parent inbox; the wake will be re-attempted "
@@ -10789,6 +10994,8 @@ def create_runner_app(
         notice = notice_for_pending(inbox.qsize())
         if is_rewake and notice == _last_rewake_notice.get(session_id):
             return
+        wake_token = next(_subagent_wake_token_seq)
+        _subagent_wake_tokens[session_id] = wake_token
         _subagent_wake_pending.add(session_id)
         _wake_task = loop.create_task(
             _post_subagent_wake_notice(
@@ -10799,6 +11006,7 @@ def create_runner_app(
                 is_rewake=is_rewake,
                 wake_generation=wake_generation,
                 wake_meta=wake_meta,
+                wake_token=wake_token,
             )
         )
         _wake_task.add_done_callback(_background_tasks.discard)
@@ -10963,7 +11171,7 @@ def create_runner_app(
                 inbox.put_nowait(item)
         _deferred_async_result_wakes.discard(session_id)
         _stranded_wake_parents.discard(session_id)
-        _subagent_wake_pending.discard(session_id)
+        _invalidate_subagent_wake_state(session_id)
         _last_rewake_notice.pop(session_id, None)
         latest_async = _latest_async_results.get(session_id)
         if latest_async is not None and latest_async[4] < generation:
@@ -10991,6 +11199,7 @@ def create_runner_app(
             # A drained inbox ends the stranding episode, so the recorded
             # re-wake no longer describes outstanding work; forget it or a
             # later episode's matching notice is wrongly deduped.
+            _invalidate_subagent_wake_state(parent_session_id)
             _last_rewake_notice.pop(parent_session_id, None)
             _latest_async_results.pop(parent_session_id, None)
             _stranded_wake_parents.discard(parent_session_id)
@@ -11003,7 +11212,7 @@ def create_runner_app(
             and not deferred_async_wake
         ):
             return
-        _subagent_wake_pending.discard(parent_session_id)
+        _invalidate_subagent_wake_state(parent_session_id)
         _stranded_wake_parents.discard(parent_session_id)
         if drained:
             return
@@ -12133,6 +12342,7 @@ def create_runner_app(
         live_guard: asyncio.Future[str] | None = None,
     ) -> None:
         _subagent_wake_pending.discard(conv)
+        _waiting_for_subagent_wake.pop(conv, None)
         # Capture our own task so the finally floor can identity-compare before
         # clearing the slot (see below).
         _own_task = asyncio.current_task()
@@ -13797,23 +14007,97 @@ def create_runner_app(
                     event_body["tools"] = _filtered_event_tools
                 else:
                     event_body.pop("tools", None)
-            _dispatch_tasks: list[_asyncio.Task[object]] = []
+            _turn_dispatch_tasks: list[_asyncio.Task[object]] = []
+            _mirror_dispatch_tasks: list[_asyncio.Task[object]] = []
             _dispatch_cancelled = (
                 conv_id in _interrupted_sessions and _turn_bind_epoch.get(conv_id) == stream_epoch
             )
 
-            def _cancel_dispatch_tasks() -> list[_asyncio.Task[object]]:
+            _detached_mirrors = False
+
+            def _cancel_dispatch_tasks(
+                *, include_mirrors: bool = True
+            ) -> list[_asyncio.Task[object]]:
                 nonlocal _dispatch_cancelled
                 _dispatch_cancelled = True
-                for task in _dispatch_tasks:
+                all_tasks = (
+                    [*_turn_dispatch_tasks, *_mirror_dispatch_tasks]
+                    if include_mirrors
+                    else list(_turn_dispatch_tasks)
+                )
+                for task in all_tasks:
                     if not task.done():
                         task.cancel()
-                return _dispatch_tasks
+                return all_tasks
 
-            def _track_dispatch_task(task: _asyncio.Task[object]) -> None:
-                _dispatch_tasks.append(task)
+            def _track_turn_dispatch_task(task: _asyncio.Task[object]) -> None:
+                _turn_dispatch_tasks.append(task)
                 if _dispatch_cancelled:
                     task.cancel()
+
+            def _track_mirror_dispatch_task(task: _asyncio.Task[object]) -> None:
+                _mirror_dispatch_tasks.append(task)
+                _background_tasks.add(task)
+                task.add_done_callback(_background_tasks.discard)
+                task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+                if _dispatch_cancelled:
+                    task.cancel()
+
+            async def _drain_dispatch_group(
+                tasks: list[_asyncio.Task[object]],
+                *,
+                timeout_s: float,
+                label: str,
+                cancel_on_timeout: bool = True,
+            ) -> bool:
+                pending = [task for task in tasks if not task.done()]
+                if not pending:
+                    return False
+                done, still_pending = await _asyncio.wait(pending, timeout=timeout_s)
+                for task in done:
+                    if not task.cancelled():
+                        task.exception()
+                if not still_pending:
+                    return False
+                if not cancel_on_timeout:
+                    _logger.warning(
+                        "Detaching %d pending %s task(s) after harness stream closed for %s "
+                        "(timeout=%.2fs) so terminal delivery can complete",
+                        len(still_pending),
+                        label,
+                        conv_id,
+                        timeout_s,
+                        extra={"session_id": conv_id, "response_id": _response_id},
+                    )
+                    return True
+                _logger.warning(
+                    "Cancelling %d pending %s task(s) after harness stream closed for %s "
+                    "(timeout=%.2fs)",
+                    len(still_pending),
+                    label,
+                    conv_id,
+                    timeout_s,
+                    extra={"session_id": conv_id, "response_id": _response_id},
+                )
+                for task in still_pending:
+                    if not task.done():
+                        task.cancel()
+                cancel_done, uncancelled = await _asyncio.wait(
+                    still_pending, timeout=_DISPATCH_CANCEL_TIMEOUT_S
+                )
+                for task in cancel_done:
+                    if not task.cancelled():
+                        task.exception()
+                if uncancelled:
+                    _logger.warning(
+                        "%d %s task(s) did not finish cancelling within %.2fs for %s",
+                        len(uncancelled),
+                        label,
+                        _DISPATCH_CANCEL_TIMEOUT_S,
+                        conv_id,
+                        extra={"session_id": conv_id, "response_id": _response_id},
+                    )
+                return False
 
             _dispatch_owner = (stream_epoch or 0, _cancel_dispatch_tasks)
             dispatched = False
@@ -13843,9 +14127,25 @@ def create_runner_app(
 
             async def _finish_harness_stream() -> _JsonObject | None:
                 """Settle the owned outcome after stream close and pending dispatches."""
-                nonlocal _held_refusal, _input_delivery_failed
-                if _dispatch_tasks:
-                    await _asyncio.gather(*_dispatch_tasks, return_exceptions=True)
+                nonlocal _held_refusal, _input_delivery_failed, _detached_mirrors
+                if _owns_live_turn():
+                    _closing_turn_epochs[conv_id] = stream_turn_epoch
+                    _cancel_injection_conflict_resync(
+                        conv_id,
+                        expected_turn_epoch=stream_turn_epoch,
+                        expected_response_id=_response_id,
+                    )
+                await _drain_dispatch_group(
+                    _turn_dispatch_tasks,
+                    timeout_s=_TURN_DISPATCH_CLOSE_GRACE_S,
+                    label="turn dispatch",
+                )
+                _detached_mirrors = await _drain_dispatch_group(
+                    _mirror_dispatch_tasks,
+                    timeout_s=_MIRROR_DISPATCH_DRAIN_TIMEOUT_S,
+                    label="subagent mirror",
+                    cancel_on_timeout=False,
+                )
                 if not _owns_live_turn():
                     _report_held_refusal()
                     return None
@@ -14521,7 +14821,7 @@ def create_runner_app(
                                             execution_registry=mcp_execution_registry,
                                             reattach_client_factory=mcp_reattach_client_factory,
                                         )
-                                        _track_dispatch_task(
+                                        _track_turn_dispatch_task(
                                             _asyncio.create_task(
                                                 dispatch_tool_locally(
                                                     tool_name=tool_name,
@@ -14578,7 +14878,7 @@ def create_runner_app(
                                                 )
                                             )
                                         )
-                                        _dispatch_tasks[-1].add_done_callback(
+                                        _turn_dispatch_tasks[-1].add_done_callback(
                                             functools.partial(
                                                 _recover_failed_tool_dispatch,
                                                 conv_id=conv_id,
@@ -14607,7 +14907,7 @@ def create_runner_app(
                                         data=_eval_data,
                                         on_delivery_failure=_on_policy_failure,
                                     )
-                                    _track_dispatch_task(_asyncio.create_task(_policy_coro))
+                                    _track_turn_dispatch_task(_asyncio.create_task(_policy_coro))
                                     continue
 
                                 if _evt_type == "subagent.started":
@@ -14634,7 +14934,7 @@ def create_runner_app(
                                             )
                                         )
                                         _subagent_post_chains[_sa_key] = _sa_mint_task
-                                        _track_dispatch_task(_sa_mint_task)
+                                        _track_mirror_dispatch_task(_sa_mint_task)
                                     continue
 
                                 if _evt_type == "subagent.tool_call":
@@ -14661,7 +14961,7 @@ def create_runner_app(
                                             ),
                                         )
                                         _subagent_post_chains[_sa_tc_key] = _sa_tc_task
-                                        _track_dispatch_task(_sa_tc_task)
+                                        _track_mirror_dispatch_task(_sa_tc_task)
                                     continue
 
                                 if _evt_type == "subagent.completed":
@@ -14684,7 +14984,7 @@ def create_runner_app(
                                             ),
                                         )
                                         _subagent_post_chains[_sa_done_key] = _sa_done_task
-                                        _track_dispatch_task(_sa_done_task)
+                                        _track_mirror_dispatch_task(_sa_done_task)
                                     continue
 
                             if event is None:
@@ -14909,9 +15209,30 @@ def create_runner_app(
                         [key for key in _refused_turn_inputs if key[:2] == (conv_id, _response_id)]
                     )
                 # Dispatches outlive individual SSE frames, but belong to this turn.
-                _cancel_dispatch_tasks()
-                if _dispatch_tasks:
-                    await _asyncio.gather(*_dispatch_tasks, return_exceptions=True)
+                _all_dispatch_tasks = _cancel_dispatch_tasks(
+                    include_mirrors=not _detached_mirrors or _dispatch_cancelled
+                )
+                _pending_dispatch_tasks = [t for t in _all_dispatch_tasks if not t.done()]
+                if _pending_dispatch_tasks:
+                    _cancel_done, _uncancelled = await _asyncio.wait(
+                        _pending_dispatch_tasks, timeout=_DISPATCH_CANCEL_TIMEOUT_S
+                    )
+                    for task in _cancel_done:
+                        if not task.cancelled():
+                            task.exception()
+                    if _uncancelled:
+                        _logger.warning(
+                            "%d dispatch task(s) did not finish cancelling within %.2fs for %s",
+                            len(_uncancelled),
+                            _DISPATCH_CANCEL_TIMEOUT_S,
+                            conv_id,
+                            extra={"session_id": conv_id, "response_id": _response_id},
+                        )
+                if (
+                    _closing_turn_epochs.get(conv_id) == stream_turn_epoch
+                    and conv_id not in _active_turns
+                ):
+                    _closing_turn_epochs.pop(conv_id, None)
                 if _turn_dispatch_cancellers.get(conv_id) is _dispatch_owner:
                     _turn_dispatch_cancellers.pop(conv_id, None)
                 if isinstance(usage_admission, dict) and (
@@ -16821,6 +17142,8 @@ def create_runner_app(
                         [],
                     ).append(message_body)
                     if _can_forward and process_manager is not None:
+                        _conflict_response_id = _live_response_id.get(conversation_id)
+                        _conflict_turn_epoch = _turn_bind_epoch.get(conversation_id, 0)
                         try:
                             _hc = await process_manager.get_client(conversation_id, "any")
                             if _is_stale_for_cancel(conversation_id, message_body):
@@ -16840,6 +17163,21 @@ def create_runner_app(
                                     _response_body_preview(_injection_resp),
                                     extra={"session_id": conversation_id},
                                 )
+                                if (
+                                    _conflict_response_id is not None
+                                    and _is_no_active_turn_injection_conflict(_injection_resp)
+                                    and _live_response_id.get(conversation_id)
+                                    == _conflict_response_id
+                                    and _turn_bind_epoch.get(conversation_id, 0)
+                                    == _conflict_turn_epoch
+                                    and _closing_turn_epochs.get(conversation_id)
+                                    != _conflict_turn_epoch
+                                ):
+                                    _schedule_injection_conflict_resync(
+                                        conversation_id,
+                                        expected_response_id=_conflict_response_id,
+                                        expected_turn_epoch=_conflict_turn_epoch,
+                                    )
                             else:
                                 _logger.debug(
                                     "post_session_events: mid-turn injection forward accepted "
@@ -17947,12 +18285,6 @@ def create_runner_app(
                 _cancel_confirmed[conversation_id] = max(
                     _cancel_confirmed.get(conversation_id, 0), g
                 )
-                has_non_disposed_children = any(
-                    (entry := _subagent_work_by_child.get(child_id)) is not None
-                    and entry.disposed_reason is None
-                    and entry.status in ("launching", "launch_unconfirmed", "running", "waiting")
-                    for child_id in _subagent_work_by_parent.get(conversation_id, set())
-                )
                 native_interrupt_still_running = (
                     mode == "interrupt"
                     and _is_native_harness(conversation_id)
@@ -17960,9 +18292,10 @@ def create_runner_app(
                 )
                 if (
                     conversation_id not in _active_turns
-                    and not has_non_disposed_children
+                    and conversation_id not in _subagent_wake_pending
                     and not native_interrupt_still_running
                 ):
+                    _waiting_for_subagent_wake.pop(conversation_id, None)
                     _publish_turn_status(conversation_id, "idle")
                     _record_native_pane_status(conversation_id, "idle")
                     resource_registry.note_external_session_status(conversation_id, "idle")
